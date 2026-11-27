@@ -4708,6 +4708,10 @@ const CODEX_APPROVAL_HEADERS: &[&str] = &[
     "Do you want to approve network access to",
     // `{tool} needs your approval.` — the tool name comes FIRST, so only the tail is stable.
     "needs your approval.",
+    // Codex connector/app tool approvals use `"Allow {connector_name} to ...?"` headers with
+    // these option lines underneath (verified against codex-cli 0.172.0).
+    "Run the tool and continue",
+    "Allow this request and continue",
 ];
 
 /// Whether `tab_id`'s terminal is showing a Codex approval overlay RIGHT NOW.
@@ -4717,16 +4721,17 @@ const CODEX_APPROVAL_HEADERS: &[&str] = &[
 /// seeing an overlay (review C7) — and a permission keystroke sent when nothing is open does not
 /// vanish. It lands in the composer, or on whatever selector is there instead.
 ///
-/// Reads the VIEWPORT, never the buffer: scrollback would answer with approvals already dealt
-/// with. FAILS CLOSED — no PTY, no terminal handle, or no header on screen all read as "not
-/// open", because the cost of a false negative is a card the human answers in the terminal
-/// instead, and the cost of a false positive is a stray keystroke in a live agent.
+/// Reads the LIVE screen (`screen_text`), never scrollback: scrolling up must neither hide an
+/// open overlay nor revive one that has already scrolled off. FAILS CLOSED — no PTY, no terminal
+/// handle, or no header on screen all read as "not open", because the cost of a false negative is
+/// a card the human answers in the terminal instead, and the cost of a false positive is a stray
+/// keystroke in a live agent.
 ///
 /// Known limit: Codex fires no hook when a request is DENIED, and the overlay text lingers for a
 /// redraw, so there is a brief window where this still reads true after a denial. The per-request
-/// prompt id is what stops that window answering a LATER approval, and the turn-boundary clear in
-/// the hook handler closes the window itself.
-fn codex_approval_overlay_open(app: &AppState, tab_id: &str) -> bool {
+/// prompt id is what stops that window answering a LATER approval, and the overlay watcher /
+/// turn-boundary clear closes the window itself.
+pub(crate) fn codex_approval_overlay_open(app: &AppState, tab_id: &str) -> bool {
     let Some(pty) = pty_for_tab(app, tab_id) else {
         return false;
     };
@@ -4734,7 +4739,7 @@ fn codex_approval_overlay_open(app: &AppState, tab_id: &str) -> bool {
     let Some(handle) = registry.get(&pty) else {
         return false;
     };
-    let text = crate::terminal::render::viewport_text(&handle.term);
+    let text = crate::terminal::render::screen_text(&handle.term);
     viewport_shows_codex_approval(&text)
 }
 
@@ -4805,21 +4810,44 @@ pub(crate) fn claude_screen_shows_no_dialog(app: &AppState, tab_id: &str) -> boo
         && !matches!(agent_input_box(app, tab_id), input_box::InputBox::Unknown)
 }
 
+/// True when `tab_id` has an active Codex session with at least one pending approval.
+/// Gates every live-screen fallback check of `codex_approval_overlay_open` so the intentionally
+/// broad `CODEX_APPROVAL_HEADERS` substrings can never fire on ordinary prose or an exited shell.
+pub(crate) fn has_pending_codex_approval(app: &AppState, tab_id: &str) -> bool {
+    let sessions = app.agent_sessions.read();
+    sessions.values().any(|s| {
+        s.tab_id == tab_id
+            && s.runtime == AgentRuntime::Codex
+            && !s.pending_approvals.is_empty()
+    })
+}
+
 /// The prompt open on a tab, for everything that ANSWERS one or must not type over one (the
-/// responder, `getTabPrompt`, the Loom's composer): `current_prompt`, with a Claude permission
-/// corrected by the screen in both directions. The hook's state is late and long: it arrives
-/// with the Notification 6 s after the dialog opens, and it holds until the approved tool's
-/// PostToolUse. Read from the hooks alone, a message sent in the first seconds went into the
-/// dialog (its CR confirmed the highlighted row), and after an approval a dead card and a
-/// refused composer stayed up for the whole tool run. Codex's approvals are hook records that
-/// clear on their own, and are left as they are.
+/// responder, `getTabPrompt`, the Loom's composer): `current_prompt`, corrected by the live
+/// screen in both directions. Claude's hook is late (~6 s) and lingers until PostToolUse;
+/// Codex's `PermissionRequest` fires before guardian decides and defers `WaitingPermission` to
+/// the 250 ms overlay watcher. Checking the live screen on both `Some("permission")` and `None`
+/// (gated on `!pending_approvals.is_empty()` for Codex so `CODEX_APPROVAL_HEADERS` never fires on
+/// idle prose) keeps automated injectors from typing into a freshly drawn overlay and drops stale
+/// prompts once the overlay closes.
 fn open_prompt(app: &AppState, tab_id: &str) -> Option<(&'static str, String, AgentRuntime)> {
     let cur = current_prompt(app, tab_id);
     match cur {
-        Some(("permission", _, rt)) if rt != AgentRuntime::Codex => {
+        Some(("permission", _, AgentRuntime::Codex)) => {
+            if codex_approval_overlay_open(app, tab_id) { cur } else { None }
+        }
+        Some(("permission", _, _)) => {
             if claude_dialog_on_screen(app, tab_id) { cur } else { None }
         }
         Some(_) => cur,
+        // Live-screen fallback for the pre-poll window before `watch_codex_permission` flips
+        // `WaitingPermission`: gated on a real pending approval (`PermissionRequest` always fires
+        // before Codex draws the overlay) so ordinary screen text can never trigger a phantom card.
+        None if has_pending_codex_approval(app, tab_id)
+            && codex_approval_overlay_open(app, tab_id) =>
+        {
+            Some(("permission", permission_prompt_id(app, tab_id), AgentRuntime::Codex))
+        }
         // Inventing a prompt the hooks haven't reported takes more than a footer: the rows must
         // read as a permission dialog's, so nothing else on screen is ever answered as one.
         None if matches!(runtime_for_tab(app, tab_id), Some(AgentRuntime::Claude | AgentRuntime::Gemini))
@@ -4897,15 +4925,25 @@ fn viewport_shows_codex_approval(text: &str) -> bool {
         .any(|h| squashed.contains(&squash(h)))
 }
 
-/// The approval a Codex tab is currently gated on — oldest first, so the card describes the same
-/// request the TUI is showing. `None` for Claude, which files no approvals here.
+/// The approval a Codex tab is currently gated on: prefers the oldest `announced` (on-screen)
+/// approval so an earlier unannounced/auto-approved call still in flight cannot shadow the live
+/// overlay, falling back to the newest pending entry during the pre-poll window before the
+/// watcher marks it announced. `None` for Claude, which files no approvals here.
 fn oldest_approval(app: &AppState, tab_id: &str) -> Option<crate::state::app_state::PendingApproval> {
     let sessions = app.agent_sessions.read();
-    sessions
+    let announced = sessions
         .values()
         .filter(|s| s.tab_id == tab_id)
-        .filter_map(|s| s.pending_approvals.first().cloned())
+        .flat_map(|s| s.pending_approvals.iter().filter(|a| a.announced))
         .min_by_key(|a| a.seq)
+        .cloned();
+    announced.or_else(|| {
+        sessions
+            .values()
+            .filter(|s| s.tab_id == tab_id)
+            .filter_map(|s| s.pending_approvals.last().cloned())
+            .max_by_key(|a| a.seq)
+    })
 }
 
 /// Prompt id for a permission card. Per-REQUEST for Codex (`p_<tab>_<seq>`), so a card built for
@@ -7766,6 +7804,8 @@ mod tests {
         assert!(viewport_shows_codex_approval("Would you like to send input to terminal build-2?"));
         assert!(viewport_shows_codex_approval("Do you want to approve network access to \"api.example.com\"?"));
         assert!(viewport_shows_codex_approval("apply_patch needs your approval."));
+        assert!(viewport_shows_codex_approval("Allow GitHub to create a pull request?\nRun the tool and continue"));
+        assert!(viewport_shows_codex_approval("Allow this request and continue"));
         // Nothing open: an ordinary screen, and the agent merely TALKING about approvals.
         assert!(!viewport_shows_codex_approval("$ ls -la\ntotal 0\n"));
         assert!(!viewport_shows_codex_approval("I'll ask you to approve the following command."));
@@ -7801,6 +7841,7 @@ mod tests {
             detail: None,
             description: None,
             requested_at: 0,
+            announced: true,
         };
         {
             let mut s = app.agent_sessions.write();
@@ -7808,6 +7849,15 @@ mod tests {
             // TUI is showing, and carry its seq so answering the retired one can't hit the newer.
             s.insert("sid-codex".into(), mk("tab-codex", AgentRuntime::Codex, vec![approval(4), approval(5)]));
             s.insert("sid-claude".into(), mk("tab-claude", AgentRuntime::Claude, vec![]));
+        }
+        assert_eq!(super::permission_prompt_id(&app, "tab-codex"), "p_tab-codex_4");
+        // An earlier unannounced (guardian-reviewing) entry must not shadow a newer announced
+        // entry whose overlay is actually on screen.
+        {
+            let mut s = app.agent_sessions.write();
+            let mut unannounced = approval(3);
+            unannounced.announced = false;
+            s.get_mut("sid-codex").unwrap().pending_approvals.insert(0, unannounced);
         }
         assert_eq!(super::permission_prompt_id(&app, "tab-codex"), "p_tab-codex_4");
         // Claude files no approvals here. Its id comes from the dialog on screen, and this tab

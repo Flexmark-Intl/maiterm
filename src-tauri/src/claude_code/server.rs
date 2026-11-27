@@ -241,6 +241,204 @@ fn watch_unattributed_prompt(app: Arc<AppState>, handle: AppHandle, session_id: 
     });
 }
 
+/// `(session_id, tab_id)` pairs with an active [`watch_codex_permission`] watcher.
+static CODEX_PERM_WATCHES: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<(String, String)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Watch a Codex tab while `pending_approvals` is non-empty, corroborating against the live
+/// terminal screen (`codex_approval_overlay_open`) before surfacing `WaitingPermission` /
+/// `permission_prompt`.
+///
+/// Codex's `PermissionRequest` hook fires *before* automatic guardian review decides, so routine
+/// MCP and escalated tool calls fire `PermissionRequest` and then auto-approve 2–7 s later without
+/// ever asking the human. Raising `WaitingPermission` on the raw hook spammed desktop/OS
+/// "Needs permission approval" notifications and phantom phone prompts on every auto-approved call.
+///
+/// This watcher polls every 250 ms ONLY while `pending_approvals` is non-empty:
+/// - If the approval overlay appears on screen, flips `WaitingPermission` and emits
+///   `permission_prompt` once for an already-announced entry or the newest pending request
+///   (`last_mut()`, marking `announced = true`).
+/// - If the overlay later disappears for 2 consecutive reads (500 ms) — including on a manual
+///   denial, where Codex fires no hook — removes only that announced entry (`a.seq != target_seq`)
+///   so any other in-flight unannounced approval can still escalate, returns the session to
+///   `Active`, and notifies the frontend so the amber badge clears immediately.
+/// - Exits as soon as `pending_approvals` empties (`PostToolUse` / `Stop` / `Interrupt` /
+///   `UserPromptSubmit` / `SessionEnd`) or the turn ends, checking under `CODEX_PERM_WATCHES` so
+///   a concurrent `PermissionRequest` can never race the exit and lose its watcher.
+fn watch_codex_permission(app: Arc<AppState>, handle: AppHandle, session_id: String, tab_id: String) {
+    if session_id.is_empty() || tab_id.is_empty() {
+        return;
+    }
+    let watch_key = (session_id.clone(), tab_id.clone());
+    if !CODEX_PERM_WATCHES.lock().insert(watch_key.clone()) {
+        return;
+    }
+    tokio::spawn(async move {
+        use crate::state::app_state::AgentSessionState;
+        let mut clear_reads: u8 = 0;
+        let mut tracked_announced_seq: Option<u64> = None;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let snapshot = {
+                let sessions = app.agent_sessions.read();
+                sessions
+                    .get(&session_id)
+                    .filter(|s| {
+                        s.tab_id == tab_id
+                            && s.runtime == crate::state::AgentRuntime::Codex
+                            && !s.pending_approvals.is_empty()
+                            && matches!(s.state, AgentSessionState::Active | AgentSessionState::WaitingPermission)
+                    })
+                    .map(|s| {
+                        let announced_seq = s.pending_approvals.iter().find(|a| a.announced).map(|a| a.seq);
+                        (s.state, announced_seq)
+                    })
+            };
+            let Some((state, announced_seq)) = snapshot else {
+                // Re-check under the watch-set lock before removing so a concurrent
+                // PermissionRequest cannot see the key present and skip spawning while we exit.
+                let mut watches = CODEX_PERM_WATCHES.lock();
+                let still_pending = app.agent_sessions.read().get(&session_id).is_some_and(|s| {
+                    s.tab_id == tab_id
+                        && s.runtime == crate::state::AgentRuntime::Codex
+                        && !s.pending_approvals.is_empty()
+                        && matches!(s.state, AgentSessionState::Active | AgentSessionState::WaitingPermission)
+                });
+                if !still_pending {
+                    watches.remove(&watch_key);
+                    break;
+                }
+                continue;
+            };
+
+            // Scope `clear_reads` to a specific announced approval so a turnover to a brand-new
+            // approval can never inherit a leftover clear count from the previous one.
+            if announced_seq != tracked_announced_seq {
+                clear_reads = 0;
+                tracked_announced_seq = announced_seq;
+            }
+
+            let open = crate::mailink::codex_approval_overlay_open(&app, &tab_id);
+            if open {
+                clear_reads = 0;
+                if state == AgentSessionState::Active || announced_seq.is_none() {
+                    let announced = {
+                        let mut sessions = app.agent_sessions.write();
+                        match sessions.get_mut(&session_id) {
+                            Some(s)
+                                if s.tab_id == tab_id
+                                    && s.runtime == crate::state::AgentRuntime::Codex
+                                    && matches!(s.state, AgentSessionState::Active | AgentSessionState::WaitingPermission) =>
+                            {
+                                // Keep an already-announced entry if one exists; otherwise pick
+                                // the newest unannounced request (`last_mut()`), since any older
+                                // unannounced entry is either an auto-approved call still running
+                                // in parallel or an auto-denied call with no PostToolUse hook.
+                                let target_idx = s
+                                    .pending_approvals
+                                    .iter()
+                                    .position(|a| a.announced)
+                                    .or_else(|| s.pending_approvals.len().checked_sub(1));
+                                if let Some(target) = target_idx.and_then(|i| s.pending_approvals.get_mut(i)) {
+                                    if s.state == AgentSessionState::Active || !target.announced {
+                                        target.announced = true;
+                                        let info = (
+                                            target.seq,
+                                            target.tool_name.clone(),
+                                            target.detail.clone(),
+                                            target.description.clone(),
+                                        );
+                                        s.state = AgentSessionState::WaitingPermission;
+                                        if !info.1.is_empty() {
+                                            s.tool_name = Some(info.1.clone());
+                                            s.tool_detail = info.2.clone();
+                                        }
+                                        Some(info)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some((seq, tool_name, _detail, description)) = announced {
+                        tracked_announced_seq = Some(seq);
+                        log::info!(
+                            "Codex approval overlay detected on screen → tab {} waiting_permission (tool='{}' seq={})",
+                            &tab_id[..tab_id.len().min(8)],
+                            tool_name,
+                            seq
+                        );
+                        emit_dual(&handle, "agent-hook-notification", "claude-hook-notification", serde_json::json!({
+                            "runtime": crate::state::AgentRuntime::Codex.as_key(),
+                            "session_id": session_id,
+                            "tab_id": tab_id,
+                            "notification_type": "permission_prompt",
+                            "tool_name": tool_name,
+                            "approval_seq": seq,
+                            "description": description,
+                        }));
+                    }
+                }
+            } else if state == AgentSessionState::WaitingPermission {
+                if let Some(target_seq) = announced_seq {
+                    clear_reads = clear_reads.saturating_add(1);
+                    if clear_reads >= 2 {
+                        let cleared = {
+                            let mut sessions = app.agent_sessions.write();
+                            match sessions.get_mut(&session_id) {
+                                // Verify under the write lock that `target_seq` is still the
+                                // announced approval whose overlay closed — prevents a TOCTOU
+                                // race from deleting a newer approval that just opened.
+                                Some(s)
+                                    if s.tab_id == tab_id
+                                        && s.runtime == crate::state::AgentRuntime::Codex
+                                        && s.state == AgentSessionState::WaitingPermission
+                                        && s.pending_approvals.iter().any(|a| a.seq == target_seq && a.announced) =>
+                                {
+                                    // Remove ONLY `target_seq` whose overlay just closed: keep any
+                                    // other in-flight unannounced approval (older or newer) so a
+                                    // parallel call in slow guardian review can still escalate.
+                                    s.pending_approvals.retain(|a| a.seq != target_seq);
+                                    s.state = AgentSessionState::Active;
+                                    Some(s.tool_name.clone().unwrap_or_default())
+                                }
+                                _ => None,
+                            }
+                        };
+                        if let Some(tool_name) = cleared {
+                            log::info!(
+                                "Codex approval overlay closed on screen → tab {} back to active (seq={})",
+                                &tab_id[..tab_id.len().min(8)],
+                                target_seq
+                            );
+                            emit_dual(&handle, "agent-hook-post-tool-use", "claude-hook-post-tool-use", serde_json::json!({
+                                "runtime": crate::state::AgentRuntime::Codex.as_key(),
+                                "session_id": session_id,
+                                "tab_id": tab_id,
+                                "tool_name": tool_name,
+                                "tool_input": null,
+                                "agent": "",
+                                "approvals_open": 0,
+                                "gate_held": false,
+                            }));
+                        }
+                        clear_reads = 0;
+                        tracked_announced_seq = None;
+                    }
+                } else {
+                    clear_reads = 0;
+                }
+            } else {
+                clear_reads = 0;
+            }
+        }
+    });
+}
+
 /// `(session_id, tab_id)` pairs with an active [`watch_agy_permission`] watcher (at most one per
 /// session+tab; keying by both ensures a tab rebind spawns a watcher for the new tab immediately
 /// without colliding with the old tab's watcher while it wakes and exits).
@@ -5277,7 +5475,12 @@ fn normalize_hook_event(runtime: crate::state::AgentRuntime, name: &str, event: 
 fn reinit_state(existing: Option<&crate::state::app_state::AgentSessionInfo>) -> crate::state::app_state::AgentSessionState {
     use crate::state::app_state::AgentSessionState;
     match existing {
-        Some(e) if !e.pending_approvals.is_empty() => AgentSessionState::WaitingPermission,
+        Some(e)
+            if e.pending_approvals.iter().any(|a| a.announced)
+                && matches!(e.state, AgentSessionState::WaitingPermission) =>
+        {
+            AgentSessionState::WaitingPermission
+        }
         // A Claude prompt still attributed to a call in flight is the same held gate.
         Some(e)
             if e.claude_gate.held()
@@ -5329,15 +5532,15 @@ fn clear_approvals(session: &mut crate::state::app_state::AgentSessionInfo) -> b
     had
 }
 
-/// Settle the session's state against its approval list: `WaitingPermission` exactly while an
-/// approval is outstanding.
+/// Settle the session's state against its approval list: `WaitingPermission` stays held only
+/// while an announced (human-visible) approval is still outstanding.
 ///
 /// Only ever moves a session OUT of `WaitingPermission`, and only for a runtime that files
 /// approvals here — Claude's permission Notification is a genuine "the human is being asked" and
 /// its path must keep its own state.
 fn settle_permission_state(session: &mut crate::state::app_state::AgentSessionInfo) {
     use crate::state::app_state::AgentSessionState;
-    if session.pending_approvals.is_empty()
+    if !session.pending_approvals.iter().any(|a| a.announced)
         && matches!(session.state, AgentSessionState::WaitingPermission)
         && session.runtime == crate::state::AgentRuntime::Codex
     {
@@ -6914,12 +7117,25 @@ async fn hooks_handler(
                 .filter(|s| !s.is_empty())
                 .map(String::from);
 
-            let mut seq = 0u64;
+            let overlay_open = tab_id
+                .as_deref()
+                .is_some_and(|tid| crate::mailink::codex_approval_overlay_open(&srv.state, tid));
+
+            let mut announce: Option<(u64, String, Option<String>)> = None;
+            let mut cleared_stale_wait = false;
             if !session_id.is_empty() {
                 use crate::state::app_state::{AgentSessionState, PendingApproval};
                 let mut sessions = srv.state.agent_sessions.write();
                 if let Some(session) = sessions.get_mut(&session_id) {
+                    let was_waiting = matches!(session.state, AgentSessionState::WaitingPermission);
                     drop_other_turns(session, &turn_id);
+                    // Maintain the invariant: WaitingPermission holds iff an announced approval
+                    // remains. If drop_other_turns retired a stale turn's announced entry, settle
+                    // back to Active so the new turn's unannounced request never inherits it.
+                    settle_permission_state(session);
+                    if was_waiting && !matches!(session.state, AgentSessionState::WaitingPermission) {
+                        cleared_stale_wait = true;
+                    }
                     let fp = tool_input_fingerprint(event.get("tool_input"));
                     // Pair with the newest matching PreToolUse that no other outstanding approval
                     // has already claimed, so two parallel calls to the same tool with the same
@@ -6942,7 +7158,7 @@ async fn hooks_handler(
                         .map(|c| c.tool_use_id.clone());
 
                     session.approval_seq += 1;
-                    seq = session.approval_seq;
+                    let seq = session.approval_seq;
                     session.pending_approvals.push(PendingApproval {
                         seq,
                         turn_id: turn_id.clone(),
@@ -6954,30 +7170,73 @@ async fn hooks_handler(
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_millis() as i64)
                             .unwrap_or(0),
+                        announced: false,
                     });
-                    session.state = AgentSessionState::WaitingPermission;
                     if !tool_name.is_empty() {
                         session.tool_name = Some(tool_name.clone());
                         session.tool_detail = detail.clone();
                     }
+                    // Only surface `WaitingPermission` / `permission_prompt` when the TUI overlay
+                    // is actually drawn on screen. Otherwise ensure the session is `Active` (a
+                    // PermissionRequest proves a turn is running, even after compact/missed
+                    // UserPromptSubmit) and let `watch_codex_permission` watch for the overlay —
+                    // automatic guardian review routinely settles the request without one.
+                    if overlay_open {
+                        let target_idx = session
+                            .pending_approvals
+                            .iter()
+                            .position(|a| a.announced)
+                            .or_else(|| session.pending_approvals.len().checked_sub(1));
+                        if let Some(target) = target_idx.and_then(|i| session.pending_approvals.get_mut(i)) {
+                            if !target.announced || !matches!(session.state, AgentSessionState::WaitingPermission) {
+                                target.announced = true;
+                                session.state = AgentSessionState::WaitingPermission;
+                                if !target.tool_name.is_empty() {
+                                    session.tool_name = Some(target.tool_name.clone());
+                                    session.tool_detail = target.detail.clone();
+                                }
+                                announce = Some((
+                                    target.seq,
+                                    target.tool_name.clone(),
+                                    target.description.clone(),
+                                ));
+                            }
+                        }
+                    } else if !matches!(session.state, AgentSessionState::Active | AgentSessionState::WaitingPermission) {
+                        session.state = AgentSessionState::Active;
+                    }
                     log::debug!(
-                        "Codex hook: PermissionRequest tool='{}' seq={} bound_tool_use_id={:?} turn={} session={}",
-                        tool_name, seq, bound, turn_id, &session_id[..session_id.len().min(8)]
+                        "Codex hook: PermissionRequest tool='{}' seq={} bound_tool_use_id={:?} overlay_open={} turn={} session={}",
+                        tool_name, seq, bound, overlay_open, turn_id, &session_id[..session_id.len().min(8)]
                     );
                 }
             }
 
-            // Same wire event the previous Notification mapping produced, so desktop indicators
-            // and the frontend listeners are unchanged; `approval_seq` is additive.
-            emit_dual(&srv.app_handle, "agent-hook-notification", "claude-hook-notification", serde_json::json!({
-                "runtime": runtime_key,
-                "session_id": session_id,
-                "tab_id": tab_id,
-                "notification_type": "permission_prompt",
-                "tool_name": tool_name,
-                "approval_seq": seq,
-                "description": description,
-            }));
+            if let Some((aseq, atool, adesc)) = announce {
+                emit_dual(&srv.app_handle, "agent-hook-notification", "claude-hook-notification", serde_json::json!({
+                    "runtime": runtime_key,
+                    "session_id": session_id,
+                    "tab_id": tab_id,
+                    "notification_type": "permission_prompt",
+                    "tool_name": atool,
+                    "approval_seq": aseq,
+                    "description": adesc,
+                }));
+            } else if cleared_stale_wait {
+                emit_dual(&srv.app_handle, "agent-hook-post-tool-use", "claude-hook-post-tool-use", serde_json::json!({
+                    "runtime": runtime_key,
+                    "session_id": session_id,
+                    "tab_id": tab_id,
+                    "tool_name": tool_name,
+                    "tool_input": null,
+                    "agent": "",
+                    "approvals_open": 0,
+                    "gate_held": false,
+                }));
+            }
+            if let Some(ref tid) = tab_id {
+                watch_codex_permission(srv.state.clone(), srv.app_handle.clone(), session_id.clone(), tid.clone());
+            }
         }
 
         HookPhase::ToolPre => {
@@ -7026,7 +7285,7 @@ async fn hooks_handler(
                         && matches!(session.state, AgentSessionState::WaitingPermission);
                     // A parallel tool starting must not report the session as unblocked while
                     // another tool's approval is still outstanding.
-                    if session.pending_approvals.is_empty() && !gate_held {
+                    if !session.pending_approvals.iter().any(|a| a.announced) && !gate_held {
                         session.state = AgentSessionState::Active;
                     }
                     // Codex's PermissionRequest carries no tool_use_id; this is the record the
@@ -7079,7 +7338,7 @@ async fn hooks_handler(
                         session.pending_question = None;
                         session.pending_question_at = None;
                     }
-                    approvals_open = session.pending_approvals.len();
+                    approvals_open = session.pending_approvals.iter().filter(|a| a.announced).count();
                 }
             }
 
@@ -7180,7 +7439,7 @@ async fn hooks_handler(
                             session.state = AgentSessionState::Active;
                         }
                     }
-                    approvals_open = session.pending_approvals.len();
+                    approvals_open = session.pending_approvals.iter().filter(|a| a.announced).count();
                 }
             }
 
@@ -7719,6 +7978,7 @@ mod tests {
             detail: None,
             description: None,
             requested_at: 0,
+            announced: true,
         }
     }
 
@@ -7738,6 +7998,16 @@ mod tests {
         let idle = approval_session();
         assert!(matches!(super::reinit_state(Some(&idle)), AgentSessionState::Active));
         assert!(matches!(super::reinit_state(None), AgentSessionState::Active));
+
+        // An unannounced (guardian auto-reviewing) approval must not hold WaitingPermission on
+        // re-init — even if state was somehow left in WaitingPermission.
+        let mut reviewing = approval_session();
+        let mut unannounced = approval(2, "turn-1", "mcp__maiterm__listTasks", Some("exec-bbb"));
+        unannounced.announced = false;
+        reviewing.pending_approvals.push(unannounced);
+        assert!(matches!(super::reinit_state(Some(&reviewing)), AgentSessionState::Active));
+        reviewing.state = AgentSessionState::WaitingPermission;
+        assert!(matches!(super::reinit_state(Some(&reviewing)), AgentSessionState::Active));
     }
 
     #[test]
@@ -7837,6 +8107,15 @@ mod tests {
         s.pending_approvals.clear();
         super::settle_permission_state(&mut s);
         assert!(matches!(s.state, AgentSessionState::Active));
+
+        // Unannounced (guardian-reviewing) entries alone do not hold WaitingPermission.
+        let mut s2 = approval_session();
+        s2.state = AgentSessionState::WaitingPermission;
+        let mut unannounced = approval(2, "turn-1", "Bash", Some("exec-bbb"));
+        unannounced.announced = false;
+        s2.pending_approvals.push(unannounced);
+        super::settle_permission_state(&mut s2);
+        assert!(matches!(s2.state, AgentSessionState::Active));
     }
 
     #[test]
@@ -7932,9 +8211,9 @@ mod tests {
         let nil = serde_json::json!({});
         // Codex's PermissionRequest gets its OWN phase. It used to converge with Claude's
         // permission_prompt Notification, which read the hook as "the human is being asked" when
-        // it actually fires before the approval flow decides anything (review C7). Its arm still
-        // sets WaitingPermission and emits the same wire event, so the bridge and the delivery
-        // holds are unchanged; what differs is that the request is now filed and retired.
+        // it actually fires before the approval flow decides anything (review C7). Its arm files
+        // the request and lets `watch_codex_permission` corroborate the live overlay before
+        // entering WaitingPermission or emitting permission_prompt.
         assert_eq!(norm_codex("PermissionRequest", nil.clone()), HookPhase::PermissionRequest);
         // Codex's PostCompact joins PreCompact as a compaction signal.
         assert_eq!(norm("PostCompact", nil.clone()), HookPhase::Compact);

@@ -354,3 +354,29 @@ Source inspection of `codex-rust-v0.172.0` and live probes confirmed:
 - `server.rs` seeds an idle `Codex` session on `MCP initialize` (matching `Agy`, dropped and
   replaced as soon as `SessionStart` delivers the real thread UUID) and logs `tab=` on
   `MCP initialize` so stale/missing `x-maiterm-tab` headers are visible in `aiterm.log`.
+
+## Live verification with mesh peer `codex test` (2026-11-27, codex-cli 0.172.0)
+
+Verified live against mesh peer `codex test` (running `codex-cli 0.172.0` inside maiTerm):
+- **C1 / 0.172.0 launcher**: `MAITERM_CODEX_LAUNCHER`, `MAITERM_TAB_ID`, `MAITERM_PORT`, and
+  `MAITERM_AUTH` propagated; `MCP initialize` logged `detected_runtime=Codex` with the tab's
+  own `x-maiterm-tab` and seeded `mcp-<tab>` (`idle`); `SessionStart` fired on turn 1 with no
+  `/hooks` trust prompt and captured `codexSessionId`; `maiterm/listTasks` and
+  `maiterm/sendToBridgedAgent` succeeded without `initSession`.
+- **C2 (`SessionStart` priming)**: `codex test` confirmed maiTerm's Overlord, task board, and
+  workspace stack priming arrived in context via `hookSpecificOutput.additionalContext`.
+- **C7 live finding & fix**: Every MCP call (`listTasks`, `sendToBridgedAgent`) fired Codex's
+  `PermissionRequest` hook 2–7 s before automatic guardian review approved it without ever
+  showing a human prompt. Because `HookPhase::PermissionRequest` immediately set
+  `WaitingPermission` and emitted `permission_prompt`, maiTerm spammed desktop/OS
+  `"Needs permission approval"` notifications (4/4 calls) and exposed a phantom permission state
+  to `open_prompt` / doorbell / Overlord. Fixed by corroborating Codex `PermissionRequest`
+  against the live terminal screen (`screen_text` in `codex_approval_overlay_open`) via
+  `watch_codex_permission` (250 ms poll while `pending_approvals` is non-empty, gated by
+  `PendingApproval::announced`, clearing back to `Active` on 2 consecutive clear reads after an
+  approval or denial, and checking `codex_approval_overlay_open` inside `open_prompt`).
+- **Remaining manual checks**: (1) restart maiTerm twice and confirm Codex hooks still fire
+  without a `/hooks` trust prompt (C1); (2) trigger and answer a live Codex manual approval from
+  maiLink on the phone + verify Esc interrupt clears state (C5/C7); (3) bridge/fork two Codex
+  tabs via the picker and reload/resume (C6); (4) SSH bridge against `ews@nova` with config
+  backup/restore (C1/C3/C4).

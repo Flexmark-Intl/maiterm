@@ -126,6 +126,10 @@ pub struct PendingApproval {
     /// `tool_input.description` — Codex's own human-readable reason for the request, when present.
     pub description: Option<String>,
     pub requested_at: i64,
+    /// True once the live Codex approval overlay has been observed on screen and surfaced as
+    /// `WaitingPermission` / `permission_prompt`. Stays `false` while automatic review ("guardian")
+    /// is deciding in the background so auto-approved calls never fire desktop/phone alerts.
+    pub announced: bool,
 }
 
 pub struct AgentSessionInfo {
@@ -179,8 +183,10 @@ pub struct AgentSessionInfo {
     /// permission Notification means the human really is being asked. Its `PermissionRequest`
     /// hook files nothing here: it only tells `claude_gate` which call is asking.
     ///
-    /// `WaitingPermission` is entered when this becomes non-empty and left when it drains, so a
-    /// gate held for one tool is never cleared by an unrelated tool finishing.
+    /// `WaitingPermission` is entered only once an entry is corroborated on screen (`announced`)
+    /// by `watch_codex_permission` (or at hook time if the overlay is already open), and left
+    /// once no announced entry remains — so guardian auto-reviews stay `Active` and a gate held
+    /// for one tool is never cleared by an unrelated tool finishing.
     pub pending_approvals: Vec<PendingApproval>,
     /// Mints `PendingApproval::seq`. Monotonic for the life of the session row.
     pub approval_seq: u64,

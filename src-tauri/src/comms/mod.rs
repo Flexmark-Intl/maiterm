@@ -695,12 +695,21 @@ pub fn mentions_username(message: &str, username: &str) -> bool {
 /// the one automatic injector without it.
 fn injection_blocked_by_prompt(app: &Arc<AppState>, tab_id: &str) -> Option<&'static str> {
     use crate::state::app_state::AgentSessionState;
-    let sessions = app.agent_sessions.read();
-    let session = sessions.values().find(|s| s.tab_id == tab_id)?;
-    if session.pending_question.is_some() {
-        return Some("the agent is waiting on an answer to a question");
-    }
-    if matches!(session.state, AgentSessionState::WaitingPermission) {
+    let has_pending_codex = {
+        let sessions = app.agent_sessions.read();
+        let session = sessions.values().find(|s| s.tab_id == tab_id)?;
+        if session.pending_question.is_some() {
+            return Some("the agent is waiting on an answer to a question");
+        }
+        if matches!(session.state, AgentSessionState::WaitingPermission) {
+            return Some("a permission prompt is open in that tab");
+        }
+        session.runtime == crate::state::AgentRuntime::Codex && !session.pending_approvals.is_empty()
+    };
+    // Guard the 0–250 ms pre-poll window before `watch_codex_permission` sets `WaitingPermission`:
+    // gated on `!pending_approvals.is_empty()` so broad overlay substrings never match idle prose,
+    // and checked after releasing `agent_sessions` to preserve lock ordering.
+    if has_pending_codex && crate::mailink::codex_approval_overlay_open(app, tab_id) {
         return Some("a permission prompt is open in that tab");
     }
     None
