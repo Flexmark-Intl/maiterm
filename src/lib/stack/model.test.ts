@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  checkoutInCommand, copyKey, copyRefusal, copyTabName, copyTargetsOf, copyTitle, detectEndpoint, dueCopies, exitIsCrash, importVerdict,
+  checkoutInCommand, copyKey, copyRefusal, copyTabName, copyTargetsOf, copyTitle, detectEndpoint, detectUrlForPort, dueCopies, exitIsCrash, importVerdict,
   intentPatch, isHumanDefined, launchableUrl, matchReadyPattern, moveVerb, parseCopyKey, pickCopy, placeholdersIn, publishRow, refusedAgentEdits, restartAllowed, restartDelay,
   restorePlan, runsManyCopies, sameService, sharesByDefault, shq, startIntent, startLine, targetLabel, RESTART_WINDOW_MS,
 } from './model';
@@ -438,5 +438,66 @@ describe('matchReadyPattern', () => {
       port: 5192,
       url: 'http://localhost:5192',
     });
+  });
+
+  it('finds the matching URL even when another loopback URL appears earlier in the banner', () => {
+    const banner = [
+      'Proxy: /api -> http://localhost:4000',
+      '  ➜  Local:   http://localhost:5192/',
+    ].join('\n');
+    expect(matchReadyPattern(/Local:\s+http:\/\/localhost:(?<port>\d+)/, banner)).toEqual({
+      port: 5192,
+      url: 'http://localhost:5192',
+    });
+    expect(matchReadyPattern(/bound on port (?<port>\d+)/, `${banner}\nbound on port 5192`)).toEqual({
+      port: 5192,
+      url: 'http://localhost:5192',
+    });
+  });
+
+  it('expands partial regex matches to full lines so :PORT and REJECT_RE context are preserved', () => {
+    expect(matchReadyPattern(/Local:\s+http:\/\/localhost/, '  ➜  Local:   http://localhost:5192/\n')).toEqual({
+      port: 5192,
+      url: 'http://localhost:5192',
+    });
+    expect(matchReadyPattern(/port (?<port>\d+) -> http:\/\/localhost/, 'port 80 -> http://localhost:8080/')).toEqual({
+      port: 80,
+      url: null,
+    });
+    expect(matchReadyPattern(/http:\/\/localhost:(?<port>\d+)/, 'Error: http://localhost:5192/ is already in use')).toEqual({
+      port: 5192,
+      url: null,
+    });
+  });
+
+  it('upgrades a bare port on the matched line when a URL for that port is elsewhere in the probe', () => {
+    const banner = [
+      'Proxy: /api -> http://localhost:4000',
+      'Server listening on port 3000',
+      'Local: http://localhost:3000/',
+    ].join('\n');
+    expect(matchReadyPattern(/listening on port \d+/i, banner)).toEqual({
+      port: 3000,
+      url: 'http://localhost:3000',
+    });
+  });
+});
+
+describe('detectUrlForPort', () => {
+  it('skips earlier loopback URLs on other ports to find the URL for the known port', () => {
+    const chunk = [
+      'Proxy: /api -> http://localhost:4000',
+      '  ➜  Local:   http://localhost:5192/',
+    ].join('\n');
+    expect(detectUrlForPort(chunk, 5192)).toBe('http://localhost:5192');
+    expect(detectUrlForPort(chunk, 9999)).toBeNull();
+  });
+
+  it('finds a matching URL when two loopback URLs share the same line', () => {
+    expect(detectUrlForPort('proxy http://localhost:4000 | app http://0.0.0.0:5192/', 5192)).toBe('http://localhost:5192');
+  });
+
+  it('ignores rejected lines even when the port matches', () => {
+    expect(detectUrlForPort('Error: http://localhost:5192/ is already in use', 5192)).toBeNull();
   });
 });

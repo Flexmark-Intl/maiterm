@@ -670,7 +670,8 @@
       processOutput(tabId, data);
       if (launchWatch) watchLaunchOutput(data);
       // A service tab announces its own address; the stack reads it (docs/stack.md §9).
-      // Cheap and self-limiting — the store drops the scan at the first hit of a run.
+      // Cheap and self-limiting — the store stops once it has a launchable URL, a portless
+      // ready_pattern match, an agent report, or `SCAN_WINDOW_MS`.
       if (isServiceTab()) stackStore.observeOutput(tabId, data);
       terminalsStore.markDirty(tabId);
       // Fallback SSH-drop detection for sessions *without* shell integration

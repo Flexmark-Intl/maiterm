@@ -479,9 +479,11 @@ Three rules the scan obeys, all of them about staying cheap and staying honest:
   cleared at every start, which is what makes a carried-over port read as stale. Deriving
   it from `ready_pattern` instead — as `endpointSource` did until this landed — made
   `'observed'` unreachable while still advertising it to agents.
-- **The scan stops.** At the first answer of a run, and in any case `SCAN_WINDOW_MS` (5 min)
-  after the start: a server announces itself while it is starting, and a queue worker that
-  prints all day and serves nothing should not be matched against forever.
+- **The scan stops.** Once a run announces a launchable URL, matches a portless
+  `ready_pattern`, receives an explicit agent report, or reaches `SCAN_WINDOW_MS` (5 min)
+  after start: a server announces itself while it is starting (even when a bare port prints
+  ahead of its HTTP URL), and a queue worker that prints all day and serves nothing should
+  not be matched against forever.
 - **The host must be loopback.** A start-up banner routinely also carries a docs link and a
   LAN address; only the loopback one is what this service is serving. `0.0.0.0` and `[::]`
   are rewritten to `localhost` so the stored URL is one a browser can follow — which is what

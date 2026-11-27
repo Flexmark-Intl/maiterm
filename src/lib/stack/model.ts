@@ -361,6 +361,7 @@ const LOOPBACK = String.raw`localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]`;
 /** `http://localhost:5173/`, `➜  Local:   https://127.0.0.1:8443/` — what nearly every
  *  dev server prints. ANSI is stripped before this runs. */
 const URL_RE = new RegExp(String.raw`\b(https?)://(${LOOPBACK})(?::(\d{1,5}))?`, 'i');
+const URL_GLOBAL_RE = new RegExp(URL_RE.source, 'gi');
 
 /** A line naming a port it did NOT get. Vite prints `Port 5173 is in use, trying another
  *  one...` and Next `⚠ Port 3000 is in use, trying 3001 instead.` — both BEFORE binding the
@@ -388,15 +389,17 @@ function validPort(n: number): boolean {
   return Number.isInteger(n) && n > 0 && n <= 65535;
 }
 
-function fromUrl(line: string): DetectedEndpoint | null {
-  const m = URL_RE.exec(line);
-  if (!m) return null;
-  const scheme = m[1].toLowerCase();
-  const host = BROWSABLE[m[2].toLowerCase()] ?? m[2].toLowerCase();
-  const port = m[3] ? Number(m[3]) : scheme === 'https' ? 443 : 80;
-  if (!validPort(port)) return null;
-  const implicit = port === (scheme === 'https' ? 443 : 80);
-  return { port, url: implicit ? `${scheme}://${host}` : `${scheme}://${host}:${port}` };
+function urlsInLine(line: string): DetectedEndpoint[] {
+  const out: DetectedEndpoint[] = [];
+  for (const m of line.matchAll(URL_GLOBAL_RE)) {
+    const scheme = m[1].toLowerCase();
+    const host = BROWSABLE[m[2].toLowerCase()] ?? m[2].toLowerCase();
+    const port = m[3] ? Number(m[3]) : scheme === 'https' ? 443 : 80;
+    if (!validPort(port)) continue;
+    const implicit = port === (scheme === 'https' ? 443 : 80);
+    out.push({ port, url: implicit ? `${scheme}://${host}` : `${scheme}://${host}:${port}` });
+  }
+  return out;
 }
 
 /** The endpoint a chunk of (ANSI-stripped) service output announces, or null.
@@ -408,7 +411,7 @@ function fromUrl(line: string): DetectedEndpoint | null {
 export function detectEndpoint(text: string): DetectedEndpoint | null {
   const lines = text.split('\n').filter((l) => !REJECT_RE.test(l));
   for (const line of lines) {
-    const hit = fromUrl(line);
+    const hit = urlsInLine(line)[0];
     if (hit) return hit;
   }
   for (const line of lines) {
@@ -418,6 +421,20 @@ export function detectEndpoint(text: string): DetectedEndpoint | null {
         const port = Number(p[1]);
         if (validPort(port)) return { port, url: null };
       }
+    }
+  }
+  return null;
+}
+
+/** Find a launchable loopback URL in `text` whose port matches `port`.
+ *  Unlike `detectEndpoint`, scans every non-rejected line (and every URL on a line) so an
+ *  earlier loopback URL on another port (e.g. a proxy target) cannot shadow the service's own. */
+export function detectUrlForPort(text: string, port: number): string | null {
+  if (!validPort(port)) return null;
+  const lines = text.split('\n').filter((l) => !REJECT_RE.test(l));
+  for (const line of lines) {
+    for (const hit of urlsInLine(line)) {
+      if (hit.port === port && hit.url) return hit.url;
     }
   }
   return null;
@@ -434,18 +451,32 @@ export interface ReadyPatternMatch {
   url: string | null;
 }
 
+function enclosingLines(text: string, index: number, length: number): string {
+  const start = text.lastIndexOf('\n', index) + 1;
+  const endPos = length > 0 ? index + length - 1 : index;
+  const endIdx = text.indexOf('\n', endPos);
+  if (endIdx !== -1 && endIdx < start) return '';
+  return endIdx === -1 ? text.slice(start) : text.slice(start, endIdx);
+}
+
 /** Match a user/agent-supplied `ready_pattern` against an ANSI-stripped output probe and
- *  recover both port and launchable URL. Even when `ready_pattern` carries a named
- *  `(?<port>\d+)` group, `detectEndpoint(probe)` still runs so an HTTP banner like
- *  `Local: http://localhost:5192/` keeps its launchable URL instead of dropping it to null. */
+ *  recover both port and launchable URL. Line-oriented detectors (`detectUrlForPort` /
+ *  `detectEndpoint`) always run on full enclosing line(s) — never on a partial `m[0]` slice —
+ *  so a pattern that stops before `:PORT` cannot truncate the URL to port 80/443 or drop
+ *  `REJECT_RE` context on the same line. */
 export function matchReadyPattern(pattern: RegExp, probe: string): ReadyPatternMatch | null {
   const m = pattern.exec(probe);
   if (!m) return null;
+  const matchedLines = enclosingLines(probe, m.index, m[0].length);
   const rawGrouped = m.groups?.port ? Number(m.groups.port) : null;
   const grouped = rawGrouped !== null && validPort(rawGrouped) ? rawGrouped : null;
-  const detected = detectEndpoint(probe);
-  const port = grouped ?? detected?.port ?? null;
-  const url = detected?.url && (grouped === null || detected.port === grouped) ? detected.url : null;
-  return { port, url };
+  if (grouped !== null) {
+    const url = detectUrlForPort(matchedLines, grouped) ?? detectUrlForPort(probe, grouped);
+    return { port: grouped, url };
+  }
+  const detected = detectEndpoint(matchedLines) ?? detectEndpoint(probe);
+  if (!detected) return { port: null, url: null };
+  const url = detected.url ?? detectUrlForPort(probe, detected.port);
+  return { port: detected.port, url };
 }
 
