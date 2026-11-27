@@ -429,3 +429,23 @@ export function launchableUrl(service: Pick<Service, 'url'>): string | null {
   return url && /^https?:\/\//i.test(url) ? url : null;
 }
 
+export interface ReadyPatternMatch {
+  port: number | null;
+  url: string | null;
+}
+
+/** Match a user/agent-supplied `ready_pattern` against an ANSI-stripped output probe and
+ *  recover both port and launchable URL. Even when `ready_pattern` carries a named
+ *  `(?<port>\d+)` group, `detectEndpoint(probe)` still runs so an HTTP banner like
+ *  `Local: http://localhost:5192/` keeps its launchable URL instead of dropping it to null. */
+export function matchReadyPattern(pattern: RegExp, probe: string): ReadyPatternMatch | null {
+  const m = pattern.exec(probe);
+  if (!m) return null;
+  const rawGrouped = m.groups?.port ? Number(m.groups.port) : null;
+  const grouped = rawGrouped !== null && validPort(rawGrouped) ? rawGrouped : null;
+  const detected = detectEndpoint(probe);
+  const port = grouped ?? detected?.port ?? null;
+  const url = detected?.url && (grouped === null || detected.port === grouped) ? detected.url : null;
+  return { port, url };
+}
+

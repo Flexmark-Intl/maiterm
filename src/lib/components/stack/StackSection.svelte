@@ -513,9 +513,9 @@
     font-size: 0.7rem;
   }
 
-  /* Quiet until the row is hovered or the button itself is focused, so a stack of
-     launchable services is not a column of arrows. Always in the layout — revealing it
-     by adding it would reflow the row and shift the uptime out from under the pointer. */
+  /* Subtly visible at rest on launchable web services so the affordance is discoverable
+     without hovering; brightens when the row is hovered or focused. Always in the layout
+     so hovering never reflows the row or shifts the uptime out from under the pointer. */
   .svc-launch {
     background: none;
     border: none;
@@ -526,7 +526,7 @@
     font-family: inherit;
     font-size: 0.75rem;
     line-height: 1;
-    opacity: 0;
+    opacity: 0.65;
     padding: 2px 3px;
   }
   .svc:hover .svc-launch,

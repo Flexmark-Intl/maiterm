@@ -43,7 +43,7 @@ import { activityStore } from './activity.svelte';
 import { preferencesStore } from './preferences.svelte';
 import { normalizeTitle } from '$lib/tasks/model';
 import {
-  checkoutInCommand, copyKey, copyRefusal, copyTabName, copyTargetsOf, detectEndpoint, exitIsCrash, intentPatch, moveVerb,
+  checkoutInCommand, copyKey, copyRefusal, copyTabName, copyTargetsOf, detectEndpoint, exitIsCrash, intentPatch, launchableUrl, matchReadyPattern, moveVerb,
   parseCopyKey, publishRow, restartAllowed, restartDelay, restorePlan, runsManyCopies, startIntent, startLine, targetLabel,
   RESTART_CEILING, RESTART_WINDOW_MS, type ServiceStatus,
 } from '$lib/stack/model';
@@ -1501,17 +1501,21 @@ function createStackStore() {
      *  the address it is serving on, so a port reaches the sidebar with no agent in the
      *  loop — before this, `updateService` was the ONLY way one ever got there.
      *
-     *  Bounded by design: the scan stops at the first endpoint of a run, so the cost is a
-     *  regex over the first seconds of a start and nothing whatsoever after that. An agent
-     *  can still correct what we read; `updateService` simply overwrites it. */
+     *  Bounded by design: the scan stops once a launchable URL is observed (or an agent
+     *  explicitly reported the endpoint), and after `SCAN_WINDOW_MS` either way. When a
+     *  `ready_pattern` matches before the URL line arrives (e.g. Vite printing `ready in …`
+     *  ahead of `Local: http://localhost:5192/`), or when a bare port prints ahead of the
+     *  URL, the scan stays armed for the URL upgrade so web services keep their launch button. */
     observeOutput(tabId: string, data: Uint8Array) {
       const found = serviceForTab(tabId);
       if (!found) return;
       const { workspaceId, service, target, key } = found;
       const r = rt(key);
-      // Stop at the first answer of a run: `ready` is the destination either route reaches.
-      if (r.endpointFrom) return;
-      if (r.status !== 'starting' && r.status !== 'running') return;
+      // Respect an explicit agent report, and stop once we already have a launchable URL.
+      if (r.endpointFrom === 'reported') return;
+      const currentEp = this.endpoint(workspaceId, service.id, target);
+      if (r.endpointFrom === 'observed' && launchableUrl(currentEp)) return;
+      if (r.status !== 'starting' && r.status !== 'running' && r.status !== 'ready') return;
       // Nothing before the command BEGAN is the command talking. The pty echoes the line
       // maiTerm typed, so without this the scan matches the start line against itself —
       // `uvicorn app:app --port 8000` announcing port 8000 before uvicorn has run at all.
@@ -1526,20 +1530,19 @@ function createStackStore() {
 
       const probe = (scanTails.get(key) ?? '') + stripAnsi(new TextDecoder().decode(data)).replace(/\r/g, '');
 
-      // A human-supplied `ready_pattern` overrides the built-in shapes — that is the whole
-      // point of the field. It carries readiness; the address comes from its optional
-      // `port` group, or failing that from whatever the built-in can still find.
+      // A human/agent-supplied `ready_pattern` overrides the built-in readiness trigger on
+      // the first match; if it matches without a launchable URL (e.g. `ready in` printed
+      // one line before Vite's `Local: http://localhost:5192/`), keep the tail so the next
+      // chunk can still supply the endpoint/URL while `status === 'ready'`.
       const pattern = readyPattern(service);
-      if (pattern) {
-        const m = pattern.exec(probe);
-        if (!m) { scanTails.set(key, probe.slice(-SCAN_TAIL_CHARS)); return; }
-        scanTails.delete(key);
-        const grouped = m.groups?.port ? Number(m.groups.port) : null;
-        const fallback = grouped == null ? detectEndpoint(probe) : null;
-        const port = grouped ?? fallback?.port ?? null;
+      if (pattern && r.status !== 'ready') {
+        const hit = matchReadyPattern(pattern, probe);
+        if (!hit) { scanTails.set(key, probe.slice(-SCAN_TAIL_CHARS)); return; }
+        if (hit.url) scanTails.delete(key);
+        else scanTails.set(key, probe.slice(-SCAN_TAIL_CHARS));
         void this.reportEndpoint(
           workspaceId, service.id,
-          port == null ? { ready: true } : { port, url: fallback?.url ?? null, ready: true },
+          hit.port == null && hit.url == null ? { ready: true } : { port: hit.port, url: hit.url, ready: true },
           'observed', target,
         ).catch((e) => logError(`stack: ready pattern for ${service.name}: ${e}`));
         return;
@@ -1550,7 +1553,20 @@ function createStackStore() {
         scanTails.set(key, probe.slice(-SCAN_TAIL_CHARS));
         return;
       }
-      scanTails.delete(key);
+      // Already observed a bare port for this run: only upgrade when a launchable URL
+      // arrives (and agrees with the observed port, if any).
+      if (r.endpointFrom === 'observed') {
+        if (!hit.url || (currentEp.port != null && hit.port !== currentEp.port)) {
+          scanTails.set(key, probe.slice(-SCAN_TAIL_CHARS));
+          return;
+        }
+        scanTails.delete(key);
+        void this.reportEndpoint(workspaceId, service.id, { port: hit.port, url: hit.url, ready: true }, 'observed', target)
+          .catch((e) => logError(`stack: endpoint url upgrade for ${service.name}: ${e}`));
+        return;
+      }
+      if (hit.url) scanTails.delete(key);
+      else scanTails.set(key, probe.slice(-SCAN_TAIL_CHARS));
       // `url` is passed even when null: it CLEARS a launchable url left over from a run
       // that served on a different port, which would otherwise outlive its port.
       void this.reportEndpoint(workspaceId, service.id, { port: hit.port, url: hit.url, ready: true }, 'observed', target)

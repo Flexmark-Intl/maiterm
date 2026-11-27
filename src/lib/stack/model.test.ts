@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   checkoutInCommand, copyKey, copyRefusal, copyTabName, copyTargetsOf, copyTitle, detectEndpoint, dueCopies, exitIsCrash, importVerdict,
-  intentPatch, isHumanDefined, launchableUrl, moveVerb, parseCopyKey, pickCopy, placeholdersIn, publishRow, refusedAgentEdits, restartAllowed, restartDelay,
+  intentPatch, isHumanDefined, launchableUrl, matchReadyPattern, moveVerb, parseCopyKey, pickCopy, placeholdersIn, publishRow, refusedAgentEdits, restartAllowed, restartDelay,
   restorePlan, runsManyCopies, sameService, sharesByDefault, shq, startIntent, startLine, targetLabel, RESTART_WINDOW_MS,
 } from './model';
 
@@ -398,5 +398,45 @@ describe('detectEndpoint — things that name a port but are not an address', ()
   it('still reads a genuine announcement with no url', () => {
     expect(detectEndpoint('Listening on port 8080')).toEqual({ port: 8080, url: null });
     expect(detectEndpoint('Serving HTTP on 0.0.0.0 port 8123 ...')).toEqual({ port: 8123, url: null });
+  });
+});
+
+describe('matchReadyPattern', () => {
+  it('preserves the launchable URL even when ready_pattern captures (?<port>)', () => {
+    const banner = '  VITE v8.3.4  ready in 2307 ms\n\n  ➜  Local:   http://localhost:5192/\n';
+    expect(matchReadyPattern(/localhost:(?<port>\d+)/, banner)).toEqual({
+      port: 5192,
+      url: 'http://localhost:5192',
+    });
+  });
+
+  it('keeps url null when ready_pattern captures a bare non-HTTP port', () => {
+    expect(matchReadyPattern(/listening on port (?<port>\d+)/i, 'database listening on port 5432')).toEqual({
+      port: 5432,
+      url: null,
+    });
+  });
+
+  it('drops the detected URL if it disagrees with the captured port group', () => {
+    const probe = 'docs at http://localhost:3000/\nworker bound on port 9001';
+    expect(matchReadyPattern(/bound on port (?<port>\d+)/, probe)).toEqual({
+      port: 9001,
+      url: null,
+    });
+  });
+
+  it('returns null port/url when ready_pattern matches before the URL line arrives', () => {
+    expect(matchReadyPattern(/ready in \d+ ms/, '  VITE v8.3.4  ready in 2307 ms\n')).toEqual({
+      port: null,
+      url: null,
+    });
+  });
+
+  it('picks up both port and URL when ready_pattern has no port group and URL is in the probe', () => {
+    const banner = '  VITE v8.3.4  ready in 2307 ms\n  ➜  Local:   http://localhost:5192/\n';
+    expect(matchReadyPattern(/ready in \d+ ms/, banner)).toEqual({
+      port: 5192,
+      url: 'http://localhost:5192',
+    });
   });
 });

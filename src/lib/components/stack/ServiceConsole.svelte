@@ -26,7 +26,8 @@
   import LeaseHeldChoice from './LeaseHeldChoice.svelte';
   import { preferencesStore } from '$lib/stores/preferences.svelte';
   import { toastStore } from '$lib/stores/toasts.svelte';
-  import { copyTitle, parseCopyKey } from '$lib/stack/model';
+  import { copyTitle, launchableUrl, parseCopyKey } from '$lib/stack/model';
+  import { open as shellOpen } from '@tauri-apps/plugin-shell';
   import { error as logError } from '@tauri-apps/plugin-log';
   import StatusDot from '$lib/components/ui/StatusDot.svelte';
   import Tooltip from '$lib/components/Tooltip.svelte';
@@ -61,6 +62,11 @@
   const note = $derived(shownId ? stackStore.runtime(shownId).note : null);
   const title = $derived(service ? copyTitle(service.name, target, shownId ? stackStore.runtime(shownId).copy : null) : '');
   const endpoint = $derived(service ? stackStore.endpoint(workspaceId, service.id, target) : { port: null, url: null });
+  const liveUrl = $derived.by(() => {
+    if (!shownId || (status !== 'running' && status !== 'ready')) return null;
+    if (!stackStore.runtime(shownId).endpointFrom) return null;
+    return launchableUrl(endpoint);
+  });
 
   function dotColor(s: string): 'green' | 'yellow' | 'red' | 'dim' {
     switch (s) {
@@ -214,7 +220,13 @@
       </div>
 
       <div class="controls">
-        {#if endpoint.port || endpoint.url}
+        {#if liveUrl}
+          <Tooltip text={`Open ${liveUrl}`}>
+            <button type="button" class="endpoint launch" onclick={() => run('open it', shellOpen(liveUrl))}>
+              {liveUrl} ↗
+            </button>
+          </Tooltip>
+        {:else if endpoint.port || endpoint.url}
           <!-- Last REPORTED, not observed: nothing sniffs sockets (docs/stack.md §9), so a
                service that moved ports this run still shows the old one until an agent or
                the ready trigger says otherwise. Say "last reported" rather than implying
@@ -402,6 +414,17 @@
     font-family: var(--font-mono, monospace);
     font-size: 11px;
     color: var(--fg-dim);
+  }
+  .endpoint.launch {
+    background: none;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    cursor: pointer;
+    padding: 2px 6px;
+  }
+  .endpoint.launch:hover {
+    color: var(--accent);
+    border-color: var(--bg-light);
   }
 
   .ctl {
