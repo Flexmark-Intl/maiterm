@@ -4,6 +4,13 @@
 > maiTerm **desktop** side (this repo) and the **maiLink mobile app** (separate codebase,
 > built collaboratively with the maiLink agent). Date: 2026-06-30.
 >
+> **v0.31 changelog** (2026-11-27). Additive: **the desktop's mute** (docs/mute.md). The WS
+> `attention` frame carries `"muted": true` while the tab or its workspace is muted on the
+> desktop, the same check that keeps the doorbell from ringing a push for it; the field is
+> absent otherwise, so absent or `false` means show. `Chat` and `ChatDetail` carry `muted:
+> boolean` too, and a mute toggled on the desktop sends `chats_changed`. No gate needed: an older
+> desktop never sends it, and a banner then shows as before.
+>
 > **v0.30 changelog** (2026-11-22). Additive: **text files in a message**. `POST
 > /chats/{tabId}/message`'s `images` items may be `.log`, `.txt`, `.csv` or `.md` files
 > (`text/plain`, `text/csv`, `text/markdown`, or a generic mime with such a `name`), saved under
@@ -721,6 +728,8 @@ Bidirectional, opened while the app is foreground. Server→client events:
                                                      // `prompt` mirrors pendingPrompt; present for permission/question,
                                                      // omitted for idle_done. Lets the app render decision buttons on the
                                                      // live path with no follow-up GET. GET /chats/{tabId} stays source of truth.
+                                                     // `muted: true` (0.31, absent otherwise): the tab or its workspace is
+                                                     // muted on the desktop, so no push rang for it; skip the in-app banner.
 { "type": "chats_changed" }                           // roster/designation, a tab title, a workspace's suspended flag, its mesh
                                                      // flag, OR a tab's `registered` flag changed; re-GET /chats. This is a
                                                      // ROSTER signal only — it does not refresh an open thread, which is why
@@ -804,6 +813,7 @@ interface Chat {
   workspaceId: string;      // owning workspace id (stable; resume flow resolves tab→workspace)
   workspaceSuspended: boolean; // owning workspace is suspended → show "Resume workspace", not Initialize
   mesh: boolean;            // owning workspace is a Mesh Workspace → badge the group, offer Initialize-all
+  muted?: boolean;          // 0.31: the tab or its workspace is muted on the desktop (no pushes ring for it)
   runtime: 'claude' | 'codex' | 'gemini';
   state: 'active' | 'idle' | 'permission' | 'dormant';
                             // dormant = no live agent. A tab with a live PTY that is still producing
@@ -2657,6 +2667,7 @@ layer leaves no way back, so "the Overlord button does nothing and now its neigh
 | `0.28` | adds `MaitermTask.blocker.runIn` (`{ tabId, tabTitle }` / `null`): the command is for another agent's tab, and `run` describes that tab |
 | `0.29` | adds the push's `serverFp` (and `serverName` when the phone gave an `alert_name`), `alert_name` on `POST /push-register`, and `POST /unpair` (§6.3) |
 | `0.30` | `POST /chats/{tabId}/message` takes `.log`/`.txt`/`.csv`/`.md` files in `images`, and refuses other non-images as `unsupported_attachment` |
+| `0.31` | adds `muted: true` on the WS `attention` frame and `muted` on `Chat` / `ChatDetail`: the tab or its workspace is muted on the desktop; a mute toggle sends `chats_changed` |
 
 **0.9 is the one lane addition a client cannot treat as optional.** `dropped` is retracted work —
 filed by mistake, superseded, decided against — and it arrives on rows the phone already renders,

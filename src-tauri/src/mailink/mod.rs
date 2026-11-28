@@ -537,7 +537,7 @@ async fn heartbeat(State(s): State<ApiState>) -> Json<Value> {
 /// stopped answering the only question it exists to answer. That is not hypothetical: `windowLabel`,
 /// `rules` and `agentTabIds` were added under an unchanged "0.5" and a phone that assumed them
 /// present crashed its Overlord screen against a desktop that predated them.
-const PROTOCOL_VERSION: &str = "0.30";
+const PROTOCOL_VERSION: &str = "0.31";
 
 /// GET /mailink/v1/chats — the maiLink-native tabs as chats, with live agent state.
 async fn chats_list(
@@ -3415,6 +3415,8 @@ async fn ws_event_loop(mut socket: WebSocket, s: ApiState, device: String) {
     // Per-tab last-seen mesh flag — enabling/disabling a Mesh Workspace from the desktop must
     // re-badge the phone's inbox group the same way (state/prompt don't move).
     let mut mesh: HashMap<String, bool> = HashMap::new();
+    // The desktop mute flag (v0.31), diffed like `mesh`: muting moves nothing else.
+    let mut muted: HashMap<String, bool> = HashMap::new();
     // v0.13 `asks`: questions on a tab's tasks. Diffed like the other roster flags, not folded
     // into `attn_key` (that key is the doorbell's edge rule and splits positionally).
     let mut asks: HashMap<String, u64> = HashMap::new();
@@ -3486,6 +3488,7 @@ async fn ws_event_loop(mut socket: WebSocket, s: ApiState, device: String) {
         titles.insert(tab.clone(), c["title"].as_str().unwrap_or_default().to_string());
         suspended.insert(tab.clone(), c["workspaceSuspended"].as_bool().unwrap_or(false));
         mesh.insert(tab.clone(), c["mesh"].as_bool().unwrap_or(false));
+        muted.insert(tab.clone(), c["muted"].as_bool().unwrap_or(false));
         asks.insert(tab.clone(), c["asks"].as_u64().unwrap_or(0));
         scripts.insert(tab.clone(), c["scriptsWaiting"].as_u64().unwrap_or(0));
         registered.insert(tab.clone(), c["registered"].as_bool().unwrap_or(true));
@@ -3671,6 +3674,11 @@ async fn ws_event_loop(mut socket: WebSocket, s: ApiState, device: String) {
                         roster_changed = true;
                     }
                     mesh.insert(tab.clone(), ws_mesh);
+                    let is_muted = c["muted"].as_bool().unwrap_or(false);
+                    if prev.is_some() && muted.get(&tab) != Some(&is_muted) {
+                        roster_changed = true;
+                    }
+                    muted.insert(tab.clone(), is_muted);
                     // A question set on (or answered for) one of the tab's tasks. The agent may be
                     // mid-turn on other work, so neither state nor prompt moves: without this the
                     // inbox would not pin the chat until something else re-fetched the roster.
@@ -4256,6 +4264,11 @@ fn attention_event(app: &AppState, tab_id: &str, state: &str, title: &str) -> Va
     });
     if let Some(p) = pp {
         ev["prompt"] = p.clone();
+    }
+    // v0.31: muted on the desktop (docs/mute.md). The doorbell rings no push for it
+    // (`ring_devices`); the phone skips its in-app banner too. Only sent when true.
+    if app.app_data.read().tab_muted(tab_id) {
+        ev["muted"] = json!(true);
     }
     ev
 }
@@ -5212,6 +5225,8 @@ struct TabMeta {
     /// Whether the owning workspace is a Mesh Workspace (`Workspace.bridge_all`). The phone
     /// badges the workspace group and offers the mesh Initialize-all action on it.
     mesh: bool,
+    /// The tab or its workspace is muted on the desktop (docs/mute.md, `AppData::tab_muted`).
+    muted: bool,
     runtime: AgentRuntime,
 }
 
@@ -5250,6 +5265,7 @@ fn designated_tabs(app: &AppState) -> Vec<TabMeta> {
                         window_label: win.label.clone(),
                         workspace_suspended: ws.suspended,
                         mesh: ws.bridge_all,
+                        muted: ws.muted || tab.muted,
                         runtime: tab.runtime.unwrap_or_default(),
                     });
                 }
@@ -6595,6 +6611,8 @@ fn build_chat_summaries(app: &AppState) -> Vec<Value> {
                 "title": t.title,
                 "workspaceSuspended": t.workspace_suspended,
                 "mesh": t.mesh,
+                // v0.31, diffed by the WS ticker as a roster change (chats_changed).
+                "muted": t.muted,
                 "runtime": v.runtime,
                 "state": v.state,
                 // Diffed by the WS ticker like the other flags, so a tab that registers (or
@@ -6656,6 +6674,8 @@ fn build_chats(app: &AppState) -> Vec<Value> {
                 "workspaceSuspended": t.workspace_suspended,
                 // Mesh Workspace flag — the phone badges the group and offers Initialize-all.
                 "mesh": t.mesh,
+                // v0.31: muted on the desktop (docs/mute.md) — no push rings for it.
+                "muted": t.muted,
                 "runtime": runtime,
                 "state": state,
                 // Additive field: lets clients (and our own tickers) see prompt-kind changes
@@ -6780,6 +6800,7 @@ fn build_chat_detail(app: &AppState, tab_id: &str) -> Option<Value> {
         "account": accounts::chat_account(app, &meta.tab_id, meta.runtime.as_key()),
         "workspaceSuspended": meta.workspace_suspended,
         "mesh": meta.mesh,
+        "muted": meta.muted,
         "runtime": runtime,
         "state": state,
         // Same rule as build_chats, both halves: an open AskUserQuestion is unread even if a
