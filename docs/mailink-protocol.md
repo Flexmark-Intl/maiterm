@@ -813,7 +813,7 @@ interface Chat {
   workspaceId: string;      // owning workspace id (stable; resume flow resolves tab→workspace)
   workspaceSuspended: boolean; // owning workspace is suspended → show "Resume workspace", not Initialize
   mesh: boolean;            // owning workspace is a Mesh Workspace → badge the group, offer Initialize-all
-  muted?: boolean;          // 0.31: the tab or its workspace is muted on the desktop (no pushes ring for it)
+  muted: boolean;           // 0.31 (absent from an older desktop): the tab or its workspace is muted on the desktop (no pushes ring for it)
   runtime: 'claude' | 'codex' | 'gemini';
   state: 'active' | 'idle' | 'permission' | 'dormant';
                             // dormant = no live agent. A tab with a live PTY that is still producing

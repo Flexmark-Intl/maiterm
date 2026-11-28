@@ -33,7 +33,9 @@ Each kind of notification goes through one gate:
   review).
 - **The terminal bell** plays its own sound, so it has its own check in `TerminalPane`.
 - **Phone pushes** all go through `ring_devices` (mailink/mod.rs), which returns early for a
-  muted tab. The WS and the chat list are untouched (docs/mailink-protocol.md §6.2).
+  muted tab. The WS and the chat list still carry everything, flagged instead: since maiLink
+  0.31 the `attention` frame says `muted: true` and `Chat`/`ChatDetail` carry `muted`, so the
+  phone also skips the in-app banner it shows while its socket is live.
 
 Toasts that answer the human's own action (an upload finished, a move refused) don't go through
 `dispatch()` and aren't muted. They aren't interruptions.

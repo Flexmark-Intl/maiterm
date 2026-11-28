@@ -3765,7 +3765,7 @@ async fn ws_event_loop(mut socket: WebSocket, s: ApiState, device: String) {
                 let removed: Vec<String> = last.keys().filter(|k| !current_ids.contains(*k)).cloned().collect();
                 if !removed.is_empty() {
                     roster_changed = true;
-                    for k in removed { last.remove(&k); titles.remove(&k); suspended.remove(&k); mesh.remove(&k); asks.remove(&k); scripts.remove(&k); registered.remove(&k); tools.remove(&k); account_keys.remove(&k); hive_held.remove(&k); }
+                    for k in removed { last.remove(&k); titles.remove(&k); suspended.remove(&k); mesh.remove(&k); muted.remove(&k); asks.remove(&k); scripts.remove(&k); registered.remove(&k); tools.remove(&k); account_keys.remove(&k); hive_held.remove(&k); }
                 }
                 if roster_changed {
                     let _ = socket.send(Message::Text(json!({ "type": "chats_changed" }).to_string().into())).await;
