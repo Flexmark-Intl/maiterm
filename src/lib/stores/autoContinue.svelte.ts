@@ -94,14 +94,23 @@ function createAutoContinueStore() {
     );
   }
 
-  function reviewNotice(name: string | null, rows: Task[]): string {
+  /** `more`: something else is left to start in this run, so the agent should not sit idle
+   *  while its reviewers work (docs/tasks-run-order.md §7): commit, start them in the
+   *  background, end the turn, and the turn end hands it the next task. */
+  function reviewNotice(name: string | null, rows: Task[], more: boolean): string {
     const list = rows.map((t) => `- "${t.title}" (task id ${t.id})`).join('\n');
     return (
       `⟦REVIEW⟧ ${name ? `The workstream "${name}" is` : 'Your loose tasks are'} finished. Review ` +
       `these with a reviewer that hasn't seen the work (in Claude, run reviewer subagents, in ` +
-      `parallel where you can):\n${list}\n\nFor each one, record what the review found as a note ` +
-      `on the task, then mark it done, send it back to todo with the fix to make, or set ` +
-      `reviewer "human" if it needs your human. Fix what you can before moving on.`
+      `parallel where you can):\n${list}\n\n` +
+      (more
+        ? `Commit this work first, then start the reviewers in the background against that commit ` +
+          `and end your turn: I'll hand you the next task while they run. When they report, ` +
+          `record each result as below.\n\n`
+        : '') +
+      `For each one, record what the review found as a note on the task, then mark it done, ` +
+      `send it back to todo with the fix to make, or set reviewer "human" if it needs your ` +
+      `human. Fix what you can before moving on.`
     );
   }
 
@@ -144,7 +153,7 @@ function createAutoContinueStore() {
       for (const t of toReview) asked.add(t.id);
       reviewAsked.set(tabId, asked);
       const forget = () => { for (const t of toReview) reviewAsked.get(tabId)?.delete(t.id); };
-      const ok = await overlordStore.tellTab(tabId, reviewNotice(name, toReview), 'auto_continue_review', () => {
+      const ok = await overlordStore.tellTab(tabId, reviewNotice(name, toReview, !!nextRunnable(s.order, s.stopAfter, s.all, s.parked)), 'auto_continue_review', () => {
         // Held, then dropped undelivered: these rows were never asked after all.
         forget();
         void stop(tabId, 'Stopped: the review request waited too long to be typed and was dropped.');
@@ -242,7 +251,7 @@ function createAutoContinueStore() {
       for (const t of rows) asked.add(t.id);
       reviewAsked.set(tabId, asked);
       const forget = () => { for (const t of rows) reviewAsked.get(tabId)?.delete(t.id); };
-      const ok = await overlordStore.tellTab(tabId, reviewNotice(name, rows), 'review_now', forget);
+      const ok = await overlordStore.tellTab(tabId, reviewNotice(name, rows, false), 'review_now', forget);
       if (!ok) {
         forget();
         return -1;

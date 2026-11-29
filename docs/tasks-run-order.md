@@ -177,8 +177,19 @@ Framed so the agent knows where they came from, e.g. `⟦QUEUE⟧`:
 
 **Decided 2026-11-29: yes, after steps 1–5 work.** The review notice asks the agent to commit,
 start its reviewers in the background against that commit, and end its turn; the turn-end then
-advances to the next workstream. Still needs a live check that Claude fires Stop while
-background subagents run (the `gate_held` comment suggests it does).
+advances to the next workstream.
+
+**Built 2026-11-29.** Checked live in tauri:dev with Claude Code 2.1.332: Claude fires Stop
+(no `gate_held`) when it ends a turn with a reviewer subagent still running in the background,
+then fires another Stop after it has handled that reviewer's report. So:
+- The commit-and-background wording goes into the review notice only when something else is
+  left to start in this run. With nothing left, the agent may as well wait for its reviewers.
+- That first turn end advances to the next workstream as usual.
+- If nothing is left, rows sent for review and still in review keep the queue on, with the
+  reason "Waiting for the agent's review of N tasks". It finishes at the turn end that finds
+  them settled. Before this rule, the queue said "Queue finished" in the middle of the review.
+- A review that sends a row back to To-do makes it runnable again, in its place in the run
+  order.
 
 ## 8. Step 7: phone
 
