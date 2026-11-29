@@ -91,7 +91,7 @@ function createAutoContinueStore() {
 
   function nextNotice(t: Task, left: number, line: boolean): string {
     return (
-      `⟦QUEUE⟧ Next in your task list: "${t.title}" (task id ${t.id}). I've moved it to Active.` +
+      `⟦QUEUE⟧ Next in your task list: "${t.title}" (task id ${t.id}). I'm moving it to Active.` +
       (t.detail ? `\n\n${t.detail}\n\n` : ' ') +
       `Keep its status current with the maiTerm task tools. When it's finished, mark it done, or ` +
       `move it to review: reviewer "agent" if you can check it yourself with a fresh reviewer, ` +

@@ -549,10 +549,14 @@
       `Your human handed you ${rows.length === 1 ? `a task: ${list}` : `${rows.length} tasks: ${list}`}. ` +
       `${rows.length === 1 ? "It's" : "They're"} on your maiTerm task list now, last in ${rows.length === 1 ? 'its' : 'their'} workstream. ` +
       `Finish what you're on first; track ${rows.length === 1 ? 'it' : 'them'} with the maiTerm task tools.`;
-    const told = agentStateStore.getState(target.id) ? await overlordStore.tellTab(target.id, text, 'send') : false;
+    const told = agentStateStore.getState(target.id) ? await overlordStore.tellTabOutcome(target.id, text) : 'refused';
     say(
       `Sent ${rows.length === 1 ? `“${rows[0].title}”` : `${rows.length} tasks`} to ${name}. ` +
-        (told ? 'Its agent was told.' : 'No agent there was told — it is on that tab’s list.'),
+        (told === 'delivered'
+          ? 'Its agent was told.'
+          : told === 'held'
+            ? 'Its agent will be told once the draft or dialog in its input box clears.'
+            : 'No agent there was told — it is on that tab’s list.'),
     );
   }
   const tabLabel = (t: { name: string }) => t.name;

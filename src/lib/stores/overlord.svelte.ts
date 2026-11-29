@@ -3834,6 +3834,12 @@ function createOverlordStore() {
       return deliverHuman(tabId, text, 'request', onDropped);
     },
 
+    /** `tellTab`, saying which of delivered / held / refused happened, for a caller that tells
+     *  the human what reached the agent: a held message has not been read yet. */
+    async tellTabOutcome(tabId: string, text: string): Promise<'delivered' | 'held' | 'refused'> {
+      return deliverHumanOutcome(tabId, text, 'request');
+    },
+
     /**
      * The human answers a blocked task's question (docs/tasks.md §3.1): record the answer in
      * the task's log, move the task back to Active (which clears the blocker), and type the
