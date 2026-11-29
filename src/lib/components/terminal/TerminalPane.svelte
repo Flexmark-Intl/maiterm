@@ -13,7 +13,7 @@
   import { Unicode11Addon } from '@xterm/addon-unicode11';
   import '@xterm/xterm/css/xterm.css';
   import { isSpinnerTick } from '$lib/utils/titleSpinner';
-  import { spawnTerminal, writeTerminal, resizeTerminal, killTerminal, setTabScrollback, getPtyInfo, getPtyForeground, getPtyForegroundJob, setTabRestoreContext, cleanSshCommand, normalizeSshInput, buildSshCommand, getRemoteBridgeEnv, getMcpAuth, shellEscapePath, readClipboardFilePaths, serializeTerminal, restoreTerminalScrollback, scrollTerminal, scrollTerminalTo, saveTerminalScrollback, restoreTerminalFromSaved, hasSavedScrollback, getSavedTerminalSize, getTerminalScrollbackInfo, playBellSound, saveClipboardImage, startSelection, updateSelection, clearSelection, copySelection, selectAll, scrollSelection, setTerminalVisible, refreshTerminalFrame, getTerminalRecentText, bindRemoteAccount, folderExists, REMOTE_CLAUDE_MOD_ENV } from '$lib/tauri/commands';
+  import { spawnTerminal, writeTerminal, resizeTerminal, killTerminal, setTabScrollback, getPtyInfo, getPtyForeground, getPtyForegroundJob, setTabRestoreContext, cleanSshCommand, normalizeSshInput, buildSshCommand, getRemoteBridgeEnv, getMcpAuth, shellEscapePath, readClipboardFilePaths, serializeTerminal, restoreTerminalScrollback, scrollTerminal, scrollTerminalTo, saveTerminalScrollback, restoreTerminalFromSaved, hasSavedScrollback, getSavedTerminalSize, getTerminalScrollbackInfo, playBellSound, saveClipboardImage, startSelection, updateSelection, clearSelection, copySelection, selectAll, scrollSelection, setTerminalVisible, refreshTerminalFrame, getTerminalRecentText, bindRemoteAccount, folderExists, isEphemeralFolder, REMOTE_CLAUDE_MOD_ENV } from '$lib/tauri/commands';
   import { noteFallback } from '$lib/stores/relocate.svelte';
   import type { TerminalFrame, FrameMeta, OscCwdEvent, OscShellEvent } from '$lib/tauri/types';
   import { remoteAccountExport } from '$lib/utils/remoteAccountToken';
@@ -975,9 +975,12 @@
 
     // A saved folder that no longer exists — the project was moved (docs/relocate.md §4). Rust
     // would fall back to home without a word, and the resume command would then run there and
-    // find nothing. Spawn anyway, but hold the resume and ask where the folder went.
+    // find nothing. Spawn anyway, hold the resume, and (for real project folders, not ephemeral
+    // Hive/stack worktrees or Hive agent tabs) preserve the wanted path and ask where it went.
     const missingFolder = !reattaching && !splitCtx && !!ctx?.cwd && !ctx.sshCommand
       && !(await folderExists(ctx.cwd).catch(() => true));
+    const trackFallback = missingFolder && !hiveRole
+      && !(await isEphemeralFolder(ctx!.cwd!).catch(() => false));
 
     // Nothing above this point has spawned a process, and several of the steps that got
     // us here awaited — so the pane can have been destroyed meanwhile (its tab closed, or
@@ -995,7 +998,7 @@
         logError(`Failed to spawn PTY: ${e}`);
       }
       await workspacesStore.setTabPtyId(workspaceId, paneId, tabId, ptyId);
-      if (missingFolder) noteFallback(tabId, ctx!.cwd!);
+      if (trackFallback) noteFallback(tabId, ctx!.cwd!);
     } else {
       // Reattaching: sync the new xterm instance to the live grid first so the
       // running TUI never sees an 80×24 transient, then refit once the new pane

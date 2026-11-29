@@ -1249,6 +1249,7 @@ pub fn run() {
             commands::relocate::pick_folder,
             commands::relocate::project_root_of,
             commands::relocate::folder_exists,
+            commands::relocate::is_ephemeral_folder,
             commands::workspace::preview_import,
             commands::workspace::import_state_selective,
             commands::workspace::run_scheduled_backup,

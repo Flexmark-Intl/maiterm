@@ -22,13 +22,18 @@ use crate::mailink::rpc;
 use crate::relocate::{self, agents, detect};
 use crate::state::{save_state, AppState};
 
-/// Off the main thread: a stat per saved folder, plus a sibling listing per missing one.
+/// Off the main thread: a stat per saved folder in the calling window, plus a sibling listing
+/// per missing one. Scoped to `window` so a missing folder in one window never prompts another.
 #[tauri::command]
-pub async fn find_missing_folders(state: State<'_, Arc<AppState>>) -> Result<Vec<detect::MissingRoot>, String> {
+pub async fn find_missing_folders(
+    window: tauri::WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<detect::MissingRoot>, String> {
     let app = state.inner().clone();
+    let label = window.label().to_string();
     tokio::task::spawn_blocking(move || {
         let data = app.app_data.read().clone();
-        detect::find_missing(&data)
+        detect::find_missing_for_window(&data, Some(&label))
     })
     .await
     .map_err(|e| format!("scan failed: {e}"))
@@ -39,6 +44,14 @@ pub async fn find_missing_folders(state: State<'_, Arc<AppState>>) -> Result<Vec
 #[tauri::command]
 pub fn folder_exists(path: String) -> bool {
     relocate::expand_home(&path).is_dir()
+}
+
+/// Is `path` inside maiTerm's own ephemeral Hive / stack worktree storage? Those folders are
+/// created and deleted by maiTerm itself and should never trigger "Locate moved project" or
+/// lock a tab's saved cwd via `relocateFallback`.
+#[tauri::command]
+pub fn is_ephemeral_folder(path: String) -> bool {
+    detect::is_managed_ephemeral_path(&relocate::expand_home(&path))
 }
 
 /// The project a folder belongs to: its git checkout's top level, else the folder itself. What

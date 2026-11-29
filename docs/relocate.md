@@ -129,8 +129,10 @@ needed, aren't already used by another tab, git repos first, newest first. A sug
 never applied on its own: a wrong pick runs every agent in the wrong project. A whole volume
 unplugged (`/Volumes/x` gone) is not a move and isn't asked about.
 
-Closing the prompt dismisses that folder for this run. Each window asks on its own; when one
-locates it, the others' prompts close.
+Closing the prompt dismisses that folder for this run. Each window asks only about missing
+folders referenced by its own workspaces; if several windows share one, locating it in any of
+them closes the others' prompts. Ephemeral maiTerm-managed worktrees (`hive/`, `wt.noindex/`,
+`stack-wt.noindex/`) and Hive agent tabs are never treated as moved user projects.
 
 ## 5. Not covered
 

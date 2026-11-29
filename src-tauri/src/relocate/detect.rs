@@ -61,12 +61,54 @@ fn missing_root(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Whether `path` lives inside maiTerm's own ephemeral Hive or stack worktree storage
+/// (`<app data>/hive/…`, `<app data>/stack-wt.noindex/…`, or any `wt.noindex` /
+/// `stack-wt.noindex` worktree container). Those folders are created and deleted by
+/// maiTerm itself — never a user project that was moved on disk.
+pub fn is_managed_ephemeral_path(path: &Path) -> bool {
+    let roots = [crate::hive::paths::hives_dir(), crate::stack::target::stack_wt_root()];
+    for root in roots.into_iter().flatten() {
+        if super::strip_root(path, &root).is_some() {
+            return true;
+        }
+        let canon = crate::share::canon(&root);
+        if canon != root && super::strip_root(path, &canon).is_some() {
+            return true;
+        }
+    }
+    let mut prev_aiterm_slug = false;
+    for c in path.components() {
+        if let std::path::Component::Normal(s) = c {
+            let s = s.to_string_lossy();
+            if s.eq_ignore_ascii_case("wt.noindex") || s.eq_ignore_ascii_case("stack-wt.noindex") {
+                return true;
+            }
+            if prev_aiterm_slug && s.eq_ignore_ascii_case("hive") {
+                return true;
+            }
+            prev_aiterm_slug = s.to_ascii_lowercase().starts_with("com.aiterm.");
+        } else {
+            prev_aiterm_slug = false;
+        }
+    }
+    false
+}
+
 /// Every missing folder saved state points at, grouped by what went away.
 pub fn find_missing(data: &AppData) -> Vec<MissingRoot> {
+    find_missing_for_window(data, None)
+}
+
+/// Missing folders referenced by `window_label` (or all windows when `None`), grouped by what
+/// went away. Scoping per window keeps a missing folder in one window from raising "Locate
+/// moved project" in another window that has no tabs or services there. Candidate filtering
+/// (`used_folders`) still considers all windows so a sibling used in another window is not
+/// suggested as the moved home.
+pub fn find_missing_for_window(data: &AppData, window_label: Option<&str>) -> Vec<MissingRoot> {
     let mut groups: BTreeMap<PathBuf, MissingRoot> = BTreeMap::new();
     let mut add = |path: &str, tab: Option<&str>, service: Option<&str>| {
         let abs = expand_home(path);
-        if !abs.is_absolute() {
+        if !abs.is_absolute() || is_managed_ephemeral_path(&abs) {
             return;
         }
         let Some(root) = missing_root(&abs) else { return };
@@ -90,11 +132,11 @@ pub fn find_missing(data: &AppData) -> Vec<MissingRoot> {
             g.service_ids.push(id.to_string());
         }
     };
-    for w in &data.windows {
+    for w in data.windows.iter().filter(|w| window_label.is_none_or(|l| w.label == l)) {
         for ws in &w.workspaces {
             for t in ws.panes.iter().flat_map(|p| p.tabs.iter()).chain(ws.archived_tabs.iter()) {
-                if t.is_service_tab() {
-                    continue; // its service's cwd is the one that counts, below
+                if t.is_service_tab() || t.hive_role.is_some() {
+                    continue; // service tabs use service.cwd below; Hive owns its agent tabs' folders
                 }
                 if let Some(cwd) = spawn_cwd(t) {
                     add(cwd, Some(&t.id), None);
@@ -237,6 +279,54 @@ mod tests {
         let base = scratch();
         let mut d = data(&[&base, &base.join("gone")]);
         d.windows[0].workspaces[0].panes[0].tabs[1].restore_ssh_command = Some("ssh host".into());
+        assert!(find_missing(&d).is_empty());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn find_missing_for_window_scopes_to_requested_window_only() {
+        let base = scratch();
+        let missing_in_a = base.join("proj-a");
+        let used_in_b = base.join("proj-b");
+        std::fs::create_dir_all(used_in_b.join(".git")).unwrap();
+
+        let mut d = data(&[&missing_in_a]);
+        d.windows[0].label = "maisoft".into();
+
+        let mut ws_b = Workspace::new("main-ws".into());
+        let mut tab_b = Tab::new("tb".into());
+        tab_b.id = "tb".into();
+        tab_b.restore_cwd = Some(used_in_b.to_string_lossy().to_string());
+        ws_b.panes[0].tabs.push(tab_b);
+        let mut win_b = WindowData::new("main".into());
+        win_b.workspaces.push(ws_b);
+        d.windows.push(win_b);
+
+        // Window "main" has no missing folders, so it must not be prompted for "maisoft"'s missing project.
+        assert!(find_missing_for_window(&d, Some("main")).is_empty());
+        // Window "maisoft" still sees its own missing folder, and "proj-b" (used in "main") is not suggested.
+        let m = find_missing_for_window(&d, Some("maisoft"));
+        assert_eq!(m.len(), 1);
+        assert_eq!(Path::new(&m[0].root), missing_in_a);
+        assert!(m[0].candidates.is_empty(), "used_in_b from other window must not be a candidate: {:?}", m[0].candidates);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn ephemeral_hive_and_stack_worktrees_and_hive_tabs_are_ignored() {
+        let base = scratch();
+        let hive_wt = base.join("hive").join("h1").join("wt.noindex").join("slice-1").join("maiDoc");
+        let stack_wt = base.join("stack-wt.noindex").join("svc-1").join("app");
+        let cross_flavor_hive = base.join("com.aiterm.app").join("hive").join("h1").join("memory");
+        let hive_agent_dir = base.join("gone-hive-agent-dir");
+
+        let mut d = data(&[&hive_wt, &stack_wt, &cross_flavor_hive, &hive_agent_dir]);
+        d.windows[0].workspaces[0].panes[0].tabs[3].hive_role = Some("worker".into());
+
+        assert!(is_managed_ephemeral_path(&hive_wt));
+        assert!(is_managed_ephemeral_path(&stack_wt));
+        assert!(is_managed_ephemeral_path(&cross_flavor_hive));
+        assert!(!is_managed_ephemeral_path(&hive_agent_dir));
         assert!(find_missing(&d).is_empty());
         std::fs::remove_dir_all(&base).unwrap();
     }

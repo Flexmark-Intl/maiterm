@@ -3079,6 +3079,10 @@ export async function folderExists(path: string): Promise<boolean> {
   return invoke('folder_exists', { path });
 }
 
+export async function isEphemeralFolder(path: string): Promise<boolean> {
+  return invoke('is_ephemeral_folder', { path });
+}
+
 export async function projectRootOf(path: string): Promise<string> {
   return invoke('project_root_of', { path });
 }

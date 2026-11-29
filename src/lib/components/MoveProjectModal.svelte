@@ -141,7 +141,7 @@
         {#if repoint}
           <p class="lead">
             <code>{req.old}</code> no longer exists.
-            {#if req.missing}{req.missing.tab_ids.length} tab{req.missing.tab_ids.length === 1 ? '' : 's'}{#if req.missing.service_ids.length} and {req.missing.service_ids.length} service{req.missing.service_ids.length === 1 ? '' : 's'}{/if} would open in your home folder instead.{/if}
+            {#if req.missing}{req.missing.tab_ids.length} tab{req.missing.tab_ids.length === 1 ? '' : 's'}{#if req.missing.service_ids.length} and {req.missing.service_ids.length} service{req.missing.service_ids.length === 1 ? '' : 's'}{/if} in this window would open in your home folder instead.{/if}
             Where is it now?
           </p>
           {#if req.missing?.candidates.length}
