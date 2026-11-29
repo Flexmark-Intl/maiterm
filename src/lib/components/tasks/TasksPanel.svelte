@@ -1,33 +1,35 @@
 <script lang="ts">
-  /** Per-tab task panel (docs/tasks.md §6).
+  /** Per-tab task panel (docs/tasks.md §6, docs/tasks-run-order.md).
    *
    *  Deliberately built on the notes-panel pattern — same dock, same drag-resize, same
    *  per-tab persistence — so the muscle memory transfers and there is one mental model
    *  for "side panel" in maiTerm.
    *
-   *  THIS TAB'S WORK ONLY. It answers one question — "what am I doing here" — and hands
-   *  every other question to the board.
+   *  THIS TAB'S WORK ONLY, and since 2026-11-29 IN THE ORDER IT RUNS: workstreams in their
+   *  stored order, tasks in the list's order, numbered where the queue would start them. The
+   *  human arranges that order here (drag, the row menu), and auto-continue walks it.
    *
-   *  It used to also list the rest of the project, offer a workstream picker for new tasks,
-   *  a per-row workstream dropdown, and an assign/unassign control. All of that is
-   *  ORGANIZING work, and organizing now has a proper home: the board is indexed by
-   *  workstream (docs/overlord.md), where a drag moves a task between jobs and the whole
-   *  window is visible at once. Duplicating it in a 280px dock made the panel a worse
-   *  version of the board and buried the one list the tab actually needs. */
+   *  Every row action lives in ONE menu (right-click, `⋯`, Shift+F10). The strip of glyph
+   *  buttons it replaced needed a tooltip per glyph to be read at all. */
   import { tasksStore } from '$lib/stores/tasks.svelte';
   import { overlordStore } from '$lib/stores/overlord.svelte';
   import { preferencesStore } from '$lib/stores/preferences.svelte';
   import { workspacesStore } from '$lib/stores/workspaces.svelte';
-  import { BLOCKER_LABEL, effectiveStatus, explainBlocked, FLOW_STATUSES, hasUnmetDeps, isDropped, isInFlight, isParked, laneName, resolveBlockers, type ParkedLookup } from '$lib/tasks/model';
+  import { agentStateStore } from '$lib/stores/agentState.svelte';
+  import { BLOCKER_LABEL, effectiveStatus, explainBlocked, hasUnmetDeps, isDropped, isInFlight, isParked, laneName, resolveBlockers, type ParkedLookup } from '$lib/tasks/model';
+  import { isRunnable, moveTasks, runOrder, skipReason, streamOrder } from '$lib/tasks/runOrder';
+  import { isStripHidden } from '$lib/workspace/hiddenTabs';
   import { fmtAge } from '$lib/overlord/format';
   import type { Task, TaskStatus } from '$lib/tauri/types';
   import Icon from '$lib/components/Icon.svelte';
   import IconButton from '$lib/components/ui/IconButton.svelte';
   import Tooltip from '$lib/components/Tooltip.svelte';
+  import ContextMenu, { type MenuItem } from '$lib/components/ContextMenu.svelte';
   import TaskAddModal from './TaskAddModal.svelte';
   import TaskText from './TaskText.svelte';
   import { waitingStore } from '$lib/stores/waiting.svelte';
   import { followUpsStore } from '$lib/stores/followUps.svelte';
+  import { autoContinueStore } from '$lib/stores/autoContinue.svelte';
 
   interface Props {
     tabId: string;
@@ -45,17 +47,21 @@
   /** The group whose add button was pressed, or null when the modal is closed. Holding the
    *  workstream id here is what lets the modal ask nothing about destination. */
   let addingTo = $state<{ workstreamId: string | null; name: string | null } | null>(null);
-  /** Receipt for the last "Do it", so the row says whether the agent was actually told. */
+  /** Receipt for the last row action that typed into a terminal, so the row says whether the
+   *  agent was actually told. */
   let startedNote = $state<{ id: string; text: string } | null>(null);
+  /** Receipt for an action whose row has left the panel (sent to another tab). */
+  let receipt = $state<string | null>(null);
   let showDone = $state(false);
   let showParked = $state(false);
   let showDropped = $state(false);
   let showUnclaimed = $state(false);
 
-  /** The whole workspace list — needed ONLY as the dependency universe for
-   *  `effectiveStatus`, since a prerequisite can live on another tab. Never rendered. */
+  /** The whole workspace list — the dependency universe for `effectiveStatus` (a prerequisite
+   *  can live on another tab) and the vector every move rewrites. Never rendered as such. */
   const all = $derived(tasksStore.forWorkspace(workspaceId));
   const mine = $derived(all.filter((t) => t.tab_id === tabId));
+  const parkedIds = $derived(workspacesStore.parkedTaskIds);
 
   /** Finished, parked and dropped work each collapse behind their own count — the panel is
    *  for what's in flight. They stay three separate toggles because they mean three
@@ -77,66 +83,88 @@
    *  This IS the per-tab panel's business — it is the pile you can pick up here, not
    *  another tab's work. It is also the only place a HUMAN can reach it: the board
    *  reassigns workstream and status but never the assignee, so without this control a
-   *  released row would be uneditable and undeletable from every surface a person has.
-   *  (Agents can now claim and hand off through `updateTasks`'s `assign_to`, which is a
-   *  second writer of `Task.tab_id` — it does not replace this one, since the row an agent
-   *  never restates is exactly the row that ends up stranded here.) */
+   *  released row would be uneditable and undeletable from every surface a person has. */
   const unclaimed = $derived(all.filter((t) => !t.tab_id && isInFlight(t)));
 
   /** Work in flight on OTHER tabs. One line, not a list — enough to say the board has more,
-   *  never enough to become a second board. Counts only in-flight and only genuinely
-   *  assigned rows: a raw `all - mine` grew monotonically with every task the project ever
-   *  finished, so it shouted loudest exactly when nothing was happening. */
+   *  never enough to become a second board. */
   const elsewhere = $derived(all.filter((t) => t.tab_id && t.tab_id !== tabId && isInFlight(t)).length);
 
-  /** This tab's work, grouped by job. One tab routinely runs two unrelated jobs, which is
-   *  the whole reason workstreams exist — without grouping they blur into one list. */
+  const streams = $derived(tasksStore.workstreams(workspaceId));
+  const streamIds = $derived(new Set(streams.map((w) => w.id)));
+  const workstreamName = (id: string | null | undefined) =>
+    id ? (streams.find((w) => w.id === id)?.name ?? null) : null;
+  /** The group a row renders in: its workstream, or loose when it names none (or one that is
+   *  gone) — the same rule `runOrder` uses, so the numbers and the groups agree. */
+  const wsOf = (t: Task): string | null =>
+    t.workstream_id && streamIds.has(t.workstream_id) ? t.workstream_id : null;
+
+  /** Tasks this tab's agent is actively working on right now, lifted into a dedicated section
+   *  at the top of the panel. Uses `effectiveStatus` so a stored-`active` task held back by an
+   *  unmet prerequisite stays in its workstream group reading Blocked instead. */
+  const activeTasks = $derived(mine.filter((t) => effectiveStatus(t, all, parkedIds) === 'active'));
+  const activeIds = $derived(new Set(activeTasks.map((t) => t.id)));
+
+  /** This tab's rows in the order the queue walks them. */
+  const order = $derived(runOrder(mine, streams));
+
+  /** The queue position of every row the queue would START, counting from 1. Rows it walks
+   *  past (review, blocked, waiting on a prerequisite) get no number: their place shows `↷`. */
+  const runNumber = $derived.by(() => {
+    const m = new Map<string, number>();
+    let n = 0;
+    for (const t of order) if (!activeIds.has(t.id) && isRunnable(t, all, parkedIds)) m.set(t.id, ++n);
+    return m;
+  });
+
   interface Group {
     key: string;
+    wsId: string | null;
     name: string | null;
     list: Task[];
     unclaimed?: boolean;
   }
 
-  const streams = $derived(tasksStore.workstreams(workspaceId));
-  const workstreamName = (id: string | null | undefined) =>
-    id ? (streams.find((w) => w.id === id)?.name ?? null) : null;
-
-  /** Tasks this tab's agent is actively working on right now, lifted into a dedicated section
-   *  at the top of the panel so the human can see what is in flight at a glance. Uses
-   *  `effectiveStatus` so a stored-`active` task held back by an unmet prerequisite stays in
-   *  its workstream group reading BLOCKED instead of appearing as live work. */
-  const activeTasks = $derived(
-    mine.filter((t) => effectiveStatus(t, all, workspacesStore.parkedTaskIds) === 'active'),
-  );
-  const activeIds = $derived(new Set(activeTasks.map((t) => t.id)));
-
+  /** This tab's work, grouped by job, in RUN order: workstreams as stored, loose last. Headings
+   *  are unconditional — a workstream is the name of the job these rows belong to, context the
+   *  reader needs whether or not a second job happens to be on screen. */
   const groups = $derived.by<Group[]>(() => {
-    const byStream = new Map<string, Task[]>();
-    for (const t of mine) {
-      if (activeIds.has(t.id)) continue;
-      const k = t.workstream_id ?? '';
-      if (!byStream.has(k)) byStream.set(k, []);
-      byStream.get(k)!.push(t);
+    const out: Group[] = [];
+    for (const key of streamOrder(streams)) {
+      const list = visible(order.filter((t) => wsOf(t) === key && !activeIds.has(t.id)));
+      if (list.length) out.push({ key: key ?? '', wsId: key, name: workstreamName(key), list });
     }
-    const out: Group[] = [...byStream.keys()]
-      // Loose tasks last; named jobs alphabetical.
-      .sort((a, b) => (!a ? 1 : !b ? -1 : (workstreamName(a) ?? '').localeCompare(workstreamName(b) ?? '')))
-      .map((k) => ({ key: k, name: workstreamName(k), list: visible(byStream.get(k)!) }))
-      .filter((g) => g.list.length);
     if (showUnclaimed && unclaimed.length) {
-      out.push({ key: '__unclaimed', name: null, list: unclaimed, unclaimed: true });
+      out.push({ key: '__unclaimed', wsId: null, name: null, list: unclaimed, unclaimed: true });
     }
     return out;
   });
+  /** This tab's auto-continue switch and stop line (docs/tasks-run-order.md §6). The line is
+   *  drawn under its task whether or not the switch is on: it is a plan the human made. */
+  const ac = $derived(workspacesStore.autoContinueOf(tabId));
+  const acReason = $derived(autoContinueStore.reasonFor(tabId));
+  const agentIdle = () => {
+    const s = agentStateStore.getState(tabId);
+    return !!s && s.state === 'idle';
+  };
 
-  /* Headings are unconditional. They used to be hidden below two groups, on the reasoning
-     that a lone heading is a label for something with nothing to distinguish it from — which
-     treated the workstream as a divider. It isn't: it is the name of the JOB these rows
-     belong to, and that is context the reader needs whether or not a second job happens to
-     be on screen. A tab showing five rows under no heading at all does not say which of your
-     jobs it is looking at. It also made the per-heading add button disappear exactly when a
-     tab was doing one thing, which is most of the time. */
+  async function toggleAuto() {
+    await autoContinueStore.setOn(tabId, !ac.on, agentIdle());
+  }
+
+  async function reviewNow(g: Group) {
+    const n = await autoContinueStore.reviewNow(tabId, workspaceId, g.wsId);
+    say(
+      n > 0
+        ? `Asked the agent to review ${n} task${n === 1 ? '' : 's'} in ${g.name ?? 'the loose tasks'}.`
+        : n === 0
+          ? `Nothing in ${g.name ?? 'the loose tasks'} is waiting for the agent's review.`
+          : 'The review request could not reach the agent in this tab.',
+    );
+  }
+
+  /** The named workstreams this tab shows, in order — what Move up / Move down step through. */
+  const shownStreams = $derived(groups.filter((g) => g.wsId).map((g) => g.wsId!));
 
   const STATUS_LABEL: Record<TaskStatus, string> = {
     backlog: 'Parked',
@@ -148,37 +176,36 @@
     dropped: 'Dropped',
   };
 
-  /** Where the HEADER's add button files a task, with no picker to answer.
-   *
-   *  If everything this tab is working on belongs to ONE job, a task added here obviously
-   *  belongs to it too. If the tab is juggling two, guessing would be wrong, so it goes
-   *  loose — and the per-heading buttons are how you say otherwise, which is the whole
-   *  reason this can stay an inference rather than becoming a question.
-   *
-   *  The modal names the destination in its subtitle either way, so the guess is visible
-   *  before it is committed. That was the actual defect in the field this replaced: it made
-   *  the same inference and never showed it, so you found out where a task went later, on
-   *  the board. */
+  /** The chip a row carries. To-do carries none: it is the default, and the run number says
+   *  more about it than a label would. */
+  function chipOf(t: Task): { text: string; cls: string } | null {
+    const eff = effectiveStatus(t, all, parkedIds);
+    if (eff === 'todo' || eff === 'active') return null;
+    if (eff === 'review') {
+      return t.reviewer === 'agent'
+        ? { text: 'Review: agent', cls: 'review-agent' }
+        : { text: 'Review: you', cls: 'review-you' };
+    }
+    return { text: STATUS_LABEL[eff], cls: eff };
+  }
+
+  /** Where the HEADER's add button files a task, with no picker to answer: the one job this
+   *  tab is working on, else loose. The modal names the destination either way. */
   function openHeaderAdd() {
     // `isInFlight`, not `status !== 'done'`: backlog is the parking lot and is exempt from
-    // every other in-flight question in the codebase. Counting it here meant a tab whose
-    // only rows were parked (and therefore hidden) silently filed a new bug into a shelved
-    // workstream, with no heading shown to reveal it.
-    const streams = new Set(mine.filter(isInFlight).map((t) => t.workstream_id ?? ''));
-    const only = streams.size === 1 ? [...streams][0] : '';
+    // every other in-flight question in the codebase.
+    const inFlight = new Set(mine.filter(isInFlight).map((t) => t.workstream_id ?? ''));
+    const only = inFlight.size === 1 ? [...inFlight][0] : '';
     addingTo = {
       workstreamId: only || null,
       name: only ? (tasksStore.workstreams(workspaceId).find((w) => w.id === only)?.name ?? null) : null,
     };
   }
 
-  /** The prerequisites actually holding a task up — `waiting` and `parked`, never `met` or
-   *  `gone`. Draws on the same resolver the agent tools use, so the line on screen and the
-   *  line in `listTasks` cannot disagree about why a row is blocked. */
-  /** The same sentence the Overlord board shows, so the two surfaces cannot tell the
-   *  reader different things about one held row. */
+  /** The same sentence the Overlord board shows, so the two surfaces cannot tell the reader
+   *  different things about one held row. */
   function blockedWhy(t: Task): string {
-    return explainBlocked(t, all, workspacesStore.parkedTaskIds, parkedLookup) ?? 'Waiting on an unfinished prerequisite.';
+    return explainBlocked(t, all, parkedIds, parkedLookup) ?? 'Waiting on an unfinished prerequisite.';
   }
 
   const parkedLookup: ParkedLookup = (id) => {
@@ -188,35 +215,25 @@
       : undefined;
   };
 
+  /** The prerequisites actually holding a task up — `waiting` and `parked`, never `met` or
+   *  `gone`. Draws on the same resolver the agent tools use. */
   function unmetBlockers(t: Task) {
-    return resolveBlockers(t, all, workspacesStore.parkedTaskIds, parkedLookup).filter(
+    return resolveBlockers(t, all, parkedIds, parkedLookup).filter(
       (b) => b.state === 'waiting' || b.state === 'parked',
     );
   }
 
-  /** Click the status chip to advance; shift-click to go back. Cycling beats a dropdown
-   *  here — status changes are the panel's most frequent action by far.
-   *
-   *  A dependency-blocked row does not cycle at all. Stepping from the STORED status made
-   *  the chip look frozen while the value walked underneath it; stepping from the DISPLAYED
-   *  one, which is what it did next, was worse — `blocked` is in the flow, so one click on
-   *  a row reading BLOCKED stored `review` and changed nothing on screen. When the
-   *  prerequisite finally landed, the task surfaced in Review having never been worked.
-   *  Both readings share the same flaw: a control whose label cannot move must not move the
-   *  value either. The board holds these cards for the same reason, and so do this panel's
-   *  own Park and Do-it buttons. */
-  function cycleStatus(t: Task, back: boolean) {
-    // Guarded here and not only on the button: this is the invariant, and the next caller
-    // wiring up a keyboard shortcut should not have to rediscover it.
-    if (hasUnmetDeps(t, all, workspacesStore.parkedTaskIds)) return;
-    const shown = effectiveStatus(t, all, workspacesStore.parkedTaskIds);
-    // FLOW_STATUSES, not every lane: `dropped` is reachable by decision, never by clicking
-    // one past DONE. A dropped row has no index in the flow, so the chip lands it back at
-    // the start of the cycle — which is the restore the ↑ control names in words.
-    const i = FLOW_STATUSES.indexOf(shown);
-    if (i < 0) return;
-    const next = FLOW_STATUSES[(i + (back ? -1 : 1) + FLOW_STATUSES.length) % FLOW_STATUSES.length];
-    tasksStore.setStatus(workspaceId, t.id, next);
+  /** Set a row's lane from the menu. A dependency-blocked row does not move at all: its chip
+   *  reads Blocked whatever is stored, and a control whose label cannot move must not move the
+   *  value either (the board holds those cards for the same reason). */
+  function setStatus(t: Task, status: TaskStatus, reviewer?: 'human' | 'agent') {
+    if (hasUnmetDeps(t, all, parkedIds) && status !== 'dropped') return;
+    const patch: Partial<Task> = { status };
+    if (status === 'review') patch.reviewer = reviewer ?? 'agent';
+    tasksStore.update(workspaceId, t.id, patch);
+    if (isParked(status)) showParked = true;
+    if (status === 'done') showDone = true;
+    if (isDropped(status)) showDropped = true;
   }
 
   function startEdit(t: Task) {
@@ -228,8 +245,7 @@
    *
    *  Closing the panel destroys it with the field still focused, and a browser fires no
    *  blur event when the focused element is removed from the document — so a blur-only
-   *  commit loses whatever was typed. Cmd+Shift+E is exactly that path: it toggles
-   *  visibility without moving focus first. NotesPanel debounces for the same reason. */
+   *  commit loses whatever was typed. Cmd+Shift+E is exactly that path. */
   const SAVE_DEBOUNCE_MS = 400;
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -275,20 +291,13 @@
     detailFor = null;
   }
 
-  /** Take ownership of unclaimed work, or hand this tab's work back to the project. The
-   *  only `Task.tab_id` writers in the UI — the board reassigns workstream and status, never
-   *  the assignee. */
-  /** Add into the workstream whose button was pressed. Unlike the inline field, nothing is
-   *  inferred here — the destination came from the press, and the lane came from the modal. */
+  /** Add into the workstream whose button was pressed. Nothing is inferred here — the
+   *  destination came from the press, and the lane came from the modal. */
   function addToGroup(v: { title: string; detail: string | null; status: TaskStatus }) {
     if (!addingTo) return;
-    // `add` is idempotent by normalized title: a matching row on this tab — including a
-    // LOOSE one, which is the common case here, since the add button only appears once
-    // there are two groups and one of them is usually Ungrouped — is returned instead of
-    // created, and the patch it applies carries neither `detail` nor, usually, `status`.
-    // Ignoring the return therefore threw away the two things this modal exists to collect,
-    // silently relocated a row the human never meant to touch, and closed as if it had
-    // added something. Compare ids to find out which happened, and say so either way.
+    // `add` is idempotent by normalized title: a matching row on this tab is returned instead
+    // of created, and the patch it applies carries neither `detail` nor, usually, `status`.
+    // Compare ids to find out which happened, and say so either way.
     const existing = new Set(tasksStore.forWorkspace(workspaceId).map((t) => t.id));
     const row = tasksStore.add(workspaceId, {
       title: v.title,
@@ -301,8 +310,7 @@
     const merged = existing.has(row.id);
     if (merged) {
       // The lane is the human's instruction and applies either way. The description only
-      // fills a gap — overwriting one the row already carries would lose whatever it said,
-      // which is the same data loss in the other direction.
+      // fills a gap — overwriting one the row already carries would lose whatever it said.
       const patch: Partial<Task> = { status: v.status };
       if (v.detail && !row.detail) patch.detail = v.detail;
       tasksStore.update(workspaceId, row.id, patch);
@@ -313,21 +321,13 @@
           : 'Merged into the task already called that.',
       );
     }
-    // A row you just touched must not be invisible. Parked and done rows sit behind
-    // toggles, so landing in one would otherwise look like the add silently failed: an
-    // unchanged panel, and a count that is itself hidden.
+    // A row you just touched must not be invisible behind a collapsed toggle.
     if (isParked(v.status)) showParked = true;
     if (v.status === 'done') showDone = true;
     if (isDropped(v.status)) showDropped = true;
     addingTo = null;
   }
 
-  /** "Do it": move the row to Active and tell this tab's agent to start on it now.
-   *
-   *  Through the engine, like delete, because it types into a terminal and that has to go
-   *  through the same quiescence guards and the same ledger as every other injection. What
-   *  it is NOT is a supervisor action — the human clicked it, so it works with Overlord
-   *  switched off; only the relay-if-unreachable fallback needs a supervisor. */
   /** This tab's watch scripts waiting to be allowed (docs/follow-ups.md §5.1): a decision this
    *  agent is waiting on, so it sits above its tasks, like a blocked task's question. */
   const approvals = $derived(followUpsStore.pendingApprovals.filter((a) => a.tabId === tabId));
@@ -338,11 +338,20 @@
     setTimeout(() => { if (startedNote?.id === id) startedNote = null; }, 6000);
   }
 
+  function say(text: string) {
+    receipt = text;
+    setTimeout(() => { if (receipt === text) receipt = null; }, 7000);
+  }
+
+  /** "Start now": move the row to Active and tell this tab's agent to start on it now.
+   *
+   *  Through the engine, because it types into a terminal and that has to go through the same
+   *  guards and ledger as every other injection. Not a supervisor action — the human clicked
+   *  it, so it works with Overlord switched off. */
   async function start(t: Task) {
     const r = await overlordStore.startTask(t.id);
     // Say what actually reached the agent. "Active" on the board and "the agent has been
-    // told" are different facts, and a button that implies the second while only doing the
-    // first is how a task sits Active for an hour with nobody working on it.
+    // told" are different facts.
     note(
       t.id,
       r.told === 'tab'
@@ -358,13 +367,484 @@
   }
 
   /** Through the engine, like the board's delete — a task the human removes has to reach
-   *  whoever was carrying it, or the agent puts it back on its next list re-send. With
-   *  Overlord disabled this is exactly the old silent remove; maiTerm does not type into
-   *  a terminal on behalf of a supervisor that has been turned off. */
+   *  whoever was carrying it, or the agent puts it back on its next list re-send. */
   function remove(id: string) {
     void overlordStore.deleteTask(id);
     confirmingDelete = null;
   }
+
+  // ── Selection ──────────────────────────────────────────────────────────────────────────
+  // Shift/Cmd-click picks several rows; the bar and the row menu then act on all of them.
+  let selected = $state<string[]>([]);
+  const selectedSet = $derived(new Set(selected));
+  /** The selection in run order, minus anything that has since left the panel. */
+  const selectedInOrder = $derived(order.filter((t) => selectedSet.has(t.id)).map((t) => t.id));
+
+  function toggleSelect(t: Task, range: boolean) {
+    if (range && selected.length) {
+      const ids = order.map((x) => x.id);
+      const [a, b] = [ids.indexOf(selected[selected.length - 1]), ids.indexOf(t.id)].sort((x, y) => x - y);
+      if (a >= 0 && b >= 0) {
+        selected = [...new Set([...selected, ...ids.slice(a, b + 1)])];
+        return;
+      }
+    }
+    selected = selectedSet.has(t.id) ? selected.filter((x) => x !== t.id) : [...selected, t.id];
+  }
+  /** The rows an action from `t`'s menu applies to: the whole selection when `t` is in it. */
+  const targetsFor = (t: Task) => (selectedSet.has(t.id) && selectedInOrder.length > 1 ? selectedInOrder : [t.id]);
+
+  // ── Moving ─────────────────────────────────────────────────────────────────────────────
+
+  /** Move rows to the top of their workstream, and that workstream to the top of this tab's
+   *  order, so the queue takes them next. Loose rows always run last, so for them this is
+   *  the top of the loose group. */
+  function moveToTop(ids: string[]) {
+    const first = all.find((t) => t.id === ids[0]);
+    if (!first) return;
+    const ws = wsOf(first);
+    const head = order.find((t) => wsOf(t) === ws && !ids.includes(t.id) && !activeIds.has(t.id));
+    tasksStore.moveTasks(workspaceId, ids, ws, head?.id ?? null, tabId);
+    if (ws && shownStreams[0] && shownStreams[0] !== ws) tasksStore.moveWorkstream(workspaceId, ws, shownStreams[0]);
+  }
+
+  function stepWorkstream(wsId: string, dir: -1 | 1) {
+    const i = shownStreams.indexOf(wsId);
+    const j = i + dir;
+    if (i < 0 || j < 0 || j >= shownStreams.length) return;
+    // Before the neighbour going up; before the one after the neighbour going down.
+    const before = dir < 0 ? shownStreams[j] : (streams[streams.findIndex((w) => w.id === shownStreams[j]) + 1]?.id ?? null);
+    tasksStore.moveWorkstream(workspaceId, wsId, before);
+  }
+
+  // ── New and renamed workstreams ────────────────────────────────────────────────────────
+  /** A workstream being named in place. With `ids`, the rows that move into it once named;
+   *  without, it becomes an empty heading to drag rows into. */
+  let pendingWs = $state<{ ids: string[] } | null>(null);
+  /** Headings made here that no row has joined yet. Rust drops a workstream with no tasks
+   *  when it saves, so these live only in the panel until a row lands in one. */
+  let emptyHeadings = $state<{ key: string; name: string }[]>([]);
+  let emptySeq = 0;
+  /** The heading whose name is being edited: a workstream id, '' for the loose group. */
+  let renaming = $state<string | null>(null);
+
+  function focusSoon(selector: string) {
+    // Explicit, not `autofocus`: Svelte's autofocus only fires when nothing else has focus,
+    // which is false when the keyboard opened this (CLAUDE.md, "autofocus is not focus").
+    requestAnimationFrame(() => panelEl?.querySelector<HTMLInputElement>(selector)?.focus());
+  }
+
+  function newWorkstream(ids: string[]) {
+    pendingWs = { ids };
+    selected = [];
+    focusSoon('input[data-pending-ws]');
+  }
+
+  function commitPendingWs(name: string) {
+    const p = pendingWs;
+    pendingWs = null;
+    const v = name.trim();
+    if (!p || !v) return;
+    const w = tasksStore.ensureWorkstream(workspaceId, v);
+    if (!w) return;
+    if (p.ids.length) tasksStore.moveTasks(workspaceId, p.ids, w.id, null, tabId);
+    else emptyHeadings = [...emptyHeadings, { key: `new-${++emptySeq}`, name: w.name }];
+  }
+
+  function startRename(key: string) {
+    renaming = key;
+    focusSoon('input[data-rename]');
+  }
+
+  function commitRename(key: string, name: string) {
+    // Escape clears `renaming` before the input goes; a blur arriving after that is not a save.
+    if (renaming !== key) return;
+    renaming = null;
+    const v = name.trim();
+    if (!v) return;
+    if (key === '') {
+      // Naming the loose group turns its rows into a real workstream in one step.
+      const w = tasksStore.ensureWorkstream(workspaceId, v);
+      const loose = order.filter((t) => wsOf(t) === null && !activeIds.has(t.id)).map((t) => t.id);
+      if (w && loose.length) tasksStore.moveTasks(workspaceId, loose, w.id, null, tabId);
+    } else if (workstreamName(key) !== v) {
+      tasksStore.renameWorkstream(workspaceId, key, v);
+    }
+  }
+
+  /** The workstream id a drop on group `key` lands in, creating one for an empty heading. */
+  function resolveGroup(key: string): { ok: boolean; wsId: string | null } {
+    if (key === '__unclaimed') return { ok: false, wsId: null };
+    const empty = emptyHeadings.find((h) => h.key === key);
+    if (empty) {
+      const w = tasksStore.ensureWorkstream(workspaceId, empty.name);
+      emptyHeadings = emptyHeadings.filter((h) => h.key !== key);
+      return { ok: !!w, wsId: w?.id ?? null };
+    }
+    return { ok: true, wsId: key || null };
+  }
+
+  // ── Send to tab ────────────────────────────────────────────────────────────────────────
+
+  /** Tabs in this workspace a task can be handed to: terminal tabs in the strip, not this one.
+   *  Hive and service tabs are never targets (`isStripHidden`). */
+  const sendTargets = $derived.by(() => {
+    const ws = workspacesStore.workspaces.find((w) => w.id === workspaceId);
+    if (!ws) return [];
+    return ws.panes
+      .flatMap((p) => p.tabs)
+      .filter((t) => t.id !== tabId && (t.tab_type ?? 'terminal') === 'terminal' && !isStripHidden(t));
+  });
+
+  /** Hand rows to another tab: they join the end of its list, and its agent is told — the
+   *  HUMAN pressed this, so the notice carries the human's authority the way Start now does
+   *  (docs/tasks-run-order.md §5). It does not start them. */
+  async function sendTo(ids: string[], target: { id: string; name: string; custom_name?: boolean }) {
+    const rows = ids.map((id) => all.find((t) => t.id === id)).filter((t): t is Task => !!t);
+    if (!rows.length) return;
+    tasksStore.mutate(workspaceId, (list) => {
+      let next = list.map((t) => (ids.includes(t.id) ? { ...t, tab_id: target.id, updated_at: new Date().toISOString() } : t));
+      for (const t of rows) next = moveTasks(next, [t.id], t.workstream_id ?? null, null, target.id);
+      return next;
+    });
+    selected = [];
+    const name = target.name;
+    const list = rows.map((t) => `"${t.title}" (task id ${t.id})`).join(', ');
+    const text =
+      `Your human handed you ${rows.length === 1 ? `a task: ${list}` : `${rows.length} tasks: ${list}`}. ` +
+      `${rows.length === 1 ? "It's" : "They're"} at the end of your maiTerm task list. Finish what you're on first; ` +
+      `track ${rows.length === 1 ? 'it' : 'them'} with the maiTerm task tools.`;
+    const told = agentStateStore.getState(target.id) ? await overlordStore.tellTab(target.id, text, 'send') : false;
+    say(
+      `Sent ${rows.length === 1 ? `“${rows[0].title}”` : `${rows.length} tasks`} to ${name}. ` +
+        (told ? 'Its agent was told.' : 'No agent there was told — it is on that tab’s list.'),
+    );
+  }
+  const tabLabel = (t: { name: string }) => t.name;
+  const sendItems = (ids: () => string[]): MenuItem[] =>
+    sendTargets.map((t) => ({ label: tabLabel(t), action: () => void sendTo(ids(), t) }));
+
+  // ── Menus ──────────────────────────────────────────────────────────────────────────────
+  let menu = $state<{ x: number; y: number; items: MenuItem[]; anchor?: HTMLElement | null; forId?: string } | null>(null);
+
+  function openMenuAt(e: MouseEvent | null, el: HTMLElement | null, items: MenuItem[], forId?: string) {
+    let x = 0, y = 0;
+    if (e && e.type === 'contextmenu') {
+      x = e.clientX;
+      y = e.clientY;
+    } else if (el) {
+      const r = el.getBoundingClientRect();
+      x = r.left;
+      y = r.bottom + 2;
+    }
+    menu = { x, y, items, anchor: e?.type === 'contextmenu' ? null : el, forId };
+  }
+
+  function taskMenu(t: Task, isUnclaimed: boolean): MenuItem[] {
+    const ids = () => targetsFor(t);
+    const many = targetsFor(t).length > 1;
+    const depBlocked = hasUnmetDeps(t, all, parkedIds);
+    const finished = t.status === 'done' || isDropped(t.status);
+    const otherStreams = streams.filter((w) => w.id !== wsOf(t));
+    const items: MenuItem[] = [];
+    if (many) items.push({ label: `${targetsFor(t).length} selected`, action: () => {}, disabled: true });
+    if (isUnclaimed) {
+      items.push({ label: many ? 'Claim for this tab' : 'Claim for this tab', action: () => ids().forEach((id) => tasksStore.update(workspaceId, id, { tab_id: tabId })) });
+    } else {
+      items.push(
+        {
+          label: depBlocked ? 'Start now (waiting on a prerequisite)' : 'Start now',
+          action: () => void start(t),
+          disabled: many || depBlocked || finished,
+        },
+        { label: 'Move to top', action: () => moveToTop(ids()), disabled: finished },
+        ac.stopAfter === t.id
+          ? { label: 'Remove the stop line', action: () => void autoContinueStore.setStopAfter(tabId, null) }
+          : { label: 'Stop after this', action: () => void autoContinueStore.setStopAfter(tabId, t.id), disabled: many },
+      );
+    }
+    items.push({ label: '', action: () => {}, separator: true });
+    items.push({ label: 'Send to tab', action: () => {}, submenu: sendItems(ids) });
+    if (!isUnclaimed) {
+      items.push({
+        label: 'Move to workstream',
+        action: () => {},
+        submenu: [
+          { label: 'New workstream…', action: () => newWorkstream(ids()) },
+          ...(otherStreams.length || wsOf(t) ? [{ label: '', action: () => {}, separator: true }] : []),
+          ...otherStreams.map((w) => ({ label: w.name, action: () => tasksStore.moveTasks(workspaceId, ids(), w.id, null, tabId) })),
+          ...(wsOf(t) ? [{ label: 'No workstream', action: () => tasksStore.moveTasks(workspaceId, ids(), null, null, tabId) }] : []),
+        ],
+      });
+      const each = (fn: (row: Task) => void) => () =>
+        ids().forEach((id) => {
+          const row = all.find((x) => x.id === id);
+          if (row) fn(row);
+        });
+      items.push({
+        label: 'Set status',
+        action: () => {},
+        disabled: depBlocked,
+        submenu: [
+          { label: 'To-do', action: each((r) => setStatus(r, 'todo')) },
+          { label: 'Review: agent', action: each((r) => setStatus(r, 'review', 'agent')) },
+          { label: 'Review: you', action: each((r) => setStatus(r, 'review', 'human')) },
+          { label: 'Done', action: each((r) => setStatus(r, 'done')) },
+          { label: 'Dropped (decided against)', action: each((r) => setStatus(r, 'dropped')) },
+        ],
+      });
+      items.push({ label: '', action: () => {}, separator: true });
+      if (isDropped(t.status)) {
+        items.push({ label: 'Restore to To-do', action: each((r) => tasksStore.update(workspaceId, r.id, { status: 'todo' })) });
+      } else if (!finished) {
+        items.push(
+          isParked(t.status)
+            ? { label: 'Unpark', action: each((r) => tasksStore.update(workspaceId, r.id, { status: 'todo' })), disabled: depBlocked }
+            : { label: 'Park for later', action: each((r) => setStatus(r, 'backlog')), disabled: depBlocked },
+        );
+      }
+      items.push({
+        label: 'Unassign from this tab',
+        action: each((r) => setAssignee(r, false)),
+      });
+    }
+    items.push({ label: '', action: () => {}, separator: true });
+    items.push({ label: 'Delete…', danger: true, disabled: many, action: () => (confirmingDelete = t.id) });
+    return items;
+  }
+
+  function groupMenu(g: Group): MenuItem[] {
+    const ids = () => g.list.filter((t) => t.status !== 'done' && !isDropped(t.status)).map((t) => t.id);
+    if (g.unclaimed) return [];
+    const items: MenuItem[] = [
+      { label: 'Add a task…', action: () => (addingTo = { workstreamId: g.wsId, name: g.name }) },
+      { label: g.wsId ? 'Rename' : 'Name these tasks as a workstream…', action: () => startRename(g.key) },
+    ];
+    if (g.wsId) {
+      const i = shownStreams.indexOf(g.wsId);
+      items.push(
+        { label: '', action: () => {}, separator: true },
+        { label: 'Run this workstream next', action: () => shownStreams[0] && tasksStore.moveWorkstream(workspaceId, g.wsId!, shownStreams[0]), disabled: i === 0 },
+        { label: 'Move up', action: () => stepWorkstream(g.wsId!, -1), disabled: i <= 0 },
+        { label: 'Move down', action: () => stepWorkstream(g.wsId!, 1), disabled: i < 0 || i >= shownStreams.length - 1 },
+      );
+    }
+    const agentReviews = g.list.filter((t) => t.status === 'review' && (t.reviewer ?? '') === 'agent').length;
+    items.push(
+      { label: '', action: () => {}, separator: true },
+      {
+        label: agentReviews ? `Review now (${agentReviews} waiting for the agent)` : 'Review now',
+        action: () => void reviewNow(g),
+        disabled: !agentReviews,
+      },
+      { label: 'Send workstream to tab', action: () => {}, submenu: sendItems(ids) },
+      {
+        label: 'Park all',
+        action: () =>
+          ids().forEach((id) => {
+            const r = all.find((x) => x.id === id);
+            if (r && r.status === 'todo' && !hasUnmetDeps(r, all, parkedIds)) tasksStore.update(workspaceId, id, { status: 'backlog' });
+          }),
+      },
+    );
+    return items;
+  }
+
+  const addMenu = (): MenuItem[] => [
+    { label: 'Add a task…', action: openHeaderAdd },
+    { label: 'New workstream…', action: () => newWorkstream([]) },
+  ];
+
+  function rowKeydown(e: KeyboardEvent, t: Task, isUnclaimed: boolean) {
+    if ((e.key === 'F10' && e.shiftKey) || e.key === 'ContextMenu') {
+      e.preventDefault();
+      openMenuAt(null, e.currentTarget as HTMLElement, taskMenu(t, isUnclaimed), t.id);
+      return;
+    }
+    // Alt+↑/↓ moves the row by one place within its workstream, from the keyboard.
+    if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown') && !isUnclaimed) {
+      e.preventDefault();
+      const sibs = order.filter((x) => wsOf(x) === wsOf(t) && !activeIds.has(x.id));
+      const i = sibs.findIndex((x) => x.id === t.id);
+      if (e.key === 'ArrowUp' && i > 0) tasksStore.moveTasks(workspaceId, [t.id], wsOf(t), sibs[i - 1].id, tabId);
+      if (e.key === 'ArrowDown' && i >= 0 && i < sibs.length - 1) tasksStore.moveTasks(workspaceId, [t.id], wsOf(t), sibs[i + 2]?.id ?? null, tabId);
+      requestAnimationFrame(() => panelEl?.querySelector<HTMLElement>(`[data-row-id="${t.id}"]`)?.focus());
+    }
+  }
+
+  function rowClick(e: MouseEvent, t: Task, isUnclaimed: boolean) {
+    if (isUnclaimed) return;
+    if (e.shiftKey || e.metaKey || e.ctrlKey) {
+      e.preventDefault();
+      toggleSelect(t, e.shiftKey);
+    }
+  }
+
+  // ── Drag ───────────────────────────────────────────────────────────────────────────────
+  // Pointer events, not HTML5 drag-and-drop: the drop targets include the tab strip, which
+  // is another component, and the target is found by `elementFromPoint` on its existing
+  // `data-tab-id`. The order is written once, on release.
+  type DropTarget =
+    | { kind: 'row'; id: string; after: boolean; group: string }
+    | { kind: 'group'; group: string; after: boolean }
+    | { kind: 'newws' }
+    | { kind: 'tab'; tabId: string };
+  let drag = $state<{
+    kind: 'task' | 'ws' | 'stop';
+    ids: string[];
+    wsId: string | null;
+    label: string;
+    x: number;
+    y: number;
+    active: boolean;
+  } | null>(null);
+  let dropTarget = $state<DropTarget | null>(null);
+  let dropLine = $state<number | null>(null);
+  let listsEl = $state<HTMLElement | null>(null);
+  let litTab: HTMLElement | null = null;
+  let startX = 0, startY = 0;
+
+  function lightTab(el: HTMLElement | null) {
+    if (litTab === el) return;
+    // The strip is another component, so its scoped styles can't be reached from here: an
+    // inline outline marks the tab a drop would send the task to, and is removed on release.
+    if (litTab) litTab.style.outline = '';
+    litTab = el;
+    if (el) el.style.outline = '2px solid var(--accent)';
+  }
+
+  function beginDrag(e: PointerEvent, d: { kind: 'task' | 'ws' | 'stop'; ids: string[]; wsId: string | null; label: string }) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    startX = e.clientX;
+    startY = e.clientY;
+    drag = { ...d, x: e.clientX, y: e.clientY, active: false };
+    window.addEventListener('pointermove', onDragMove);
+    window.addEventListener('pointerup', onDragEnd);
+    window.addEventListener('keydown', onDragKey, true);
+  }
+
+  function onDragKey(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      endDrag(false);
+    }
+  }
+
+  function onDragMove(e: PointerEvent) {
+    if (!drag) return;
+    if (!drag.active && Math.hypot(e.clientX - startX, e.clientY - startY) < 4) return;
+    drag.active = true;
+    drag.x = e.clientX;
+    drag.y = e.clientY;
+    const el = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
+    dropTarget = null;
+    dropLine = null;
+    const tabEl = el?.closest<HTMLElement>('.tab[data-tab-id]') ?? null;
+    const tabTarget = tabEl?.dataset.tabId;
+    if (drag.kind === 'task' && tabEl && tabTarget && tabTarget !== tabId && sendTargets.some((t) => t.id === tabTarget)) {
+      lightTab(tabEl);
+      dropTarget = { kind: 'tab', tabId: tabTarget };
+      return;
+    }
+    lightTab(null);
+    if (!el || !panelEl?.contains(el) || !listsEl) return;
+    const base = listsEl.getBoundingClientRect().top - listsEl.scrollTop;
+    if (drag.kind === 'task' && el.closest('[data-newws]')) {
+      dropTarget = { kind: 'newws' };
+      return;
+    }
+    const groupEl = el.closest<HTMLElement>('[data-group-key]');
+    if (!groupEl) return;
+    const group = groupEl.dataset.groupKey!;
+    if (group === '__unclaimed') return;
+    if (drag.kind === 'ws') {
+      if (group === '' && groupEl.dataset.emptyHeading === undefined) {
+        // Loose always runs last: dropping "on" it means at the end of the named ones.
+        const r = groupEl.getBoundingClientRect();
+        dropTarget = { kind: 'group', group, after: false };
+        dropLine = r.top - base;
+        return;
+      }
+      if (groupEl.dataset.emptyHeading !== undefined) return;
+      const r = groupEl.getBoundingClientRect();
+      const after = e.clientY > r.top + r.height / 2;
+      dropTarget = { kind: 'group', group, after };
+      dropLine = (after ? r.bottom : r.top) - base;
+      return;
+    }
+    const rowEl = el.closest<HTMLElement>('[data-row-id]');
+    if (drag.kind === 'stop' && !rowEl) return;
+    if (rowEl && groupEl.contains(rowEl)) {
+      const r = rowEl.getBoundingClientRect();
+      const after = e.clientY > r.top + r.height / 2;
+      dropTarget = { kind: 'row', id: rowEl.dataset.rowId!, after, group };
+      dropLine = (after ? r.bottom : r.top) - base;
+    } else {
+      const r = groupEl.getBoundingClientRect();
+      dropTarget = { kind: 'group', group, after: true };
+      dropLine = r.bottom - base;
+    }
+  }
+
+  function onDragEnd() {
+    endDrag(true);
+  }
+
+  function endDrag(commit: boolean) {
+    window.removeEventListener('pointermove', onDragMove);
+    window.removeEventListener('pointerup', onDragEnd);
+    window.removeEventListener('keydown', onDragKey, true);
+    lightTab(null);
+    const d = drag;
+    const t = dropTarget;
+    drag = null;
+    dropTarget = null;
+    dropLine = null;
+    if (!commit || !d?.active || !t) return;
+    if (d.kind === 'task') {
+      if (t.kind === 'tab') {
+        const target = sendTargets.find((x) => x.id === t.tabId);
+        if (target) void sendTo(d.ids, target);
+      } else if (t.kind === 'newws') {
+        newWorkstream(d.ids);
+      } else {
+        const g = resolveGroup(t.group);
+        if (!g.ok) return;
+        let before: string | null = null;
+        if (t.kind === 'row') {
+          const rows = groups.find((x) => x.key === t.group)?.list.filter((x) => !d.ids.includes(x.id)) ?? [];
+          const i = rows.findIndex((x) => x.id === t.id);
+          before = d.ids.includes(t.id) ? null : t.after ? (rows[i + 1]?.id ?? null) : t.id;
+          // Dropped below the last visible row: after the row it was dropped on, which may sit
+          // before hidden (done/parked) rows of the same job — still the visible order.
+          if (t.after && !rows[i + 1]) before = null;
+        }
+        tasksStore.moveTasks(workspaceId, d.ids, g.wsId, before, tabId);
+      }
+      selected = [];
+    } else if (d.kind === 'stop' && t.kind === 'row') {
+      // Under the row it was dropped on, or above it — under the row before it in the order.
+      const ids = order.filter((x) => !activeIds.has(x.id) && visible([x]).length).map((x) => x.id);
+      const i = ids.indexOf(t.id);
+      const under = t.after ? t.id : (ids[i - 1] ?? null);
+      if (under) void autoContinueStore.setStopAfter(tabId, under);
+    } else if (d.kind === 'ws' && d.wsId && t.kind === 'group') {
+      let before: string | null;
+      if (t.group === '') before = null;
+      else if (t.after) before = streams[streams.findIndex((w) => w.id === t.group) + 1]?.id ?? null;
+      else before = t.group;
+      if (before !== d.wsId) tasksStore.moveWorkstream(workspaceId, d.wsId, before);
+    }
+  }
+
+  $effect(() => () => {
+    // Unmounted mid-drag (the panel closed): drop the window listeners and the tab outline.
+    window.removeEventListener('pointermove', onDragMove);
+    window.removeEventListener('pointerup', onDragEnd);
+    window.removeEventListener('keydown', onDragKey, true);
+    if (litTab) litTab.style.outline = '';
+  });
 
   // ── Drag-resize from the left edge (NotesPanel.svelte:198) ──
   let dragging = $state(false);
@@ -395,6 +875,7 @@
 
 <div
   class="tasks-panel"
+  class:dragging-rows={drag?.active}
   bind:this={panelEl}
   style:width="{preferencesStore.tasksWidth}px"
   style:min-width="{preferencesStore.tasksWidth}px"
@@ -410,30 +891,18 @@
   <div class="panel-header">
     <span class="title">Tasks</span>
     <span class="spacer"></span>
-    {#if unclaimed.length > 0}
-      <button class="done-toggle" class:on={showUnclaimed} onclick={() => (showUnclaimed = !showUnclaimed)}>
-        {unclaimed.length} unclaimed
+    <Tooltip text={ac.on
+      ? 'On: each time the agent finishes a turn with nothing Active, it gets the next task in this list' + (ac.stopAfter ? ', down to the stop line.' : '.') + ' Click to turn off.'
+      : 'Hand the agent the next task in this list each time it finishes one' + (ac.stopAfter ? ', down to the stop line.' : '.')}>
+      <button class="auto" aria-pressed={ac.on} onclick={() => void toggleAuto()}>
+        <span class="knob" aria-hidden="true"></span>Auto-continue
       </button>
-    {/if}
-    {#if parkedCount > 0}
-      <button class="done-toggle" class:on={showParked} onclick={() => (showParked = !showParked)}>
-        {parkedCount} parked
-      </button>
-    {/if}
-    {#if doneCount > 0}
-      <button class="done-toggle" class:on={showDone} onclick={() => (showDone = !showDone)}>
-        {doneCount} done
-      </button>
-    {/if}
-    {#if droppedCount > 0}
-      <button class="done-toggle" class:on={showDropped} onclick={() => (showDropped = !showDropped)}>
-        {droppedCount} dropped
-      </button>
-    {/if}
-    <!-- The always-available way in. The per-heading buttons only exist once there are two
-         groups to tell apart, so on a fresh tab, or one doing a single job, they render
-         nothing at all — this is the case they cannot cover. -->
-    <IconButton tooltip="Add a task" onclick={openHeaderAdd}>
+    </Tooltip>
+    <IconButton
+      tooltip="Add a task or a workstream"
+      aria-haspopup="menu"
+      onclick={(e: MouseEvent) => openMenuAt(e, e.currentTarget as HTMLElement, addMenu())}
+    >
       <Icon name="plus" size={13} />
     </IconButton>
     <IconButton tooltip="Close tasks" onclick={onclose}>
@@ -441,7 +910,7 @@
     </IconButton>
   </div>
 
-  <div class="lists">
+  <div class="lists" bind:this={listsEl}>
     <!-- Each opens its card in the corner of this tab's terminal (WaitingCorner): the card
          itself was too cramped to answer in here. -->
     {#each approvals as a (a.followUp.id)}
@@ -451,49 +920,91 @@
       </button>
     {/each}
 
-    {#if activeTasks.length === 0 && groups.length === 0 && approvals.length === 0}
+    {#if acReason}
+      <p class="receipt" role="status">{acReason}</p>
+    {/if}
+    {#if receipt}
+      <p class="receipt" role="status">{receipt}</p>
+    {/if}
+
+    {#if selectedInOrder.length > 1}
+      <div class="selbar" role="toolbar" aria-label="Selected tasks">
+        <span>{selectedInOrder.length} selected</span>
+        <span class="spacer"></span>
+        <button onclick={() => newWorkstream(selectedInOrder)}>Group into new workstream</button>
+        <button
+          aria-haspopup="menu"
+          onclick={(e) => openMenuAt(e, e.currentTarget, sendItems(() => selectedInOrder))}
+        >Send to tab</button>
+        <button class="clear" aria-label="Clear the selection" onclick={() => (selected = [])}>
+          <Icon name="close" size={11} />
+        </button>
+      </div>
+    {/if}
+
+    {#if activeTasks.length === 0 && groups.length === 0 && approvals.length === 0 && !pendingWs && emptyHeadings.length === 0}
       <p class="empty">
         {#if mine.length}
-          Nothing in flight on this tab — the counts above hold the rest.
+          Nothing in flight on this tab — the counts below hold the rest.
         {:else}
           Nothing tracked on this tab yet. Add one with + above — the agent here reads and
-          updates the same list.
+          updates the same list, top to bottom.
         {/if}
       </p>
     {/if}
 
-    {#snippet taskRow(t: Task, isUnclaimed: boolean, wsLabel: string | null = null)}
-      {@const eff = effectiveStatus(t, all, workspacesStore.parkedTaskIds)}
-      {@const depBlocked = hasUnmetDeps(t, all, workspacesStore.parkedTaskIds)}
-      <li class="task" class:done={t.status === 'done'} class:parked={isParked(t.status)} class:dropped={isDropped(t.status)}>
+    {#snippet taskRow(t: Task, isUnclaimed: boolean, wsLabel: string | null = null, inNow = false)}
+      {@const why = isUnclaimed || inNow ? null : skipReason(t, all, parkedIds)}
+      {@const chip = inNow ? null : chipOf(t)}
+      {@const n = runNumber.get(t.id)}
+      <!-- Focusable so the keyboard can reach the row menu (Shift+F10) and move it (Alt+↑/↓). -->
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+      <li
+        class="task"
+        class:done={t.status === 'done'}
+        class:parked={isParked(t.status)}
+        class:dropped={isDropped(t.status)}
+        class:sel={selectedSet.has(t.id)}
+        class:menu-open={menu?.forId === t.id}
+        class:drag-src={drag?.active && drag.ids.includes(t.id)}
+        data-row-id={inNow ? undefined : t.id}
+        tabindex="0"
+        onkeydown={(e) => { if (e.target === e.currentTarget) rowKeydown(e, t, isUnclaimed); }}
+        onclick={(e) => rowClick(e, t, isUnclaimed)}
+        oncontextmenu={(e) => { e.preventDefault(); openMenuAt(e, null, taskMenu(t, isUnclaimed), t.id); }}
+      >
         <div class="task-main">
-          <div class="status-col">
-            <Tooltip text={isDropped(t.status)
-              ? 'Dropped — retracted, not finished. Nothing waiting on it counts it as done. Use ↑ to put it back in play.'
-              : depBlocked
-                ? `${blockedWhy(t)} The lane is held until then.`
-                : `${STATUS_LABEL[eff]} — click to advance, shift-click to go back`}>
-              <button
-                class="status s-{eff}"
-                disabled={isDropped(t.status) || depBlocked}
-                onclick={(e) => cycleStatus(t, e.shiftKey)}
-              >
-                {STATUS_LABEL[eff]}
-              </button>
-            </Tooltip>
-            <!-- Age since the row was created: on a long board it tells the
-                 week-old leftovers from what was raised this morning. -->
-            <Tooltip text="Created {new Date(t.created_at).toLocaleString()}">
-              <span class="age">{fmtAge(t.created_at)}</span>
-            </Tooltip>
-          </div>
+          {#if !isUnclaimed && !inNow}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <span
+              class="grip"
+              aria-hidden="true"
+              onpointerdown={(e) =>
+                beginDrag(e, {
+                  kind: 'task',
+                  ids: selectedSet.has(t.id) && selectedInOrder.length > 1 ? selectedInOrder : [t.id],
+                  wsId: wsOf(t),
+                  label: selectedSet.has(t.id) && selectedInOrder.length > 1 ? `${selectedInOrder.length} tasks` : t.title,
+                })}
+            >⠿</span>
+          {:else}
+            <span class="grip-space"></span>
+          {/if}
+          <span class="num" class:skip={!!why}>
+            {#if inNow}
+              <span class="active-spinner" aria-hidden="true"></span>
+            {:else if n}
+              {n}
+            {:else if why}
+              ↷
+            {/if}
+          </span>
 
           <div class="title-col">
             {#if editingId === t.id}
-              <!-- svelte-ignore a11y_autofocus -->
               <input
                 class="edit-input"
-                autofocus
+                data-title-edit
                 bind:value={editValue}
                 oninput={() => editingId && queueSave(() => saveTitle(editingId!, editValue))}
                 onblur={commitEdit}
@@ -503,102 +1014,42 @@
                 }}
               />
             {:else}
-              <button class="task-title" ondblclick={() => startEdit(t)} onclick={() => toggleDetail(t)}>
-                {t.title}
+              <button
+                class="task-title"
+                ondblclick={() => { startEdit(t); focusSoon('input[data-title-edit]'); }}
+                onclick={(e) => {
+                  if (e.shiftKey || e.metaKey || e.ctrlKey) return; // selection, handled by the row
+                  toggleDetail(t);
+                }}
+              >
+                {t.title}{#if chip}<span class="chip {chip.cls}">{chip.text}</span>{/if}
               </button>
             {/if}
+            {#if why}
+              <span class="why">{t.status === 'blocked' || !hasUnmetDeps(t, all, parkedIds) ? why : blockedWhy(t)}</span>
+            {/if}
             {#if wsLabel}
-              <span class="active-ws-row">
-                <span class="active-ws">{wsLabel}</span>
-                <Tooltip text="Add a task to {wsLabel}">
-                  <button
-                    class="group-add active-ws-add"
-                    aria-label="Add a task to {wsLabel}"
-                    onclick={() => (addingTo = { workstreamId: t.workstream_id ?? null, name: wsLabel })}
-                  >
-                    <Icon name="plus" size={10} />
-                  </button>
-                </Tooltip>
-              </span>
+              <span class="active-ws">{wsLabel}</span>
             {/if}
           </div>
 
-          <span class="row-ctl">
-            {#if t.origin !== 'human'}
-              <Tooltip text="Recorded by {t.origin === 'imported' ? "an import from the agent's own list" : t.origin}">
-                <span class="origin">
-                  {t.origin === 'imported' ? '⇥' : '◆'}
-                </span>
-              </Tooltip>
-            {/if}
-            <!-- Held while a prerequisite is unfinished, for the reason the board
-                 already pins its steppers: these write the STORED status while the row
-                 displays the EFFECTIVE one, so on a dependency-blocked row the chip
-                 would not move — "Unpark — back to To-do" would leave it reading
-                 BLOCKED, and Do it would tell the agent to start work whose
-                 prerequisite has not landed. The "waiting on" line below says which. -->
-            {#if !isUnclaimed && isDropped(t.status)}
-              <!-- The one control a retracted row needs: put it back in play. Park and
-                   Do it are meaningless here, and the status chip is disabled, so
-                   without this the human could only rescue it from the board. -->
-              <Tooltip text="Restore — back to To-do. Anything waiting on this starts counting it again.">
-                <button class="mini" onclick={() => tasksStore.update(workspaceId, t.id, { status: 'todo' })}>↑</button>
-              </Tooltip>
-            {:else if !isUnclaimed && t.status !== 'done'}
-              {#if depBlocked}
-                <Tooltip text="Waiting on an unfinished prerequisite. Parking and starting are held until it lands — the lane would change underneath a row that stayed put.">
-                  <button class="mini" disabled aria-disabled="true">▶</button>
-                </Tooltip>
-              {:else}
-                {#if isParked(t.status)}
-                  <Tooltip text="Unpark — back to To-do">
-                    <button class="mini" onclick={() => tasksStore.update(workspaceId, t.id, { status: 'todo' })}>↑</button>
-                  </Tooltip>
-                {:else}
-                  <Tooltip text="Park — shelve this for later, exempt from stale checks">
-                    <button class="mini" onclick={() => tasksStore.update(workspaceId, t.id, { status: 'backlog' })}>↓</button>
-                  </Tooltip>
-                {/if}
-                <Tooltip text="Do it — tell this tab's agent to start on it now">
-                  <button class="mini go" onclick={() => start(t)}>▶</button>
-                </Tooltip>
-              {/if}
-            {/if}
-            <Tooltip
-              text={isUnclaimed
-                ? 'Claim — assign this row to this tab'
-                : 'Unassign — drop this tab\'s claim so any tab can pick it up. Stays in its current lane; this is not the same as parking it.'}
-            >
-              <button
-                class="mini"
-                onclick={() => setAssignee(t, isUnclaimed)}
-              >
-                {isUnclaimed ? '↧' : '↥'}
-              </button>
-            </Tooltip>
-            {#if confirmingDelete === t.id}
-              <Tooltip text="Confirm delete">
-                <button class="mini danger" onclick={() => remove(t.id)}>✓</button>
-              </Tooltip>
-              <Tooltip text="Cancel">
-                <button class="mini" onclick={() => (confirmingDelete = null)}>✕</button>
-              </Tooltip>
-            {:else}
-              <Tooltip text="Delete">
-                <button class="mini" onclick={() => (confirmingDelete = t.id)}>
-                  <Icon name="trash" size={11} />
-                </button>
-              </Tooltip>
-            {/if}
-          </span>
+          {#if confirmingDelete === t.id}
+            <span class="confirm">
+              <button class="confirm-yes" onclick={() => remove(t.id)}>Delete</button>
+              <button class="confirm-no" onclick={() => (confirmingDelete = null)}>Keep</button>
+            </span>
+          {:else}
+            <button
+              class="more"
+              aria-label="Actions for {t.title}"
+              aria-haspopup="menu"
+              onclick={(e) => { e.stopPropagation(); openMenuAt(e, e.currentTarget, taskMenu(t, isUnclaimed), t.id); }}
+            >⋯</button>
+          {/if}
         </div>
 
-        <!-- Only what is actually HOLDING IT UP. Listing every `blocked_by` id said
-             "waiting on X" about a prerequisite that had finished, and a parked one —
-             off the list with an archived tab, still blocking — resolved to nothing
-             and fell into the "no longer exists" fallback, so a row rendered BLOCKED
-             while this line said the thing blocking it was gone. Naming the holding
-             tab is what makes it recoverable rather than just mysterious. -->
+        <!-- Only what is actually HOLDING IT UP, naming the holding tab when the prerequisite
+             is parked with an archived one, so it is recoverable rather than mysterious. -->
         {#if unmetBlockers(t).length}
           <div class="deps">
             waiting on {unmetBlockers(t)
@@ -607,10 +1058,7 @@
                   ? b.title
                     ? `${b.title} (parked with “${b.parked_with?.tab_name}”)`
                     : 'a task parked with an archived tab'
-                  : // The lane, not just the title: "waiting on Retry queue" read
-                    // identically whether that row was active or retracted, and those
-                    // are opposite facts for whoever has to decide what to do next.
-                    b.status
+                  : b.status
                     ? `${b.title} (${laneName(b.status)})`
                     : b.title,
               )
@@ -635,14 +1083,17 @@
             oninput={() => detailFor && queueSave(() => saveDetail(detailFor!, detailValue))}
             onblur={commitDetail}
           ></textarea>
+          <!-- What the row strip used to say with glyphs and tooltips (age, who added it), in
+               words, where there is room for them. -->
+          <p class="meta">
+            Added {fmtAge(t.created_at)} ago{#if t.origin !== 'human'} by {t.origin === 'imported' ? "an import from the agent's own list" : t.origin}{/if}.
+          </p>
         {:else if t.detail}
           <button class="detail-preview" onclick={() => toggleDetail(t)}>{t.detail}</button>
         {/if}
 
-        <!-- The log, below the spec, because that is the relationship between them:
-             `detail` says what the task is, these say what happened to it. Newest
-             last so it reads as a transcript, and only while the row is expanded —
-             a collapsed list is for scanning titles. -->
+        <!-- The log, below the spec: `detail` says what the task is, these say what happened
+             to it. Newest last so it reads as a transcript, and only while expanded. -->
         {#if detailFor === t.id && t.notes?.length}
           <ol class="notes">
             {#each t.notes as n, i (`${n.at}-${i}`)}
@@ -662,53 +1113,158 @@
     {#if activeTasks.length > 0}
       <section class="active-now" aria-label="Active tasks">
         <h4 class="group active-heading">
-          <span class="active-spinner" aria-hidden="true"></span>
-          <span class="group-name">Active now</span>
-          <span class="group-count active-count">{activeTasks.length}</span>
+          <span class="group-name">Now</span>
         </h4>
         <ul class="task-list">
           {#each activeTasks as t (t.id)}
-            {@render taskRow(t, false, workstreamName(t.workstream_id))}
+            {@render taskRow(t, false, workstreamName(t.workstream_id), true)}
           {/each}
         </ul>
       </section>
     {/if}
 
     {#each groups as group (group.key)}
-      <!-- A wrapper per job, so the separation can live BETWEEN groups. Heading and list
-           used to be loose siblings, which left nothing to hang a rule on. -->
-      <section class="ws-group">
-        <h4 class="group">
-          <span class="group-name">
-            {#if group.unclaimed}<span class="group-loose">Unclaimed — nobody is on these</span>
-            {:else if group.name}{group.name}
-            {:else}<span class="group-loose">No workstream</span>{/if}
-          </span>
+      <section class="ws-group" data-group-key={group.key} class:drag-src={drag?.active && drag.kind === 'ws' && drag.wsId === group.wsId && !!group.wsId}>
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <h4
+          class="group"
+          oncontextmenu={(e) => { if (group.unclaimed) return; e.preventDefault(); openMenuAt(e, null, groupMenu(group)); }}
+        >
+          {#if group.wsId && renaming !== group.key}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <span
+              class="grip ws-grip"
+              aria-hidden="true"
+              onpointerdown={(e) => beginDrag(e, { kind: 'ws', ids: [], wsId: group.wsId, label: group.name ?? '' })}
+            >⠿</span>
+          {/if}
+          {#if renaming === group.key}
+            <input
+              class="ws-name-input"
+              data-rename
+              value={group.wsId ? (group.name ?? '') : ''}
+              placeholder="Name this workstream"
+              aria-label="Workstream name"
+              onblur={(e) => commitRename(group.key, e.currentTarget.value)}
+              onkeydown={(e) => {
+                if (e.key === 'Enter') e.currentTarget.blur();
+                if (e.key === 'Escape') renaming = null;
+              }}
+            />
+          {:else}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <span class="group-name" ondblclick={() => !group.unclaimed && startRename(group.key)}>
+              {#if group.unclaimed}<span class="group-loose">Unclaimed — nobody is on these</span>
+              {:else if group.name}{group.name}
+              {:else}<span class="group-loose">No workstream</span>{/if}
+            </span>
+          {/if}
           <span class="group-count">{group.list.length}</span>
-          <!-- Not offered on the unclaimed pile. That group is an ASSIGNMENT bucket, not a
-               workstream — its rows come from every job at once — so there is no destination
-               a press of this button could mean. Nor is there a way to add INTO it, by
-               design: every add here claims for this tab, and a row becomes unclaimed by
-               being released from one (the row's ↥) or by outliving the tab that held it. -->
+          <!-- Not on the unclaimed pile: that group is an ASSIGNMENT bucket whose rows come from
+               every job at once, so there is no destination a press of it could mean. -->
           {#if !group.unclaimed}
             <Tooltip text="Add a task to {group.name ?? 'no workstream'}">
               <button
                 class="group-add"
                 aria-label="Add a task to {group.name ?? 'no workstream'}"
-                onclick={() => (addingTo = { workstreamId: group.key || null, name: group.name })}
+                onclick={() => (addingTo = { workstreamId: group.wsId, name: group.name })}
               >
                 <Icon name="plus" size={11} />
               </button>
             </Tooltip>
+            <button
+              class="more group-more"
+              aria-label="Actions for {group.name ?? 'loose tasks'}"
+              aria-haspopup="menu"
+              onclick={(e) => openMenuAt(e, e.currentTarget, groupMenu(group))}
+            >⋯</button>
           {/if}
         </h4>
         <ul class="task-list">
           {#each group.list as t (t.id)}
             {@render taskRow(t, !!group.unclaimed)}
+            {#if !group.unclaimed && ac.stopAfter === t.id}
+              <!-- The stop line: auto-continue runs the task above it and nothing below.
+                   Drag it to move it; Alt+↑/↓ moves it from the keyboard. -->
+              <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+              <li
+                class="stop-line"
+                class:drag-src={drag?.active && drag.kind === 'stop'}
+                tabindex="0"
+                aria-label="Stop line: auto-continue stops after “{t.title}”"
+                onpointerdown={(e) => beginDrag(e, { kind: 'stop', ids: [], wsId: null, label: 'Stop here' })}
+                onkeydown={(e) => {
+                  if (!e.altKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
+                  e.preventDefault();
+                  const ids = order.filter((x) => !activeIds.has(x.id) && visible([x]).length).map((x) => x.id);
+                  const i = ids.indexOf(t.id);
+                  const j = e.key === 'ArrowUp' ? i - 1 : i + 1;
+                  if (i >= 0 && j >= 0 && j < ids.length) {
+                    void autoContinueStore.setStopAfter(tabId, ids[j]);
+                    requestAnimationFrame(() => panelEl?.querySelector<HTMLElement>('.stop-line')?.focus());
+                  }
+                }}
+              >
+                <span>Stop here</span>
+                <button
+                  class="stop-x"
+                  aria-label="Remove the stop line"
+                  onpointerdown={(e) => e.stopPropagation()}
+                  onclick={() => void autoContinueStore.setStopAfter(tabId, null)}
+                >
+                  <Icon name="close" size={10} />
+                </button>
+              </li>
+            {/if}
           {/each}
         </ul>
       </section>
     {/each}
+
+    {#each emptyHeadings as h (h.key)}
+      <section class="ws-group" data-group-key={h.key} data-empty-heading>
+        <h4 class="group">
+          <span class="group-name">{h.name}</span>
+          <button class="more group-more" aria-label="Remove the empty heading {h.name}" onclick={() => (emptyHeadings = emptyHeadings.filter((x) => x.key !== h.key))}>
+            <Icon name="close" size={11} />
+          </button>
+        </h4>
+        <p class="ws-empty">Drag tasks here, or use Move to workstream on a task.</p>
+      </section>
+    {/each}
+
+    {#if pendingWs}
+      <section class="ws-group pending">
+        <div class="group">
+          <input
+            class="ws-name-input"
+            data-pending-ws
+            placeholder="Name the new workstream"
+            aria-label="New workstream name"
+            onblur={(e) => commitPendingWs(e.currentTarget.value)}
+            onkeydown={(e) => {
+              if (e.key === 'Enter') e.currentTarget.blur();
+              if (e.key === 'Escape') pendingWs = null;
+            }}
+          />
+        </div>
+        <p class="ws-empty">
+          {pendingWs.ids.length
+            ? `${pendingWs.ids.length === 1 ? 'The task moves' : `${pendingWs.ids.length} tasks move`} here once it has a name. Enter to save, Escape to cancel.`
+            : 'Enter to save, Escape to cancel.'}
+        </p>
+      </section>
+    {/if}
+
+    {#if drag?.active && drag.kind === 'task'}
+      <div class="newws-drop" class:hover={dropTarget?.kind === 'newws'} data-newws>
+        Drop here to start a new workstream
+      </div>
+    {/if}
+
+    {#if dropLine !== null}
+      <div class="drop-line" style:top="{dropLine}px" aria-hidden="true"></div>
+    {/if}
 
     {#if elsewhere > 0}
       <!-- A pointer, never a list. The moment this shows other tabs' work it stops being a
@@ -718,7 +1274,34 @@
       </p>
     {/if}
   </div>
+
+  {#if unclaimed.length || parkedCount || doneCount || droppedCount}
+    <div class="panel-foot">
+      {#if unclaimed.length > 0}
+        <button class="foot-toggle" aria-pressed={showUnclaimed} onclick={() => (showUnclaimed = !showUnclaimed)}>{unclaimed.length} unclaimed</button>
+      {/if}
+      {#if parkedCount > 0}
+        <button class="foot-toggle" aria-pressed={showParked} onclick={() => (showParked = !showParked)}>{parkedCount} parked</button>
+      {/if}
+      {#if doneCount > 0}
+        <button class="foot-toggle" aria-pressed={showDone} onclick={() => (showDone = !showDone)}>{doneCount} done</button>
+      {/if}
+      {#if droppedCount > 0}
+        <button class="foot-toggle" aria-pressed={showDropped} onclick={() => (showDropped = !showDropped)}>{droppedCount} dropped</button>
+      {/if}
+    </div>
+  {/if}
 </div>
+
+{#if drag?.active}
+  <div class="drag-ghost" style:left="{drag.x + 12}px" style:top="{drag.y + 8}px" aria-hidden="true">
+    {drag.label}
+  </div>
+{/if}
+
+{#if menu}
+  <ContextMenu items={menu.items} x={menu.x} y={menu.y} anchor={menu.anchor ?? null} onclose={() => (menu = null)} />
+{/if}
 
 {#if addingTo}
   <TaskAddModal
@@ -737,6 +1320,7 @@
     position: relative;
     overflow: hidden;
   }
+  .tasks-panel.dragging-rows { cursor: grabbing; user-select: none; }
 
   .resize-handle {
     position: absolute;
@@ -770,24 +1354,104 @@
   }
   .spacer { flex: 1; }
 
-  .done-toggle {
+  /* The filters, at the foot: they hold the rows that are NOT in the run, so they sit after it
+     and leave the header to what acts on the run. */
+  .panel-foot {
+    border-top: 1px solid var(--bg-light);
+    display: flex;
+    flex-shrink: 0;
+    flex-wrap: wrap;
+    gap: 2px 12px;
+    padding: 6px 10px;
+  }
+  .foot-toggle {
+    background: none;
+    border: none;
+    color: var(--fg-dim);
+    cursor: pointer;
+    font-size: 11px;
+    padding: 0;
+  }
+  .foot-toggle:hover { color: var(--fg); }
+  .foot-toggle[aria-pressed='true'] { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+  .foot-toggle:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+
+  /* The run switch: the one control in the header that changes what the agent does next, so
+     it is the one that reads as a switch rather than an icon. */
+  .auto {
+    align-items: center;
     background: none;
     border: 1px solid var(--bg-light);
-    border-radius: 10px;
+    border-radius: 999px;
     color: var(--fg-dim);
-    font-size: 10px;
-    padding: 1px 7px;
     cursor: pointer;
+    display: flex;
+    font-size: 10.5px;
+    gap: 6px;
+    padding: 2px 8px 2px 3px;
   }
-  .done-toggle.on {
-    color: var(--accent);
-    border-color: var(--accent);
+  .auto .knob {
+    background: var(--bg-light);
+    border-radius: 999px;
+    height: 12px;
+    position: relative;
+    transition: background 0.15s;
+    width: 22px;
   }
+  .auto .knob::after {
+    background: var(--fg-dim);
+    border-radius: 50%;
+    content: '';
+    height: 8px;
+    left: 2px;
+    position: absolute;
+    top: 2px;
+    transition: transform 0.15s, background 0.15s;
+    width: 8px;
+  }
+  .auto[aria-pressed='true'] { border-color: color-mix(in srgb, var(--green, #9ece6a) 55%, transparent); color: var(--green, #9ece6a); }
+  .auto[aria-pressed='true'] .knob { background: color-mix(in srgb, var(--green, #9ece6a) 35%, transparent); }
+  .auto[aria-pressed='true'] .knob::after { background: var(--green, #9ece6a); transform: translateX(10px); }
+  .auto:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+  @media (prefers-reduced-motion: reduce) {
+    .auto .knob, .auto .knob::after { transition: none; }
+  }
+
+  .stop-line {
+    align-items: center;
+    color: var(--yellow, #e0af68);
+    cursor: grab;
+    display: flex;
+    font-size: 10px;
+    gap: 6px;
+    margin: 2px 8px;
+    touch-action: none;
+    user-select: none;
+  }
+  .stop-line::before, .stop-line::after {
+    background: repeating-linear-gradient(90deg, var(--yellow, #e0af68) 0 5px, transparent 5px 9px);
+    content: '';
+    flex: 1;
+    height: 1px;
+  }
+  .stop-line:focus-visible { outline: 1px solid var(--yellow, #e0af68); outline-offset: 2px; }
+  .stop-line.drag-src { opacity: 0.4; }
+  .stop-x {
+    background: none;
+    border: none;
+    color: var(--fg-dim);
+    cursor: pointer;
+    display: flex;
+    order: 3;
+    padding: 1px;
+  }
+  .stop-x:hover { color: var(--fg); }
 
   .lists {
     flex: 1;
     overflow-y: auto;
     padding: 4px 0 12px;
+    position: relative;
   }
 
   .empty {
@@ -796,6 +1460,39 @@
     line-height: 1.5;
     margin: 10px 10px 0;
   }
+
+  .receipt {
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+    border-radius: 4px;
+    color: var(--fg);
+    font-size: 11px;
+    line-height: 1.4;
+    margin: 6px 8px;
+    padding: 5px 8px;
+  }
+
+  .selbar {
+    align-items: center;
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    border-radius: 5px;
+    display: flex;
+    flex-wrap: wrap;
+    font-size: 11px;
+    gap: 6px;
+    margin: 6px 8px;
+    padding: 5px 6px 5px 8px;
+  }
+  .selbar button {
+    background: none;
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+    border-radius: 4px;
+    color: var(--fg);
+    cursor: pointer;
+    font-size: 11px;
+    padding: 1px 7px;
+  }
+  .selbar button:hover { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+  .selbar .clear { border: none; color: var(--fg-dim); display: flex; padding: 2px; }
 
   .approval-slot { margin: 6px 8px 4px; }
   /* A question in short, coloured by its kind as its card is (BlockerCard); the card opens in
@@ -847,8 +1544,9 @@
     border: 1.5px solid color-mix(in srgb, var(--accent) 28%, transparent);
     border-radius: 50%;
     border-top-color: var(--accent);
-    flex-shrink: 0;
+    display: inline-block;
     height: 10px;
+    vertical-align: -1px;
     width: 10px;
   }
 
@@ -862,7 +1560,6 @@
       background: var(--accent);
       border-color: var(--accent);
       height: 6px;
-      margin: 0 2px;
       width: 6px;
     }
   }
@@ -875,13 +1572,6 @@
     min-width: 0;
   }
 
-  .active-ws-row {
-    align-items: center;
-    display: flex;
-    gap: 4px;
-    min-width: 0;
-  }
-
   .active-ws {
     color: var(--fg-dim);
     font-size: 10px;
@@ -891,13 +1581,12 @@
   }
 
   /* A workstream is a different JOB, and the separation has to outweigh the hairline
-     between two rows of the SAME job. It didn't: the heading was 10px dim text with no rule,
-     sitting among rows that each carry a border, so it read as one more row and two jobs
-     blurred into one list — the exact thing workstreams exist to prevent. */
+     between two rows of the SAME job. */
   .ws-group + .ws-group {
     border-top: 1px solid var(--bg-light);
     margin-top: 16px;
   }
+  .ws-group.drag-src { opacity: 0.4; }
 
   .group {
     align-items: baseline;
@@ -905,35 +1594,89 @@
     display: flex;
     font-size: 10px;
     font-weight: 600;
-    gap: 8px;
+    gap: 6px;
     letter-spacing: 0.08em;
-    margin: 10px 10px 5px;
+    margin: 10px 8px 5px 4px;
     text-transform: uppercase;
   }
 
-  /* Wraps, deliberately. Clipping to one line cost more than it bought: the heading is the
-     thing that tells two jobs apart, and at the default 320px panel most real workstream
-     names here are long enough to truncate — two that share a prefix then clip to the same
-     visible string, which is the opposite of what this heading is for. It has no tooltip, so
-     the clipped half was unreachable at any width below the drag. `overflow-wrap` only
-     catches a pathological unbroken token. Not being an overflow container also keeps the
-     flex baseline a real text baseline, so the count sits on the first line properly. */
+  /* Wraps, deliberately: the heading is the thing that tells two jobs apart, and two long
+     names sharing a prefix would clip to the same visible string. */
   .group-name {
     flex: 1;
     min-width: 0;
     overflow-wrap: anywhere;
   }
 
-  /* Gives the heading some mass against the rows below it, and answers "how much is in
-     this job" without opening the board. */
+  .ws-name-input {
+    background: var(--bg-dark);
+    border: 1px solid var(--accent);
+    border-radius: 3px;
+    color: var(--fg);
+    flex: 1;
+    font-size: 11px;
+    font-weight: 600;
+    min-width: 0;
+    padding: 2px 5px;
+  }
+  .ws-name-input:focus { outline: none; }
+
+  .ws-empty {
+    border: 1px dashed var(--bg-light);
+    border-radius: 5px;
+    color: var(--fg-dim);
+    font-size: 11px;
+    line-height: 1.4;
+    margin: 2px 10px 4px 24px;
+    padding: 6px 8px;
+  }
+
+  .newws-drop {
+    border: 1px dashed var(--accent);
+    border-radius: 6px;
+    color: var(--accent);
+    font-size: 11px;
+    margin: 12px 10px 0;
+    padding: 10px;
+    text-align: center;
+  }
+  .newws-drop.hover { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--fg); }
+
+  .drop-line {
+    background: var(--accent);
+    border-radius: 2px;
+    height: 2px;
+    left: 8px;
+    pointer-events: none;
+    position: absolute;
+    right: 8px;
+    transform: translateY(-1px);
+  }
+
+  .drag-ghost {
+    background: var(--bg-medium);
+    border: 1px solid var(--accent);
+    border-radius: 4px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+    color: var(--fg);
+    font-size: 11px;
+    max-width: 260px;
+    overflow: hidden;
+    padding: 3px 8px;
+    pointer-events: none;
+    position: fixed;
+    text-overflow: ellipsis;
+    white-space: nowrap; /* a one-line label that follows the pointer; the row itself wraps */
+    z-index: 1100;
+  }
+
   /* Says what actually reached the agent. "Active on the board" and "the agent has been
-     told" are different facts, and a button that implies the second while only doing the
-     first is how a row sits Active for an hour with nobody working on it. */
+     told" are different facts. */
   .started-note {
     color: var(--fg-dim);
     font-size: 10px;
     line-height: 1.4;
-    margin: 3px 0 0 22px;
+    margin: 3px 0 0 34px;
   }
 
   .group-add {
@@ -968,20 +1711,7 @@
     margin: 6px 10px 4px;
   }
 
-  .group-count.active-count {
-    background: color-mix(in srgb, var(--accent) 18%, transparent);
-    color: var(--accent);
-  }
-
-  .group-add.active-ws-add {
-    opacity: 0.7;
-    padding: 1px;
-  }
-  .group-add.active-ws-add:hover,
-  .group-add.active-ws-add:focus-visible { opacity: 1; }
-
-  /* Without this the last row's hairline sat directly above the next group's heading, so the
-     boundary looked like it belonged to the heading rather than closing the group. */
+  /* Without this the last row's hairline sat directly above the next group's heading. */
   .task-list .task:last-child { border-bottom: none; }
 
   .elsewhere {
@@ -1001,8 +1731,12 @@
 
   .task {
     border-bottom: 1px solid color-mix(in srgb, var(--bg-light) 45%, transparent);
-    padding: 5px 8px;
+    padding: 4px 6px 4px 2px;
   }
+  .task:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+  .task.sel { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+  .task.menu-open { background: color-mix(in srgb, var(--bg-light) 40%, transparent); }
+  .task.drag-src { opacity: 0.35; }
   .task.done { opacity: 0.5; }
   .task.parked { opacity: 0.62; }
   /* Dimmer than either: parked work is still coming, finished work happened, this is
@@ -1010,45 +1744,38 @@
   .task.dropped { opacity: 0.42; }
 
   .task-main {
-    align-items: center;
+    align-items: flex-start;
     display: flex;
-    gap: 6px;
-  }
-  /* The status pill is wrapped for its tooltip, and the wrapper is what the row lays
-     out — without this the pill gets squeezed by a long title instead of the title
-     wrapping. */
-  .task-main > :global(.tooltip-wrapper) { flex-shrink: 0; }
-  .status-col {
-    align-items: center;
-    display: flex;
-    flex-direction: column;
-    flex-shrink: 0;
     gap: 2px;
   }
-  .age {
-    color: var(--fg-dim);
-    font-size: 9px;
-    font-variant-numeric: tabular-nums;
-  }
 
-  .status {
-    background: none;
-    border: 1px solid currentColor;
-    border-radius: 3px;
-    cursor: pointer;
-    flex-shrink: 0;
-    font-size: 9px;
-    letter-spacing: 0.04em;
-    padding: 1px 5px;
-    text-transform: uppercase;
+  .grip, .grip-space {
+    color: var(--fg-dim);
+    flex: none;
+    font-size: 11px;
+    line-height: 17px;
+    text-align: center;
+    user-select: none;
+    width: 12px;
   }
-  .s-backlog { color: var(--fg-dim); opacity: 0.85; }
-  .s-todo { color: var(--fg-dim); }
-  .s-active { color: var(--accent); }
-  .s-blocked { color: var(--red, #f7768e); }
-  .s-review { color: var(--yellow, #e0af68); }
-  .s-done { color: var(--green, #9ece6a); }
-  .s-dropped { color: var(--fg-dim); opacity: 0.75; text-decoration: line-through; }
+  .grip { cursor: grab; opacity: 0; touch-action: none; }
+  .task:hover .grip, .task:focus-within .grip, .task.sel .grip,
+  .group:hover .grip { opacity: 1; }
+  .ws-grip { align-self: center; letter-spacing: 0; text-transform: none; }
+
+  /* The queue position, where the queue would start the row. A row it walks past shows ↷ and
+     says why underneath. */
+  .num {
+    color: var(--fg-dim);
+    flex: none;
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
+    line-height: 17px;
+    padding-right: 4px;
+    text-align: right;
+    width: 20px;
+  }
+  .num.skip { opacity: 0.8; }
 
   .task-title {
     background: none;
@@ -1056,7 +1783,7 @@
     color: var(--fg);
     cursor: text;
     font-size: 12px;
-    line-height: 1.35;
+    line-height: 17px;
     min-width: 0;
     overflow-wrap: anywhere;
     padding: 0;
@@ -1065,8 +1792,30 @@
   }
   .task.done .task-title { text-decoration: line-through; }
   /* Same strike as done, but dotted — retracted reads as "crossed out", finished as
-     "ruled off". Two states that both mean "not in flight" still have to be told apart. */
+     "ruled off". */
   .task.dropped .task-title { text-decoration: line-through dotted; }
+
+  .chip {
+    border-radius: 3px;
+    display: inline-block;
+    font-size: 9.5px;
+    line-height: 14px;
+    margin-left: 6px;
+    padding: 0 5px;
+    text-decoration: none;
+    vertical-align: 1px;
+  }
+  .chip.blocked { background: color-mix(in srgb, var(--red, #f7768e) 15%, transparent); color: var(--red, #f7768e); }
+  .chip.review-you { background: color-mix(in srgb, var(--purple, #bb9af7) 15%, transparent); color: var(--purple, #bb9af7); }
+  .chip.review-agent { background: color-mix(in srgb, var(--cyan, #7dcfff) 13%, transparent); color: var(--cyan, #7dcfff); }
+  .chip.done { background: color-mix(in srgb, var(--green, #9ece6a) 14%, transparent); color: var(--green, #9ece6a); }
+  .chip.backlog, .chip.dropped { background: var(--bg-light); color: var(--fg-dim); }
+
+  .why {
+    color: var(--fg-dim);
+    font-size: 10.5px;
+    line-height: 1.35;
+  }
 
   .edit-input {
     background: var(--bg-dark);
@@ -1080,51 +1829,45 @@
   }
   .edit-input:focus { outline: none; }
 
-  .row-ctl {
-    align-items: center;
-    display: flex;
-    flex-shrink: 0;
-    gap: 2px;
-    opacity: 0;
-  }
-  .task:hover .row-ctl { opacity: 1; }
-  .row-ctl:focus-within { opacity: 1; }
-
-  .origin {
-    color: var(--fg-dim);
-    font-size: 10px;
-    opacity: 0.8;
-  }
-
-  .mini {
+  .more {
     background: none;
     border: none;
     border-radius: 3px;
     color: var(--fg-dim);
     cursor: pointer;
-    font-size: 11px;
+    flex: none;
+    font-size: 13px;
+    height: 17px;
     line-height: 1;
-    padding: 2px 3px;
+    opacity: 0;
+    padding: 0 4px;
   }
-  .mini:hover {
-    background: var(--bg-light);
+  .task:hover .more, .task:focus-within .more, .task.menu-open .more,
+  .group:hover .more, .more:focus-visible { opacity: 1; }
+  .more:hover { background: var(--bg-light); color: var(--fg); }
+  .more:focus-visible { outline: 1px solid var(--accent); }
+  .group-more { align-self: center; display: flex; align-items: center; }
+
+  .confirm { display: flex; flex: none; gap: 4px; }
+  .confirm button {
+    background: none;
+    border: 1px solid var(--bg-light);
+    border-radius: 3px;
     color: var(--fg);
+    cursor: pointer;
+    font-size: 10.5px;
+    padding: 0 6px;
   }
-  .mini.danger { color: var(--red, #f7768e); }
-  /* The only row control that types into a terminal, so it is the only one that gets the
-     accent — the rest just move data around on the board. */
-  .mini.go:hover { color: var(--accent); }
-  .mini:disabled { cursor: default; opacity: 0.4; }
-  .mini:disabled:hover { background: none; color: var(--fg-dim); }
+  .confirm .confirm-yes { border-color: var(--red, #f7768e); color: var(--red, #f7768e); }
 
   .deps {
     color: var(--yellow, #e0af68);
     font-size: 10px;
-    margin: 2px 0 0 calc(4px + 3.6em);
+    margin: 2px 0 0 34px;
     opacity: 0.85;
   }
 
-  .blocker-slot { margin: 4px 0 2px calc(4px + 3.6em); width: calc(100% - 4px - 3.6em - 8px); }
+  .blocker-slot { margin: 4px 0 2px 34px; width: calc(100% - 42px); }
 
   .detail {
     background: var(--bg-dark);
@@ -1133,26 +1876,31 @@
     color: var(--fg);
     font-family: inherit;
     font-size: 11px;
-    margin-top: 4px;
+    margin: 4px 0 0 34px;
     min-height: 54px;
     padding: 4px 6px;
     resize: vertical;
-    width: 100%;
+    width: calc(100% - 34px);
   }
   .detail:focus {
     border-color: var(--accent);
     outline: none;
   }
 
-  /* The progress log. Indented under the spec and rendered as a transcript, so it reads as
-     a sequence of things that happened rather than more description. */
+  .meta {
+    color: var(--fg-dim);
+    font-size: 10px;
+    margin: 3px 0 0 34px;
+  }
+
+  /* The progress log. Indented under the spec and rendered as a transcript. */
   .notes {
     border-left: 1px solid var(--bg-light);
     display: flex;
     flex-direction: column;
     gap: 3px;
     list-style: none;
-    margin: 6px 0 0;
+    margin: 6px 0 0 34px;
     padding: 0 0 0 7px;
   }
   .note {
@@ -1162,8 +1910,7 @@
     gap: 6px;
     line-height: 1.4;
   }
-  /* Every note is stamped with who wrote it, because "the agent says it is blocked on the
-     migration" and "I wrote that down" are different claims about the same row. */
+  /* Every note is stamped with who wrote it. */
   .note.by-agent .note-when { color: var(--accent); opacity: 0.75; }
   .note-when {
     flex: none;
@@ -1180,12 +1927,12 @@
     display: block;
     font-size: 11px;
     line-height: 1.4;
-    margin-top: 2px;
+    margin: 2px 0 0 34px;
     overflow: hidden;
     padding: 0;
     text-align: left;
     text-overflow: ellipsis;
-    white-space: nowrap;
-    width: 100%;
+    white-space: nowrap; /* a one-line preview; clicking opens the full text */
+    width: calc(100% - 34px);
   }
 </style>
