@@ -190,8 +190,9 @@ then fires another Stop after it has handled that reviewer's report. So:
   finishes at the next turn end either way, and the message says how many are still in the
   agent's review. It waits only once: a row the agent never settles must not keep the queue on
   forever. Before this rule, the queue said "Queue finished" in the middle of the review.
-- A row that leaves the agent's review between turn ends gets a fresh review pass if it comes
-  back to Review.
+- Each `Review: agent` row is asked once per run. A review that sends a row back to work
+  (To-do or Active) counts a round, so when the row returns to Review it is `Review: you`:
+  the human gets the second look, never another agent pass.
 - A review that sends a row back to To-do makes it runnable again, in its place in the run
   order.
 

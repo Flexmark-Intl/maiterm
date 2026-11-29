@@ -19,7 +19,7 @@ export const ESCALATED_TO_HUMAN =
  *  - Moving INTO review with no reviewer asked for and none stored stamps `'agent'`, the
  *    decided default. A stored reviewer is kept.
  *  - An asked-for reviewer is stored as given.
- *  - An agent review sending the task from review back to todo counts a round.
+ *  - An agent review sending the task from review back to todo or active counts a round.
  *  - Landing in review as `'agent'` once a round has been counted becomes `'human'`
  *    (`escalated`), so an agent can't loop on its own reviews.
  *  - Leaving review to anything else leaves the reviewer alone: it is only read in review. */
@@ -30,7 +30,9 @@ export function settleReviewer(
 ): { reviewer: string; review_rounds: number; escalated: boolean } {
   let reviewer = prev.reviewer ?? '';
   let rounds = prev.review_rounds ?? 0;
-  if (prev.status === 'review' && nextStatus === 'todo' && reviewer === 'agent') rounds += 1;
+  // Sent back to work, whether queued (todo) or picked up at once (active): either way the
+  // agent's review found something, and the next pass is the human's.
+  if (prev.status === 'review' && (nextStatus === 'todo' || nextStatus === 'active') && reviewer === 'agent') rounds += 1;
   const entering = nextStatus === 'review' && prev.status !== 'review';
   if (asked) reviewer = asked;
   // Only an EMPTY reviewer takes the default. One the agent declared earlier (at creation, on

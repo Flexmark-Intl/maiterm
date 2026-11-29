@@ -129,17 +129,9 @@ function createAutoContinueStore() {
     if (!place) return;
     const s = tabState(tabId, place.ws);
 
-    // A row that left the agent's review (sent back to fix, made Active, moved to the human)
-    // is no longer asked: if it comes back to Review it gets a fresh pass, and it is never
-    // counted as a review still running. Before any early return, so a review → Active →
-    // review trip is seen while the row is out of review.
-    const prior = reviewAsked.get(tabId);
-    if (prior) {
-      for (const id of [...prior]) {
-        const row = s.all.find((t) => t.id === id);
-        if (!row || !isAgentReview(row)) prior.delete(id);
-      }
-    }
+    // Each `Review: agent` row is asked once per run. One the review sends back to work counts
+    // a round (`settleReviewer`), so when it returns to Review it is the human's, not a
+    // second agent pass — that rule, not this engine, is what stops review loops.
 
     const held = pending.get(tabId);
     if (held) {
@@ -223,7 +215,7 @@ function createAutoContinueStore() {
     }
 
     const forYou = s.mine.filter((t) => t.status === 'review' && (t.reviewer ?? '') !== 'agent').length;
-    const agentLeft = s.mine.filter(isAgentReview).length;
+    const agentLeft = s.scope.filter(isAgentReview).length;
     const tail =
       (forYou ? ` ${forYou} waiting for your review.` : '') +
       (agentLeft ? ` ${agentLeft} still in the agent's review.` : '');

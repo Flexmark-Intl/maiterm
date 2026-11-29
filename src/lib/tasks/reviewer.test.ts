@@ -16,6 +16,14 @@ describe('settleReviewer', () => {
     expect(r).toEqual({ reviewer: 'agent', review_rounds: 1, escalated: false });
   });
 
+  it('counts a round when an agent review sends the task straight back to Active', () => {
+    // The agent fixing its reviewed row at once: review → active → review must reach the human.
+    const back = settleReviewer({ status: 'review', reviewer: 'agent' }, 'active');
+    expect(back.review_rounds).toBe(1);
+    const again = settleReviewer({ status: 'active', reviewer: back.reviewer, review_rounds: back.review_rounds }, 'review');
+    expect(again).toEqual({ reviewer: 'human', review_rounds: 1, escalated: true });
+  });
+
   it('does not count a round for a human review sent back', () => {
     expect(settleReviewer({ status: 'review', reviewer: 'human' }, 'todo').review_rounds).toBe(0);
     expect(settleReviewer({ status: 'review', reviewer: '' }, 'todo').review_rounds).toBe(0);
