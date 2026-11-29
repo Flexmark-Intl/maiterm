@@ -59,9 +59,11 @@
      *  parent menu's left edge). A flyout also leaves dismissal to the root menu, whose
      *  DOM it sits inside — so a click in the parent is not "outside" and closes nothing. */
     flipX?: number;
+    /** Set on a submenu flyout: the pointer reached it, so the parent drops a pending switch. */
+    onpointerin?: () => void;
   }
 
-  let { items, x, y, onclose, anchor = null, flipX }: Props = $props();
+  let { items, x, y, onclose, anchor = null, flipX, onpointerin }: Props = $props();
   const nested = $derived(flipX !== undefined);
 
   let menuEl = $state<HTMLDivElement | null>(null);
@@ -77,6 +79,28 @@
     const m = menuEl?.getBoundingClientRect() ?? r;
     openSub = { index, x: m.right - 2, y: r.top - 5, flipX: m.left + 2 };
   }
+
+  // Hover intent. Opening a flyout the instant the pointer crosses its row made a big one
+  // (Move to workstream) pop over the rows the human was heading for. So a flyout opens only
+  // once the pointer rests on its row, and an open one waits before giving way, long enough
+  // for a diagonal move to reach it (entering the flyout cancels the switch). A click opens
+  // at once.
+  const OPEN_DELAY_MS = 220;
+  const SWITCH_DELAY_MS = 300;
+  let hoverTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function hoverItem(item: MenuItem, index: number, el: HTMLElement) {
+    clearTimeout(hoverTimer);
+    if (openSub?.index === index) return;
+    const hasSub = !!item.submenu?.length && !item.disabled;
+    if (!hasSub && !openSub) return;
+    hoverTimer = setTimeout(
+      () => (hasSub ? showSub(item, index, el) : (openSub = null)),
+      openSub ? SWITCH_DELAY_MS : OPEN_DELAY_MS,
+    );
+  }
+
+  $effect(() => () => clearTimeout(hoverTimer));
 
   const MARGIN = 8; // keep this gap from the window edges
 
@@ -119,6 +143,7 @@
   function handleItemClick(item: MenuItem, index: number, el: HTMLElement) {
     if (item.disabled) return;
     if (item.submenu) {
+      clearTimeout(hoverTimer);
       showSub(item, index, el);
       return;
     }
@@ -167,6 +192,8 @@
   style="left: {layout.left}px; top: {layout.top}px; max-height: {layout.maxHeight}px"
   role="menu"
   tabindex="-1"
+  onmouseenter={() => onpointerin?.()}
+  onmouseleave={() => clearTimeout(hoverTimer)}
 >
     {#each items as item, i}
       {#if item.separator}
@@ -179,7 +206,7 @@
           class:danger={item.danger}
           class:open={openSub?.index === i}
           onclick={(e) => handleItemClick(item, i, e.currentTarget)}
-          onmouseenter={(e) => showSub(item, i, e.currentTarget)}
+          onmouseenter={(e) => hoverItem(item, i, e.currentTarget)}
           role="menuitem"
           aria-haspopup={item.submenu ? 'menu' : undefined}
           aria-expanded={item.submenu ? openSub?.index === i : undefined}
@@ -202,6 +229,7 @@
           x={openSub.x}
           y={openSub.y}
           flipX={openSub.flipX}
+          onpointerin={() => clearTimeout(hoverTimer)}
           {onclose}
         />
       {/key}
