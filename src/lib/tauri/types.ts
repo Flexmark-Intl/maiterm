@@ -126,6 +126,12 @@ export interface Tab {
    *  empty, so read it as `tab.follow_ups ?? []`. A reload moves them; a duplicate starts
    *  without them. */
   follow_ups?: FollowUp[];
+  /** Auto-continue (docs/tasks-run-order.md §6.3): hand the agent its next task each time a
+   *  turn ends with nothing Active. Omitted when off. A reload moves it; a duplicate starts off. */
+  auto_continue?: boolean;
+  /** The task id auto-continue stops after (the human's stop line); travels with
+   *  `auto_continue`. */
+  stop_after?: string | null;
   /** Exempt from Overlord (docs/overlord.md §11): no rules, probes, proposals, cards or
    *  agent tools touch this tab. `Workspace.overlord_exempt` covers a whole workspace. */
   overlord_exempt?: boolean;
@@ -446,6 +452,12 @@ export interface Task {
   /** What a Blocked task is waiting for when it isn't another task. Lives only while
    *  `status` is 'blocked' (`settleBlocker`); dependencies are derived from `blocked_by`. */
   blocker?: TaskBlocker | null;
+  /** Who judges it in Review (docs/tasks-run-order.md §6.1): 'agent' | 'human' | ''. Omitted
+   *  by Rust when empty — read `task.reviewer ?? ''`. Empty is plain review that waits for the
+   *  human, never an agent pass. */
+  reviewer?: string;
+  /** How many agent reviews sent it back to To-do; omitted when 0. */
+  review_rounds?: number;
 }
 
 /** 'decision': the human chooses. 'action': only the human can do it (a sudo, a login).

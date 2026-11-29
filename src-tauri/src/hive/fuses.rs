@@ -726,6 +726,8 @@ pub fn file_row_blocker(ws: &mut Workspace, coordinator: Option<&str>, title: &s
                 workstream_id: None,
                 notes: Vec::new(),
                 blocker: None,
+                reviewer: String::new(),
+                review_rounds: 0,
             });
             ws.tasks.last_mut().expect("just pushed")
         }

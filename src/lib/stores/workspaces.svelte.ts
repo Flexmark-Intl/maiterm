@@ -3072,6 +3072,35 @@ function createWorkspacesStore() {
       return tasksVisible.has(tabId);
     },
 
+    /** Auto-continue switch + stop line (docs/tasks-run-order.md §6.3), stored as given — the
+     *  engine's own stop clears the line by passing null. Mirror first, then persist, like the
+     *  panel toggles beside it. */
+    async setAutoContinue(tabId: string, on: boolean, stopAfter: string | null) {
+      const line = stopAfter || null;
+      for (const ws of workspaces) {
+        for (const pane of ws.panes) {
+          const tab = pane.tabs.find(t => t.id === tabId);
+          if (tab) {
+            tab.auto_continue = on;
+            tab.stop_after = line;
+            await commands.setTabAutoContinue(tabId, on, line);
+            return;
+          }
+        }
+      }
+    },
+
+    /** A tab's auto-continue setting; off with no line for an unknown tab. */
+    autoContinueOf(tabId: string): { on: boolean; stopAfter: string | null } {
+      for (const ws of workspaces) {
+        for (const pane of ws.panes) {
+          const tab = pane.tabs.find(t => t.id === tabId);
+          if (tab) return { on: !!tab.auto_continue, stopAfter: tab.stop_after ?? null };
+        }
+      }
+      return { on: false, stopAfter: null };
+    },
+
     /** Effective composer open state: explicit per-tab value, else the default-open preference. */
     isComposerOpen(tabId: string): boolean {
       for (const ws of workspaces) {

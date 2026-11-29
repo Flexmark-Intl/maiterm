@@ -865,6 +865,8 @@ fn worker_task(w: &WorkerRecord, brief: &str, tab_id: Option<&str>, now: &str) -
         workstream_id: None,
         notes: vec![TaskNote { at: now.to_string(), text: note, by: "agent".to_string() }],
         blocker: None,
+        reviewer: String::new(),
+        review_rounds: 0,
     }
 }
 

@@ -717,6 +717,8 @@ fn create_in(
             workstream_id: stream_id.clone(),
             notes: Vec::new(),
             blocker: None,
+            reviewer: String::new(),
+            review_rounds: 0,
         });
         ids.push(id);
     }
@@ -969,6 +971,8 @@ mod tests {
             workstream_id: stream.map(Into::into),
             notes: Vec::new(),
             blocker: None,
+            reviewer: String::new(),
+            review_rounds: 0,
         }
     }
 

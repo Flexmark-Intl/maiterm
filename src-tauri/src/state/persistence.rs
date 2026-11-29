@@ -607,6 +607,8 @@ pub fn migrate_app_data(data: &mut AppData) {
                 updated_at,
                 notes: Vec::new(),
                 blocker: None,
+                reviewer: String::new(),
+                review_rounds: 0,
             });
             moved += 1;
         }

@@ -1125,6 +1125,7 @@ pub fn run() {
             commands::workspace::set_tab_tasks_open,
             commands::workspace::set_tab_overlord_exempt,
             commands::workspace::set_tab_muted,
+            commands::workspace::set_tab_auto_continue,
             commands::workspace::set_workspace_muted,
             commands::workspace::set_workspace_parent,
             commands::tasks::set_workspace_tasks,

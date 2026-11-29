@@ -1315,6 +1315,35 @@ pub fn set_tab_muted(
     save_state(&data_clone)
 }
 
+/// Turn a tab's auto-continue on or off and place its stop line (docs/tasks-run-order.md §6.3).
+/// Both written together: the stop line means nothing without the switch, and the engine reads
+/// them as one setting. Found by tab id across this window, since the engine knows only the tab.
+#[tauri::command]
+pub fn set_tab_auto_continue(
+    window: tauri::Window,
+    state: State<'_, Arc<AppState>>,
+    tab_id: String,
+    auto_continue: bool,
+    stop_after: Option<String>,
+) -> Result<(), String> {
+    let label = window.label().to_string();
+    let mut app_data = state.app_data.write();
+    let tab = app_data
+        .window_mut(&label)
+        .ok_or("Window not found")?
+        .workspaces
+        .iter_mut()
+        .flat_map(|w| w.panes.iter_mut())
+        .flat_map(|p| p.tabs.iter_mut())
+        .find(|t| t.id == tab_id)
+        .ok_or("Tab not found")?;
+    tab.auto_continue = auto_continue;
+    tab.stop_after = stop_after.filter(|s| !s.is_empty());
+    let data_clone = app_data.clone();
+    drop(app_data);
+    save_state(&data_clone)
+}
+
 /// Mute every tab in a workspace, or unmute it (docs/mute.md). See `set_tab_muted`.
 #[tauri::command]
 pub fn set_workspace_muted(
@@ -2793,6 +2822,9 @@ fn release_moved_claims(orig: &mut crate::state::Tab) {
     orig.comms_monitor = None;
     // Every follow-up would be delivered twice (docs/follow-ups.md §3).
     orig.follow_ups.clear();
+    // Two tabs auto-continuing one queue would each be handed the next task.
+    orig.auto_continue = false;
+    orig.stop_after = None;
 }
 
 fn carry_tab_record(src: crate::state::Tab, replacement: &crate::state::Tab) -> crate::state::Tab {
@@ -4125,6 +4157,8 @@ mod reload_carry_tests {
                 workstream_id: None,
                 notes: Vec::new(),
                 blocker: None,
+                reviewer: String::new(),
+                review_rounds: 0,
             }],
             wake_on_resume: true,
             // A reload carries the service binding: the replacement is the same tab to the
@@ -4150,6 +4184,10 @@ mod reload_carry_tests {
                 created_at: "2026-09-30T09:00:00Z".to_string(),
                 expires_at: None,
             }],
+            // Moved like follow-ups: the replacement keeps working the queue, the original
+            // stops (docs/tasks-run-order.md §6.1).
+            auto_continue: true,
+            stop_after: Some("task-archived".to_string()),
             // The replacement resumes the same session, so its next review starts where
             // this one's last ended.
             last_review: Some(crate::state::workspace::ReviewMark {
@@ -4309,6 +4347,8 @@ mod reload_carry_tests {
         assert_eq!(out.follow_ups[0].text, "check the deploy");
         assert!(orig.follow_ups.is_empty(), "the original, still alive until deleted, holds none");
         assert!(orig.comms_bindings.is_empty() && orig.comms_monitor.is_none());
+        assert!(out.auto_continue && out.stop_after.as_deref() == Some("task-archived"));
+        assert!(!orig.auto_continue && orig.stop_after.is_none(), "one tab works the queue");
     }
 
     #[test]

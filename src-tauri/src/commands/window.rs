@@ -1340,6 +1340,10 @@ pub(crate) fn clone_workspace_with_id_mapping(
                 // A follow-up is one agent's note about its own session. The copy is a new
                 // tab with a new agent; carrying them would deliver each one twice.
                 follow_ups: Vec::new(),
+                // Auto-continue is one agent working down its queue. The copy is a new agent;
+                // two working the same rows would each take every task.
+                auto_continue: false,
+                stop_after: None,
                 // The copy's agent is a new one; its first review asks it what it committed.
                 last_review: None,
                 tab_type: tab.tab_type.clone(),
@@ -1668,6 +1672,23 @@ mod clone_ids_tests {
         assert_eq!(ws.panes[0].tabs[0].hive_role.as_deref(), Some("worker"));
         assert_eq!(cloned.panes[0].tabs[0].hive_role, None);
         assert!(Tab::new("t".to_string()).hive_role.is_none(), "nor does a fresh tab");
+    }
+
+    #[test]
+    fn a_duplicated_workspace_and_a_fresh_tab_start_with_auto_continue_off() {
+        // Two agents working one queue would each be handed every task
+        // (docs/tasks-run-order.md §6.1). Frontend duplicates build from `Tab::new`.
+        let mut ws = Workspace::new("proj".to_string());
+        ws.panes[0].tabs[0].auto_continue = true;
+        ws.panes[0].tabs[0].stop_after = Some("task-9".to_string());
+
+        let (cloned, _) = clone_workspace_with_id_mapping(&ws, &[]);
+
+        assert!(ws.panes[0].tabs[0].auto_continue, "the original keeps its own");
+        assert!(!cloned.panes[0].tabs[0].auto_continue);
+        assert_eq!(cloned.panes[0].tabs[0].stop_after, None);
+        let fresh = Tab::new("t".to_string());
+        assert!(!fresh.auto_continue && fresh.stop_after.is_none());
     }
 
     #[test]

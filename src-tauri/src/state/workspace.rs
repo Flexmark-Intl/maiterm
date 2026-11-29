@@ -377,6 +377,16 @@ pub struct Tab {
     /// otherwise two agents would each get every follow-up.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub follow_ups: Vec<FollowUp>,
+    /// Auto-continue (docs/tasks-run-order.md §6.3): each time this tab's agent ends a turn
+    /// with nothing Active, maiTerm hands it the next runnable task. A reload carries it
+    /// (whole-record copy) and MOVES it (`release_moved_claims`); a duplicate or cloned
+    /// workspace starts with it off — two tabs working one queue would each take every task.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_continue: bool,
+    /// The task id auto-continue stops after (the human's stop line). Travels with
+    /// `auto_continue`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_after: Option<String>,
     /// The commit this tab's agent last had reviewed, recorded by `getReviewBrief`
     /// (claude_code/review_brief.rs, docs/overlord.md §9.5) so the next review covers every
     /// commit since it — the Overlord's review rule fires at most twice an hour, and an agent
@@ -794,6 +804,21 @@ pub struct Task {
     /// here; it is derived from `blocked_by`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocker: Option<TaskBlocker>,
+    /// Who judges this task once it is in Review (docs/tasks-run-order.md §6.1): `"agent"`
+    /// (the agent checks its own work with fresh reviewers), `"human"`, or `""`. EMPTY means
+    /// plain review that waits for the human, so rows already in Review before this field
+    /// existed are never swept into an agent review pass. A String, never an enum: an older
+    /// build meeting an unknown variant would load empty state.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reviewer: String,
+    /// How many agent reviews sent this task back to To-do. Once it is 1, maiTerm turns a
+    /// second `reviewer: "agent"` into `"human"`, so an agent can't loop on its own reviews.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub review_rounds: u32,
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }
 
 /// What a Blocked task is waiting for (docs/tasks.md §3.1).
@@ -2677,6 +2702,8 @@ impl Tab {
             service_target: None,
             hive_role: None,
             follow_ups: Vec::new(),
+            auto_continue: false,
+            stop_after: None,
             last_review: None,
         }
     }
@@ -2731,6 +2758,8 @@ impl Tab {
             service_target: None,
             hive_role: None,
             follow_ups: Vec::new(),
+            auto_continue: false,
+            stop_after: None,
             last_review: None,
         }
     }
@@ -2785,6 +2814,8 @@ impl Tab {
             service_target: None,
             hive_role: None,
             follow_ups: Vec::new(),
+            auto_continue: false,
+            stop_after: None,
             last_review: None,
         }
     }
@@ -2903,6 +2934,45 @@ mod mute_tests {
         assert!(d.tab_muted("own"));
         assert!(d.tab_muted("inside"), "a muted workspace covers its tabs");
         assert!(!d.tab_muted("nowhere"), "an unknown tab is not muted");
+    }
+}
+
+#[cfg(test)]
+mod run_order_schema_tests {
+    use super::*;
+
+    #[test]
+    fn records_written_before_run_order_still_load() {
+        // docs/tasks-run-order.md §6.1: a state file from before these fields must load with
+        // them at their defaults, or an upgrade would lose every task and tab.
+        let task: Task = serde_json::from_value(serde_json::json!({
+            "id": "t1", "title": "old", "status": "review", "origin": "agent",
+            "created_at": "2026-11-01T00:00:00Z", "updated_at": "2026-11-01T00:00:00Z",
+        }))
+        .expect("an old task loads");
+        assert_eq!(task.reviewer, "", "an old Review row waits for the human");
+        assert_eq!(task.review_rounds, 0);
+
+        let mut tab = serde_json::to_value(Tab::new("t".to_string())).unwrap();
+        let obj = tab.as_object_mut().unwrap();
+        obj.remove("auto_continue");
+        obj.remove("stop_after");
+        let tab: Tab = serde_json::from_value(tab).expect("an old tab loads");
+        assert!(!tab.auto_continue && tab.stop_after.is_none());
+    }
+
+    #[test]
+    fn reviewer_and_rounds_round_trip() {
+        let mut task: Task = serde_json::from_value(serde_json::json!({
+            "id": "t1", "title": "x", "status": "review", "origin": "agent",
+            "created_at": "", "updated_at": "",
+        }))
+        .unwrap();
+        task.reviewer = "agent".to_string();
+        task.review_rounds = 1;
+        let back: Task = serde_json::from_value(serde_json::to_value(&task).unwrap()).unwrap();
+        assert_eq!(back.reviewer, "agent");
+        assert_eq!(back.review_rounds, 1);
     }
 }
 
@@ -3107,6 +3177,8 @@ mod task_tests {
                 asked_at: "2026-09-27T00:00:00Z".into(),
                 asked_by: "agent".into(),
             }),
+            reviewer: String::new(),
+            review_rounds: 0,
         }
     }
 
