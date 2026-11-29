@@ -1,0 +1,181 @@
+# Tasks run order and auto-continue (PLAN, 2026-11-29, nothing built)
+
+The tab tasks panel becomes the list the agent works through, top to bottom. Four parts:
+
+1. **One row menu** in place of the strip of glyph buttons on every row.
+2. **Ordering**: drag tasks and workstreams, make workstreams from the panel, send work to
+   another tab.
+3. **Two kinds of review**: `Review: you` (only the human can judge it) and `Review: agent`
+   (the agent checks its own work with fresh-eyes reviewers, per workstream).
+4. **Auto-continue**: a per-tab switch. Each time the agent's turn ends with nothing Active,
+   maiTerm hands it the next runnable task, up to a stop line the human places.
+
+Mock and rationale: the "Tasks Run Order" artifact (the human has the link). Where it and this
+file differ, this file wins.
+
+## 1. Decisions (Darryl, 2026-11-29)
+
+| Question | Decision |
+|---|---|
+| Does Review count as finished for the queue? | Yes. The queue moves on; the row stays visible. |
+| Agent's task blocked on a question | The queue skips ahead; the task rejoins when answered. |
+| Name | Auto-continue. |
+| Drag a row onto a tab in the tab strip | Sends it there (same as the menu's Send to tab). |
+| When the review pass runs | When each **workstream** finishes (nothing left to start in it), or the stop line is reached inside it. |
+| Default reviewer | **agent**. The priming tells the agent to set `reviewer: "human"` when it cannot check the work itself. |
+| "Review now" without auto-continue | Yes, on the workstream menu. |
+| Workstreams in parallel | Out of scope: asking an agent to propose a Hive for the pending tasks already does it. |
+
+Open, each on its own task blocker: overlapping the next task with running reviewers (§7), and
+whether the phone sees any of this in v1 (§8).
+
+## 2. Facts this plan rests on (read 2026-11-29)
+
+- **Order is the stored `Vec`.** No rank field; `tasksStore.reorder` / `mutate` replace the
+  list; `persist` (`stores/tasks.svelte.ts:26`) writes tasks AND workstreams through
+  `setWorkspaceTasks`; nothing in `commands/tasks.rs` or `tasks/model.ts` sorts.
+  **Still to verify before step 2**: the importer tick and every `mutate` caller
+  (`claudeCode.svelte.ts:2299`, `overlord.svelte.ts:2468/2493/2568`) keep relative order.
+- **Workstreams display alphabetically** (`TasksPanel.svelte` `groups`, the `.sort`). Their
+  stored list order is creation order. Rust drops empty workstreams on persist.
+- **The panel shows only this tab's rows**, with Active rows lifted into "Active now". A drag
+  must splice into the WHOLE workspace vector, moving only the dragged rows, never another
+  tab's.
+- **`startTask` (`overlord.svelte.ts:3719`) is human-only and moves the status before
+  anything is delivered**, then may relay to the Overlord. Auto-continue must not reuse it as
+  is (§6.3).
+- **Turn end** is `agent-hook-stop` (`agentState.svelte.ts:606`). `gate_held` means a
+  background subagent's permission prompt outlives the turn, and `error` is a failed turn
+  (API error, usage limit). `idle_prompt` (`:651`) also sets idle but is NOT a turn end.
+- **Handing a task to another tab announces; it does not type** (docs/tasks.md §5) — for an
+  AGENT's `assign_to`. A HUMAN's Send to tab carries the human's authority, like Do it.
+
+## 3. Step 1: the row menu (frontend only)
+
+`TasksPanel.svelte`:
+
+- Row shows: grip (hover), run number, title, a chip only for Blocked / Review: you / Review:
+  agent. The status chip stops cycling on click; status changes move into the menu.
+- One menu, opened by right-click, `⋯` on hover, Shift+F10 / ContextMenu on a focused row:
+  Start now, Run next, Stop after this · Send to tab ▸, Move to workstream ▸ (with New
+  workstream…), Mark for review ▸ (you / agent) · Park/Unpark, Unassign, Delete (confirm
+  inside the menu). Every item is words; no `title=` tooltips (use `Tooltip.svelte` where any
+  tooltip remains).
+- The guards the old buttons had carry over verbatim: Start/Park held while a prerequisite is
+  unfinished (`hasUnmetDeps`), a dropped row offers Restore, unclaimed rows offer Claim.
+- The unclaimed / parked / done / dropped toggles move to a footer.
+- Menu component: reuse an existing context-menu component if the app has one (check the tab
+  strip and the Files column first); otherwise one small shared component, since the
+  workstream heading needs the same menu.
+
+## 4. Step 2: ordering and workstreams
+
+- **Workstream order = stored list order.** Replace the alphabetical sort with list order;
+  loose ("No workstream") stays last. New `tasksStore.reorderWorkstreams(ws, ids)` +
+  `persist`. Agent-created workstreams append, so they land after the human's order.
+- **Drag** (pointer events, not HTML5 DnD, matching the Files column's ghost-line approach):
+  reorder within a workstream, move between workstreams, reorder workstream blocks by their
+  heading. Alt+↑/↓ moves a focused row. Drop indicator is a line; commit once on drop.
+- **Multi-select**: Shift/Cmd-click; a bar offers Group into new workstream, Send to tab, Park;
+  the row menu acts on the selection.
+- **New workstream**: from the drag drop zone under the list, the selection bar, the row menu,
+  and + ▸ New workstream in the header. Rename by double-click on a heading (uses the existing
+  `renameWorkstream`). Renaming "No workstream" creates a workstream and moves the loose rows
+  into it.
+- **An empty heading made in the panel is component state** until a task joins it (Rust prunes
+  empty workstreams on persist; don't fight that).
+- `listTasks` already returns rows in list order; the priming line gains one sentence: "the
+  order of your list is the order to work in."
+
+## 5. Step 3: send to tab
+
+- Targets: agent tabs in the SAME workspace, minus strip-hidden tabs (`isStripHidden`: Hive,
+  services) and the tab itself. Cross-workspace is out of scope.
+- Writes `tab_id` (and appends to the end of the target's order). Because the HUMAN pressed
+  it, a short notice is typed into the target through `deliverHuman`, the way Do it is:
+  "Your human handed you a task: <title> (id …). It's at the end of your list." It does not
+  start it. The receipt says what reached the agent, with the same `told` wording Do it uses.
+- Drag onto a tab in `TerminalTabs`: the tab strip becomes a drop target only while a task
+  drag is in progress. Workstream menu: Send workstream to tab (all its unfinished rows).
+- Undo on the toast restores the previous `tab_id`s.
+
+## 6. Steps 4–5: review kinds and auto-continue
+
+### 6.1 Data
+
+- `Task.reviewer: String` — `""` | `"human"` | `"agent"`, `#[serde(default)]`, a string never an
+  enum (memory: serde-enum-variant-downgrade-wipe). **An empty value means plain review that
+  waits for the human**, so rows already in Review before this ships are never swept into an
+  agent review pass. `"agent"` is STAMPED when a task moves into `review` without a reviewer
+  (MCP `updateTasks` and the panel), per the decided default.
+- `Task.review_rounds: u32`, `serde(default)`. Incremented when an agent review sends a task
+  back to `todo`. A second agent review of the same task is turned into `reviewer: "human"`
+  by maiTerm, so an agent can't loop on its own reviews.
+- `Tab.auto_continue: bool` and `Tab.stop_after: Option<String>` (task id), `serde(default)`.
+  Reload carries them (whole-record carry). Duplicate / clone clears both
+  (`clone_workspace_with_id_mapping`, `duplicateTab`). Not in the share allowlist (default).
+- TS mirrors in `tauri/types.ts`; `cargo check --tests` after the schema change.
+
+### 6.2 MCP and priming
+
+- `updateTasks` accepts `reviewer`; `listTasks` returns it.
+- Priming explains: list order is run order; moving to Review defaults to agent review; set
+  `reviewer: "human"` when the work needs a person (a UI to look at, a decision, a real host).
+- Remember MCP runs against the INSTALLED build: live testing of agent behaviour needs a deploy.
+
+### 6.3 The engine (`stores/autoContinue.svelte.ts`)
+
+Pure decisions in `src/lib/tasks/model.ts` (unit-tested): `runOrder(tabTasks, workstreams)`,
+`nextRunnable(order, stopAfter)` (skips blocked, dependency-held, parked, dropped, review;
+returns null at the stop line), `workstreamFinished(order, wsId)`.
+
+- **Fires on the `agent-hook-stop` EDGE**, never on the idle level, only when `!error &&
+  !gate_held`, and only for this window's tabs with `auto_continue` on, not strip-hidden, not
+  in a suspended workspace. A persisted "on" therefore does nothing at launch until a turn ends.
+- **At most one advance per stop**: key by tab + the stop event (hook events can arrive twice).
+- On a stop: if the tab still has an Active task, do nothing and show "Paused: the agent
+  stopped with ‹title› still Active" in the panel. No nagging.
+- Otherwise, in order: if the workstream of the task that just left Active is finished and has
+  `reviewer: "agent"` rows → send the **review notice** (§6.4). Else if the stop line was reached
+  → stop. Else `nextRunnable` → send the **next-task notice**. Else → queue finished.
+- **Turning the switch on at an idle agent with nothing Active starts the first task at once**
+  (no stop is coming). Turning it on mid-turn waits for the turn to end.
+- **Delivery**: a new `overlordStore.queueTask(id)` beside `startTask`, sharing
+  `deliverHuman` but: no Overlord relay, and the status moves to Active only when the notice
+  was delivered or is held. If it is dropped or the tab is unreachable, auto-continue switches
+  itself off with a panel line saying why. The ledger records it as `auto_continue`.
+- **Stopping**: switch off, clear `stop_after`, toast "Stopped at your line" / "Queue finished"
+  plus the count waiting for your review, via `dispatch()` with `source.tabId` (so mute works).
+
+### 6.4 Notices
+
+Framed so the agent knows where they came from, e.g. `⟦QUEUE⟧`:
+
+- Next task: the title, detail, id, and "N more before the stop line". "Finish anything in
+  progress first" is not needed (it only fires with nothing Active).
+- Review pass: the workstream name and its `reviewer: "agent"` tasks with ids; review each
+  with a reviewer that hasn't seen the work (in Claude, parallel subagents); record each result
+  on its task — Done, back to To-do with the finding as a note, or `reviewer: "human"`.
+- A fix sent back to To-do sits in an earlier workstream, so walking from the top takes fixes
+  first with no special case.
+
+## 7. Step 6 (behind a blocker): start the next task while reviewers run
+
+Only after steps 1–5 work. The review notice would ask the agent to commit, start its
+reviewers in the background against that commit, and end its turn; the turn-end then advances
+to the next workstream. Needs: the human's OK for maiTerm's notice to ask agents to commit,
+and a live check that Claude fires Stop while background subagents run (the `gate_held`
+comment suggests it does).
+
+## 8. Phone (behind a blocker)
+
+`reviewer` on a task served to the phone is a wire change, so `protocolVersion` bumps
+(docs/mailink-protocol.md §13.5). v1 proposal: serve `reviewer` and the queue-finished push;
+no phone controls for auto-continue yet.
+
+## 9. Docs and tests
+
+- docs/tasks.md §3 (fields), §6 (panel), CLAUDE.md data-model lines for the new Tab fields.
+- Vitest for the model functions; Rust tests for the serde defaults and the duplicate clear.
+- Live: a real queue of three tasks across two workstreams in a dev tab, auto-continue on,
+  confirm one advance per stop, the review pass at the workstream boundary, and the stop line.
