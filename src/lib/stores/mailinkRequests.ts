@@ -15,12 +15,33 @@
 import * as commands from '$lib/tauri/commands';
 import { overlordStore } from '$lib/stores/overlord.svelte';
 import { tasksStore } from '$lib/stores/tasks.svelte';
+import { workspacesStore } from '$lib/stores/workspaces.svelte';
+import { autoContinueStore } from '$lib/stores/autoContinue.svelte';
+import { agentStateStore } from '$lib/stores/agentState.svelte';
+import { isStripHidden } from '$lib/workspace/hiddenTabs';
+import type { Tab, Workspace } from '$lib/tauri/types';
 import { error as logError } from '@tauri-apps/plugin-log';
 
 export interface MailinkRequest {
   request_id: string;
   verb: string;
   args: Record<string, unknown>;
+}
+
+function findTab(tabId: string): { ws: Workspace; tab: Tab } | null {
+  for (const ws of workspacesStore.workspaces) {
+    for (const pane of ws.panes) {
+      const tab = pane.tabs.find((t) => t.id === tabId);
+      if (tab) return { ws, tab };
+    }
+  }
+  return null;
+}
+
+/** What the phone's auto-continue writes answer with: the state after the call. */
+function queueState(tabId: string) {
+  const { on, stopAfter } = workspacesStore.autoContinueOf(tabId);
+  return { autoContinue: on, stopAfter, queueNote: autoContinueStore.reasonFor(tabId) };
 }
 
 export async function handleMailinkRequest(req: MailinkRequest): Promise<void> {
@@ -109,6 +130,37 @@ export async function handleMailinkRequest(req: MailinkRequest): Promise<void> {
         } else {
           const r = await overlordStore.runBlockerCommand(a.id, a.askedAt, 'phone');
           result = r.ran ? { ran: r.where } : { error: r.detail };
+        }
+        break;
+      }
+      case 'autoContinue.set':
+      case 'autoContinue.stopAfter': {
+        // v0.32 (docs/mailink-protocol.md §13.6): the tasks panel's switch and stop line, from
+        // the phone. Rust checked the tab already; this re-checks at the moment it acts, against
+        // this window's own copy, as the engine does.
+        const tabId = a.tabId;
+        const tab = typeof tabId === 'string' ? findTab(tabId) : null;
+        if (typeof tabId !== 'string' || !tab) result = { error: 'That tab is not in this window.' };
+        else if (isStripHidden(tab.tab)) result = { error: 'Auto-continue is for the tabs in the strip, not a Hive agent or a stack service.' };
+        else if (tab.ws.suspended) result = { error: "That tab's workspace is suspended. Resume it first." };
+        else if (verb === 'autoContinue.set') {
+          const on = (req.args ?? {}).on;
+          if (typeof on !== 'boolean') result = { error: 'on must be true or false' };
+          else {
+            // The panel's own rule: switched on at an idle agent, the first task starts now.
+            const agentIdle = agentStateStore.getState(tabId)?.state === 'idle';
+            await autoContinueStore.setOn(tabId, on, agentIdle);
+            result = { ...queueState(tabId), agentIdle };
+          }
+        } else {
+          const taskId = (req.args ?? {}).taskId ?? null;
+          if (taskId !== null && typeof taskId !== 'string') result = { error: 'taskId must be a string or null' };
+          else if (taskId && !tasksStore.forWorkspace(tab.ws.id).some((t) => t.id === taskId && t.tab_id === tabId)) {
+            result = { error: "That task isn't one of this tab's." };
+          } else {
+            await autoContinueStore.setStopAfter(tabId, taskId);
+            result = queueState(tabId);
+          }
         }
         break;
       }

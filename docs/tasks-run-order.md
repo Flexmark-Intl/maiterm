@@ -195,6 +195,12 @@ background subagents run (the `gate_held` comment suggests it does).
 - The phone app (its own repo) needs the matching UI; the desktop side ships first, and an
   older phone simply ignores the new fields.
 
+**Desktop side built 2026-11-29 as maiLink 0.32** (docs/mailink-protocol.md §13.6): the routes
+cross into the owning window (`autoContinue.set` / `autoContinue.stopAfter` in
+`stores/mailinkRequests.ts`), the paused/stopped reason is published to Rust
+(`stores/queueNotes.svelte.ts` → `mailink/queue.rs`), and the engine's `stop()` rings the
+`queue` doorbell. Not yet tried with a phone.
+
 ## 9. Docs and tests
 
 - docs/tasks.md §3 (fields), §6 (panel), CLAUDE.md data-model lines for the new Tab fields.

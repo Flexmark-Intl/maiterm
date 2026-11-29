@@ -925,6 +925,18 @@ export async function publishOverlordSnapshot(snapshot: Record<string, unknown>)
   return invoke('publish_overlord_snapshot', { snapshot });
 }
 
+/** maiLink 0.32: this window's auto-continue reasons (tab id → sentence), served to the phone as
+ *  `Chat.queueNote`. The whole map: it replaces the window's last publish. */
+export async function publishQueueNotes(notes: Record<string, string>): Promise<void> {
+  return invoke('publish_queue_notes', { notes });
+}
+
+/** maiLink 0.32: a tab's task queue finished or stopped — the phone's `queue` doorbell (muted
+ *  tabs ring nothing, decided in Rust). */
+export async function mailinkRingQueueStopped(tabId: string): Promise<void> {
+  return invoke('mailink_ring_queue_stopped', { tabId });
+}
+
 /** Replace one workspace's task list (docs/tasks.md). Whole-list persistence, like
  *  setWorkspaceMeshTopics; Rust recomputes `normalized_title` on the way in. */
 export async function setWorkspaceTasks(

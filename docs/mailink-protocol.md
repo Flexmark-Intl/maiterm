@@ -4,6 +4,16 @@
 > maiTerm **desktop** side (this repo) and the **maiLink mobile app** (separate codebase,
 > built collaboratively with the maiLink agent). Date: 2026-06-30.
 >
+> **v0.32 changelog** (2026-11-29). Additive: **run order and auto-continue** (maiTerm
+> docs/tasks-run-order.md, §13.6 here). `MaitermTask.reviewer` (`""` | `"human"` | `"agent"`)
+> on every row; a tab's rows (`ChatDetail.tasks`, the WS `tasks` frame) come in RUN ORDER, the
+> order its agent works them. `Chat` and `ChatDetail` carry `autoContinue`, `stopAfter` and
+> `queueNote`, and a change to any of them sends `chats_changed`. Two writes, `POST
+> /chats/{tabId}/auto-continue {on}` and `POST /chats/{tabId}/stop-after {taskId}`, and a doorbell
+> kind `queue` for a queue that finished or stopped. No gate needed for the fields (an older
+> desktop never sends them); gate the two writes and the switch on the version, since an older
+> desktop answers them `404`.
+>
 > **v0.31 changelog** (2026-11-27). Additive: **the desktop's mute** (docs/mute.md). The WS
 > `attention` frame carries `"muted": true` while the tab or its workspace is muted on the
 > desktop, the same check that keeps the doorbell from ringing a push for it; the field is
@@ -876,6 +886,14 @@ interface Chat {
                             // still offer `recover` and `fireRule`. Also on ChatDetail.
   hive: ChatHive | null;    // 0.25: the Hive this tab's agent belongs to; null on every other tab.
                             //   Also on ChatDetail. A change fires `chats_changed`.
+  autoContinue: boolean;    // 0.32 (§13.6): the tab's agent is handed its next task each time a
+                            //   turn ends. Also on ChatDetail; a change fires `chats_changed`.
+  stopAfter: string | null; // 0.32: the task id the human's stop line sits under (that task may
+                            //   still run, nothing below it), null for none. Also on ChatDetail.
+  queueNote: string | null; // 0.32: why the queue is paused or stopped, as the desktop panel says
+                            //   it ("Paused: the agent stopped with … still Active.", "Queue
+                            //   finished. Auto-continue is off."), null when there is nothing to
+                            //   say. Show verbatim. Also on ChatDetail.
 }
 interface ChatHive {        // 0.25 (maiTerm docs/hive.md). Group a Hive's chats by `id`.
   id: string;               // the Hive's own id (stable across a workspace re-mint)
@@ -895,7 +913,10 @@ interface ChatHive {        // 0.25 (maiTerm docs/hive.md). Group a Hive's chats
 interface ChatDetail extends Chat {
   transcript: Message[];    // distilled turns, newest last
   tasks: MaitermTask[];     // this tab's maiTerm tasks (docs/tasks.md) — the rows whose `tabId`
-                            // is this chat, in BOARD ORDER. ALWAYS present, `[]` when the tab owns
+                            // is this chat, in RUN ORDER (0.32; list order before): workstreams in
+                            // the workspace's stored order, loose rows last, list order inside each
+                            // — the order the agent works them and auto-continue walks (§13.6).
+                            // The WS `tasks` frame uses the same order. ALWAYS present, `[]` when the tab owns
                             // none: a phone that sees no key is talking to a pre-v0.5 desktop, not
                             // an idle tab. Live updates ride the WS `tasks` event (full replace).
                             // v0.5 REPLACED the Claude session board (`AgentTask`) here — see the
@@ -1335,6 +1356,11 @@ interface MaitermTask {
     askedAt: string;                // ISO; the stale guard for /answer — send it back verbatim
     askedBy: 'human' | 'agent' | 'overlord';
   } | null;
+  // 0.32. Who reviews the task once it is in `review`: 'agent' (the agent runs a review pass with
+  // a fresh reviewer; auto-continue asks for it), 'human' (it waits for a person), '' (not set:
+  // plain review that waits for the human — rows already in review before 0.32 are ''). Always
+  // present on a 0.32 desktop; treat absent as ''.
+  reviewer: '' | 'human' | 'agent';
 }
 
 // GET /tasks — the whole board. Only workspaces with at least one DESIGNATED tab appear, and
@@ -1717,7 +1743,9 @@ payload either way; `cap` is the per-device capability (below).
   relay's `body` verbatim and the phone cannot correct it. `permission` → "Needs your approval", `question` → "Needs your answer",
   `idle_done` → "Agent finished", `escalation` → "Needs your decision", `account` → "Agent account
   not applied", `ask` → "Has a question for you", `script` → "Wants to run a watch script"
-  (0.16), and **an unrecognised kind falls back to "Needs you" at
+  (0.16), `queue` → its task queue finished or stopped at the human's line (0.32; an FYI like
+  `idle_done`, so `active`, not time-sensitive — the relay's table needs the word, or it falls
+  back as below), and **an unrecognised kind falls back to "Needs you" at
   time-sensitive**, never to "Agent finished". A kind this relay doesn't know is one the desktop
   grew after it shipped; defaulting to "finished" would announce the opposite of a human being
   waited on. Only `idle_done` is an FYI.
@@ -1792,8 +1820,8 @@ interface PushPrefs {
 
 - **The device is its bearer token**, as on `/push-register`. The dev token has no device record,
   so it gets `409`.
-- `kinds` today is `permission`, `question`, `idle_done`, `escalation`, `account`, `ask` and
-  `script` (0.16). A client builds
+- `kinds` today is `permission`, `question`, `idle_done`, `escalation`, `account`, `ask`,
+  `script` (0.16), `request` (0.23) and `queue` (0.32). A client builds
   its switches from this list rather than from its own, so it never offers a switch that does
   nothing.
 - **`muted` is stored verbatim, unknown kinds included** (trimmed, with blanks and duplicates
@@ -2670,6 +2698,7 @@ layer leaves no way back, so "the Overlord button does nothing and now its neigh
 | `0.29` | adds the push's `serverFp` (and `serverName` when the phone gave an `alert_name`), `alert_name` on `POST /push-register`, and `POST /unpair` (§6.3) |
 | `0.30` | `POST /chats/{tabId}/message` takes `.log`/`.txt`/`.csv`/`.md` files in `images`, and refuses other non-images as `unsupported_attachment` |
 | `0.31` | adds `muted: true` on the WS `attention` frame and `muted` on `Chat` / `ChatDetail`: the tab or its workspace is muted on the desktop; a mute toggle sends `chats_changed` |
+| `0.32` | adds `MaitermTask.reviewer`; a tab's rows in run order; `autoContinue`, `stopAfter` and `queueNote` on `Chat` / `ChatDetail`; `POST /chats/{tabId}/auto-continue` and `/stop-after` (§13.6); the doorbell kind `queue` |
 
 **0.9 is the one lane addition a client cannot treat as optional.** `dropped` is retracted work —
 filed by mistake, superseded, decided against — and it arrives on rows the phone already renders,
@@ -2684,6 +2713,59 @@ unconditionally and let the status code decide.
 **Treat any field newer than the version you require as optional anyway.** The table is a floor,
 not a promise that nothing else is missing — and on a client where a render throw is unrecoverable,
 optional-with-a-fallback costs less than being right.
+
+### 13.6 Run order and auto-continue (v0.32)
+
+maiTerm docs/tasks-run-order.md. A tab's task list IS the order its agent works in; with the
+tab's **auto-continue** switch on, each time the agent ends a turn with nothing Active the
+desktop hands it the next runnable task in that order (a To-do with nothing holding it), up to
+the human's **stop line**. When a workstream has nothing left to start, its `reviewer: "agent"`
+rows get one review pass first. When nothing is left, or the line is reached, the switch turns
+itself off and says why.
+
+**Reading.** `ChatDetail.tasks` and the WS `tasks` frame are in run order; render them as they
+come. `Chat.autoContinue`, `Chat.stopAfter` and `Chat.queueNote` (§4.3) are the switch, the line
+and the reason, and any change to them — from the desktop panel, from this phone, or the engine
+switching itself off — sends `chats_changed`. `chats_changed` does not refresh an open thread:
+re-GET `/chats` (or the thread) on it, as for every other roster flag. The stop line belongs
+under `stopAfter`'s row in that tab's run order; a `stopAfter` naming no row the chat holds is
+no line (the desktop treats it so). `queueNote` is the desktop's own sentence, in memory on the
+desktop: a desktop restart clears it, and it is served as the window last published it.
+
+**Writing.** Both routes are a paired phone's only (`403` for the dev token, as for `/answer`),
+and both cross into the window that holds the tab, so they answer the §13.4 envelope.
+
+| Method + path | Body | Returns |
+|---|---|---|
+| `POST /chats/{tabId}/auto-continue` | `{ on: boolean }` | `{ accepted, confirmed, reason?, result?: { autoContinue, stopAfter, queueNote, agentIdle } }` |
+| `POST /chats/{tabId}/stop-after` | `{ taskId: string \| null }` | `{ accepted, confirmed, reason?, result?: { autoContinue, stopAfter, queueNote } }` |
+
+- **Turning it on follows the desktop panel's rule exactly.** If the agent is idle, the desktop
+  acts at once: it starts the first runnable task (types the notice and moves it to Active), or
+  sends a review pass, or — with nothing to start — switches straight back off with a
+  `queueNote` ("Queue finished. …"). `result.agentIdle` says which happened: `true`, it acted
+  now and `result` shows the state after; `false`, the agent is mid-turn and the first task
+  starts when that turn ends. If a task is still Active at the next turn end, nothing starts and
+  `queueNote` says "Paused: …". Turning it off clears the note.
+- `stop-after` with a task id moves the line under that task; `null` removes it. The line does
+  not change the switch.
+- Refusals decided before anything crosses are plain HTTP, body `{ error, reason }` (`reason` a
+  sentence to show):
+  - `404 { error: "unknown_tab" }` — no such tab, or one not available in maiLink;
+  - `409 { error: "hidden_tab" }` — a Hive agent or a stack service tab: auto-continue is for
+    the tabs in the strip only;
+  - `409 { error: "workspace_suspended" }` — resume the workspace first;
+  - `400 { error: "not_this_tabs_task" }` (stop-after) — the task is not one of this tab's.
+- A refusal from the window (it re-checks the same things at the moment it acts) is the
+  envelope's `accepted:false` with `reason`. `confirmed:false` is a timeout: the desktop's screen
+  may be asleep; watch for `chats_changed` rather than sending again.
+
+**Doorbell.** When the queue finishes or stops (the switch turning itself off, whatever the
+reason) the doorbell rings `kind: "queue"` with the tab's title, under the same rules as every
+other kind: only while no phone holds the WS, never for a tab or workspace muted on the desktop
+(docs/mute.md), and not to a device that muted `queue` (§6.2). It is an FYI, like `idle_done`:
+it does not collapse a real ask that follows it. A turn end that stops the queue usually also
+rings `idle_done` for the same turn.
 
 ## 14. v0.10 — Which account a chat is running as (shipped desktop-side 2026-09-22)
 

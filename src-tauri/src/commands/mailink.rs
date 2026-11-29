@@ -91,3 +91,22 @@ pub fn mailink_remove_device(
     log::info!("[maiLink] removed device {device_id}");
     Ok(())
 }
+
+/// v0.32 (docs/mailink-protocol.md §13.6): this window's auto-continue reasons (tab id → the
+/// panel's sentence), served as `Chat.queueNote`. The whole map each time: it replaces the
+/// window's last one (`mailink/queue.rs`). The reason lives only in the webview's
+/// `autoContinueStore`, so the frontend publishes and Rust serves — §13.1.
+#[tauri::command]
+pub fn publish_queue_notes(window: tauri::Window, notes: std::collections::HashMap<String, String>) -> Result<(), String> {
+    crate::mailink::queue::publish(window.label(), notes);
+    Ok(())
+}
+
+/// v0.32: the auto-continue engine switched a tab's queue off (finished, stopped at the line, or
+/// could not go on). Rings the phone's doorbell `kind: "queue"` when no phone is connected;
+/// a muted tab or workspace rings nothing (`ring_devices`).
+#[tauri::command]
+pub fn mailink_ring_queue_stopped(state: State<'_, Arc<AppState>>, tab_id: String) -> Result<(), String> {
+    crate::mailink::queue::ring_stopped(&state, &tab_id);
+    Ok(())
+}

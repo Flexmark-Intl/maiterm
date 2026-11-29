@@ -148,6 +148,9 @@ fn task_view(
         // "blocked" (`Task::settle_blocker`). `decision` and `action` are the human's to
         // answer, through `POST /tasks/{id}/answer` with `askedAt` as the stale guard.
         "blocker": t.blocker.as_ref().map(|b| blocker_view(b, &named, claude, run_in_title)),
+        // v0.32: who reviews it once it is in review — "" (unset: waits for the human),
+        // "human" or "agent". Always stated.
+        "reviewer": t.reviewer,
     })
 }
 
@@ -350,8 +353,26 @@ fn workstream_name<'a>(ws: &'a Workspace, id: Option<&str>) -> Option<&'a str> {
         .map(|w| w.name.as_str())
 }
 
-/// The tasks assigned to one tab, in board order. Empty when the tab owns none — the caller
-/// serializes that as `[]`, never omits it. Callers gate on designation first (see module doc).
+/// A workspace's rows in RUN ORDER — the order an agent works its list in and auto-continue walks
+/// it (docs/tasks-run-order.md; twin of `runOrder` in src/lib/tasks/runOrder.ts, change the two
+/// together): workstreams in their stored order, loose rows last, list order inside each. A row
+/// naming a workstream that no longer exists runs with the loose ones. Filtered to one tab, it is
+/// that tab's run order.
+fn run_order(ws: &Workspace) -> Vec<&Task> {
+    let rank = |t: &Task| {
+        t.workstream_id
+            .as_deref()
+            .and_then(|id| ws.workstreams.iter().position(|w| w.id == id))
+            .unwrap_or(ws.workstreams.len())
+    };
+    let mut rows: Vec<&Task> = ws.tasks.iter().collect();
+    rows.sort_by_key(|t| rank(t)); // stable: list order inside a group
+    rows
+}
+
+/// The tasks assigned to one tab, in run order (v0.32; list order before). Empty when the tab
+/// owns none — the caller serializes that as `[]`, never omits it. Callers gate on designation
+/// first (see module doc).
 pub(crate) fn tasks_for_tab(app: &AppState, tab_id: &str) -> Vec<Value> {
     let designated = designated_set(app);
     let data = app.app_data.read();
@@ -360,7 +381,7 @@ pub(crate) fn tasks_for_tab(app: &AppState, tab_id: &str) -> Vec<Value> {
     for win in &data.windows {
         let parked = parked_ids(win);
         for ws in &win.workspaces {
-            for t in ws.tasks.iter().filter(|t| t.tab_id.as_deref() == Some(tab_id)) {
+            for t in run_order(ws).into_iter().filter(|t| t.tab_id.as_deref() == Some(tab_id)) {
                 out.push(task_view(
                     t,
                     ws,
@@ -394,7 +415,9 @@ pub(crate) fn tab_change_keys(app: &AppState) -> HashMap<String, u64> {
     for win in &data.windows {
         let parked = parked_ids(win);
         for ws in &win.workspaces {
-            for t in &ws.tasks {
+            // In run order, so the key moves when the order does — a workstream moved up the
+            // list reorders every tab's rows without touching one of them.
+            for t in run_order(ws) {
                 let Some(tab) = t.tab_id.as_deref() else { continue };
                 let h = hashers.entry(tab).or_default();
                 t.id.hash(h);
@@ -405,6 +428,7 @@ pub(crate) fn tab_change_keys(app: &AppState) -> HashMap<String, u64> {
                 t.blocked_by.hash(h);
                 t.updated_at.hash(h);
                 t.workstream_id.hash(h);
+                t.reviewer.hash(h);
                 workstream_name(ws, t.workstream_id.as_deref()).hash(h);
                 titles.get(tab).copied().hash(h);
                 // A re-ask stamps a new asked_at; that is what the phone has to hear about.
@@ -1100,6 +1124,44 @@ mod tests {
         // An empty log is `[]`, stated, for the same reason.
         assert_eq!(t2["notes"], serde_json::json!([]));
         assert!(tasks_for_tab(&app, "nobody").is_empty());
+    }
+
+    #[test]
+    fn a_tabs_rows_come_in_run_order_with_their_reviewer_and_a_reorder_moves_the_key() {
+        let (app, tab) = fixture();
+        let stream = |id: &str| Workstream {
+            id: id.into(),
+            name: id.into(),
+            normalized_name: id.into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        {
+            let mut data = app.app_data.write();
+            let ws = &mut data.windows[0].workspaces[0];
+            ws.workstreams.push(stream("ws-2"));
+            // List order: loose t2 sits between them; t5 names a workstream that is gone.
+            ws.tasks.push(task("t5", "Stray", Some(&tab), Some("deleted-ws")));
+            ws.tasks.push(task("t6", "Second stream", Some(&tab), Some("ws-2")));
+            ws.tasks.push(task("t7", "First stream, later", Some(&tab), Some("ws-1")));
+            ws.tasks.iter_mut().find(|t| t.id == "t7").unwrap().reviewer = "agent".into();
+        }
+        let ids = |app: &AppState| -> Vec<String> {
+            tasks_for_tab(app, &tab).iter().map(|r| r["id"].as_str().unwrap().to_string()).collect()
+        };
+        // Workstreams in stored order, list order inside each, loose (and orphaned) last.
+        assert_eq!(ids(&app), vec!["t1", "t7", "t6", "t2", "t5"]);
+        let rows = tasks_for_tab(&app, &tab);
+        assert_eq!(rows[1]["reviewer"], "agent");
+        assert_eq!(rows[0]["reviewer"], "", "unset is stated as an empty string");
+
+        let k0 = tab_change_key(&app, &tab);
+        app.app_data.write().windows[0].workspaces[0].workstreams.reverse();
+        assert_eq!(ids(&app), vec!["t6", "t1", "t7", "t2", "t5"]);
+        assert_ne!(tab_change_key(&app, &tab), k0, "a workstream move reorders the phone's list");
+        let k1 = tab_change_key(&app, &tab);
+        app.app_data.write().windows[0].workspaces[0].tasks.iter_mut().find(|t| t.id == "t2").unwrap().reviewer = "human".into();
+        assert_ne!(tab_change_key(&app, &tab), k1, "a reviewer change reaches the phone");
     }
 
     #[test]

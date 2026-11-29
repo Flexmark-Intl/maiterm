@@ -1099,6 +1099,8 @@ pub fn run() {
             commands::mailink::mailink_set_enabled,
             commands::mailink::mailink_list_devices,
             commands::mailink::mailink_remove_device,
+            commands::mailink::publish_queue_notes,
+            commands::mailink::mailink_ring_queue_stopped,
             commands::overlord::get_overlord_tab_facts,
             commands::overlord::get_tabs_last_activity,
             commands::overlord::get_agent_reply_since,

@@ -171,6 +171,8 @@ function createAutoContinueStore() {
     setReason(tabId, `${why} Auto-continue is off.`);
     // Through dispatch with the tab as source, so a muted tab stays quiet (docs/mute.md).
     void dispatch(finished ? 'Task queue finished' : 'Task queue stopped', why, finished ? 'success' : 'info', { tabId });
+    // The phone's doorbell (maiLink 0.32, kind `queue`); Rust skips a muted tab.
+    void import('$lib/tauri/commands').then((c) => c.mailinkRingQueueStopped(tabId)).catch(() => {});
   }
 
   return {

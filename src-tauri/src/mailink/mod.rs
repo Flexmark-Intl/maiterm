@@ -48,6 +48,7 @@ pub(crate) mod board;
 pub(crate) mod follow_ups;
 pub(crate) mod inline_image;
 pub(crate) mod draft_hold;
+pub(crate) mod queue;
 pub(crate) mod overlord;
 pub(crate) mod rpc;
 pub(crate) mod transcript;
@@ -163,6 +164,16 @@ fn tool_key(c: &Value) -> String {
         "{}\u{1}{}",
         c.get("tool").and_then(|v| v.as_str()).unwrap_or(""),
         c.get("detail").and_then(|v| v.as_str()).unwrap_or(""),
+    )
+}
+
+/// The diff key for a tab's auto-continue (v0.32, §13.6): the switch, the stop line and the note.
+fn queue_key(c: &Value) -> String {
+    format!(
+        "{}\u{1}{}\u{1}{}",
+        c["autoContinue"].as_bool().unwrap_or(false),
+        c["stopAfter"].as_str().unwrap_or(""),
+        c["queueNote"].as_str().unwrap_or(""),
     )
 }
 
@@ -442,6 +453,9 @@ fn build_router(api: ApiState) -> Router {
         )
         .route("/mailink/v1/chats/{tab_id}/new", post(post_new_conversation))
         .route("/mailink/v1/chats/{tab_id}/rename", post(post_rename))
+        // v0.32 (§13.6): the auto-continue switch and the stop line.
+        .route("/mailink/v1/chats/{tab_id}/auto-continue", post(post_auto_continue))
+        .route("/mailink/v1/chats/{tab_id}/stop-after", post(post_stop_after))
         .route(
             "/mailink/v1/chats/{tab_id}/resume-workspace",
             post(post_resume_workspace),
@@ -537,7 +551,7 @@ async fn heartbeat(State(s): State<ApiState>) -> Json<Value> {
 /// stopped answering the only question it exists to answer. That is not hypothetical: `windowLabel`,
 /// `rules` and `agentTabIds` were added under an unchanged "0.5" and a phone that assumed them
 /// present crashed its Overlord screen against a desktop that predated them.
-const PROTOCOL_VERSION: &str = "0.31";
+const PROTOCOL_VERSION: &str = "0.32";
 
 /// GET /mailink/v1/chats — the maiLink-native tabs as chats, with live agent state.
 async fn chats_list(
@@ -2782,6 +2796,121 @@ async fn post_rename(
     Ok(Json(json!({ "ok": true, "title": title })))
 }
 
+// ─── Auto-continue (v0.32, §13.6) ──────────────────────────────────────────────────────────
+
+#[derive(serde::Deserialize)]
+struct AutoContinueBody {
+    on: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StopAfterBody {
+    /// `null` (or absent) removes the line.
+    #[serde(default)]
+    task_id: Option<String>,
+}
+
+/// A refusal decided before anything crosses into a window: a status and `{error, reason}`.
+type Refusal = (StatusCode, Json<Value>);
+
+fn refusal(code: StatusCode, error: &str, reason: &str) -> Refusal {
+    (code, Json(json!({ "error": error, "reason": reason })))
+}
+
+/// The window an auto-continue write for `tab_id` goes to, or why it doesn't go anywhere. The
+/// window re-checks the tab when it acts (the engine's own `placeOf` gate), so this is the answer
+/// the phone can be given without waiting on a webview that may be asleep. `stop_task`: the task
+/// a stop line would sit under, which must be one of THIS tab's.
+fn auto_continue_target(app: &AppState, tab_id: &str, stop_task: Option<&str>) -> Result<String, Refusal> {
+    let meta = designated_tabs(app)
+        .into_iter()
+        .find(|t| t.tab_id == tab_id)
+        .ok_or_else(|| refusal(StatusCode::NOT_FOUND, "unknown_tab", "That tab isn't on this desktop, or isn't available in maiLink."))?;
+    if meta.strip_hidden {
+        return Err(refusal(
+            StatusCode::CONFLICT,
+            "hidden_tab",
+            "Auto-continue is for the tabs in the strip, not a Hive agent or a stack service.",
+        ));
+    }
+    if meta.workspace_suspended {
+        return Err(refusal(StatusCode::CONFLICT, "workspace_suspended", "That tab's workspace is suspended. Resume it first."));
+    }
+    if let Some(task) = stop_task {
+        let mine = app
+            .app_data
+            .read()
+            .windows
+            .iter()
+            .flat_map(|w| &w.workspaces)
+            .filter(|ws| ws.id == meta.workspace_id)
+            .flat_map(|ws| &ws.tasks)
+            .any(|t| t.id == task && t.tab_id.as_deref() == Some(tab_id));
+        if !mine {
+            return Err(refusal(StatusCode::BAD_REQUEST, "not_this_tabs_task", "That task isn't one of this tab's."));
+        }
+    }
+    Ok(meta.window_label)
+}
+
+/// `POST /chats/{tabId}/auto-continue {on}` — the panel's switch, from the phone. Crosses into
+/// the window that holds the tab, which runs `autoContinueStore.setOn` exactly as the panel does:
+/// switched on at an idle agent it starts the first task at once. Human-only like `/answer`:
+/// with the switch on, maiTerm types tasks into the agent with the human's authority, and the
+/// dev token is readable by every agent on this machine.
+async fn post_auto_continue(
+    State(s): State<ApiState>,
+    headers: HeaderMap,
+    Path(tab_id): Path<String>,
+    Json(body): Json<AutoContinueBody>,
+) -> Response {
+    if let Err(code) = authorize_human(&s, &headers) {
+        return code.into_response();
+    }
+    let window = match auto_continue_target(&s.app, &tab_id, None) {
+        Ok(w) => w,
+        Err(r) => return r.into_response(),
+    };
+    let out = overlord_act(&s, &window, "autoContinue.set", json!({ "tabId": tab_id, "on": body.on })).await;
+    log::info!(
+        "[maiLink] auto-continue {} on {}: accepted={} confirmed={} reason={}",
+        if body.on { "on" } else { "off" },
+        tab_id.chars().take(8).collect::<String>(),
+        out.0["accepted"],
+        out.0["confirmed"],
+        out.0["reason"]
+    );
+    out.into_response()
+}
+
+/// `POST /chats/{tabId}/stop-after {taskId}` — move the stop line under one of the tab's tasks,
+/// or remove it with `null`. Through the window like the switch, so the engine and the panel
+/// see it the moment it lands.
+async fn post_stop_after(
+    State(s): State<ApiState>,
+    headers: HeaderMap,
+    Path(tab_id): Path<String>,
+    Json(body): Json<StopAfterBody>,
+) -> Response {
+    if let Err(code) = authorize_human(&s, &headers) {
+        return code.into_response();
+    }
+    let window = match auto_continue_target(&s.app, &tab_id, body.task_id.as_deref()) {
+        Ok(w) => w,
+        Err(r) => return r.into_response(),
+    };
+    let out = overlord_act(&s, &window, "autoContinue.stopAfter", json!({ "tabId": tab_id, "taskId": body.task_id })).await;
+    log::info!(
+        "[maiLink] stop line on {}: accepted={} confirmed={} reason={}",
+        tab_id.chars().take(8).collect::<String>(),
+        out.0["accepted"],
+        out.0["confirmed"],
+        out.0["reason"]
+    );
+    out.into_response()
+}
+
 #[derive(serde::Deserialize)]
 struct ChatImageBody {
     /// The path exactly as the agent wrote it.
@@ -3283,7 +3412,7 @@ const UNATTRIBUTED_PERMISSION_TEXT: &str = "Permission requested";
 
 /// Every `kind` the doorbell can ring (docs §6.2). The phone shows one switch per entry, so a
 /// kind belongs here only once something in this build actually rings it.
-const DOORBELL_KINDS: &[&str] = &["permission", "question", "idle_done", "escalation", "account", "ask", "script", "request"];
+const DOORBELL_KINDS: &[&str] = &["permission", "question", "idle_done", "escalation", "account", "ask", "script", "request", "queue"];
 
 fn push_prefs_json(muted: &[String]) -> Value {
     json!({ "kinds": DOORBELL_KINDS, "muted": muted })
@@ -3417,6 +3546,9 @@ async fn ws_event_loop(mut socket: WebSocket, s: ApiState, device: String) {
     let mut mesh: HashMap<String, bool> = HashMap::new();
     // The desktop mute flag (v0.31), diffed like `mesh`: muting moves nothing else.
     let mut muted: HashMap<String, bool> = HashMap::new();
+    // v0.32 auto-continue: the switch, the stop line and the note, as one key. The engine
+    // switching itself off moves none of state/prompt either.
+    let mut queue_keys: HashMap<String, String> = HashMap::new();
     // v0.13 `asks`: questions on a tab's tasks. Diffed like the other roster flags, not folded
     // into `attn_key` (that key is the doorbell's edge rule and splits positionally).
     let mut asks: HashMap<String, u64> = HashMap::new();
@@ -3489,6 +3621,7 @@ async fn ws_event_loop(mut socket: WebSocket, s: ApiState, device: String) {
         suspended.insert(tab.clone(), c["workspaceSuspended"].as_bool().unwrap_or(false));
         mesh.insert(tab.clone(), c["mesh"].as_bool().unwrap_or(false));
         muted.insert(tab.clone(), c["muted"].as_bool().unwrap_or(false));
+        queue_keys.insert(tab.clone(), queue_key(&c));
         asks.insert(tab.clone(), c["asks"].as_u64().unwrap_or(0));
         scripts.insert(tab.clone(), c["scriptsWaiting"].as_u64().unwrap_or(0));
         registered.insert(tab.clone(), c["registered"].as_bool().unwrap_or(true));
@@ -3679,6 +3812,11 @@ async fn ws_event_loop(mut socket: WebSocket, s: ApiState, device: String) {
                         roster_changed = true;
                     }
                     muted.insert(tab.clone(), is_muted);
+                    let qk = queue_key(c);
+                    if prev.is_some() && queue_keys.get(&tab) != Some(&qk) {
+                        roster_changed = true;
+                    }
+                    queue_keys.insert(tab.clone(), qk);
                     // A question set on (or answered for) one of the tab's tasks. The agent may be
                     // mid-turn on other work, so neither state nor prompt moves: without this the
                     // inbox would not pin the chat until something else re-fetched the roster.
@@ -5249,6 +5387,12 @@ struct TabMeta {
     mesh: bool,
     /// The tab or its workspace is muted on the desktop (docs/mute.md, `AppData::tab_muted`).
     muted: bool,
+    /// v0.32 (§13.6): the tab's auto-continue switch and stop line (`Tab.auto_continue`,
+    /// `Tab.stop_after`).
+    auto_continue: bool,
+    stop_after: Option<String>,
+    /// A Hive or stack-service tab (`Tab::is_strip_hidden`): never driven by auto-continue.
+    strip_hidden: bool,
     runtime: AgentRuntime,
 }
 
@@ -5288,6 +5432,9 @@ fn designated_tabs(app: &AppState) -> Vec<TabMeta> {
                         workspace_suspended: ws.suspended,
                         mesh: ws.bridge_all,
                         muted: ws.muted || tab.muted,
+                        auto_continue: tab.auto_continue,
+                        stop_after: tab.stop_after.clone(),
+                        strip_hidden: tab.is_strip_hidden(),
                         runtime: tab.runtime.unwrap_or_default(),
                     });
                 }
@@ -6635,6 +6782,10 @@ fn build_chat_summaries(app: &AppState) -> Vec<Value> {
                 "mesh": t.mesh,
                 // v0.31, diffed by the WS ticker as a roster change (chats_changed).
                 "muted": t.muted,
+                // v0.32 (§13.6), diffed the same way.
+                "autoContinue": t.auto_continue,
+                "stopAfter": t.stop_after,
+                "queueNote": queue::note_for(&t.window_label, &t.tab_id),
                 "runtime": v.runtime,
                 "state": v.state,
                 // Diffed by the WS ticker like the other flags, so a tab that registers (or
@@ -6698,6 +6849,11 @@ fn build_chats(app: &AppState) -> Vec<Value> {
                 "mesh": t.mesh,
                 // v0.31: muted on the desktop (docs/mute.md) — no push rings for it.
                 "muted": t.muted,
+                // v0.32 (§13.6): the auto-continue switch, the stop line, and why it paused or
+                // stopped (the window's own sentence, published — mailink/queue.rs).
+                "autoContinue": t.auto_continue,
+                "stopAfter": t.stop_after,
+                "queueNote": queue::note_for(&t.window_label, &t.tab_id),
                 "runtime": runtime,
                 "state": state,
                 // Additive field: lets clients (and our own tickers) see prompt-kind changes
@@ -6823,6 +6979,9 @@ fn build_chat_detail(app: &AppState, tab_id: &str) -> Option<Value> {
         "workspaceSuspended": meta.workspace_suspended,
         "mesh": meta.mesh,
         "muted": meta.muted,
+        "autoContinue": meta.auto_continue,
+        "stopAfter": meta.stop_after,
+        "queueNote": queue::note_for(&meta.window_label, &meta.tab_id),
         "runtime": runtime,
         "state": state,
         // Same rule as build_chats, both halves: an open AskUserQuestion is unread even if a
@@ -7324,7 +7483,8 @@ fn ring_due_unless(coordinator_owns: bool, last: &mut HashMap<String, u64>, tab:
 /// Whether a waiting ring (anything but `idle_done`) for `tab` goes out, recording it if so.
 /// `idle_done` always rings and is not recorded: "finished" is not a second ask.
 fn waiting_ring_due(last: &mut HashMap<String, u64>, tab: &str, kind: &str, now: u64) -> bool {
-    if kind == "idle_done" {
+    // `queue` (v0.32) is an FYI too: a queue that finished must not hush the ask that follows.
+    if kind == "idle_done" || kind == "queue" {
         return true;
     }
     if last.get(tab).is_some_and(|at| now.saturating_sub(*at) < WAITING_RING_COLLAPSE_MS) {
@@ -7603,6 +7763,8 @@ mod tests {
             ("/mailink/v1/tasks/some-task/answer", r#"{"askedAt":"x","option":0}"#),
             ("/mailink/v1/tasks/some-task/dismiss", r#"{"askedAt":"x"}"#),
             ("/mailink/v1/requests/some-request/approve", ""),
+            ("/mailink/v1/chats/some-tab/auto-continue", r#"{"on":true}"#),
+            ("/mailink/v1/chats/some-tab/stop-after", r#"{"taskId":null}"#),
         ] {
             let req = axum::http::Request::builder()
                 .method("POST")
@@ -7614,6 +7776,80 @@ mod tests {
             let status = build_router(api.clone()).oneshot(req).await.unwrap().status();
             assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
         }
+    }
+
+    /// v0.32: where a phone's auto-continue write may go, and the refusals decided in Rust.
+    #[test]
+    fn auto_continue_writes_reach_only_a_strip_tab_in_a_live_workspace() {
+        use crate::state::workspace::{Task, WindowData, Workspace};
+        let app = AppState::new();
+        let (tab, other, hidden) = {
+            let mut data = app.app_data.write();
+            data.preferences.mailink_expose_all = true;
+            let mut win = WindowData::new("main".into());
+            let mut ws = Workspace::new("Proj".into());
+            let tab = ws.panes[0].tabs[0].id.clone();
+            ws.panes[0].tabs[0].runtime = Some(AgentRuntime::Claude);
+            ws.panes[0].tabs[0].auto_continue = true;
+            ws.panes[0].tabs[0].stop_after = Some("mine".into());
+            let mut svc = crate::state::workspace::Tab::new("dev server".into());
+            svc.runtime = Some(AgentRuntime::Claude);
+            svc.service_id = Some("svc".into());
+            let hidden = svc.id.clone();
+            ws.panes[0].tabs.push(svc);
+            let task = |id: &str, tab: &str| {
+                let mut t: Task = serde_json::from_value(json!({
+                    "id": id, "title": id, "status": "todo", "origin": "human",
+                    "created_at": "", "updated_at": ""
+                }))
+                .unwrap();
+                t.tab_id = Some(tab.into());
+                t
+            };
+            ws.tasks.push(task("mine", &tab));
+            ws.tasks.push(task("theirs", "another-tab"));
+            win.workspaces.push(ws);
+            let mut parked = Workspace::new("Parked".into());
+            parked.suspended = true;
+            parked.panes[0].tabs[0].runtime = Some(AgentRuntime::Claude);
+            let other = parked.panes[0].tabs[0].id.clone();
+            win.workspaces.push(parked);
+            data.windows.push(win);
+            (tab, other, hidden)
+        };
+        assert_eq!(auto_continue_target(&app, &tab, None).unwrap(), "main");
+        assert_eq!(auto_continue_target(&app, &tab, Some("mine")).unwrap(), "main");
+        let code = |r: Result<String, Refusal>| {
+            let (status, body) = r.unwrap_err();
+            (status, body.0["error"].as_str().unwrap().to_string())
+        };
+        assert_eq!(code(auto_continue_target(&app, &tab, Some("theirs"))), (StatusCode::BAD_REQUEST, "not_this_tabs_task".into()));
+        assert_eq!(code(auto_continue_target(&app, &tab, Some("nope"))), (StatusCode::BAD_REQUEST, "not_this_tabs_task".into()));
+        assert_eq!(code(auto_continue_target(&app, "nope", None)), (StatusCode::NOT_FOUND, "unknown_tab".into()));
+        assert_eq!(code(auto_continue_target(&app, &hidden, None)), (StatusCode::CONFLICT, "hidden_tab".into()));
+        assert_eq!(code(auto_continue_target(&app, &other, None)), (StatusCode::CONFLICT, "workspace_suspended".into()));
+
+        // The roster carries the switch, the line and the published note.
+        queue::publish("main", HashMap::from([(tab.clone(), "Paused: x".to_string())]));
+        let chats = build_chat_summaries(&app);
+        let c = chats.iter().find(|c| c["tabId"] == tab.as_str()).unwrap();
+        assert_eq!((c["autoContinue"].as_bool(), c["stopAfter"].as_str(), c["queueNote"].as_str()), (Some(true), Some("mine"), Some("Paused: x")));
+        let k0 = queue_key(c);
+        app.app_data.write().windows[0].workspaces[0].panes[0].tabs[0].auto_continue = false;
+        let chats = build_chat_summaries(&app);
+        let c = chats.iter().find(|c| c["tabId"] == tab.as_str()).unwrap();
+        assert_ne!(queue_key(c), k0, "switching off is a roster change the phone hears");
+        let o = chats.iter().find(|c| c["tabId"] == other.as_str()).unwrap();
+        assert_eq!((o["autoContinue"].as_bool(), o["stopAfter"].is_null(), o["queueNote"].is_null()), (Some(false), true, true));
+    }
+
+    #[test]
+    fn a_queue_ring_is_an_fyi_that_never_hushes_an_ask() {
+        let mut last = HashMap::new();
+        assert!(waiting_ring_due(&mut last, "t", "queue", 1_000));
+        assert!(waiting_ring_due(&mut last, "t", "ask", 2_000), "a queue ring does not collapse the ask after it");
+        assert!(waiting_ring_due(&mut last, "t", "queue", 3_000), "and an ask does not hush the queue ring");
+        assert!(DOORBELL_KINDS.contains(&"queue"));
     }
 
     #[test]

@@ -29,6 +29,7 @@
   import { stackStore } from '$lib/stores/stack.svelte';
   import { followUpsStore } from '$lib/stores/followUps.svelte';
   import { autoContinueStore } from '$lib/stores/autoContinue.svelte';
+  import { startQueueNotePublisher } from '$lib/stores/queueNotes.svelte';
   import { sshDisconnectStore } from '$lib/stores/sshDisconnect.svelte';
   import { agentBridgeStore } from '$lib/stores/agentBridge.svelte';
   import { browserLinkStore } from '$lib/stores/browserLink.svelte';
@@ -928,6 +929,8 @@
     // Auto-continue (docs/tasks-run-order.md §6.3): the next task in a tab's list when its
     // agent ends a turn, for tabs whose switch is on.
     void autoContinueStore.init();
+    // maiLink 0.32: its paused/stopped reasons, published for the phone's `Chat.queueNote`.
+    const stopQueueNotes = startQueueNotePublisher();
 
     // Dropped ssh sessions: the badge, and the reconnect once the host answers.
     sshDisconnectStore.init();
@@ -1649,6 +1652,7 @@
       stackStore.destroy();
       followUpsStore.destroy();
       autoContinueStore.destroy();
+      stopQueueNotes();
       agentBridgeStore.destroy();
       agentMeshStore.destroy();
       agentRequestsStore.destroy();
