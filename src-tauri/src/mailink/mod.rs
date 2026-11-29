@@ -5464,13 +5464,19 @@ fn designated_tabs(app: &AppState) -> Vec<TabMeta> {
 
 /// v0.33: the workspace `ws` is shown under in the sidebar (`Workspace.parent_id`, a Hive under
 /// its project), when that id names another workspace still in the same window. A dangling id
-/// shows at the top level, as in the sidebar. Nesting is one level.
+/// shows at the top level, as in the sidebar. Nesting is one level: a parent that is itself
+/// nested holds no children (the sidebar's `nestRows`). Moving a parent to another window and
+/// back can leave such a chain, since a move keeps `parent_id`.
 pub(crate) fn shown_under<'a>(
     win: &'a crate::state::workspace::WindowData,
     ws: &crate::state::workspace::Workspace,
 ) -> Option<&'a crate::state::workspace::Workspace> {
-    let pid = ws.parent_id.as_deref()?;
-    win.workspaces.iter().find(|p| p.id == pid && p.id != ws.id)
+    let in_window = |id: &str| win.workspaces.iter().find(|w| w.id == id);
+    let parent = in_window(ws.parent_id.as_deref()?).filter(|p| p.id != ws.id)?;
+    match parent.parent_id.as_deref() {
+        Some(grand) if in_window(grand).is_some() => None,
+        _ => Some(parent),
+    }
 }
 
 /// Add v0.33's `parentWorkspaceId` + `parentWorkspace` (the parent's name) to a wire object. A
@@ -8674,6 +8680,18 @@ mod tests {
         assert_eq!(child.parent_workspace, Some((parent_id.clone(), "maiTerm".to_string())));
         let orphan = metas.iter().find(|m| m.tab_id == orphan_tab).unwrap();
         assert_eq!(orphan.parent_workspace, None);
+
+        // A chain (moving a parent away and back keeps parent_id): the sidebar shows the
+        // grandchild at the top level, so the phone must too.
+        {
+            let mut data = app.app_data.write();
+            let win = &mut data.windows[0];
+            let hive_id = win.workspaces[1].id.clone();
+            win.workspaces[2].parent_id = Some(hive_id);
+        }
+        let metas = designated_tabs(&app);
+        let grandchild = metas.iter().find(|m| m.tab_id == orphan_tab).unwrap();
+        assert_eq!(grandchild.parent_workspace, None, "a nested parent holds no children");
 
         let mut row = json!({});
         put_parent(&mut row, &orphan.parent_workspace);
