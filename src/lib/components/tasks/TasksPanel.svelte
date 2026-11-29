@@ -377,12 +377,18 @@
   // Shift/Cmd-click picks several rows; the bar and the row menu then act on all of them.
   let selected = $state<string[]>([]);
   const selectedSet = $derived(new Set(selected));
-  /** The selection in run order, minus anything that has since left the panel. */
-  const selectedInOrder = $derived(order.filter((t) => selectedSet.has(t.id)).map((t) => t.id));
+  /** The rows on screen in the run groups, in run order — what a selection can hold. Not
+   *  `order`: that keeps every status, so a shift-range would sweep up collapsed Done/Parked/
+   *  Dropped rows and the Now rows between its ends, and a bulk "Dropped" would retract
+   *  finished work nobody could see. */
+  const selectableIds = $derived(groups.filter((g) => !g.unclaimed).flatMap((g) => g.list.map((t) => t.id)));
+  /** The selection in run order, minus anything no longer on screen (finished, collapsed,
+   *  gone Active, sent away). */
+  const selectedInOrder = $derived(selectableIds.filter((id) => selectedSet.has(id)));
 
   function toggleSelect(t: Task, range: boolean) {
     if (range && selected.length) {
-      const ids = order.map((x) => x.id);
+      const ids = selectableIds;
       const [a, b] = [ids.indexOf(selected[selected.length - 1]), ids.indexOf(t.id)].sort((x, y) => x - y);
       if (a >= 0 && b >= 0) {
         selected = [...new Set([...selected, ...ids.slice(a, b + 1)])];
@@ -400,12 +406,22 @@
    *  order, so the queue takes them next. Loose rows always run last, so for them this is
    *  the top of the loose group. */
   function moveToTop(ids: string[]) {
-    const first = all.find((t) => t.id === ids[0]);
-    if (!first) return;
-    const ws = wsOf(first);
-    const head = order.find((t) => wsOf(t) === ws && !ids.includes(t.id) && !activeIds.has(t.id));
-    tasksStore.moveTasks(workspaceId, ids, ws, head?.id ?? null, tabId);
-    if (ws && shownStreams[0] && shownStreams[0] !== ws) tasksStore.moveWorkstream(workspaceId, ws, shownStreams[0]);
+    // Each row stays in its OWN workstream: a selection spanning two jobs moves each part to
+    // the top of its job, never files them all into the first row's.
+    const byWs = new Map<string | null, string[]>();
+    for (const id of ids) {
+      const row = all.find((t) => t.id === id);
+      if (!row) continue;
+      const k = wsOf(row);
+      byWs.set(k, [...(byWs.get(k) ?? []), id]);
+    }
+    for (const [ws, part] of byWs) {
+      const head = order.find((t) => wsOf(t) === ws && !ids.includes(t.id) && !activeIds.has(t.id));
+      tasksStore.moveTasks(workspaceId, part, ws, head?.id ?? null, tabId);
+    }
+    // One job: it also goes first, so the queue really takes these next.
+    const [only] = byWs.size === 1 ? [...byWs.keys()] : [null];
+    if (only && shownStreams[0] && shownStreams[0] !== only) tasksStore.moveWorkstream(workspaceId, only, shownStreams[0]);
   }
 
   function stepWorkstream(wsId: string, dir: -1 | 1) {
@@ -500,8 +516,14 @@
    *  HUMAN pressed this, so the notice carries the human's authority the way Start now does
    *  (docs/tasks-run-order.md §5). It does not start them. */
   async function sendTo(ids: string[], target: { id: string; name: string; custom_name?: boolean }) {
-    const rows = ids.map((id) => all.find((t) => t.id === id)).filter((t): t is Task => !!t);
+    // Never work in flight here: an Active row would arrive Active on the other tab, whose
+    // queue then reads "still Active" at every turn end, while this agent keeps working on a
+    // task no longer on its list.
+    const rows = ids
+      .map((id) => all.find((t) => t.id === id))
+      .filter((t): t is Task => !!t && effectiveStatus(t, all, parkedIds) !== 'active');
     if (!rows.length) return;
+    ids = rows.map((t) => t.id);
     tasksStore.mutate(workspaceId, (list) => {
       let next = list.map((t) => (ids.includes(t.id) ? { ...t, tab_id: target.id, updated_at: new Date().toISOString() } : t));
       for (const t of rows) next = moveTasks(next, [t.id], t.workstream_id ?? null, null, target.id);
@@ -509,11 +531,15 @@
     });
     selected = [];
     const name = target.name;
-    const list = rows.map((t) => `"${t.title}" (task id ${t.id})`).join(', ');
+    // Each row keeps its workstream and goes last within it on that tab, so WHERE it runs
+    // depends on where that workstream sits in the order. Say that, not "the end of your list".
+    const list = rows
+      .map((t) => `"${t.title}" (task id ${t.id}${t.workstream_id ? `, workstream "${workstreamName(t.workstream_id) ?? ''}"` : ''})`)
+      .join(', ');
     const text =
       `Your human handed you ${rows.length === 1 ? `a task: ${list}` : `${rows.length} tasks: ${list}`}. ` +
-      `${rows.length === 1 ? "It's" : "They're"} at the end of your maiTerm task list. Finish what you're on first; ` +
-      `track ${rows.length === 1 ? 'it' : 'them'} with the maiTerm task tools.`;
+      `${rows.length === 1 ? "It's" : "They're"} on your maiTerm task list now, last in ${rows.length === 1 ? 'its' : 'their'} workstream. ` +
+      `Finish what you're on first; track ${rows.length === 1 ? 'it' : 'them'} with the maiTerm task tools.`;
     const told = agentStateStore.getState(target.id) ? await overlordStore.tellTab(target.id, text, 'send') : false;
     say(
       `Sent ${rows.length === 1 ? `“${rows[0].title}”` : `${rows.length} tasks`} to ${name}. ` +
@@ -564,7 +590,12 @@
       );
     }
     items.push({ label: '', action: () => {}, separator: true });
-    items.push({ label: 'Send to tab', action: () => {}, submenu: sendItems(ids) });
+    const inFlightHere = effectiveStatus(t, all, parkedIds) === 'active';
+    items.push(
+      inFlightHere
+        ? { label: 'Send to tab (not while Active)', action: () => {}, disabled: true }
+        : { label: 'Send to tab', action: () => {}, submenu: sendItems(ids) },
+    );
     if (!isUnclaimed) {
       items.push({
         label: 'Move to workstream',
@@ -599,7 +630,13 @@
       } else if (!finished) {
         items.push(
           isParked(t.status)
-            ? { label: 'Unpark', action: each((r) => tasksStore.update(workspaceId, r.id, { status: 'todo' })), disabled: depBlocked }
+            ? {
+                label: 'Unpark',
+                // Per row, not only the clicked one: a dependency-blocked row elsewhere in the
+                // selection keeps the hold the old ↑ button gave it.
+                action: each((r) => { if (!hasUnmetDeps(r, all, parkedIds)) tasksStore.update(workspaceId, r.id, { status: 'todo' }); }),
+                disabled: depBlocked,
+              }
             : { label: 'Park for later', action: each((r) => setStatus(r, 'backlog')), disabled: depBlocked },
         );
       }
@@ -809,13 +846,16 @@
       } else if (t.kind === 'newws') {
         newWorkstream(d.ids);
       } else {
+        // Released over one of the dragged rows (a jiggle on the grip, a drag dropped back
+        // where it began): nothing moves. Treated as "no target" it would append them last.
+        if (t.kind === 'row' && d.ids.includes(t.id)) return;
         const g = resolveGroup(t.group);
         if (!g.ok) return;
         let before: string | null = null;
         if (t.kind === 'row') {
           const rows = groups.find((x) => x.key === t.group)?.list.filter((x) => !d.ids.includes(x.id)) ?? [];
           const i = rows.findIndex((x) => x.id === t.id);
-          before = d.ids.includes(t.id) ? null : t.after ? (rows[i + 1]?.id ?? null) : t.id;
+          before = t.after ? (rows[i + 1]?.id ?? null) : t.id;
           // Dropped below the last visible row: after the row it was dropped on, which may sit
           // before hidden (done/parked) rows of the same job — still the visible order.
           if (t.after && !rows[i + 1]) before = null;
@@ -1118,6 +1158,13 @@
         <ul class="task-list">
           {#each activeTasks as t (t.id)}
             {@render taskRow(t, false, workstreamName(t.workstream_id), true)}
+            {#if ac.stopAfter === t.id}
+              <!-- The line's task is the one running: it is the last one. Not draggable from
+                   here; the row menu removes it. -->
+              <li class="stop-line static">
+                <span>Stops after this task</span>
+              </li>
+            {/if}
           {/each}
         </ul>
       </section>
@@ -1436,6 +1483,7 @@
   }
   .stop-line:focus-visible { outline: 1px solid var(--yellow, #e0af68); outline-offset: 2px; }
   .stop-line.drag-src { opacity: 0.4; }
+  .stop-line.static { cursor: default; }
   .stop-x {
     background: none;
     border: none;

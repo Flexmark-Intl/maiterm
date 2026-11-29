@@ -99,7 +99,8 @@ export function workstreamFinished(
   );
 }
 
-/** Move `ids` (kept in their current relative order) into workstream `toWs`, placed before
+/** Move `ids`, in the order GIVEN (callers pass run order, which can differ from the vector's
+ *  when the rows come from different workstreams), into workstream `toWs`, placed before
  *  `beforeId` in the WHOLE workspace list.
  *
  *  The panel shows one tab's rows, but the list it rewrites holds every tab's: only the moved
@@ -113,7 +114,10 @@ export function moveTasks(
   tabId: string,
 ): Task[] {
   const moving = new Set(ids);
-  const moved = list.filter((t) => moving.has(t.id)).map((t) => ({ ...t, workstream_id: toWs }));
+  const moved = [...moving]
+    .map((id) => list.find((t) => t.id === id))
+    .filter((t): t is Task => !!t)
+    .map((t) => ({ ...t, workstream_id: toWs }));
   if (!moved.length) return list;
   const rest = list.filter((t) => !moving.has(t.id));
   let at = beforeId && !moving.has(beforeId) ? rest.findIndex((t) => t.id === beforeId) : -1;

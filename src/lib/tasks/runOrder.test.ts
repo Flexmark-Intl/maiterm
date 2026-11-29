@@ -112,9 +112,11 @@ describe('moveTasks', () => {
     expect(out.find((t) => t.id === 'b1')?.workstream_id).toBe('A');
   });
 
-  it('keeps several moved rows in their relative order', () => {
+  it('places several moved rows in the order given', () => {
     const list = [task('a1', 'A'), task('a2', 'A'), task('a3', 'A'), task('a4', 'A')];
-    expect(moveTasks(list, ['a3', 'a1'], 'A', 'a4', T).map((t) => t.id)).toEqual(['a2', 'a1', 'a3', 'a4']);
+    expect(moveTasks(list, ['a1', 'a3'], 'A', 'a4', T).map((t) => t.id)).toEqual(['a2', 'a1', 'a3', 'a4']);
+    // Run order across workstreams can differ from the vector's: the caller's order wins.
+    expect(moveTasks(list, ['a3', 'a1'], 'A', 'a4', T).map((t) => t.id)).toEqual(['a2', 'a3', 'a1', 'a4']);
   });
 
   it('a target that is itself moving falls back to appending', () => {
