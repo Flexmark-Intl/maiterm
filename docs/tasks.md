@@ -1038,7 +1038,8 @@ Full design and decisions: `docs/tasks-run-order.md`. What changed in this panel
   a placeholder would collide. An empty heading made here stays component-only until a row
   lands in it: Rust drops a workstream with no tasks when it saves.
 - **Send to tab** (menu, selection bar, or a drag onto a tab in the strip, found by its
-  `data-tab-id`) writes `tab_id`, appends the rows to the end of that tab's order, and types a
+  `data-tab-id`) writes `tab_id`, puts each row last in ITS workstream on that tab (it keeps
+  its workstream, so where it runs depends on that workstream's place; never an Active row), and types a
   short notice into its agent through `overlordStore.tellTab`. That is the HUMAN's act, like Do
   it, so it carries their authority; an agent's `assign_to` still only announces (§5). Same
   workspace only; never a Hive or service tab.

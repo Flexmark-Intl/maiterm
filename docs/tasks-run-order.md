@@ -1,9 +1,16 @@
 # Tasks run order and auto-continue (2026-11-29; steps 1–6 built, not yet tried live)
 
-As built, two names differ from the plan below: the row menu says **Move to top** (not "Run
-next": loose rows always run last, so for them "next" would have been untrue) and the
-workstream menu carries **Run this workstream next**. docs/tasks.md §6 "Run order, the row
-menu and auto-continue" is the as-built summary.
+As built, it differs from the plan below in these ways:
+- The row menu says **Move to top** (not "Run next": loose rows always run last, so for them
+  "next" would have been untrue), and the workstream menu carries **Run this workstream next**.
+- Send to tab has no Undo (the notice is already typed), and the selection bar has no Park
+  (the row menu's Park acts on the selection). An Active row can't be sent. A sent row keeps
+  its workstream and goes last in it on the other tab, which is not necessarily the end of
+  that tab's list; the notice says so.
+- A held next-task notice (a draft or dialog in the way) leaves the row To-do until it is
+  typed; only then does it go Active.
+
+docs/tasks.md §6 "Run order, the row menu and auto-continue" is the as-built summary.
 
 The tab tasks panel becomes the list the agent works through, top to bottom. Four parts:
 
