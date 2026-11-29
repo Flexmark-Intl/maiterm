@@ -366,6 +366,65 @@ pub fn stack_release_copy(copy_key: String) -> Result<bool, String> {
     Ok(ports::release(&copy_key))
 }
 
+/// Inspect who is listening on `port`, or `None` when the port is free. Enriches the listener
+/// with cross-window maiTerm ownership (ancestor walk against live stack services and PTYs).
+#[tauri::command]
+pub async fn stack_port_listener(
+    state: State<'_, Arc<AppState>>,
+    port: u16,
+) -> Result<Option<ports::PortListener>, String> {
+    let state = state.inner().clone();
+    crate::hive::tools::blocking(move || {
+        let Some(mut listener) = ports::find_port_listener(port) else {
+            return Ok(None);
+        };
+        if listener.pid > 0 {
+            let (owned, owner_copy_key) = crate::pty::listener_maiterm_owner(&state, listener.pid);
+            listener.owned_by_maiterm = owned;
+            listener.owner_copy_key = owner_copy_key;
+        }
+        Ok(Some(listener))
+    })
+    .await
+}
+
+/// Passive liveness check for an adopted leftover process (never opens a TCP connection, so
+/// polling MySQL/Postgres never increments `max_connect_errors` or logs incomplete handshakes).
+#[tauri::command]
+pub async fn stack_pid_alive(pid: u32) -> Result<bool, String> {
+    crate::hive::tools::blocking(move || Ok(crate::pty::is_pid_alive(pid))).await
+}
+
+/// Stop a leftover service process holding `port` (after re-verifying it still owns `port`, is
+/// not running inside a live maiTerm terminal tab, and is not owned by another live stack service).
+/// Pass `allowed_copy_key` ONLY when stopping an already-adopted service owned by that exact copy.
+#[tauri::command]
+pub async fn stack_stop_leftover(
+    state: State<'_, Arc<AppState>>,
+    pid: u32,
+    port: u16,
+    allowed_copy_key: Option<String>,
+) -> Result<bool, String> {
+    let state = state.inner().clone();
+    crate::hive::tools::blocking(move || {
+        if crate::pty::is_descendant_of_live_pty(&state, pid) {
+            return Err("refusing to stop a process running in a live maiTerm tab".to_string());
+        }
+        let (owned, owner_copy_key) = crate::pty::listener_maiterm_owner(&state, pid);
+        if owned {
+            let permitted = allowed_copy_key.is_some() && owner_copy_key == allowed_copy_key;
+            if !permitted {
+                return Err(
+                    "refusing to stop a process owned by another running maiTerm service or tab"
+                        .to_string(),
+                );
+            }
+        }
+        ports::stop_leftover_listener(pid, port)
+    })
+    .await
+}
+
 /// The "Run on ▸" list for one service.
 #[tauri::command]
 pub async fn stack_copy_targets(

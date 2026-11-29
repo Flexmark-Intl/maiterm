@@ -129,11 +129,13 @@ pub fn run_shutdown_cleanup(state: &Arc<AppState>) {
     // in its environment: nothing else ends them (docs/mcp-proxy.md §2.1).
     crate::mcp_proxy::stdio::stop_all();
 
-    // Kill all remaining PTYs so their threads can exit cleanly
-    let pty_ids: Vec<String> = state.pty_registry.read().keys().cloned().collect();
-    for id in &pty_ids {
-        let _ = crate::pty::kill_pty(state, id);
-    }
+    // Stop running stack services cleanly (Ctrl-C -> SIGTERM -> SIGKILL, capped total wait)
+    // BEFORE killing PTYs so SIGHUP-ignoring daemons (mysqld, postgres, nginx, php-fpm)
+    // flush and exit instead of surviving orphaned to launchd.
+    crate::pty::stop_services_for_shutdown(state);
+
+    // Kill all remaining PTYs and terminate their foreground process groups before exit.
+    crate::pty::kill_all_ptys_for_shutdown(state);
 }
 
 #[tauri::command]

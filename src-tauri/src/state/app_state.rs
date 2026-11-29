@@ -237,6 +237,12 @@ pub struct StackRuntimeRow {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since_ms: Option<u64>,
+    /// Live PTY running this copy (if started in a tab), for graceful service stop on quit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pty_id: Option<String>,
+    /// Foreground job leader PID (or adopted leftover PID), for graceful stop on quit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
 }
 
 pub struct AppState {

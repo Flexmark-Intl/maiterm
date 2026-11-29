@@ -35,7 +35,7 @@ import { untrack } from 'svelte';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { error as logError, info as logInfo, warn as logWarn } from '@tauri-apps/plugin-log';
 import * as commands from '$lib/tauri/commands';
-import type { ResolvedCopy, StackSharedRow } from '$lib/tauri/commands';
+import type { PortListener, ResolvedCopy, StackSharedRow } from '$lib/tauri/commands';
 import type { Service, ServiceOrigin, ServiceRef, ServiceRestart, StackHeldAction, StackLeaseState, Tab, Workspace } from '$lib/tauri/types';
 import { workspacesStore } from './workspaces.svelte';
 import { terminalsStore } from './terminals.svelte';
@@ -43,13 +43,20 @@ import { activityStore } from './activity.svelte';
 import { preferencesStore } from './preferences.svelte';
 import { normalizeTitle } from '$lib/tasks/model';
 import {
-  checkoutInCommand, copyKey, copyRefusal, copyTabName, copyTargetsOf, detectEndpoint, detectUrlForPort, exitIsCrash, intentPatch, launchableUrl, matchReadyPattern, moveVerb,
-  parseCopyKey, publishRow, restartAllowed, restartDelay, restorePlan, runsManyCopies, startIntent, startLine, targetLabel,
+  checkoutInCommand, copyKey, copyRefusal, copyTabName, copyTargetsOf, detectEndpoint, detectUrlForPort, exitIsCrash, expectedPortOf, hasExplicitPort, intentPatch, isAutoPortCommand, launchableUrl, listenerMatchesService, matchReadyPattern, moveVerb,
+  parseCopyKey, portConflictNote, publishRow, restartAllowed, restartDelay, restorePlan, runsManyCopies, startIntent, startLine, targetLabel,
   RESTART_CEILING, RESTART_WINDOW_MS, type ServiceStatus,
 } from '$lib/stack/model';
 import { stripAnsi } from '$lib/utils/ansi';
 
 export type { ServiceStatus } from '$lib/stack/model';
+
+/** Pre-start port conflict detected before launching a service copy. */
+export interface PortConflict extends PortListener {
+  /** `'leftover'`: same command left running (offer Adopt / Stop & start);
+   *  `'foreign'`: another program or another maiTerm service holds the port. */
+  kind: 'leftover' | 'foreign';
+}
 
 export interface ServiceRuntime {
   status: ServiceStatus;
@@ -86,6 +93,13 @@ export interface ServiceRuntime {
    *  the own folder's, persisted; a copy's address belongs to its run and is never written
    *  there. Always null for the own folder's copy. */
   endpoint: { port: number | null; url: string | null } | null;
+  /** Pre-start port listener conflict, if start was held instead of crash-looping. */
+  portConflict: PortConflict | null;
+  /** PID of an adopted leftover process (no bound terminal tab; stopped via `stackStopLeftover`). */
+  adoptedPid: number | null;
+  /** Port of an adopted leftover process, retained independently of `service.port` so Stop always
+   *  knows which port to verify even if `service.port` is later cleared or failed to persist. */
+  adoptedPort: number | null;
 }
 
 /** One copy of a service, as the sidebar, the console and `listStack` show it. */
@@ -157,7 +171,7 @@ export interface JobStartAnswer {
 /** Rust's word for a shell with no OSC 133 (`queue::NEEDS_INTEGRATION`): never a pass. */
 const NEEDS_INTEGRATION = 'needs shell integration';
 
-const IDLE: ServiceRuntime = { status: 'stopped', since: null, lastExitCode: null, pid: null, ptyId: null, writeAt: null, beganAt: null, noIntegration: false, stopping: false, restarts: [], note: null, endpointFrom: null, copy: null, endpoint: null };
+const IDLE: ServiceRuntime = { status: 'stopped', since: null, lastExitCode: null, pid: null, ptyId: null, writeAt: null, beganAt: null, noIntegration: false, stopping: false, restarts: [], note: null, endpointFrom: null, copy: null, endpoint: null, portConflict: null, adoptedPid: null, adoptedPort: null };
 
 /** How often a `shared_from` service's status is read from the Rust mirror (docs/hive.md §6.8). */
 const SHARED_POLL_MS = 5000;
@@ -506,6 +520,7 @@ function createStackStore() {
     const hit = serviceForTab(tabId);
     if (!hit) return;
     const r = rt(hit.key);
+    if (r.adoptedPid != null) return;
     // The B/C for OUR line: the first one after the write, on the PTY we wrote to.
     // Anything earlier is a command the shell was already running (or the rc's own
     // hooks) and says nothing about us.
@@ -523,6 +538,7 @@ function createStackStore() {
     const { workspaceId, service, target, key } = hit;
     const r = rt(key);
     if (r.status === 'stopped' || r.status === 'crashed') return;
+    if (r.adoptedPid != null) return; // adopted process has no PTY; tab prompts/commands must not clobber it
     if (r.ptyId !== null && r.ptyId !== ptyId) return; // a different shell's exit
     if (exitCode !== null && !r.noIntegration && r.beganAt === null) {
       // A D before our command began: the fresh shell's unconditional first-prompt D;0,
@@ -548,6 +564,8 @@ function createStackStore() {
       status: crashed ? 'crashed' : 'stopped',
       since: null,
       pid: null,
+      adoptedPid: null,
+      adoptedPort: null,
       ptyId: null,
       writeAt: null,
       beganAt: null,
@@ -609,6 +627,8 @@ function createStackStore() {
         continue;
       }
       if (r.status === 'crashed') continue;
+      // An adopted leftover process runs outside a maiTerm tab; `watchAdopted` tracks its life.
+      if (r.adoptedPid != null) continue;
       // A start in flight owns its runtime until it returns: it is between "chose a tab"
       // and "typed into it", and any reading of its half-written fields here is wrong.
       if (startsInFlight.has(key)) continue;
@@ -644,11 +664,21 @@ function createStackStore() {
       const keys = new Set([...ids, ...[...runtime.keys()].filter((k) => ids.has(parseCopyKey(k).serviceId))]);
       for (const key of keys) {
         const r = rt(key);
+        if (startsInFlight.has(key)) abortStart.add(key);
+        if (r.adoptedPid != null && r.adoptedPort != null && isLive(r.status)) {
+          const { adoptedPid, adoptedPort } = r;
+          void commands.stackStopLeftover(adoptedPid, adoptedPort, key).catch((e) => {
+            logWarn(`stack: stop adopted pid ${adoptedPid} on :${adoptedPort} during suspend: ${e}`);
+          });
+        }
         // A suspend kills the PTYs first and flags the workspace second, so
         // reconcileBindings has usually filed the service as "reloaded" by the time this
         // runs; the flag is the truth, and "start it again" is wrong advice here.
-        if (r.status !== 'stopped') setRt(key, { status: 'stopped', since: null, pid: null, ptyId: null, writeAt: null, beganAt: null, stopping: false, note: SUSPENDED_NOTE });
-        else if (r.note === RELOADED_NOTE) setRt(key, { note: SUSPENDED_NOTE });
+        if (r.status !== 'stopped') {
+          setRt(key, { status: 'stopped', since: null, pid: null, adoptedPid: null, adoptedPort: null, ptyId: null, writeAt: null, beganAt: null, stopping: false, portConflict: null, note: SUSPENDED_NOTE });
+        } else if (r.note === RELOADED_NOTE || r.portConflict != null || r.adoptedPid != null || r.adoptedPort != null) {
+          setRt(key, { adoptedPid: null, adoptedPort: null, portConflict: null, note: r.note === RELOADED_NOTE ? SUSPENDED_NOTE : null });
+        }
       }
     }
   }
@@ -656,8 +686,9 @@ function createStackStore() {
   // ── Verbs ──────────────────────────────────────────────────────────────────────
 
   /** `replacing`: the copy a `retarget` will stop once this one is up, which the copy limit
-   *  counts as gone. */
-  async function start(workspaceId: string, serviceId: string, target = '', replacing: string | null = null): Promise<ServiceStatus> {
+   *  counts as gone. `ignorePortConflict`: explicit user override ("Start anyway") on a foreign
+   *  pre-start port conflict. */
+  async function start(workspaceId: string, serviceId: string, target = '', replacing: string | null = null, ignorePortConflict = false): Promise<ServiceStatus> {
     const service = serviceOf(workspaceId, serviceId);
     if (!service) throw new Error('Service not found');
     if (service.shared_from) throw new Error(sharedRefusal(service));
@@ -681,7 +712,7 @@ function createStackStore() {
       if (target) claimIntent(workspaceId, serviceId, target);
       return r.status;
     }
-    const p = startInner(workspaceId, service, target).finally(() => { startsInFlight.delete(key); abortStart.delete(key); });
+    const p = startInner(workspaceId, service, target, ignorePortConflict).finally(() => { startsInFlight.delete(key); abortStart.delete(key); });
     startsInFlight.set(key, p);
     return p;
   }
@@ -691,7 +722,7 @@ function createStackStore() {
    *  proceeds against the pid it recorded. */
   function aborted(key: string): boolean {
     if (!abortStart.has(key)) return false;
-    setRt(key, { status: 'stopped', since: null, pid: null, ptyId: null, writeAt: null, beganAt: null, stopping: false, note: 'start cancelled' });
+    setRt(key, { status: 'stopped', since: null, pid: null, adoptedPid: null, adoptedPort: null, ptyId: null, writeAt: null, beganAt: null, stopping: false, portConflict: null, note: 'start cancelled' });
     releasePorts(key, rt(key));
     return true;
   }
@@ -699,12 +730,12 @@ function createStackStore() {
   /** A start that gave up before it ever said `starting`: no transition frees what the
    *  resolve booked, so this does. */
   function notStarted(key: string, note: string): ServiceStatus {
-    setRt(key, { status: 'stopped', since: null, note });
+    setRt(key, { status: 'stopped', since: null, portConflict: null, adoptedPid: null, adoptedPort: null, note });
     releasePorts(key, rt(key));
     return 'stopped';
   }
 
-  async function startInner(workspaceId: string, service: Service, target: string): Promise<ServiceStatus> {
+  async function startInner(workspaceId: string, service: Service, target: string, ignorePortConflict = false): Promise<ServiceStatus> {
     const serviceId = service.id;
     const key = copyKey(serviceId, target);
     const ws = workspaceOf(workspaceId)!;
@@ -724,6 +755,60 @@ function createStackStore() {
     }
     setRt(key, { copy: resolved });
     if (aborted(key)) return 'stopped';
+
+    // 0b. Pre-start port check: when this copy expects a concrete port and something is already
+    //     listening there, never launch into a crash loop. Same command left over (e.g. a daemon
+    //     that survived an earlier crash/restart) offers Adopt or Stop & start; anything else
+    //     surfaces one clear "port N in use by <proc> (pid), not started by maiTerm" notice.
+    //     For auto-incrementing dev servers (`npm run dev`, `vite`, `next`, …) whose port came
+    //     only from a previously observed `service.port` (no explicit `--port`/`PORT`), a foreign
+    //     listener does not block start so the server can auto-pick its next free port.
+    const expectedPort = ignorePortConflict ? null : expectedPortOf(service, resolved, target);
+    if (expectedPort != null) {
+      const listener = await commands.stackPortListener(expectedPort).catch(() => null);
+      if (aborted(key)) return 'stopped';
+      if (listener) {
+        const ownedByThisTab = !!listener.owned_by_maiterm && listener.owner_copy_key === key;
+        const ownedByOtherCopy =
+          (listener.owner_copy_key != null && listener.owner_copy_key !== key) ||
+          [...runtime.entries()].some(
+            ([k, other]) => k !== key && isLive(other.status) && other.pid != null && other.pid === listener.pid,
+          );
+        const ownedByOtherTab = !ownedByThisTab && !ownedByOtherCopy && !!listener.owned_by_maiterm;
+        // Any process already owned by a live maiTerm PTY/service (including this service's own
+        // console tab after a reload or manual run) is NEVER an orphaned leftover — `stackStopLeftover`
+        // refuses live PTY descendants, so classifying it as 'leftover' would break Stop & start / Adopt.
+        const kind: PortConflict['kind'] =
+          !ownedByThisTab && !ownedByOtherCopy && !ownedByOtherTab && listenerMatchesService(resolved.command, resolved.cwd, listener)
+            ? 'leftover'
+            : 'foreign';
+        const allowAutoPort =
+          kind === 'foreign' && !ownedByThisTab && !hasExplicitPort(resolved) && isAutoPortCommand(resolved.command);
+        if (!allowAutoPort) {
+          const note = ownedByThisTab
+            ? `port ${expectedPort} in use by ${listener.process || 'another process'} (pid ${listener.pid}), already running in this service's console tab`
+            : ownedByOtherCopy
+              ? `port ${expectedPort} in use by another running service (pid ${listener.pid})`
+              : ownedByOtherTab
+                ? `port ${expectedPort} in use by ${listener.process || 'another process'} (pid ${listener.pid}), running in another maiTerm tab`
+                : portConflictNote(expectedPort, listener, kind);
+          logWarn(`stack: ${service.name}${target ? ` on ${target}` : ''}: ${note}`);
+          setRt(key, {
+            status: 'stopped',
+            since: null,
+            pid: null,
+            ptyId: null,
+            adoptedPid: null,
+            adoptedPort: null,
+            portConflict: { kind, ...listener },
+            note,
+          });
+          releasePorts(key, rt(key));
+          return 'stopped';
+        }
+      }
+    }
+
     const tabName = copyTabName(service.name, target, resolved.label);
 
     // 1. A tab to run in: the bound one, else mint one in the background.
@@ -768,7 +853,7 @@ function createStackStore() {
     // `endpointFrom: null` re-arms the output scan: a port belongs to a RUN, so the one
     // carried over from the last one is stale until this run announces its own (§9).
     scanTails.delete(key);
-    setRt(key, { status: 'starting', since: Date.now(), stopping: false, note: null, lastExitCode: null, pid: null, ptyId: null, writeAt: null, beganAt: null, noIntegration: false, endpointFrom: null, endpoint: null });
+    setRt(key, { status: 'starting', since: Date.now(), stopping: false, note: null, lastExitCode: null, pid: null, ptyId: null, writeAt: null, beganAt: null, noIntegration: false, endpointFrom: null, endpoint: null, portConflict: null, adoptedPid: null, adoptedPort: null });
 
     // 3. The guard. With shell integration, "ready for input" is the shell's own A: a fresh
     //    shell has none until its rc finishes (and its first prompt also emits an
@@ -936,6 +1021,35 @@ function createStackStore() {
 
   async function stopInner(workspaceId: string, key: string, r: ServiceRuntime): Promise<ServiceStatus> {
     const { serviceId, target } = parseCopyKey(key);
+    if (r.adoptedPid != null) {
+      const port = r.adoptedPort ?? (!target ? serviceOf(workspaceId, serviceId)?.port : r.endpoint?.port ?? r.copy?.port) ?? null;
+      if (port == null) {
+        logWarn(`stack: cannot stop adopted pid ${r.adoptedPid}: port unknown`);
+        setRt(key, { stopping: false, note: `not stopped — adopted port unknown (pid ${r.adoptedPid})` });
+        return rt(key).status;
+      }
+      setRt(key, { stopping: true });
+      let freed = false;
+      try {
+        freed = await commands.stackStopLeftover(r.adoptedPid, port, key);
+      } catch (e) {
+        logWarn(`stack: stop adopted pid ${r.adoptedPid} on :${port}: ${e}`);
+        const stillAlive = await commands.stackPidAlive(r.adoptedPid).catch(() => true);
+        if (!stillAlive) {
+          setRt(key, { status: 'stopped', since: null, pid: null, adoptedPid: null, adoptedPort: null, ptyId: null, writeAt: null, beganAt: null, stopping: false, portConflict: null, note: null });
+          return 'stopped';
+        }
+        const detail = String(e).replace(/^Error:\s*/, '');
+        setRt(key, { stopping: false, note: `not stopped — ${detail}` });
+        return rt(key).status;
+      }
+      if (!freed) {
+        setRt(key, { stopping: false, note: `still stopping — pid ${r.adoptedPid} is still listening on :${port}` });
+        return rt(key).status;
+      }
+      setRt(key, { status: 'stopped', since: null, pid: null, adoptedPid: null, adoptedPort: null, ptyId: null, writeAt: null, beganAt: null, stopping: false, portConflict: null, note: null });
+      return 'stopped';
+    }
     const bound = boundTab(workspaceId, serviceId, target);
     const instance = bound ? terminalsStore.get(bound.tab.id) : undefined;
     if (!instance || (r.ptyId && instance.ptyId !== r.ptyId)) {
@@ -982,9 +1096,189 @@ function createStackStore() {
     // The OSC 133 exit usually lands first and clears `stopping`; this is the fallback
     // for shells without integration.
     if (rt(key).status !== 'stopped') {
-      setRt(key, { status: 'stopped', since: null, pid: null, ptyId: null, writeAt: null, beganAt: null, stopping: false, note: null });
+      setRt(key, { status: 'stopped', since: null, pid: null, adoptedPid: null, adoptedPort: null, ptyId: null, writeAt: null, beganAt: null, stopping: false, portConflict: null, note: null });
     }
     return 'stopped';
+  }
+
+  /** Watch an adopted leftover process passively via kernel PID liveness (never opens a TCP
+   *  connection, so polling mysqld/postgres never increments `max_connect_errors`). */
+  async function watchAdopted(key: string, pid: number, _port: number) {
+    while (true) {
+      await sleep(5000);
+      const r = rt(key);
+      if (r.adoptedPid !== pid || !isLive(r.status)) return;
+      const alive = await commands.stackPidAlive(pid).catch(() => true);
+      const after = rt(key);
+      if (after.adoptedPid !== pid || !isLive(after.status)) return;
+      if (!alive) {
+        setRt(key, { status: 'stopped', since: null, pid: null, adoptedPid: null, adoptedPort: null, ptyId: null, stopping: false, portConflict: null, note: 'adopted process exited' });
+        return;
+      }
+    }
+  }
+
+  function listenerConflictNote(port: number, listener: PortListener, key: string): string {
+    if (listener.owned_by_maiterm && listener.owner_copy_key === key) {
+      return `port ${port} in use by ${listener.process || 'another process'} (pid ${listener.pid}), already running in this service's console tab`;
+    }
+    if (listener.owner_copy_key != null && listener.owner_copy_key !== key) {
+      return `port ${port} in use by another running service (pid ${listener.pid})`;
+    }
+    if (listener.owned_by_maiterm) {
+      return `port ${port} in use by ${listener.process || 'another process'} (pid ${listener.pid}), running in another maiTerm tab`;
+    }
+    return portConflictNote(port, listener, 'foreign');
+  }
+
+  /** Adopt a leftover copy of this service already listening on its port instead of starting
+   *  a duplicate. Re-verifies the listener before adopting; if it already exited, starts fresh. */
+  async function adoptLeftover(workspaceId: string, serviceId: string, target = ''): Promise<ServiceStatus> {
+    const service = serviceOf(workspaceId, serviceId);
+    if (!service) throw new Error('Service not found');
+    if (service.shared_from) throw new Error(sharedRefusal(service));
+    const ws = workspaceOf(workspaceId);
+    if (!ws) throw new Error('Workspace not found');
+    if (ws.suspended) throw new Error('Workspace is suspended — resume it first');
+    const key = copyKey(serviceId, target);
+    const refusal = copyRefusal(service, liveCopies(workspaceId, serviceId), target);
+    if (refusal) throw new Error(refusal);
+    const pending = startsInFlight.get(key);
+    if (pending) return pending;
+    const stopping = stopsInFlight.get(key);
+    if (stopping) await stopping.catch(() => undefined);
+    const cur = rt(key);
+    if (isLive(cur.status)) return cur.status;
+
+    const p = (async (): Promise<ServiceStatus> => {
+      const conflict = rt(key).portConflict;
+      if (!conflict || conflict.kind !== 'leftover' || conflict.pid <= 0) {
+        if (!target) claimIntent(workspaceId, serviceId, target);
+        return startInner(workspaceId, service, target);
+      }
+      const listener = await commands.stackPortListener(conflict.port).catch(() => null);
+      if (aborted(key) || workspaceOf(workspaceId)?.suspended) return 'stopped';
+      if (!listener) {
+        setRt(key, { portConflict: null, note: null });
+        if (!target) claimIntent(workspaceId, serviceId, target);
+        return startInner(workspaceId, service, target);
+      }
+      const ownedByOtherInWindow = [...runtime.entries()].some(
+        ([k, other]) => k !== key && isLive(other.status) && other.pid != null && other.pid === listener.pid,
+      );
+      const takenByOther =
+        listener.pid !== conflict.pid ||
+        !!listener.owned_by_maiterm ||
+        listener.owner_copy_key != null ||
+        ownedByOtherInWindow;
+      if (takenByOther) {
+        const note = ownedByOtherInWindow
+          ? `port ${conflict.port} in use by another running service (pid ${listener.pid})`
+          : listenerConflictNote(conflict.port, listener, key);
+        setRt(key, { status: 'stopped', since: null, pid: null, adoptedPid: null, adoptedPort: null, portConflict: { kind: 'foreign', ...listener }, note });
+        return 'stopped';
+      }
+      claimIntent(workspaceId, serviceId, target);
+      setRt(key, {
+        status: 'ready',
+        since: Date.now(),
+        lastExitCode: null,
+        pid: listener.pid,
+        adoptedPid: listener.pid,
+        adoptedPort: listener.port,
+        ptyId: null,
+        writeAt: null,
+        beganAt: Date.now(),
+        stopping: false,
+        endpointFrom: 'observed',
+        endpoint: target ? { port: listener.port, url: null } : null,
+        portConflict: null,
+        note: `adopted leftover ${listener.process} (pid ${listener.pid})`,
+      });
+      if (!target && service.port !== listener.port) {
+        await stackStore.reportEndpoint(workspaceId, serviceId, { port: listener.port, url: null }, 'observed', '').catch((e: unknown) => logWarn(`stack: persist adopted port: ${e}`));
+      }
+      void watchAdopted(key, listener.pid, listener.port);
+      return 'ready';
+    })().finally(() => { startsInFlight.delete(key); abortStart.delete(key); });
+    startsInFlight.set(key, p);
+    return p;
+  }
+
+  /** Stop a leftover copy of this service holding its port, then start cleanly in a maiTerm tab. */
+  async function stopLeftoverAndStart(workspaceId: string, serviceId: string, target = ''): Promise<ServiceStatus> {
+    const service = serviceOf(workspaceId, serviceId);
+    if (!service) throw new Error('Service not found');
+    if (service.shared_from) throw new Error(sharedRefusal(service));
+    const ws = workspaceOf(workspaceId);
+    if (!ws) throw new Error('Workspace not found');
+    if (ws.suspended) throw new Error('Workspace is suspended — resume it first');
+    const key = copyKey(serviceId, target);
+    const refusal = copyRefusal(service, liveCopies(workspaceId, serviceId), target);
+    if (refusal) throw new Error(refusal);
+    const pending = startsInFlight.get(key);
+    if (pending) return pending;
+    const stopping = stopsInFlight.get(key);
+    if (stopping) await stopping.catch(() => undefined);
+    const cur = rt(key);
+    if (isLive(cur.status)) return cur.status;
+
+    const p = (async (): Promise<ServiceStatus> => {
+      const conflict = rt(key).portConflict;
+      if (!conflict || conflict.kind !== 'leftover' || conflict.pid <= 0) {
+        if (!target) claimIntent(workspaceId, serviceId, target);
+        return startInner(workspaceId, service, target);
+      }
+      // Guard against another service in this window adopting `conflict.pid` before its mirror
+      // update reached Rust (Rust also enforces `listener_maiterm_owner` across all windows).
+      const adoptedByOther = [...runtime.entries()].some(
+        ([k, other]) => k !== key && isLive(other.status) && other.pid != null && other.pid === conflict.pid,
+      );
+      if (adoptedByOther) {
+        setRt(key, {
+          portConflict: { ...conflict, kind: 'foreign', owned_by_maiterm: true },
+          note: `port ${conflict.port} in use by another running service (pid ${conflict.pid})`,
+        });
+        return 'stopped';
+      }
+      setRt(key, { note: `stopping leftover ${conflict.process} (pid ${conflict.pid})…` });
+      let freed = false;
+      try {
+        freed = await commands.stackStopLeftover(conflict.pid, conflict.port);
+      } catch (e) {
+        logWarn(`stack: stop leftover ${conflict.process} (pid ${conflict.pid}) on :${conflict.port}: ${e}`);
+        if (aborted(key) || workspaceOf(workspaceId)?.suspended) return 'stopped';
+        const after = await commands.stackPortListener(conflict.port).catch(() => null);
+        if (aborted(key) || workspaceOf(workspaceId)?.suspended) return 'stopped';
+        if (!after) {
+          setRt(key, { portConflict: null, note: null });
+          if (!target) claimIntent(workspaceId, serviceId, target);
+          return startInner(workspaceId, service, target);
+        }
+        const changed =
+          after.pid !== conflict.pid ||
+          !!after.owned_by_maiterm ||
+          after.owner_copy_key != null;
+        if (changed) {
+          const note = listenerConflictNote(conflict.port, after, key);
+          setRt(key, { portConflict: { kind: 'foreign', ...after }, note });
+        } else {
+          const detail = String(e).replace(/^Error:\s*/, '');
+          setRt(key, { note: `couldn't stop leftover ${conflict.process} (pid ${conflict.pid}): ${detail}` });
+        }
+        return 'stopped';
+      }
+      if (aborted(key) || workspaceOf(workspaceId)?.suspended) return 'stopped';
+      if (!freed) {
+        setRt(key, { note: `couldn't free port ${conflict.port} — ${conflict.process} (pid ${conflict.pid}) is still listening` });
+        return 'stopped';
+      }
+      setRt(key, { portConflict: null, note: null });
+      if (!target) claimIntent(workspaceId, serviceId, target);
+      return startInner(workspaceId, service, target);
+    })().finally(() => { startsInFlight.delete(key); abortStart.delete(key); });
+    startsInFlight.set(key, p);
+    return p;
   }
 
   /** Forget a copy's row: it has no tab and no intent any more. The own folder's row stays,
@@ -1440,12 +1734,27 @@ function createStackStore() {
       if (patch.command !== undefined && checkoutInCommand(patch.command)) {
         throw new Error('{checkout} can only be used in env values: a path with spaces in it isn\'t safe in a command');
       }
+      const commandChanged = patch.command !== undefined && patch.command !== current.command;
+      const envChanged = patch.env !== undefined && JSON.stringify(patch.env) !== JSON.stringify(current.env);
       const next: Service = { ...current, ...patch, updated_at: new Date().toISOString() };
+      if (commandChanged || envChanged) {
+        // Command or env changed (e.g. switched to a different --port or config file): drop
+        // stale persisted port/url unless explicitly supplied, and clear any stale port conflict.
+        if (patch.port === undefined) next.port = null;
+        if (patch.url === undefined) next.url = null;
+      }
       if (patch.name !== undefined) {
         next.name = patch.name.trim();
         next.normalized_name = normalizeTitle(next.name);
       }
       await persist(workspaceId, (ws.stack ?? []).map((s) => (s.id === serviceId ? next : s)));
+      if (commandChanged || envChanged) {
+        for (const c of copiesOf(workspaceId, serviceId)) {
+          if (c.runtime.portConflict != null) {
+            setRt(c.key, { portConflict: null, note: null });
+          }
+        }
+      }
       return workspaceOf(workspaceId)?.stack?.find((s) => s.id === serviceId) ?? next;
     },
 
@@ -1521,6 +1830,7 @@ function createStackStore() {
       if (!found) return;
       const { workspaceId, service, target, key } = found;
       const r = rt(key);
+      if (r.adoptedPid != null) return;
       // Respect an explicit agent report, and stop once we already have a launchable URL.
       if (r.endpointFrom === 'reported') return;
       const currentEp = this.endpoint(workspaceId, service.id, target);
@@ -1602,6 +1912,8 @@ function createStackStore() {
 
     start,
     stop,
+    adoptLeftover,
+    stopLeftoverAndStart,
     async restart(workspaceId: string, serviceId: string, target = ''): Promise<ServiceStatus> {
       await stop(workspaceId, serviceId, target);
       return start(workspaceId, serviceId, target);
@@ -1706,6 +2018,14 @@ function createStackStore() {
       const next = new Map(runtime);
       for (const [id, r] of rows) next.set(id, r);
       runtime = next;
+      for (const [key, r] of rows) {
+        if (r.adoptedPid != null && r.adoptedPort != null && isLive(r.status)) {
+          void watchAdopted(key, r.adoptedPid, r.adoptedPort);
+        }
+        if (r.noIntegration && r.ptyId && (r.status === 'running' || r.status === 'ready')) {
+          void watchNoIntegration(key, r.ptyId);
+        }
+      }
     },
 
     /** Fires once per workspace activation (§5); re-armed by suspend. Starts the

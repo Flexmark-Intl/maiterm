@@ -594,8 +594,7 @@ pub fn spawn_pty(
                     // The window closes a tab whose shell exited, and that kill can beat the
                     // poll below: a shell already gone died on its own all the same.
                     exited = matches!(child.try_wait(), Ok(Some(_)));
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_pty_on_kill(master.as_ref(), &mut child, Duration::from_millis(500));
                     break;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -606,8 +605,7 @@ pub fn spawn_pty(
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_pty_on_kill(master.as_ref(), &mut child, Duration::from_millis(500));
                     break;
                 }
             }
@@ -1171,6 +1169,796 @@ fn apply_resize(
     Ok(())
 }
 
+#[cfg(unix)]
+fn is_safe_signal_target(id: i32) -> bool {
+    if id <= 1 {
+        return false;
+    }
+    let self_pid = std::process::id() as i32;
+    let self_pgid = unsafe { libc::getpgrp() };
+    id != self_pid && id != self_pgid
+}
+
+/// Read `(ppid, pgid)` for `pid` directly from the kernel (no `ps` spawn, no snapshot lag).
+#[cfg(target_os = "macos")]
+fn pid_ppid_and_pgid(pid: u32) -> Option<(u32, u32)> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    Some((info.pbi_ppid, info.pbi_pgid))
+}
+
+#[cfg(target_os = "linux")]
+fn pid_ppid_and_pgid(pid: u32) -> Option<(u32, u32)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.rsplit_once(')')?.1.trim_start();
+    let mut it = rest.split_whitespace();
+    let _state = it.next()?;
+    let ppid = it.next()?.parse::<u32>().ok()?;
+    let pgid = it.next()?.parse::<u32>().ok()?;
+    Some((ppid, pgid))
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn pid_ppid_and_pgid(_pid: u32) -> Option<(u32, u32)> {
+    None
+}
+
+#[cfg(unix)]
+fn process_group_alive(pgid: i32) -> bool {
+    if !is_safe_signal_target(pgid) {
+        return false;
+    }
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    if rc != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+        return false;
+    }
+    // Fast path: if the process-group leader itself is alive (non-zombie), the group is alive.
+    if let Ok(leader_pid) = u32::try_from(pgid) {
+        if shell_pid_alive(leader_pid) {
+            return true;
+        }
+    }
+    // Leader exited (or is an unreaped zombie): verify whether any non-zombie member remains in
+    // this process group so zombie-only groups do not stall shutdown waits or trigger false SIGKILL.
+    #[cfg(target_os = "macos")]
+    {
+        // XNU `<sys/proc_info.h>`: `PROC_PGRP_ONLY = 2`.
+        const PROC_PGRP_ONLY: u32 = 2;
+        let needed = unsafe {
+            libc::proc_listpids(PROC_PGRP_ONLY, pgid as u32, std::ptr::null_mut(), 0)
+        };
+        if needed == 0 {
+            return false;
+        }
+        if needed > 0 {
+            let cap = (needed as usize / std::mem::size_of::<i32>()) + 16;
+            let mut pids = vec![0i32; cap];
+            let bytes = unsafe {
+                libc::proc_listpids(
+                    PROC_PGRP_ONLY,
+                    pgid as u32,
+                    pids.as_mut_ptr().cast(),
+                    (pids.len() * std::mem::size_of::<i32>()) as libc::c_int,
+                )
+            };
+            if bytes >= 0 {
+                let count = (bytes as usize) / std::mem::size_of::<i32>();
+                return pids[..count]
+                    .iter()
+                    .filter_map(|&p| u32::try_from(p).ok().filter(|&p| p > 0))
+                    .any(shell_pid_alive);
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                    continue;
+                };
+                if pid_ppid_and_pgid(pid).is_some_and(|(_, g)| g == pgid as u32) && shell_pid_alive(pid) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        if let Ok(out) = std::process::Command::new("ps").args(["-e", "-o", "pid=,pgid="]).output() {
+            if out.status.success() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                for line in stdout.lines() {
+                    let mut it = line.split_whitespace();
+                    let (Some(pid_s), Some(pg_s)) = (it.next(), it.next()) else {
+                        continue;
+                    };
+                    if let (Ok(pid), Ok(pg)) = (pid_s.parse::<u32>(), pg_s.parse::<i32>()) {
+                        if pg == pgid && shell_pid_alive(pid) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn signal_pgid(pgid: i32, sig: i32) -> bool {
+    if !is_safe_signal_target(pgid) {
+        return false;
+    }
+    unsafe { libc::kill(-pgid, sig) == 0 }
+}
+
+#[cfg(unix)]
+fn signal_pid(pid: u32, sig: i32) -> bool {
+    let Ok(pid_i) = i32::try_from(pid) else { return false };
+    if !is_safe_signal_target(pid_i) {
+        return false;
+    }
+    unsafe { libc::kill(pid_i, sig) == 0 }
+}
+
+#[cfg(unix)]
+fn is_maiterm_command(cmd: &str) -> bool {
+    exe_basename(cmd)
+        .map(|b| matches!(b.to_ascii_lowercase().as_str(), "aiterm" | "maiterm"))
+        .unwrap_or(false)
+}
+
+/// Terminate a PTY's foreground process group and shell cleanly on tab close / shutdown.
+///
+/// portable-pty's `Child::kill()` sends only SIGHUP to the shell, which daemons like `mysqld`,
+/// `postgres`, `nginx`, and `php-fpm` interpret as reload and survive orphaned to launchd.
+/// Reading `master.process_group_leader()` (`tcgetpgrp`) BEFORE killing the shell lets us
+/// SIGTERM the foreground job's process group (and the shell's group), wait briefly for graceful
+/// exit, and escalate to SIGKILL if anything refuses to exit.
+fn terminate_pty_on_kill(
+    master: &dyn portable_pty::MasterPty,
+    child: &mut Box<dyn portable_pty::Child + Send + Sync>,
+    grace: Duration,
+) {
+    #[cfg(unix)]
+    {
+        let shell_pid = child.process_id();
+        let shell_pgid = shell_pid.and_then(|p| i32::try_from(p).ok()).filter(|&p| is_safe_signal_target(p));
+        let fg_pgid = master
+            .process_group_leader()
+            .filter(|&pg| is_safe_signal_target(pg) && Some(pg) != shell_pgid);
+
+        if let Some(pg) = fg_pgid {
+            signal_pgid(pg, libc::SIGTERM);
+        }
+        if let Some(spg) = shell_pgid {
+            // Non-interactive children still in the shell's group receive SIGTERM; interactive
+            // zsh/bash ignore SIGTERM per POSIX and exit cleanly (flushing history / EXIT traps)
+            // on SIGHUP without stalling the grace window or requiring SIGKILL.
+            signal_pgid(spg, libc::SIGTERM);
+            signal_pgid(spg, libc::SIGHUP);
+        }
+
+        let deadline = std::time::Instant::now() + grace;
+        let mut child_reaped = matches!(child.try_wait(), Ok(Some(_)));
+        while std::time::Instant::now() < deadline {
+            if !child_reaped && matches!(child.try_wait(), Ok(Some(_))) {
+                child_reaped = true;
+            }
+            let fg_gone = fg_pgid.map_or(true, |pg| !process_group_alive(pg));
+            if child_reaped && fg_gone {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        if let Some(pg) = fg_pgid {
+            if process_group_alive(pg) {
+                signal_pgid(pg, libc::SIGKILL);
+            }
+        }
+        if !child_reaped {
+            if let Some(spg) = shell_pgid {
+                signal_pgid(spg, libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (master, grace);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Gracefully stop every running stack service BEFORE tearing down PTYs on app quit.
+///
+/// Mirrors the Stop button (Ctrl-C → SIGTERM to foreground process group / recorded pid →
+/// SIGKILL) across all running services in parallel, bounded by a capped total wait (~3.5 s)
+/// so shutdown never hangs while still giving `mysqld`/`postgres`/`nginx`/`php-fpm` time to
+/// flush and release their ports cleanly. Returns immediately (0 ms) when no services are up.
+pub fn stop_services_for_shutdown(state: &Arc<AppState>) {
+    let mut targets: Vec<(Option<String>, Option<u32>)> = Vec::new();
+    let mut seen_ptys: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    {
+        let runtime = state.stack_runtime.read();
+        for row in runtime.values() {
+            if !matches!(row.status.as_str(), "starting" | "running" | "ready") {
+                continue;
+            }
+            if let Some(pty_id) = &row.pty_id {
+                seen_ptys.insert(pty_id.clone());
+            }
+            if row.pty_id.is_some() || row.pid.is_some() {
+                targets.push((row.pty_id.clone(), row.pid));
+            }
+        }
+    }
+    // Acquire and drop each lock independently so shutdown can never invert lock order with
+    // `spawn_pty` (`tab_pty_map` → `pty_registry`) or any other reader/writer.
+    let service_tab_ids: Vec<String> = {
+        let app_data = state.app_data.read();
+        app_data
+            .windows
+            .iter()
+            .flat_map(|w| &w.workspaces)
+            .flat_map(|ws| &ws.panes)
+            .flat_map(|p| &p.tabs)
+            .filter(|tab| tab.service_id.is_some())
+            .map(|tab| tab.id.clone())
+            .collect()
+    };
+    let candidate_ptys: Vec<String> = {
+        let tab_map = state.tab_pty_map.read();
+        service_tab_ids
+            .iter()
+            .filter_map(|tab_id| tab_map.get(tab_id).cloned())
+            .collect()
+    };
+    {
+        let pty_reg = state.pty_registry.read();
+        for pty_id in candidate_ptys {
+            if pty_reg.contains_key(&pty_id) && seen_ptys.insert(pty_id.clone()) {
+                targets.push((Some(pty_id), None));
+            }
+        }
+    }
+
+    if targets.is_empty() {
+        return;
+    }
+
+    #[cfg(unix)]
+    {
+        force_invalidate_ps_snapshot();
+        let rows = ps_rows_snapshot();
+        struct ShutdownTarget {
+            pty_id: Option<String>,
+            fg_pgid: Option<i32>,
+            rec_pid: Option<u32>,
+            rec_pgid: Option<i32>,
+            rec_in_fg_pgid: bool,
+        }
+        let mut live: Vec<ShutdownTarget> = Vec::new();
+        for (pty_id, recorded_pid) in targets {
+            let shell_pid = pty_id.as_deref().and_then(|id| pty_child_pid_of(state, id));
+            let fg_pgid = shell_pid.and_then(|sp| {
+                rows.as_ref()?.iter().find(|r| r.pid == sp).and_then(|r| {
+                    (r.tpgid > 1 && (r.tpgid as u32) != r.pgid && is_safe_signal_target(r.tpgid))
+                        .then_some(r.tpgid)
+                })
+            });
+            let rec_pid = recorded_pid.filter(|&p| {
+                let ok_id = i32::try_from(p).ok().is_some_and(is_safe_signal_target);
+                let not_shell = Some(p) != shell_pid;
+                let not_maiterm = rows
+                    .as_ref()
+                    .and_then(|rs| rs.iter().find(|r| r.pid == p))
+                    .map_or(true, |r| !is_maiterm_command(&r.cmd));
+                ok_id && not_shell && not_maiterm && shell_pid_alive(p)
+            });
+            let rec_row_pgid = rec_pid.and_then(|p| {
+                rows.as_ref()?
+                    .iter()
+                    .find(|r| r.pid == p)
+                    .and_then(|r| i32::try_from(r.pgid).ok())
+            });
+            let rec_in_fg_pgid = fg_pgid.is_some() && rec_row_pgid == fg_pgid;
+            let rec_pgid = rec_pid.and_then(|p| {
+                rows.as_ref()?.iter().find(|r| r.pid == p).and_then(|r| {
+                    (r.pgid == p && Some(r.pgid) != shell_pid)
+                        .then(|| i32::try_from(r.pgid).ok())
+                        .flatten()
+                        .filter(|&pg| is_safe_signal_target(pg))
+                })
+            });
+            if fg_pgid.is_some() || rec_pid.is_some() {
+                live.push(ShutdownTarget {
+                    pty_id,
+                    fg_pgid,
+                    rec_pid,
+                    rec_pgid,
+                    rec_in_fg_pgid,
+                });
+            }
+        }
+        if live.is_empty() {
+            return;
+        }
+
+        let target_alive = |t: &ShutdownTarget| -> bool {
+            t.fg_pgid.is_some_and(process_group_alive)
+                || t.rec_pid.is_some_and(shell_pid_alive)
+                || t.rec_pgid.is_some_and(process_group_alive)
+        };
+        let signal_target = |t: &ShutdownTarget, sig: i32| -> bool {
+            let mut sent = false;
+            if let Some(pg) = t.fg_pgid {
+                sent |= signal_pgid(pg, sig);
+            }
+            match t.rec_pgid {
+                Some(pg) if Some(pg) != t.fg_pgid => {
+                    sent |= signal_pgid(pg, sig);
+                }
+                Some(_) => {
+                    // Same process group as fg_pgid — already signalled above.
+                }
+                None => {
+                    if let Some(pid) = t.rec_pid {
+                        if !t.rec_in_fg_pgid {
+                            sent |= signal_pid(pid, sig);
+                        }
+                    }
+                }
+            }
+            sent
+        };
+        let wait_indices_gone = |indices: &[usize], budget: Duration| {
+            let deadline = std::time::Instant::now() + budget;
+            while std::time::Instant::now() < deadline {
+                if !indices.iter().any(|&i| target_alive(&live[i])) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+
+        log::info!("shutdown: stopping {} running stack service(s)", live.len());
+
+        // Phase 1: Ctrl-C to every service PTY with a live foreground job. Only wait on those
+        // targets so adopted (non-PTY) services don't stall Phase 1 before Phase 2 signals them.
+        let mut ctrl_c_targets: Vec<usize> = Vec::new();
+        for (i, t) in live.iter().enumerate() {
+            if let (Some(pty_id), Some(_)) = (&t.pty_id, t.fg_pgid) {
+                if write_pty(state, pty_id, b"\x03").is_ok() {
+                    ctrl_c_targets.push(i);
+                }
+            }
+        }
+        if !ctrl_c_targets.is_empty() {
+            wait_indices_gone(&ctrl_c_targets, Duration::from_millis(1500));
+        }
+
+        // Phase 2: SIGTERM to any service foreground group / recorded pid still running.
+        let mut term_targets: Vec<usize> = Vec::new();
+        for (i, t) in live.iter().enumerate() {
+            if !target_alive(t) {
+                continue;
+            }
+            if signal_target(t, libc::SIGTERM) {
+                term_targets.push(i);
+            }
+        }
+        if !term_targets.is_empty() {
+            wait_indices_gone(&term_targets, Duration::from_millis(2000));
+        }
+
+        // Phase 3: SIGKILL anything still holding on past the capped shutdown budget.
+        for t in &live {
+            if !target_alive(t) {
+                continue;
+            }
+            log::warn!(
+                "shutdown: service still alive after grace window (fg_pgid={:?}, pid={:?}) — sending SIGKILL",
+                t.fg_pgid,
+                t.rec_pid
+            );
+            signal_target(t, libc::SIGKILL);
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let mut adopted_pids: Vec<u32> = Vec::new();
+        for (pty_id, pid) in &targets {
+            if let Some(id) = pty_id {
+                let _ = write_pty(state, id, b"\x03");
+                if let Some(p) = pid {
+                    let _ = kill_pty_foreground_job(state, id, *p, false);
+                }
+            } else if let Some(p) = pid {
+                if *p > 1 && *p != std::process::id() {
+                    adopted_pids.push(*p);
+                }
+            }
+        }
+        if !adopted_pids.is_empty() {
+            use sysinfo::{Pid, ProcessesToUpdate, System};
+            let mut sys = System::new();
+            let pids: Vec<Pid> = adopted_pids.iter().map(|&p| Pid::from_u32(p)).collect();
+            sys.refresh_processes(ProcessesToUpdate::Some(&pids), true);
+            for pid in &pids {
+                if let Some(proc) = sys.process(*pid) {
+                    let _ = proc.kill_with(sysinfo::Signal::Term).unwrap_or_else(|| proc.kill());
+                }
+            }
+        }
+    }
+}
+
+/// Kill every remaining PTY on shutdown and wait briefly for foreground process groups to exit
+/// before `app.exit(0)` terminates maiTerm (otherwise async `PtyCommand::Kill` threads can be
+/// cut short mid-grace-window, leaving SIGHUP-ignoring children orphaned).
+pub fn kill_all_ptys_for_shutdown(state: &Arc<AppState>) {
+    let entries: Vec<(String, Option<u32>)> = state
+        .pty_registry
+        .read()
+        .iter()
+        .map(|(id, h)| (id.clone(), h.child_pid))
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+
+    #[cfg(unix)]
+    let (fg_pgids, shell_pids): (Vec<i32>, Vec<u32>) = {
+        force_invalidate_ps_snapshot();
+        let rows = ps_rows_snapshot();
+        let mut fg = Vec::new();
+        let mut shells = Vec::new();
+        for (_, child_pid) in &entries {
+            let Some(sp) = *child_pid else { continue };
+            if i32::try_from(sp).ok().is_some_and(is_safe_signal_target) {
+                shells.push(sp);
+            }
+            if let Some(rs) = &rows {
+                if let Some(r) = rs.iter().find(|r| r.pid == sp) {
+                    if r.tpgid > 1
+                        && (r.tpgid as u32) != r.pgid
+                        && is_safe_signal_target(r.tpgid)
+                        && !fg.contains(&r.tpgid)
+                    {
+                        fg.push(r.tpgid);
+                    }
+                }
+            }
+        }
+        (fg, shells)
+    };
+
+    #[cfg(unix)]
+    for &pg in &fg_pgids {
+        signal_pgid(pg, libc::SIGTERM);
+    }
+
+    for (id, _) in &entries {
+        let _ = kill_pty(state, id);
+    }
+
+    #[cfg(unix)]
+    {
+        if fg_pgids.is_empty() && shell_pids.is_empty() {
+            return;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(600);
+        while std::time::Instant::now() < deadline {
+            let any_fg = fg_pgids.iter().any(|&pg| process_group_alive(pg));
+            let any_shell = shell_pids.iter().any(|&sp| shell_pid_alive(sp));
+            if !any_fg && !any_shell {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for &pg in &fg_pgids {
+            if process_group_alive(pg) {
+                signal_pgid(pg, libc::SIGKILL);
+            }
+        }
+        for &sp in &shell_pids {
+            if shell_pid_alive(sp) {
+                if let Ok(spg) = i32::try_from(sp) {
+                    signal_pgid(spg, libc::SIGKILL);
+                }
+            }
+        }
+    }
+}
+
+/// Determine whether a port listener `listener_pid` belongs to a live maiTerm process across ALL
+/// windows — either a live Stack service copy (returning `(true, Some(copy_key))`) or another live
+/// maiTerm terminal tab (returning `(true, None)`). Walks the full ancestor chain so wrapped
+/// services (`npm run dev` → `sh` → `node`, `mysqld_safe` → `mysqld`, etc.) are attributed to
+/// their owning copy instead of being misclassified as an orphaned leftover.
+pub fn listener_maiterm_owner(state: &AppState, listener_pid: u32) -> (bool, Option<String>) {
+    if listener_pid <= 1 {
+        return (false, None);
+    }
+
+    let mut service_roots: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+    let mut service_shells: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+
+    // Acquire and drop each lock independently so we never nest `pty_registry` with `tab_pty_map`
+    // (which would invert lock order against `spawn_pty`'s `tab_pty_map` → `pty_registry`).
+    let (pty_shells, all_pty_shells): (
+        std::collections::HashMap<String, u32>,
+        std::collections::HashSet<u32>,
+    ) = {
+        let pty_reg = state.pty_registry.read();
+        let map: std::collections::HashMap<String, u32> = pty_reg
+            .iter()
+            .filter_map(|(id, h)| h.child_pid.map(|pid| (id.clone(), pid)))
+            .collect();
+        let set: std::collections::HashSet<u32> = map.values().copied().collect();
+        (map, set)
+    };
+    {
+        let runtime = state.stack_runtime.read();
+        for (copy_key, row) in runtime.iter() {
+            if !matches!(row.status.as_str(), "starting" | "running" | "ready") {
+                continue;
+            }
+            if let Some(pid) = row.pid {
+                if pid > 1 {
+                    service_roots.insert(pid, copy_key.clone());
+                }
+            }
+            if let Some(pty_id) = &row.pty_id {
+                if let Some(&sp) = pty_shells.get(pty_id) {
+                    service_roots.entry(sp).or_insert_with(|| copy_key.clone());
+                    service_shells.entry(sp).or_insert_with(|| copy_key.clone());
+                }
+            }
+        }
+    }
+    let service_tabs: Vec<(String, String)> = {
+        let app_data = state.app_data.read();
+        app_data
+            .windows
+            .iter()
+            .flat_map(|w| &w.workspaces)
+            .flat_map(|ws| &ws.panes)
+            .flat_map(|p| &p.tabs)
+            .filter_map(|tab| {
+                let service_id = tab.service_id.as_deref()?;
+                let ck = crate::stack::copy_key(service_id, tab.service_target.as_deref().unwrap_or(""));
+                Some((tab.id.clone(), ck))
+            })
+            .collect()
+    };
+    {
+        let tab_map = state.tab_pty_map.read();
+        for (tab_id, ck) in service_tabs {
+            let Some(pty_id) = tab_map.get(&tab_id) else {
+                continue;
+            };
+            if let Some(&sp) = pty_shells.get(pty_id) {
+                service_roots.entry(sp).or_insert_with(|| ck.clone());
+                service_shells.entry(sp).or_insert(ck);
+            }
+        }
+    }
+
+    if let Some(ck) = service_roots.get(&listener_pid) {
+        return (true, Some(ck.clone()));
+    }
+    if all_pty_shells.contains(&listener_pid) {
+        return (true, None);
+    }
+
+    #[cfg(unix)]
+    {
+        // Fast kernel ancestor/pgid lookup (works with zero `ps` spawns on macOS/Linux).
+        let mut by_pid: std::collections::HashMap<u32, (u32, u32)> = std::collections::HashMap::new();
+        let mut service_tpgids: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+        let mut all_live_tpgids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        if let Some(rows) = ps_rows_snapshot() {
+            for r in rows.iter() {
+                by_pid.insert(r.pid, (r.ppid, r.pgid));
+                if r.tpgid > 1 && (r.tpgid as u32) != r.pgid {
+                    if let Some(ck) = service_shells.get(&r.pid) {
+                        service_tpgids.entry(r.tpgid as u32).or_insert_with(|| ck.clone());
+                    }
+                    if all_pty_shells.contains(&r.pid) {
+                        all_live_tpgids.insert(r.tpgid as u32);
+                    }
+                }
+            }
+        }
+        let info_of = |p: u32| -> Option<(u32, u32)> {
+            pid_ppid_and_pgid(p).or_else(|| by_pid.get(&p).copied())
+        };
+        // Check process-group match first (handles daemons in a live service's or ordinary tab's
+        // foreground pgid whose direct parent already exited / reparented to init).
+        if let Some((_, pgid)) = info_of(listener_pid) {
+            if let Some(ck) = service_roots.get(&pgid).or_else(|| service_tpgids.get(&pgid)) {
+                return (true, Some(ck.clone()));
+            }
+            if all_live_tpgids.contains(&pgid) {
+                return (true, None);
+            }
+        }
+        let mut cur = listener_pid;
+        let mut visited = std::collections::HashSet::new();
+        for _ in 0..64 {
+            if !visited.insert(cur) {
+                break;
+            }
+            let Some((ppid, _)) = info_of(cur) else {
+                break;
+            };
+            if ppid <= 1 {
+                break;
+            }
+            if let Some(ck) = service_roots.get(&ppid) {
+                return (true, Some(ck.clone()));
+            }
+            if all_pty_shells.contains(&ppid) {
+                return (true, None);
+            }
+            cur = ppid;
+        }
+        (false, None)
+    }
+
+    #[cfg(not(unix))]
+    {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+        let mut cur = Pid::from_u32(listener_pid);
+        let mut visited = std::collections::HashSet::new();
+        for _ in 0..64 {
+            if !visited.insert(cur.as_u32()) {
+                break;
+            }
+            let Some(proc) = sys.process(cur) else {
+                break;
+            };
+            let Some(parent) = proc.parent() else {
+                break;
+            };
+            let ppid = parent.as_u32();
+            if ppid <= 1 {
+                break;
+            }
+            if let Some(ck) = service_roots.get(&ppid) {
+                return (true, Some(ck.clone()));
+            }
+            if all_pty_shells.contains(&ppid) {
+                return (true, None);
+            }
+            cur = parent;
+        }
+        (false, None)
+    }
+}
+
+/// True when `pid` is a live maiTerm PTY shell or any descendant running inside a live maiTerm
+/// PTY tab. Used as a safety guard in `stack_stop_leftover` so stopping a "leftover" can never
+/// kill a process actively managed by a live terminal tab (adopted leftovers have no PTY and
+/// therefore return `false`).
+pub fn is_descendant_of_live_pty(state: &AppState, pid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    let all_pty_shells: std::collections::HashSet<u32> = state
+        .pty_registry
+        .read()
+        .values()
+        .filter_map(|h| h.child_pid)
+        .collect();
+    if all_pty_shells.is_empty() {
+        return false;
+    }
+    if all_pty_shells.contains(&pid) {
+        return true;
+    }
+
+    #[cfg(unix)]
+    {
+        let mut by_pid: std::collections::HashMap<u32, (u32, u32)> = std::collections::HashMap::new();
+        let mut live_tpgids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        if let Some(rows) = ps_rows_snapshot() {
+            for r in rows.iter() {
+                by_pid.insert(r.pid, (r.ppid, r.pgid));
+                if all_pty_shells.contains(&r.pid) && r.tpgid > 1 && (r.tpgid as u32) != r.pgid {
+                    live_tpgids.insert(r.tpgid as u32);
+                }
+            }
+        }
+        let info_of = |p: u32| -> Option<(u32, u32)> {
+            pid_ppid_and_pgid(p).or_else(|| by_pid.get(&p).copied())
+        };
+        if let Some((_, pgid)) = info_of(pid) {
+            if live_tpgids.contains(&pgid) {
+                return true;
+            }
+        }
+        let mut cur = pid;
+        let mut visited = std::collections::HashSet::new();
+        for _ in 0..64 {
+            if !visited.insert(cur) {
+                break;
+            }
+            let Some((ppid, _)) = info_of(cur) else {
+                break;
+            };
+            if ppid <= 1 {
+                break;
+            }
+            if all_pty_shells.contains(&ppid) {
+                return true;
+            }
+            cur = ppid;
+        }
+        false
+    }
+
+    #[cfg(not(unix))]
+    {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+        let mut cur = Pid::from_u32(pid);
+        let mut visited = std::collections::HashSet::new();
+        for _ in 0..64 {
+            if !visited.insert(cur.as_u32()) {
+                break;
+            }
+            let Some(proc) = sys.process(cur) else {
+                break;
+            };
+            let Some(parent) = proc.parent() else {
+                break;
+            };
+            let ppid = parent.as_u32();
+            if ppid <= 1 {
+                break;
+            }
+            if all_pty_shells.contains(&ppid) {
+                return true;
+            }
+            cur = parent;
+        }
+        false
+    }
+}
+
+/// Passive non-connecting liveness check for an adopted process PID (no TCP connect, so it never
+/// triggers MySQL `max_connect_errors` or Postgres `incomplete startup packet` warnings).
+pub fn is_pid_alive(pid: u32) -> bool {
+    pid > 1 && shell_pid_alive(pid)
+}
+
 pub fn kill_pty(state: &Arc<AppState>, pty_id: &str) -> Result<(), String> {
     let mut registry = state.pty_registry.write();
 
@@ -1556,17 +2344,35 @@ pub fn kill_pty_foreground_job(
     if current.pid != Some(pid) {
         return Ok(false);
     }
-    use sysinfo::{Pid, ProcessesToUpdate, System};
-    let mut sys = System::new();
-    let target = Pid::from_u32(pid);
-    sys.refresh_processes(ProcessesToUpdate::Some(&[target]), true);
-    let Some(process) = sys.process(target) else { return Ok(false) };
-    let sent = if force {
-        process.kill()
-    } else {
-        process.kill_with(sysinfo::Signal::Term).unwrap_or_else(|| process.kill())
-    };
-    Ok(sent)
+    #[cfg(unix)]
+    {
+        let shell_pid = pty_child_pid_of(state, pty_id);
+        let Ok(pid_i) = i32::try_from(pid) else { return Ok(false) };
+        if !is_safe_signal_target(pid_i) || Some(pid) == shell_pid {
+            return Ok(false);
+        }
+        let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+        // `current.pid` is `tpgid` (the foreground job's process group), so signalling `-pid`
+        // delivers SIGTERM/SIGKILL to both wrapper shells and child daemons (`mysqld`, `node`, …).
+        if signal_pgid(pid_i, sig) {
+            return Ok(true);
+        }
+        Ok(signal_pid(pid, sig))
+    }
+    #[cfg(not(unix))]
+    {
+        use sysinfo::{Pid, ProcessesToUpdate, System};
+        let mut sys = System::new();
+        let target = Pid::from_u32(pid);
+        sys.refresh_processes(ProcessesToUpdate::Some(&[target]), true);
+        let Some(process) = sys.process(target) else { return Ok(false) };
+        let sent = if force {
+            process.kill()
+        } else {
+            process.kill_with(sysinfo::Signal::Term).unwrap_or_else(|| process.kill())
+        };
+        Ok(sent)
+    }
 }
 
 /// Which agent CLIs to look for in a tab's process tree. Union of every runtime's
@@ -1798,6 +2604,12 @@ const FRESH_SNAPSHOT_MAX_AGE: Duration = Duration::from_millis(50);
 /// so the next probe runs a real sweep. Used by edge-triggered ssh detection — see
 /// `get_pty_foreground`'s `fresh` flag for why a stale answer there is unrecoverable
 /// rather than merely late.
+#[cfg(unix)]
+fn force_invalidate_ps_snapshot() {
+    let mut guard = PS_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
 #[cfg(unix)]
 fn invalidate_stale_ps_snapshot() {
     let mut guard = PS_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
@@ -2825,6 +3637,236 @@ mod fixed_size_tests {
             }
         }
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Simulates mysqld / postgres / nginx / php-fpm (which treat SIGHUP as reload and survive
+    /// portable-pty's `Child::kill()`): `terminate_pty_on_kill` must SIGTERM (and escalate to
+    /// SIGKILL if needed) the PTY's foreground process group so nothing survives orphaned.
+    #[cfg(unix)]
+    #[test]
+    fn terminate_pty_on_kill_stops_sighup_ignoring_foreground_job() {
+        let base = std::env::temp_dir().join(format!("maiterm-pty-kill-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let pid_file = base.join("daemon.pid");
+
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 })
+            .expect("openpty");
+
+        // Interactive bash with job control so the foreground command runs in its own pgid
+        // (`tpgid != shell_pgid`), matching a real maiTerm tab.
+        let mut cmd = CommandBuilder::new("/bin/bash");
+        cmd.args(["--norc", "--noprofile", "-i"]);
+        cmd.env("TERM", "xterm-256color");
+        let mut child = pair.slave.spawn_command(cmd).expect("spawn bash in pty");
+        drop(pair.slave);
+
+        let mut writer = pair.master.take_writer().expect("take writer");
+        let mut reader = pair.master.try_clone_reader().expect("clone reader");
+        // Drain PTY output on a background thread so the child never blocks on a full PTY buffer.
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+
+        // Start a foreground process that ignores SIGHUP (like mysqld/postgres/nginx/php-fpm)
+        // and records its PID once running.
+        let launch = format!(
+            "sh -c 'trap \"\" HUP; echo $$ > \"{}\"; exec sleep 30'\n",
+            pid_file.display()
+        );
+        writer.write_all(launch.as_bytes()).unwrap();
+        writer.flush().unwrap();
+
+        let daemon_pid: u32 = {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                    if let Ok(p) = text.trim().parse::<u32>() {
+                        break p;
+                    }
+                }
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for SIGHUP-ignoring child");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        };
+        assert!(shell_pid_alive(daemon_pid), "daemon must be alive before kill");
+
+        // Wait briefly for tcgetpgrp to reflect the foreground job before killing.
+        let fg_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while pair.master.process_group_leader() == child.process_id().map(|p| p as i32)
+            && std::time::Instant::now() < fg_deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        terminate_pty_on_kill(pair.master.as_ref(), &mut child, Duration::from_millis(500));
+        drop(writer);
+        drop(pair.master);
+
+        let dead_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while shell_pid_alive(daemon_pid) && std::time::Instant::now() < dead_deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !shell_pid_alive(daemon_pid),
+            "SIGHUP-ignoring foreground daemon (pid {daemon_pid}) survived terminate_pty_on_kill"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `stop_services_for_shutdown` must stop a SIGHUP-ignoring process recorded on
+    /// `AppState.stack_runtime` via SIGTERM (and never touch self).
+    #[cfg(unix)]
+    #[test]
+    fn stop_services_for_shutdown_stops_recorded_sighup_ignoring_service() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        let mut proc_cmd = Command::new("/bin/sh");
+        proc_cmd.args(["-c", "trap '' HUP; exec sleep 30"]);
+        // Put the fake daemon in its own process group so signalling it never hits the test runner.
+        unsafe {
+            proc_cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = proc_cmd.spawn().expect("spawn fake daemon");
+        let pid = child.id();
+        assert!(shell_pid_alive(pid));
+
+        let app = Arc::new(state());
+        let row: crate::state::app_state::StackRuntimeRow = serde_json::from_value(serde_json::json!({
+            "service_id": "svc-mysql",
+            "status": "ready",
+            "pid": pid
+        }))
+        .unwrap();
+        app.stack_runtime.write().insert("svc-mysql".into(), row);
+
+        let start = std::time::Instant::now();
+        stop_services_for_shutdown(&app);
+        let elapsed = start.elapsed();
+        let _ = child.wait();
+        assert!(!shell_pid_alive(pid), "service pid {pid} survived shutdown stop");
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "shutdown stop should exit promptly once the service dies (without stalling on zombie pgid), took {:?}",
+            elapsed
+        );
+    }
+
+    /// Interactive shells (`zsh`/`bash`) ignore `SIGTERM` per POSIX and exit cleanly on `SIGHUP`.
+    /// `terminate_pty_on_kill` must send `SIGHUP` alongside `SIGTERM` to the shell's group so
+    /// closing an idle shell tab exits promptly without stalling the grace window or `SIGKILL`ing.
+    #[cfg(unix)]
+    #[test]
+    fn terminate_pty_on_kill_exits_interactive_shell_promptly() {
+        use std::io::Read;
+
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 })
+            .expect("openpty");
+
+        let shell = if std::path::Path::new("/bin/zsh").exists() { "/bin/zsh" } else { "/bin/bash" };
+        let mut cmd = CommandBuilder::new(shell);
+        if shell.ends_with("zsh") {
+            cmd.args(["-f", "-i"]);
+        } else {
+            cmd.args(["--norc", "--noprofile", "-i"]);
+        }
+        cmd.env("TERM", "xterm-256color");
+        let mut child = pair.slave.spawn_command(cmd).expect("spawn interactive shell");
+        drop(pair.slave);
+
+        let mut reader = pair.master.try_clone_reader().expect("clone reader");
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+        // Give the interactive shell a moment to install its SIGTERM ignore handler.
+        std::thread::sleep(Duration::from_millis(150));
+
+        let start = std::time::Instant::now();
+        terminate_pty_on_kill(pair.master.as_ref(), &mut child, Duration::from_millis(1000));
+        let elapsed = start.elapsed();
+        drop(pair.master);
+
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "interactive {shell} stalled terminate_pty_on_kill for {:?} instead of exiting promptly on SIGHUP",
+            elapsed
+        );
+    }
+
+    /// `listener_maiterm_owner` must walk the ancestor chain so a child process spawned by a
+    /// wrapper (`sh -c 'sleep 30'`) is attributed to the live service copy that owns its parent.
+    #[cfg(unix)]
+    #[test]
+    fn listener_maiterm_owner_attributes_wrapped_descendant_to_service_copy() {
+        use std::process::Command;
+
+        let base = std::env::temp_dir().join(format!(
+            "maiterm-owner-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let pid_file = base.join("grandchild.pid");
+
+        let mut parent = Command::new("/bin/sh")
+            .args([
+                "-c",
+                &format!("sleep 30 & echo $! > \"{}\"; wait", pid_file.display()),
+            ])
+            .spawn()
+            .expect("spawn wrapper");
+        let parent_pid = parent.id();
+
+        let grandchild_pid: u32 = {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                    if let Ok(p) = text.trim().parse::<u32>() {
+                        break p;
+                    }
+                }
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for grandchild pid");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        let app = state();
+        let row: crate::state::app_state::StackRuntimeRow = serde_json::from_value(serde_json::json!({
+            "service_id": "svc-web",
+            "status": "ready",
+            "pid": parent_pid
+        }))
+        .unwrap();
+        app.stack_runtime.write().insert("svc-web".into(), row);
+
+        let (owned, owner_key) = listener_maiterm_owner(&app, grandchild_pid);
+        assert!(owned, "descendant of live service wrapper must be owned by maiTerm");
+        assert_eq!(owner_key.as_deref(), Some("svc-web"));
+
+        let _ = signal_pid(grandchild_pid, libc::SIGKILL);
+        let _ = parent.kill();
+        let _ = parent.wait();
         let _ = std::fs::remove_dir_all(&base);
     }
 }

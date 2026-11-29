@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  checkoutInCommand, copyKey, copyRefusal, copyTabName, copyTargetsOf, copyTitle, detectEndpoint, detectUrlForPort, dueCopies, exitIsCrash, importVerdict,
-  intentPatch, isHumanDefined, launchableUrl, matchReadyPattern, moveVerb, parseCopyKey, pickCopy, placeholdersIn, publishRow, refusedAgentEdits, restartAllowed, restartDelay,
+  checkoutInCommand, commandExecutable, copyKey, copyRefusal, copyTabName, copyTargetsOf, copyTitle, detectEndpoint, detectUrlForPort, dueCopies, exitIsCrash, expectedPortOf, hasExplicitPort, importVerdict,
+  intentPatch, isAutoPortCommand, isHumanDefined, launchableUrl, listenerMatchesService, matchReadyPattern, moveVerb, parseCopyKey, pickCopy, placeholdersIn, portConflictNote, portFromCommandOrEnv, publishRow, refusedAgentEdits, restartAllowed, restartDelay,
   restorePlan, runsManyCopies, sameService, sharesByDefault, shq, startIntent, startLine, targetLabel, RESTART_WINDOW_MS,
 } from './model';
 
@@ -499,5 +499,103 @@ describe('detectUrlForPort', () => {
 
   it('ignores rejected lines even when the port matches', () => {
     expect(detectUrlForPort('Error: http://localhost:5192/ is already in use', 5192)).toBeNull();
+  });
+});
+
+describe('pre-start port conflict helpers', () => {
+  it('extracts expected ports from booked copy, explicit command/env (beating stale service.port), or persisted port', () => {
+    expect(expectedPortOf({ port: 3306, command: 'mysqld', env: [] }, { port: null, command: 'mysqld', env: [] }, '')).toBe(3306);
+    expect(expectedPortOf({ port: 3306, command: 'mysqld', env: [] }, { port: 3307, command: 'mysqld --port=3307', env: [] }, 'branch:a')).toBe(3307);
+    // Editing command/env to a new port must override stale persisted service.port (3306).
+    expect(expectedPortOf({ port: 3306, command: 'mysqld --port=3307', env: [] }, { port: null, command: 'mysqld --port=3307', env: [] }, '')).toBe(3307);
+    expect(expectedPortOf({ port: 3306, command: 'mysqld', env: [['PORT', '3307']] }, { port: null, command: 'mysqld', env: [['PORT', '3307']] }, '')).toBe(3307);
+    expect(expectedPortOf({ port: null, command: 'mysqld --port=3306 --datadir=/tmp/db', env: [] }, { port: null, command: 'mysqld --port=3306 --datadir=/tmp/db', env: [] }, '')).toBe(3306);
+    expect(portFromCommandOrEnv('PORT=4000 npm run dev', [])).toBe(4000);
+    expect(portFromCommandOrEnv('npm run dev', [['PORT', '5173']])).toBe(5173);
+    expect(portFromCommandOrEnv('php -S 127.0.0.1:8080 -t public', [])).toBe(8080);
+    expect(portFromCommandOrEnv('gunicorn -b 0.0.0.0:8000 app:app', [])).toBe(8000);
+    expect(portFromCommandOrEnv('hugo server --bind=127.0.0.1:1313', [])).toBe(1313);
+    // Upstream / dependency URLs in env vars or proxy flags must NOT be treated as this service's bind port.
+    expect(portFromCommandOrEnv('DATABASE_URL=postgres://localhost:5432/dev node server.js', [])).toBeNull();
+    expect(portFromCommandOrEnv('API_URL=http://localhost:4000 npm run dev', [])).toBeNull();
+    expect(portFromCommandOrEnv('vite --proxy http://localhost:8000', [])).toBeNull();
+    expect(portFromCommandOrEnv('caddy reverse-proxy --to localhost:3000', [])).toBeNull();
+    expect(portFromCommandOrEnv('postgres -p 5432 -D /tmp/pg', [])).toBe(5432);
+    expect(portFromCommandOrEnv('vite --port {port}', [])).toBeNull();
+    expect(hasExplicitPort({ port: null, command: 'npm run dev', env: [] })).toBe(false);
+    expect(hasExplicitPort({ port: null, command: 'mysqld --port=3307', env: [] })).toBe(true);
+    expect(hasExplicitPort({ port: 5174, command: 'vite --port 5174', env: [] })).toBe(true);
+    expect(isAutoPortCommand('npm run dev')).toBe(true);
+    expect(isAutoPortCommand('pnpm dev')).toBe(true);
+    expect(isAutoPortCommand('vite')).toBe(true);
+    expect(isAutoPortCommand('vite --strictPort')).toBe(false);
+    expect(isAutoPortCommand('mysqld --datadir=/tmp/db')).toBe(false);
+  });
+
+  it('matches leftover daemons and project servers while rejecting foreign or contradicting instances', () => {
+    expect(commandExecutable('MYSQL_HOME=/tmp env -i /opt/homebrew/opt/mysql/bin/mysqld --datadir=/a')).toBe('mysqld');
+    // Same mysqld command & datadir -> leftover
+    expect(
+      listenerMatchesService(
+        'mysqld --datadir=/srv/payments/data --port=3306',
+        '/srv/payments',
+        { pid: 4123, process: 'mysqld', command: '/opt/homebrew/opt/mysql/bin/mysqld --datadir=/srv/payments/data --port=3306' },
+      ),
+    ).toBe(true);
+    // mysqld_safe wrapper vs mysqld daemon -> leftover
+    expect(
+      listenerMatchesService(
+        'mysqld_safe --datadir=/srv/payments/data',
+        '/srv/payments',
+        { pid: 4123, process: 'mysqld', command: 'mysqld --datadir=/srv/payments/data' },
+      ),
+    ).toBe(true);
+    // Different datadir (e.g. Homebrew services mysql vs project mysql) -> foreign!
+    expect(
+      listenerMatchesService(
+        'mysqld --datadir=/srv/payments/data --port=3306',
+        '/srv/payments',
+        { pid: 901, process: 'mysqld', command: '/opt/homebrew/opt/mysql/bin/mysqld --datadir=/opt/homebrew/var/mysql' },
+      ),
+    ).toBe(false);
+    // Wrapper runner (`npm run dev`) matched via project cwd in child command line
+    expect(
+      listenerMatchesService(
+        'npm run dev',
+        '/Users/me/app',
+        { pid: 5510, process: 'node', command: 'node /Users/me/app/node_modules/.bin/vite --port 5173' },
+      ),
+    ).toBe(true);
+    // Unrelated node process in another repo -> foreign
+    expect(
+      listenerMatchesService(
+        'npm run dev',
+        '/Users/me/app',
+        { pid: 5510, process: 'node', command: 'node /Users/me/app-other/node_modules/.bin/vite --port 5173' },
+      ),
+    ).toBe(false);
+    // Unknown/uninspectable pid 0 or maiTerm itself -> never leftover
+    expect(listenerMatchesService('mysqld', '/srv/payments', { pid: 0, process: 'another process', command: '' })).toBe(false);
+    expect(listenerMatchesService('aiterm', '/srv/payments', { pid: 1234, process: 'aiterm', command: 'aiterm' })).toBe(false);
+  });
+
+  it('formats clear one-line port conflict notes and publishes pty_id/pid', () => {
+    expect(portConflictNote(3306, { pid: 4123, process: 'mysqld' }, 'leftover')).toBe(
+      'port 3306 already held by leftover mysqld (pid 4123) — adopt or stop it',
+    );
+    expect(portConflictNote(3306, { pid: 901, process: 'mysqld' }, 'foreign')).toBe(
+      'port 3306 in use by mysqld (pid 901), not started by maiTerm',
+    );
+    expect(portConflictNote(3306, { pid: 0, process: 'another process' }, 'foreign')).toBe(
+      'port 3306 in use by another process, not started by maiTerm',
+    );
+    expect(publishRow('svc-1', { status: 'ready', note: null, since: 100, ptyId: 'pty-9', pid: 4123 })).toEqual({
+      service_id: 'svc-1',
+      status: 'ready',
+      note: null,
+      since_ms: 100,
+      pty_id: 'pty-9',
+      pid: 4123,
+    });
   });
 });

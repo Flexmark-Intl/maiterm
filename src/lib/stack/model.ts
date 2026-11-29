@@ -247,10 +247,12 @@ export function moveVerb(
  *  is exactly what it was before copies existed; another copy's also says where it runs. */
 export function publishRow(
   key: string,
-  r: { status: ServiceStatus; note: string | null; since: number | null; copy?: { cwd: string; label: string } | null },
+  r: { status: ServiceStatus; note: string | null; since: number | null; ptyId?: string | null; pid?: number | null; copy?: { cwd: string; label: string } | null },
 ): StackRuntimeRow {
   const { serviceId, target } = parseCopyKey(key);
   const row: StackRuntimeRow = { service_id: serviceId, status: r.status, note: r.note, since_ms: r.since };
+  if (r.ptyId) row.pty_id = r.ptyId;
+  if (r.pid != null) row.pid = r.pid;
   if (target) Object.assign(row, { target, cwd: r.copy?.cwd ?? '', label: r.copy?.label ?? '' });
   return row;
 }
@@ -479,4 +481,229 @@ export function matchReadyPattern(pattern: RegExp, probe: string): ReadyPatternM
   const url = detected.url ?? detectUrlForPort(probe, detected.port);
   return { port: detected.port, url };
 }
+
+// ── Pre-start port conflict detection (b9c7d3ab) ───────────────────────────────────────
+
+/** Extract an explicitly declared fixed port from a service's env or command line when no
+ *  port was persisted or booked via `{port}`. Conservative: returns null unless a concrete
+ *  port number is plainly named. */
+export function portFromCommandOrEnv(command: string, env: [string, string][] = []): number | null {
+  for (const [k, v] of env) {
+    if (k === 'PORT' && /^\d+$/.test(v.trim())) {
+      const p = Number(v.trim());
+      if (validPort(p)) return p;
+    }
+  }
+  const envPrefix = command.match(/(?:^|\s)PORT=(\d+)(?:\s|$)/);
+  if (envPrefix) {
+    const p = Number(envPrefix[1]);
+    if (validPort(p)) return p;
+  }
+  const longPort = command.match(/(?:^|\s)--port(?:=|\s+)(\d+)(?:\s|$)/);
+  if (longPort) {
+    const p = Number(longPort[1]);
+    if (validPort(p)) return p;
+  }
+  // Match standalone bind-address tokens (`php -S 127.0.0.1:8080`, `gunicorn -b 0.0.0.0:8000`,
+  // `manage.py runserver 127.0.0.1:8000`, `--bind=127.0.0.1:1313`), never upstream/dependency URLs
+  // (`DATABASE_URL=postgres://localhost:5432/dev`, `API_URL=http://localhost:4000`, `--proxy http://localhost:8000`).
+  const words = shellWords(command);
+  const UPSTREAM_FLAGS = new Set([
+    '--proxy', '--target', '--upstream', '--backend', '--to', '--connect', '--database', '--db', '--redis', '--mysql',
+  ]);
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    const bindFlagMatch = w.match(/^(?:--bind|--listen|--addr|--address|--host|-S|-b|-l)=(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1?\]):(\d+)$/);
+    if (bindFlagMatch) {
+      const p = Number(bindFlagMatch[1]);
+      if (validPort(p)) return p;
+      continue;
+    }
+    const bareMatch = w.match(/^(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1?\]):(\d+)$/);
+    if (bareMatch) {
+      const prev = i > 0 ? words[i - 1].toLowerCase() : '';
+      if (!UPSTREAM_FLAGS.has(prev)) {
+        const p = Number(bareMatch[1]);
+        if (validPort(p)) return p;
+      }
+    }
+  }
+  const shortPort = command.match(/(?:^|\s)(?:-P|-p)\s+(\d+)(?:\s|$)/);
+  if (shortPort) {
+    const exec = commandExecutable(command);
+    if (exec && /^(mysqld|mysqld_safe|postgres|postmaster|redis-server|uvicorn|gunicorn|rails|puma|http-server|serve|vite)$/.test(exec)) {
+      const p = Number(shortPort[1]);
+      if (validPort(p)) return p;
+    }
+  }
+  return null;
+}
+
+/** Whether the resolved copy specifies a concrete port explicitly (via `{port}`, command flags,
+ *  or env), rather than only carrying a previously observed `service.port`. */
+export function hasExplicitPort(
+  resolved: { port: number | null; command: string; env: [string, string][] },
+): boolean {
+  if (resolved.port != null && validPort(resolved.port)) return true;
+  return portFromCommandOrEnv(resolved.command, resolved.env) != null;
+}
+
+const AUTO_PORT_RUNNERS = new Set([
+  'vite', 'next', 'nuxt', 'astro', 'npm', 'pnpm', 'yarn', 'bun', 'npx', 'pnpx', 'storybook', 'parcel', 'svelte-kit',
+]);
+
+/** Whether a command is an auto-incrementing dev server / package runner that picks the next free
+ *  port on its own when no explicit port or `--strictPort` flag is set. Used so a stale persisted
+ *  `service.port` (e.g. Vite's 5173) does not block a second workspace from auto-starting on 5174. */
+export function isAutoPortCommand(command: string): boolean {
+  if (/(?:^|\s)--strict-?[pP]ort(?:\s|$)/.test(command)) return false;
+  const bin = commandExecutable(command);
+  return bin != null && AUTO_PORT_RUNNERS.has(bin);
+}
+
+/** The port a copy is expected to bind on start, used to check for an existing listener
+ *  before launching (preventing crash-loops when an old daemon or foreign process holds it).
+ *  Explicit ports (`{port}` booking or command/env flags) ALWAYS beat a stale persisted
+ *  `service.port` so editing a service to a new port works immediately. */
+export function expectedPortOf(
+  service: Pick<Service, 'port' | 'command' | 'env'>,
+  resolved: { port: number | null; command: string; env: [string, string][] },
+  target = '',
+): number | null {
+  if (resolved.port != null && validPort(resolved.port)) return resolved.port;
+  const explicit = portFromCommandOrEnv(resolved.command, resolved.env);
+  if (explicit != null) return explicit;
+  if (!target && service.port != null && validPort(service.port)) return service.port;
+  return null;
+}
+
+/** Simple shell-word splitter for matching service commands against `ps` output. */
+function shellWords(s: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) { out.push(cur); cur = ''; }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+function basenameLower(token: string): string {
+  const slash = Math.max(token.lastIndexOf('/'), token.lastIndexOf('\\'));
+  const base = (slash >= 0 ? token.slice(slash + 1) : token).replace(/^-+/, '');
+  return base.toLowerCase();
+}
+
+const WRAPPER_BINS = new Set(['env', 'exec', 'nohup', 'nice', 'command', 'sudo']);
+
+/** Leading executable basename of a shell command, skipping leading VAR=VAL assignments and
+ *  wrapper commands (`env`, `exec`, `nohup`, …). */
+export function commandExecutable(command: string): string | null {
+  const words = shellWords(command);
+  let i = 0;
+  while (i < words.length) {
+    const w = words[i];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) { i++; continue; }
+    const b = basenameLower(w);
+    if (WRAPPER_BINS.has(b)) {
+      i++;
+      while (i < words.length && words[i].startsWith('-')) i++;
+      continue;
+    }
+    return b || null;
+  }
+  return null;
+}
+
+/** Canonical daemon family so wrapper-to-daemon launches (`mysqld_safe` → `mysqld`,
+ *  `pg_ctl` → `postgres`, `php-fpm8.3` → `php-fpm`, `python3.12` → `python`) match cleanly. */
+function canonicalDaemon(name: string): string {
+  if (name === 'mysqld_safe' || name === 'mariadbd' || name === 'mysqld') return 'mysqld';
+  if (name === 'pg_ctl' || name === 'postmaster' || name === 'postgres') return 'postgres';
+  if (/^php-fpm[\d.]*$/.test(name)) return 'php-fpm';
+  if (/^python[\d.]*$/.test(name)) return 'python';
+  return name;
+}
+
+/** Extract distinctive path/config flag values (`--datadir`, `--defaults-file`, `-D`, `-c`) so
+ *  two different instances of the same daemon (e.g. brew's mysqld vs a project's mysqld) are
+ *  not mistaken for each other. */
+function distinctiveFlagValues(command: string): Map<string, string> {
+  const words = shellWords(command);
+  const out = new Map<string, string>();
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    for (const flag of ['--datadir', '--defaults-file', '--config', '--socket']) {
+      if (w.startsWith(`${flag}=`)) out.set(flag, w.slice(flag.length + 1).replace(/\/+$/, ''));
+      else if (w === flag && i + 1 < words.length) out.set(flag, words[++i].replace(/\/+$/, ''));
+    }
+    if ((w === '-D' || w === '-c') && i + 1 < words.length) {
+      out.set(w, words[++i].replace(/\/+$/, ''));
+    }
+  }
+  return out;
+}
+
+/** Whether a live process listening on the service's port looks like a leftover copy of THIS
+ *  service (offer Adopt / Stop & start) rather than an unrelated program (show clear notice). */
+export function listenerMatchesService(
+  serviceCommand: string,
+  serviceCwd: string,
+  listener: { pid: number; process: string; command: string },
+): boolean {
+  if (listener.pid <= 1) return false;
+  const listenerBin = basenameLower(listener.command ? (shellWords(listener.command)[0] ?? listener.process) : listener.process);
+  if (!listenerBin || listenerBin === 'aiterm' || listenerBin === 'maiterm' || listenerBin === 'ssh') return false;
+
+  const svcBin = commandExecutable(serviceCommand);
+  if (svcBin && canonicalDaemon(svcBin) === canonicalDaemon(listenerBin)) {
+    const svcFlags = distinctiveFlagValues(serviceCommand);
+    const lisFlags = distinctiveFlagValues(listener.command);
+    for (const [flag, val] of svcFlags) {
+      const other = lisFlags.get(flag);
+      if (other && other !== val) return false;
+    }
+    return true;
+  }
+
+  // Wrapper runners (`npm run dev`, `pnpm dev`, `make dev`, etc.) whose child command line
+  // explicitly references this service's working directory (e.g. `/repo/node_modules/.bin/vite`).
+  const normCwd = serviceCwd.trim().replace(/\/+$/, '');
+  if (normCwd.split('/').filter(Boolean).length >= 2 && listener.command) {
+    const idx = listener.command.indexOf(normCwd);
+    if (idx !== -1) {
+      const after = listener.command[idx + normCwd.length];
+      if (!after || after === '/' || /\s|['"]/.test(after)) return true;
+    }
+  }
+
+  return false;
+}
+
+/** Human-readable one-line note for a pre-start port conflict. */
+export function portConflictNote(
+  port: number,
+  listener: { pid: number; process: string },
+  kind: 'leftover' | 'foreign',
+): string {
+  const proc = listener.process || 'another process';
+  if (kind === 'leftover') {
+    return `port ${port} already held by leftover ${proc} (pid ${listener.pid}) — adopt or stop it`;
+  }
+  return listener.pid > 0
+    ? `port ${port} in use by ${proc} (pid ${listener.pid}), not started by maiTerm`
+    : `port ${port} in use by ${proc}, not started by maiTerm`;
+}
+
 

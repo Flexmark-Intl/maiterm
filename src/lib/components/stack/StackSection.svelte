@@ -186,11 +186,23 @@
       ];
     }
     const key = copyKey(service.id, target);
-    const st = stackStore.status(key);
+    const rtRow = stackStore.runtime(key);
+    const st = rtRow.status;
     const live = st === 'running' || st === 'ready' || st === 'starting';
     const url = liveUrl(service, target);
     const anyLive = stackStore.liveCopies(workspace.id, service.id).length > 0;
+    const leftover = rtRow.portConflict?.kind === 'leftover' ? rtRow.portConflict : null;
+    const foreignConflict = rtRow.portConflict?.kind === 'foreign' ? rtRow.portConflict : null;
     return [
+      ...(leftover ? [
+        { label: `Adopt running (${leftover.process} :${leftover.port})`, action: () => run('adopt it', stackStore.adoptLeftover(workspace.id, service.id, target)) },
+        { label: 'Stop leftover & start', action: () => run('stop leftover & start', stackStore.stopLeftoverAndStart(workspace.id, service.id, target)) },
+        { label: '', separator: true, action: () => {} },
+      ] : []),
+      ...(foreignConflict && !live ? [
+        { label: 'Start anyway', action: () => run('start it', stackStore.start(workspace.id, service.id, target, null, true)) },
+        { label: '', separator: true, action: () => {} },
+      ] : []),
       { label: live ? 'Restart' : 'Start', action: () => run(live ? 'restart it' : 'start it', live ? stackStore.restart(workspace.id, service.id, target) : stackStore.start(workspace.id, service.id, target), live ? { action: 'restart' } : undefined) },
       { label: 'Stop', disabled: !live, action: () => run('stop it', stackStore.stop(workspace.id, service.id, target), { action: 'stop' }) },
       { label: stackStore.consoleServiceId(workspace.id) === key ? 'Hide console' : 'Show console', action: () => openCopy(service, target) },
@@ -333,7 +345,7 @@
             <span class="svc-name">{#if copy.target}{service.name}<span class="svc-on">{title.slice(service.name.length)}</span>{:else}{service.name}{/if}</span>
             {#if port}<span class="svc-port">:{port}</span>{/if}
             <span class="svc-meta">
-              {#if r.status === 'crashed'}crashed{:else if r.status === 'starting'}starting{:else if r.status === 'stopped'}{r.note ? 'held' : ''}{:else}{uptime(r.since)}{/if}
+              {#if r.status === 'crashed'}crashed{:else if r.status === 'starting'}starting{:else if r.status === 'stopped'}{r.portConflict ? 'port in use' : r.note ? 'held' : ''}{:else}{uptime(r.since)}{/if}
             </span>
             {#if url}
               <Tooltip text={`Open ${url}`}>

@@ -112,6 +112,298 @@ pub fn forbidden(mcp_port: Option<u16>, mailink_port: Option<u16>) -> Vec<u16> {
     out
 }
 
+/// What process is currently listening on a local TCP port (pre-start port conflict check).
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct PortListener {
+    pub port: u16,
+    /// Listening PID, or `0` when a listener holds the port (e.g. owned by another user) and
+    /// cannot be inspected by our user.
+    pub pid: u32,
+    /// Executable basename (e.g. `"mysqld"`, `"postgres"`, `"node"`, or `"another process"`).
+    pub process: String,
+    /// Full command line, when readable.
+    pub command: String,
+    /// True when the listener (or an ancestor) belongs to a live maiTerm service or terminal tab
+    /// across any window.
+    #[serde(default)]
+    pub owned_by_maiterm: bool,
+    /// If `owned_by_maiterm` and attributable to a live Stack service copy, its copy key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_copy_key: Option<String>,
+}
+
+#[cfg(unix)]
+fn parse_lsof_pc(text: &str) -> Option<(u32, String)> {
+    let mut pid: Option<u32> = None;
+    let mut comm = String::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix('p') {
+            if pid.is_some() {
+                break;
+            }
+            if let Ok(p) = rest.trim().parse::<u32>() {
+                if p > 0 {
+                    pid = Some(p);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix('c') {
+            if pid.is_some() && comm.is_empty() {
+                comm = rest.trim().to_string();
+            }
+        }
+    }
+    pid.map(|p| (p, comm))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_ss_pid(text: &str) -> Option<u32> {
+    for line in text.lines() {
+        if let Some(pos) = line.find("pid=") {
+            let digits: String = line[pos + 4..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(p) = digits.parse::<u32>() {
+                if p > 0 {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn command_for_pid(pid: u32) -> Option<String> {
+    let mut cmd = crate::util::proc::command("ps");
+    cmd.args(["-p", &pid.to_string(), "-o", "command="]);
+    let out = crate::util::proc::output_timeout(&mut cmd, Duration::from_secs(2)).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+fn process_basename(command: &str, fallback: &str) -> String {
+    let from_cmd = command
+        .split_whitespace()
+        .next()
+        .and_then(|t| std::path::Path::new(t).file_name())
+        .and_then(|n| n.to_str())
+        .map(|s| s.trim_start_matches('-'))
+        .filter(|s| !s.is_empty());
+    if let Some(name) = from_cmd {
+        return name.to_string();
+    }
+    if !fallback.is_empty() {
+        return fallback.to_string();
+    }
+    "another process".to_string()
+}
+
+/// Inspect whether anything is currently listening on `port`.
+///
+/// Fast-path: when `bindable(port)` succeeds, returns `None` immediately with zero subprocesses.
+/// Only spawns a listener lookup (`lsof`/`ss`/`netstat`) when the port is actually held.
+pub fn find_port_listener(port: u16) -> Option<PortListener> {
+    if port == 0 || bindable(port) {
+        return None;
+    }
+
+    #[cfg(unix)]
+    {
+        let mut found: Option<(u32, String)> = None;
+        #[cfg(target_os = "linux")]
+        {
+            let mut ss = crate::util::proc::command("ss");
+            ss.args(["-H", "-ltnp", &format!("sport = :{port}")]);
+            if let Ok(out) = crate::util::proc::output_timeout(&mut ss, Duration::from_secs(2)) {
+                if out.status.success() {
+                    if let Some(pid) = parse_ss_pid(&String::from_utf8_lossy(&out.stdout)) {
+                        found = Some((pid, String::new()));
+                    }
+                }
+            }
+        }
+        if found.is_none() {
+            let mut lsof = crate::util::proc::command("lsof");
+            lsof.args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-F", "pc"]);
+            if let Ok(out) = crate::util::proc::output_timeout(&mut lsof, Duration::from_secs(2)) {
+                found = parse_lsof_pc(&String::from_utf8_lossy(&out.stdout));
+            }
+        }
+        if let Some((pid, comm)) = found {
+            let command = command_for_pid(pid).unwrap_or_default();
+            let process = process_basename(&command, &comm);
+            return Some(PortListener {
+                port,
+                pid,
+                process,
+                command,
+                owned_by_maiterm: false,
+                owner_copy_key: None,
+            });
+        }
+        Some(PortListener {
+            port,
+            pid: 0,
+            process: "another process".to_string(),
+            command: String::new(),
+            owned_by_maiterm: false,
+            owner_copy_key: None,
+        })
+    }
+
+    #[cfg(windows)]
+    {
+        // Query both IPv4 (`tcp`) and IPv6 (`tcpv6`) so Node/Vite `[::]` listeners are found too.
+        let needle = format!(":{port}");
+        for proto in ["tcp", "tcpv6"] {
+            let mut ns = crate::util::proc::command("netstat");
+            ns.args(["-ano", "-p", proto]);
+            if let Ok(out) = crate::util::proc::output_timeout(&mut ns, Duration::from_secs(2)) {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let cols: Vec<&str> = line.split_whitespace().collect();
+                    if cols.len() >= 5
+                        && cols[3].eq_ignore_ascii_case("LISTENING")
+                        && cols[1].ends_with(&needle)
+                    {
+                        if let Ok(pid) = cols[4].parse::<u32>() {
+                            if pid > 0 {
+                                use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+                                let mut sys = System::new();
+                                let refresh = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
+                                sys.refresh_processes_specifics(
+                                    ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+                                    true,
+                                    refresh,
+                                );
+                                let (process, command) = sys
+                                    .process(Pid::from_u32(pid))
+                                    .map(|p| {
+                                        let cmd = p
+                                            .cmd()
+                                            .iter()
+                                            .map(|s| s.to_string_lossy().into_owned())
+                                            .collect::<Vec<_>>()
+                                            .join(" ");
+                                        let name = p.name().to_string_lossy().into_owned();
+                                        (process_basename(&cmd, &name), cmd)
+                                    })
+                                    .unwrap_or_else(|| ("another process".to_string(), String::new()));
+                                return Some(PortListener {
+                                    port,
+                                    pid,
+                                    process,
+                                    command,
+                                    owned_by_maiterm: false,
+                                    owner_copy_key: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(PortListener {
+            port,
+            pid: 0,
+            process: "another process".to_string(),
+            command: String::new(),
+            owned_by_maiterm: false,
+            owner_copy_key: None,
+        })
+    }
+}
+
+/// Stop a leftover service process holding `port`, after re-verifying that `pid` is STILL the
+/// listener on `port` and is never maiTerm itself. Sends SIGTERM, waits up to 3 s for the port
+/// to become bindable, then escalates to SIGKILL with a 1 s wait.
+pub fn stop_leftover_listener(pid: u32, port: u16) -> Result<bool, String> {
+    if pid <= 1 || pid == std::process::id() {
+        return Err("refusing to signal that pid".to_string());
+    }
+    let Some(listener) = find_port_listener(port) else {
+        return Ok(true);
+    };
+    if listener.pid != pid {
+        return Err(format!(
+            "port {port} is now held by {} (pid {}), not pid {pid}",
+            listener.process, listener.pid
+        ));
+    }
+    if matches!(listener.process.to_ascii_lowercase().as_str(), "aiterm" | "maiterm") {
+        return Err("refusing to stop maiTerm".to_string());
+    }
+
+    #[cfg(unix)]
+    {
+        let pid_i = i32::try_from(pid).map_err(|_| "invalid pid".to_string())?;
+        let self_pgid = unsafe { libc::getpgrp() };
+        let pgid = unsafe { libc::getpgid(pid_i) };
+        let signal_group = pgid == pid_i && pgid > 1 && pgid != self_pgid;
+        let send = |sig: i32| unsafe {
+            if signal_group {
+                libc::kill(-pgid, sig)
+            } else {
+                libc::kill(pid_i, sig)
+            }
+        };
+        if send(libc::SIGTERM) != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ESRCH) {
+                return Err(format!("couldn't signal pid {pid}: {err}"));
+            }
+            return Ok(bindable(port));
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if bindable(port) {
+                return Ok(true);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = send(libc::SIGKILL);
+        let kill_deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while std::time::Instant::now() < kill_deadline {
+            if bindable(port) {
+                return Ok(true);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(bindable(port))
+    }
+
+    #[cfg(not(unix))]
+    {
+        use sysinfo::{Pid, ProcessesToUpdate, System};
+        let mut sys = System::new();
+        let target = Pid::from_u32(pid);
+        sys.refresh_processes(ProcessesToUpdate::Some(&[target]), true);
+        let Some(proc) = sys.process(target) else {
+            return Ok(bindable(port));
+        };
+        let _ = proc.kill_with(sysinfo::Signal::Term).unwrap_or_else(|| proc.kill());
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if bindable(port) {
+                return Ok(true);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        sys.refresh_processes(ProcessesToUpdate::Some(&[target]), true);
+        if let Some(proc) = sys.process(target) {
+            let _ = proc.kill();
+        }
+        let kill_deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while std::time::Instant::now() < kill_deadline {
+            if bindable(port) {
+                return Ok(true);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(bindable(port))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,5 +476,84 @@ mod tests {
     fn forbidden_always_holds_the_other_maiterms() {
         let f = forbidden(Some(40000), None);
         assert!(f.contains(&8765) && f.contains(&27365) && f.contains(&1420) && f.contains(&40000));
+    }
+
+    #[test]
+    fn parse_lsof_pc_reads_first_pid_and_command() {
+        #[cfg(unix)]
+        {
+            let sample = "p12345\ncmysqld\nn*:3306\np67890\ncother\n";
+            assert_eq!(parse_lsof_pc(sample), Some((12345, "mysqld".to_string())));
+            assert_eq!(parse_lsof_pc(""), None);
+        }
+    }
+
+    #[test]
+    fn find_port_listener_detects_bound_port_and_refuses_stopping_self() {
+        // Pick an ephemeral port that is genuinely free on both IPv4 and IPv6 so releasing it
+        // cannot be shadowed by an unrelated IPv6 listener on the same port.
+        let (held, port) = (0..16)
+            .find_map(|_| {
+                let l = TcpListener::bind(("127.0.0.1", 0)).ok()?;
+                let p = l.local_addr().ok()?.port();
+                let v6_ok = match TcpListener::bind((Ipv6Addr::LOCALHOST, p)) {
+                    Ok(_) => true,
+                    Err(e) => e.kind() == std::io::ErrorKind::AddrNotAvailable,
+                };
+                v6_ok.then_some((l, p))
+            })
+            .expect("find dual-stack-free ephemeral port");
+        let found = find_port_listener(port).expect("listener must be reported for bound port");
+        assert_eq!(found.port, port);
+        // Never allow stopping self or a mismatched pid.
+        assert!(stop_leftover_listener(std::process::id(), port).is_err());
+        assert!(stop_leftover_listener(1, port).is_err());
+        drop(held);
+        // Under parallel `cargo test`, a sibling thread mid-`fork()` can briefly hold the
+        // `FD_CLOEXEC` socket fd until its child calls `exec()`, so allow a short settle window.
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while find_port_listener(port).is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(find_port_listener(port).is_none(), "released port must report no listener");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_leftover_listener_stops_child_holding_ephemeral_port() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        if Command::new("python3").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_err() {
+            return;
+        }
+        let py = "import signal, socket, sys, time\nsignal.signal(signal.SIGHUP, signal.SIG_IGN)\ns = socket.socket()\ns.bind(('127.0.0.1', 0))\ns.listen(1)\nprint(s.getsockname()[1], flush=True)\ntime.sleep(30)\n";
+        let mut cmd = Command::new("python3");
+        cmd.args(["-c", py]).stdout(Stdio::piped()).stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("spawn python listener");
+        let child_pid = child.id();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let port: u16 = line.trim().parse().expect("ephemeral port");
+
+        let found = find_port_listener(port).expect("listener must be detected");
+        assert_eq!(found.port, port);
+        // On sandboxed runs where lsof can inspect our own child, verify full stop flow.
+        if found.pid == child_pid {
+            assert!(stop_leftover_listener(child_pid + 1, port).is_err(), "mismatched pid must be refused");
+            assert!(stop_leftover_listener(child_pid, port).unwrap(), "leftover listener must be stopped");
+            let _ = child.wait();
+            assert!(bindable(port), "port must be free after stop_leftover_listener");
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }

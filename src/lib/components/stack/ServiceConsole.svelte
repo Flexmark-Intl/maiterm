@@ -60,6 +60,8 @@
   const status = $derived(shownId ? stackStore.status(shownId) : 'stopped');
   const live = $derived(status === 'running' || status === 'ready' || status === 'starting');
   const note = $derived(shownId ? stackStore.runtime(shownId).note : null);
+  const portConflict = $derived(shownId ? stackStore.runtime(shownId).portConflict : null);
+  const adoptedPid = $derived(shownId ? stackStore.runtime(shownId).adoptedPid : null);
   const title = $derived(service ? copyTitle(service.name, target, shownId ? stackStore.runtime(shownId).copy : null) : '');
   const endpoint = $derived(service ? stackStore.endpoint(workspaceId, service.id, target) : { port: null, url: null });
   const liveUrl = $derived.by(() => {
@@ -263,10 +265,38 @@
     {#if shownTabId}
       <!-- The portaled terminal fills this and takes its own focus on click. -->
       <div class="console-slot" data-terminal-slot={shownTabId}></div>
+      {#if portConflict}
+        <div class="lease-float">
+          <div class="conflict-bar">
+            <span class="conflict-text">{note ?? `Port ${portConflict.port} is in use.`}</span>
+            {#if portConflict.kind === 'leftover'}
+              <button class="ctl primary" onclick={() => run('adopt it', stackStore.adoptLeftover(workspaceId, service.id, target))}>Adopt</button>
+              <button class="ctl" onclick={() => run('stop leftover & start', stackStore.stopLeftoverAndStart(workspaceId, service.id, target))}>Stop &amp; start</button>
+            {:else}
+              <button class="ctl" onclick={() => run('retry start', stackStore.start(workspaceId, service.id, target))}>Retry</button>
+              <button class="ctl" onclick={() => run('start it', stackStore.start(workspaceId, service.id, target, null, true))}>Start anyway</button>
+            {/if}
+          </div>
+        </div>
+      {/if}
     {:else}
       <div class="console-empty">
         <p>{title} is {status}{note ? ` — ${note}` : ''}.</p>
-        <button class="ctl primary" onclick={() => run('start it', stackStore.start(workspaceId, service.id, target))}>Start it</button>
+        {#if portConflict?.kind === 'leftover'}
+          <div class="conflict-actions">
+            <button class="ctl primary" onclick={() => run('adopt it', stackStore.adoptLeftover(workspaceId, service.id, target))}>Adopt running</button>
+            <button class="ctl" onclick={() => run('stop leftover & start', stackStore.stopLeftoverAndStart(workspaceId, service.id, target))}>Stop leftover &amp; start</button>
+          </div>
+        {:else if portConflict?.kind === 'foreign'}
+          <div class="conflict-actions">
+            <button class="ctl primary" onclick={() => run('retry start', stackStore.start(workspaceId, service.id, target))}>Retry</button>
+            <button class="ctl" onclick={() => run('start it', stackStore.start(workspaceId, service.id, target, null, true))}>Start anyway</button>
+          </div>
+        {:else if adoptedPid != null && live}
+          <button class="ctl" onclick={() => run('stop it', stackStore.stop(workspaceId, service.id, target), 'stop')}>Stop adopted process</button>
+        {:else}
+          <button class="ctl primary" onclick={() => run('start it', stackStore.start(workspaceId, service.id, target))}>Start it</button>
+        {/if}
       </div>
     {/if}
   </section>
@@ -470,4 +500,19 @@
     padding: 0 24px;
     text-align: center;
   }
+
+  .conflict-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    background: var(--bg-medium);
+    border: 1px solid var(--bg-light);
+    border-radius: 6px;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+    font-size: 12px;
+    color: var(--fg);
+  }
+  .conflict-text { flex: 1; min-width: 0; }
+  .conflict-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
 </style>

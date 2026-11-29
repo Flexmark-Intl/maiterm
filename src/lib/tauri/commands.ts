@@ -1630,6 +1630,10 @@ export interface StackRuntimeRow {
   cwd?: string;
   /** What to call the copy (`ResolvedCopy.label`). */
   label?: string;
+  /** Live PTY running this copy, for graceful service shutdown on quit. */
+  pty_id?: string | null;
+  /** Recorded foreground job PID (or adopted leftover PID), for graceful stop on quit. */
+  pid?: number | null;
 }
 /** Upsert the stack store's runtime snapshot in Rust; `removed` drops copy keys that no longer exist. */
 export async function publishStackRuntime(rows: StackRuntimeRow[], removed: string[] = []): Promise<void> {
@@ -1679,6 +1683,30 @@ export async function stackResolveCopy(workspaceId: string, serviceId: string, t
 /** Free a stopped copy's ports. False if it held none. */
 export async function stackReleaseCopy(copyKey: string): Promise<boolean> {
   return invoke('stack_release_copy', { copyKey });
+}
+/** Listener currently bound to a local TCP port, or null when the port is free. */
+export interface PortListener {
+  port: number;
+  /** Listening PID, or 0 when owned by another user and uninspectable. */
+  pid: number;
+  process: string;
+  command: string;
+  /** True when the listener (or an ancestor) runs inside a live maiTerm service or tab across any window. */
+  owned_by_maiterm?: boolean;
+  /** Copy key of the owning live Stack service, if any. */
+  owner_copy_key?: string | null;
+}
+/** Inspect whether anything is listening on `port` before starting a fixed-port service. */
+export async function stackPortListener(port: number): Promise<PortListener | null> {
+  return invoke('stack_port_listener', { port });
+}
+/** Passive non-connecting liveness check for an adopted leftover process PID. */
+export async function stackPidAlive(pid: number): Promise<boolean> {
+  return invoke('stack_pid_alive', { pid });
+}
+/** Stop a leftover service process holding `port` (after re-verifying it still owns `port`). */
+export async function stackStopLeftover(pid: number, port: number, allowedCopyKey?: string): Promise<boolean> {
+  return invoke('stack_stop_leftover', { pid, port, allowedCopyKey: allowedCopyKey ?? null });
 }
 /** One "Run on ▸" choice. */
 export interface CopyTarget {
