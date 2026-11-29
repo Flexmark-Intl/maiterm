@@ -389,6 +389,11 @@
    *  Now) or finished stays in `selected` but is out of every bulk action, so it must not
    *  look selected or make its own menu act on the others. */
   const liveSelected = $derived(new Set(selectedInOrder));
+  // A row that leaves the run groups leaves the selection for good, so it can't come back
+  // selected (sent back to To-do, or finished while Done is shown) without a click.
+  $effect(() => {
+    if (selected.some((id) => !liveSelected.has(id))) selected = selected.filter((id) => liveSelected.has(id));
+  });
 
   function toggleSelect(t: Task, range: boolean) {
     if (range && selected.length) {
