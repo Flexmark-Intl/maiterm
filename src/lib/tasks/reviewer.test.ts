@@ -36,6 +36,16 @@ describe('settleReviewer', () => {
     expect(settleReviewer({ status: 'review', reviewer: 'agent' }, 'done')).toEqual({ reviewer: 'agent', review_rounds: 0, escalated: false });
   });
 
+  it('keeps a reviewer stored before the task enters review', () => {
+    // Declared at creation or on an earlier update, or the human's review sent back for fixes:
+    // a plain move into review must not turn the human's review into the agent's.
+    expect(settleReviewer({ status: 'todo', reviewer: 'human' }, 'review').reviewer).toBe('human');
+    expect(settleReviewer({ status: 'active', reviewer: 'human', review_rounds: 0 }, 'review').reviewer).toBe('human');
+    // A leftover agent reviewer after a counted round still escalates.
+    const again = settleReviewer({ status: 'todo', reviewer: 'agent', review_rounds: 1 }, 'review');
+    expect(again).toEqual({ reviewer: 'human', review_rounds: 1, escalated: true });
+  });
+
   it('accepts only human or agent as an ask', () => {
     expect(isReviewerAsk('human')).toBe(true);
     expect(isReviewerAsk('agent')).toBe(true);
