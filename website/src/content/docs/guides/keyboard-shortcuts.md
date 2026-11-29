@@ -72,6 +72,17 @@ While a workspace row or the filter box has focus.
 | `Escape` | Clear the filter |
 | `Shift+F10` or the menu key | Open the focused row's menu: rename, suspend, mute, stack, mesh, move, share, delete |
 
+## Tasks panel
+
+While a row in the [task panel](/features/tasks/#the-task-panel) has focus.
+
+| Shortcut | Action |
+|----------|--------|
+| `Shift+F10` or the menu key | Open the focused task's menu: Start now, Move to top, Stop after this, Send to tab, Move to workstream, Set status, Park for later, Unassign from this tab, Delete… |
+| `Opt+↑` / `Opt+↓` | Move the focused task one place within its workstream. On the stop line: move the line |
+| Shift-click / `Cmd`-click | Select a range of tasks / add or remove one |
+| `Escape` | Cancel a drag in progress |
+
 ## Files
 
 While the [Files](/features/files/) tree has focus.

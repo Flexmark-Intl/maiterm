@@ -1,6 +1,6 @@
 ---
 title: Tasks
-description: One kanban board per project, owned by maiTerm and shared between you and your agents — seven lanes, named workstreams, real dependencies, a per-tab panel, and MCP tools every runtime can use.
+description: One kanban board per project, owned by maiTerm and shared between you and your agents — seven lanes, named workstreams, real dependencies, a per-tab panel that is the order the agent works in, Auto-continue, and MCP tools every runtime can use.
 ---
 
 Agents keep private to-do lists. You watch one scroll past in a terminal, and that's the whole relationship — no way to add an item, correct one, or see across a window what's actually in flight. And every runtime does it differently: Claude Code writes to an undocumented store, Codex buries a plan inside its session log, Gemini has nothing at all.
@@ -29,7 +29,7 @@ So a dropped row **does not satisfy a dependent** — an agent cannot unblock it
 
 ## Dependencies
 
-A task can declare that it's waiting on another one. A row with an unfinished prerequisite renders as **Blocked** whatever its stored lane says — unless it has already been retired to *Done* or *Dropped*, which keep their own lane. While it's held, every control that would move it is held with it, on the board and in the panel alike: the status chip, the steppers, **Park** and **Do it**. A control whose label can't move must not move the value either.
+A task can declare that it's waiting on another one. A row with an unfinished prerequisite renders as **Blocked** whatever its stored lane says — unless it has already been retired to *Done* or *Dropped*, which keep their own lane. While it's held, every control that would move it is held with it: the steppers on the board, and **Start now**, **Set status** and **Park for later** in the panel's row menu. A control whose label can't move must not move the value either.
 
 Both surfaces say **why**, in the same words: which task this one is waiting on, and the lane that task is in. That last part is the difference between "waiting on Retry queue" meaning *it's coming* and meaning *it never will* — a **dropped** prerequisite is retracted work that nobody intends to do, so the row is told plainly that it will not clear itself rather than being promised a clearance that can't arrive.
 
@@ -59,7 +59,7 @@ Already dealt with it in the agent's own tab? **Dismiss** on the card — **Alre
 
 Agents are told you'll read their questions, options and notes without having seen their session. When one still names a task by its id, maiTerm shows that task's title in its place, on the desktop and on the phone.
 
-Moving the task out of Blocked by any other route — a drag on the board, the status chip, the agent itself — also clears the question, so nothing is left asking about work that has moved on.
+Moving the task out of Blocked by any other route — a drag on the board, **Set status** in the panel, the agent itself — also clears the question, so nothing is left asking about work that has moved on.
 
 ### Picking several
 
@@ -89,25 +89,87 @@ Agents name their workstream as they go, by name rather than by id, so a job is 
 
 Press `Cmd+Shift+E` — or click the lanes icon in the tab bar — to open the task panel beside the terminal. It's the same dock as [notes](/features/workspaces/#per-tab-notes) (`Cmd+E`), per tab, and you can drag its left edge to resize it; the width is remembered.
 
-The panel answers one question — *what am I doing here* — so it shows **this tab's work**. What's in flight sits at the top under **Active now**, with a spinner and the workstream each task belongs to; the rest is grouped by workstream with a count on each heading. Everything else is a pointer: the header carries collapsed counts for `N unclaimed`, `N parked`, `N done` and `N dropped`, and a closing line says how many tasks are in flight on other tabs.
+The panel answers one question — *what am I doing here* — so it shows **this tab's work**, in the order the agent will do it. What's in flight sits at the top under **Now**, with a spinner and the workstream each task belongs to; the rest is grouped by workstream, in [run order](#the-list-is-the-run-order), with a count on each heading. Everything else is a pointer: the foot of the panel carries toggles for `N unclaimed`, `N parked`, `N done` and `N dropped`, which show those rows when you want them, and a closing line says how many tasks are in flight on other tabs.
 
-![The task panel beside a terminal: the task active now at the top, then the Sign-in flow workstream's review and blocked tasks, each with its one-line note](/screenshots/tasks-panel.webp)
+![An agent working through its task panel with Auto-continue on: maiTerm has just typed it the next task, and the panel shows numbered tasks in run order, tasks waiting for your review or the agent's, a blocked task and the stop line](/screenshots/tasks-panel.webp)
 
-Under each row's status chip is how long ago the task was created, so week-old leftovers stand out from what came up this morning; hover it for the exact time.
+A row is kept quiet: a drag handle, its place in the run, the title, and a chip only when the lane is something other than To-do — **Blocked**, **Review: you**, **Review: agent**, or Parked, Done and Dropped when those are shown. Click the title to open the row: its description, which you can edit in place, when the task was added and by whom, and its log. Double-click the title to rename it.
 
-Per row you can:
+### One menu per row
 
-- **Click the status chip** to advance a task a lane, or shift-click to move it back. It's held on a row that's blocked by an unfinished prerequisite, along with everything else that would move that row.
-- **Do it** — move the task to Active *and* tell this tab's agent to start on it now. The row then reports what actually reached the agent, because "Active on the board" and "the agent has been told" are different facts: a tab whose agent has exited, or whose terminal isn't running, can't be told, and the status moves either way. A busy agent is told at once; a dialog open in the tab, or your draft in its input box, holds the message until it clears.
-- **Park** / **Unpark** — shelve a row for later, or bring it back to To-do.
-- **Unassign** — hand the row back to the project so any tab can claim it. That's ownership, not status: the task stays in whatever lane it's in.
-- **Claim** an unclaimed row, edit its title, write a description, or delete it.
+Everything you can do to a task is in one menu: right-click the row, click the `⋯` at its end, or press `Shift+F10` (or the menu key) on a focused row. It holds, in this order:
 
-The `+` in the panel header adds a task; each workstream heading has its own `+` that files straight into that job, so the destination is never a guess. Adding opens a small dialog that takes a title, an optional description, and the lane the work starts in — **To-do**, **Active**, or **Parked**. Those are the only three offered: *Blocked* needs something to be blocked on, *Review* needs something to review, and *Done* isn't a state a new task can truthfully be in.
+| Item | What it does |
+|------|--------------|
+| **Start now** | Move the task to Active *and* tell this tab's agent to start on it now |
+| **Move to top** | Put the task first in its workstream, and that workstream first in this tab's run, so it's what the agent takes next. Tasks with no workstream always run last, so for them it's the top of that group |
+| **Stop after this** | Put the [stop line](#the-stop-line) under this task (**Remove the stop line** when it's already there) |
+| **Send to tab** | Hand the task to another tab in this workspace — [below](#send-to-tab) |
+| **Move to workstream** | Into another job, into **No workstream**, or into a **New workstream…** you name on the spot |
+| **Set status** | **To-do**, **Review: agent**, **Review: you**, **Done** or **Dropped (decided against)** |
+| **Park for later** | Shelve it. A parked row offers **Unpark** instead, and a dropped one **Restore to To-do** |
+| **Unassign from this tab** | Hand the row back to the project so any tab can claim it. That's ownership, not status: the task stays in whatever lane it's in |
+| **Delete…** | Asks once more on the row itself: **Delete** or **Keep** |
+
+**Start now** reports what actually reached the agent, because "Active on the board" and "the agent has been told" are different facts: a tab whose agent has exited, or whose terminal isn't running, can't be told, and the status moves either way. A busy agent is told at once; a dialog open in the tab, or your draft in its input box, holds the message until it clears.
+
+A row held by an unfinished prerequisite can't be started, parked or have its status set: those items are greyed out, because its chip reads **Blocked** whatever is stored, and a control whose label can't move must not move the value either. An unclaimed row's menu offers **Claim for this tab** instead of the run items.
+
+Each workstream heading has a menu of its own (right-click or `⋯`): **Add a task…**, **Rename** (or **Name these tasks as a workstream…** on the loose ones), **Run this workstream next**, **Move up**, **Move down**, **Review now**, **Send workstream to tab** and **Park all**. Double-click a heading to rename it.
+
+The `+` in the panel header offers **Add a task…** and **New workstream…**; each workstream heading has its own `+` that files straight into that job, so the destination is never a guess. Adding opens a small dialog that takes a title, an optional description, and the lane the work starts in — **To-do**, **Active**, or **Parked**. Those are the only three offered: *Blocked* needs something to be blocked on, *Review* needs something to review, and *Done* isn't a state a new task can truthfully be in.
 
 Every one of those edits is visible to the agent through the same tools it writes with. That's what makes the system two-way — until now, task state was something you could only watch.
 
-The same list is editable from your phone: [maiLink](/features/mailink/#what-you-can-do-from-the-phone) shows a tab's rows and lets you add, retitle, re-lane or reassign one, and the write lands in maiTerm even while the Mac's screen is asleep.
+## The list is the run order
+
+The panel used to sort workstreams alphabetically, which said nothing about what would happen next. Now the list **is** the order the work runs in: workstreams in the order they're arranged, tasks with no workstream last, and inside each workstream the tasks in their own order. Your agent is told the same thing when its session starts — the order of its task list is the order to work in — and `listTasks` hands the list back to it in that order.
+
+Every task the agent would start, in turn, carries its number. A task it would pass over shows `↷` instead, with the reason underneath: **Waiting for your review**, **Waiting for the agent’s review pass**, **Blocked**, or the prerequisite it's waiting on.
+
+### Arranging it
+
+- **Drag a task** by its handle to reorder it, drop it into another workstream, or drop it on **Drop here to start a new workstream** at the foot of the list. The order is written once, when you let go; `Escape` cancels a drag.
+- **Drag a workstream** by the handle on its heading to change when it runs, or use **Run this workstream next**, **Move up** and **Move down** from its menu. Workstream order belongs to the workspace, so moving one here moves it for every tab.
+- **Select several**: Shift-click selects a range, `Cmd`-click adds or removes one. A bar then offers **Group into new workstream** and **Send to tab**, dragging one selected row carries them all, and the row menu acts on the whole selection (**Start now**, **Stop after this** and **Delete…** take one task at a time).
+- **From the keyboard**, `Opt+↑` / `Opt+↓` moves the focused task one place within its workstream.
+
+A new workstream is named before it exists: type the name in place, `Enter` to save, `Escape` to cancel. An empty heading made this way stays in the panel until you drag a task into it.
+
+### Send to tab
+
+**Send to tab** in a row's menu — or dragging the task onto another tab in the tab strip — hands it to another terminal tab in the same workspace. Each task keeps its workstream and goes last in that workstream on the other tab. That's you handing over work, with your authority, the way **Start now** is, so the agent there is told in a short message that it has a new task, last in its workstream, to take after what it's on; it isn't started. The panel says whether an agent there was told, or the task is simply on that tab's list.
+
+A task that's Active can't be sent (the menu says **Send to tab (not while Active)**): it would arrive in progress on a tab whose agent never started it. Hive and service tabs aren't offered.
+
+## Auto-continue
+
+The **Auto-continue** switch in the panel's header hands the agent its next task each time it finishes one.
+
+With it on, every time the agent ends a turn with nothing Active, maiTerm takes the first numbered task, types it to the agent as a message — the title, its description, and how many tasks are left — and moves it to Active once the message is in. It happens at most once per turn, on the turn actually ending: a failed turn (an API error, a usage limit) doesn't advance, and nor does one a background subagent's permission prompt is still holding. A dialog open in the tab, or your draft in its input box, holds the message until it clears, as with **Start now**.
+
+Turn it on while the agent is idle and the first task starts straight away; turn it on mid-turn and it waits for that turn to end. If a turn ends with a task still Active, nothing new starts, and the panel says so — *Paused: the agent stopped with … still Active* — without switching off.
+
+When there's nothing left to start, the switch turns itself off and says why in the panel — *Queue finished*, or *Stopped at your line* — with how many tasks are waiting for your review, and you get a notification (none from a [muted](/features/workspaces/#muting-a-tab-or-workspace) tab). It also switches itself off, saying so, if the next task can't reach the agent. The switch is per tab, and survives a tab reload.
+
+### The stop line
+
+**Stop after this** draws a line under a task: Auto-continue runs that task and nothing below it. Drag the line to move it, move a focused line with `Opt+↑` / `Opt+↓`, or click its × to remove it. The line stays where you put it with the switch off too — it's a plan, not a setting of the switch.
+
+### Who reviews a task
+
+A task in Review is waiting for one of two reviewers, and **Set status** lets you pick either:
+
+- **Review: you** — only you can judge it: a UI to look at, a decision, something on a real host. Auto-continue passes it by and leaves it for you. A task that was in Review before this existed reads as yours.
+- **Review: agent** — the agent checks its own work. When an agent moves a task to review without saying who, it's this, and agents are told to choose you instead when the work needs a person.
+
+With Auto-continue on, when a workstream has nothing left to start, its **Review: agent** tasks get one review pass before the queue moves on: the agent is asked to review them with reviewers that haven't seen the work (in Claude Code, subagents, in parallel where it can), note what each found on the task, and then mark it done, send it back to To-do with the fix to make, or hand it to you. If there's more work in the run, it's asked to commit first, start the reviewers in the background, and end its turn, so it takes the next task while they work. A task sent back to To-do runs again in its place.
+
+An agent can't loop on its own reviews: once an agent review has sent a task back, its next review is yours. **Review now** on a workstream's menu asks for the same pass at any time, with Auto-continue on or off.
+
+## On your phone
+
+The same list is editable from your phone: [maiLink](/features/mailink/#what-you-can-do-from-the-phone) shows a tab's rows and lets you add, retitle, re-lane or reassign one, and the write lands in maiTerm even while the Mac's screen is asleep. With a maiLink build that supports it, the phone also shows the rows in run order with their reviewer, turns Auto-continue on and off, and moves the stop line, and the queue finishing or stopping rings the phone.
 
 ## What your agent gets
 
@@ -115,9 +177,9 @@ Every agent tab — Claude Code, Codex, Antigravity, local or over SSH — gets 
 
 | Tool | Description |
 |------|-------------|
-| `listTasks` | List this project's tasks, grouped by workstream. `scope: 'tab'` for just this tab's work, `'workspace'` (default) for the whole project |
+| `listTasks` | List this project's tasks, grouped by workstream and in [run order](#the-list-is-the-run-order). `scope: 'tab'` for just this tab's work, `'workspace'` (default) for the whole project |
 | `createTasks` | Create a batch of tasks, optionally into a named workstream |
-| `updateTasks` | Update a batch — status, title, detail, workstream, assignee, dependencies, an appended note, and a [question for you](#when-an-agent-stops-on-a-question) |
+| `updateTasks` | Update a batch — status, title, detail, workstream, assignee, dependencies, [who reviews it](#who-reviews-a-task), an appended note, and a [question for you](#when-an-agent-stops-on-a-question) |
 | `deleteTasks` | Remove rows for good — by id, or a whole workstream by name — within [the limits below](#deleting-is-guarded) |
 
 They're batched to keep both round trips and token cost down, and every call is scoped to the **calling tab's workspace**, so an agent can never read or write another project's list.
@@ -136,7 +198,7 @@ A narrowed call still carries the full list of workstream names, so an agent tha
 
 An agent can assign a task to another tab, claim an unclaimed row, or release one of its own. The hand-off lands on the board — silently, always — and the *notice* goes to whoever may act on it: when [Overlord](/features/overlord/) is running, it raises a card naming the task and the tab, and if the target tab is exempt from supervision no card is raised at all.
 
-What doesn't happen is one agent typing into another agent's terminal. A tab can't tell an injected line from something you typed, so cross-tab injection carries your authority and stays with the tools that have it — Overlord's `driveTab` and the panel's own **Do it** button. An agent able to notify a peer by writing one field of a task update would hold that authority for the price of an ordinary edit.
+What doesn't happen is one agent typing into another agent's terminal. A tab can't tell an injected line from something you typed, so cross-tab injection carries your authority and stays with the tools that have it — Overlord's `driveTab`, and the panel's own **Start now** and **Send to tab**, which are you acting. An agent able to notify a peer by writing one field of a task update would hold that authority for the price of an ordinary edit.
 
 The reply says which of those happened, in words. "Nobody was told" isn't a failure — the row is assigned, it's on the board, it's on the target's panel — but the caller is told so, because the alternative is an agent that believes it delegated the work and stops tracking it.
 

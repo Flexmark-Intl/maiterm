@@ -54,7 +54,7 @@ A dev server tells you where it is serving the moment it comes up — `Local: ht
 
 The `worker` above is the honest case: it serves nothing and announces nothing, so it stays **running** with no address rather than pretending to have one.
 
-An address that a browser can open becomes a **launch**: shift-click the service's row, use the `↗` that appears on hover, or pick `Open http://localhost:5173` from its right-click menu. Only for services actually serving something openable — a database's `:5432` is an address, not a page. And the link is offered only while the service is up *and* the address came from **this** run: a port carried over from the last one might now belong to something else entirely.
+An address that a browser can open becomes a **launch**: shift-click the service's row, use the faint `↗` on it (it brightens on hover), pick `Open http://localhost:5173` from its right-click menu, or click the address in its console drawer. Only for services actually serving something openable — a database's `:5432` is an address, not a page. And the link is offered only while the service is up *and* the address came from **this** run: a port carried over from the last one might now belong to something else entirely.
 
 Two things it is careful about, both learned from real output:
 
@@ -63,7 +63,7 @@ Two things it is careful about, both learned from real output:
 
 It's a start-up scan rather than a permanent watch: it stops at the first address a run announces, and gives up five minutes into that run — a queue worker that prints all day and serves nothing shouldn't be searched for an address it is never going to give.
 
-If a service announces itself in some way maiTerm doesn't recognise, put a regular expression in **Ready when output matches** in the service's settings — with an optional `port` group to capture the number — and that takes over from the built-in shapes. An agent can also just tell it, with `updateService`.
+If a service announces itself in some way maiTerm doesn't recognise, put a regular expression in **Ready when output matches** in the service's settings — with an optional `port` group to capture the number — and that decides when it's ready. A web address on the same line is still picked up, so a service with its own pattern keeps its launch link. An agent can also just tell it, with `updateService`.
 
 ## The console drawer
 
@@ -88,9 +88,20 @@ The difference between a crash and a stop is the exit code. A clean exit and a `
 Two more things maiTerm refuses to do:
 
 - **It won't type over a running program.** A start waits for the shell's own prompt, and if something else holds that shell the start is declined with what's in the foreground rather than sending a command line into the middle of it.
-- **It only ever signals the process it started.** A stop compares against the job maiTerm recorded when it typed the command; with nothing recorded, it refuses.
+- **It only ever signals the process it started.** A stop compares against the job maiTerm recorded when it typed the command; with nothing recorded, it refuses. The one exception is a process you chose to [adopt or stop](#a-port-thats-already-taken) when it was holding the service's port.
+
+### A port that's already taken
+
+When a service is going to listen on a known port — a `{port}` it was given, a `--port` or `PORT=` in its command, or the port it served on last time — maiTerm checks that port before typing the command, rather than starting it into a crash loop. If something is already listening there, the service isn't started, and the row says **port in use** with who holds it:
+
+- **The same program as this service** — a database that outlived an earlier run, say. The console drawer offers **Adopt**, which takes the running process as the service without starting another, and **Stop & start**, which stops that process and starts the service cleanly in its own tab. (The empty console and the row's right-click menu call them **Adopt running** and **Stop leftover & start**.) An adopted process has no console of its own; **Stop adopted process** stops it.
+- **Anything else** — another program, or a process in another maiTerm tab or service — is never stopped for you. The drawer offers **Retry**, once you've dealt with it, and **Start anyway**; the right-click menu offers **Start anyway**.
+
+A dev server that picks the next free port by itself (`npm run dev`, Vite, Next and the like) with no port written into its command isn't held back by a stranger on its old port: it's started, and it moves.
 
 Runtime state is never written to disk, so a workspace can't come back from a restart claiming something crashed while you were away. What *is* remembered is the binding: after a tab reload or a workspace suspend the service is filed as stopped with a note saying which of the two happened, and starting it again picks up the same tab.
+
+**Quitting maiTerm stops its services properly.** Every running service gets the same stop as **Stop**, all at once and within a few seconds at most, so a database flushes and gives up its port instead of being left running on its own after maiTerm has gone. On macOS and Linux that stop is a `^C`, then a terminate signal, then a kill for anything still there, and closing any tab ends what it was running the same way: a program that treats a hang-up as "reload" (`mysqld`, `postgres`, `nginx`, `php-fpm`) is terminated rather than surviving the tab.
 
 **The stack comes back as you left it.** A service that was running when you quit maiTerm starts again when it next launches — in every workspace, not only the one on screen — and one that was running when you suspended a workspace starts again when you resume it. A service you stopped stays stopped: **Stop**, **Stop stack**, or a `^C` or clean exit in its console all count as you stopping it, while a crash, a suspend or quitting maiTerm don't. Reloading a window isn't a relaunch, so a service still running underneath it is left alone.
 

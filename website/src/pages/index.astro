@@ -151,10 +151,10 @@ const KEY_FEATURES = [
     blurb: 'A real kanban board, shared with them',
     shot: {
       src: '/screenshots/tasks-panel.webp',
-      alt: "The task panel beside a terminal: the task active now, then a workstream's review and blocked tasks, each with its note",
+      alt: "An agent working through its task panel: maiTerm has just handed it the next task, and the panel shows the run order, tasks waiting for review, a blocked task and the stop line",
       pos: 'right top',
     },
-    caption: 'Your agents keep their tasks on a board you can read and edit: workstreams, lanes, what is blocked and on whom.',
+    caption: 'Your agents keep their tasks on a board you can read and edit: workstreams, lanes, what is blocked and on whom, and the order the work runs in.',
   },
   {
     id: 'overlord',
@@ -1101,21 +1101,29 @@ const EVERYTHING = [
           that agent, which picks up where it left off.
         </p>
         <p class="ln-lead">
-          Open it with <code>Cmd+Shift+E</code>: add, retitle, annotate, park, reassign, or hand
-          a row over with <strong>Do it</strong>. The agent sees every one of those edits
+          Open it with <code>Cmd+Shift+E</code>: add, retitle, annotate, park, reassign, or
+          start a row with <strong>Start now</strong>. The agent sees every one of those edits
           through the same tools it writes with. Work it misread gets <em>retracted</em> to
           Dropped, which you can reverse. It can delete rows that should never have existed —
           but never another tab's work in progress, or a task something unfinished still
           waits on.
+        </p>
+        <p class="ln-lead">
+          <strong>The panel is the order the work runs in.</strong> Drag tasks and workstreams
+          into the order you want, send one to another tab, and switch on
+          <strong>Auto-continue</strong>: each time the agent finishes a turn with nothing in
+          progress, it is handed the next task, down to a stop line you place. Mark a task for
+          your review or the agent's: with Auto-continue on, as each workstream runs out of work,
+          the agent is asked to check its own with reviewers that have not seen it.
         </p>
         <a class="ln-cta-link" href="/features/tasks/">How the board works</a>
       </div>
       <div class="ln-shot">
         <img
           src="/screenshots/tasks-panel.webp"
-          alt="The maiTerm task panel docked beside a terminal: the task active now, then a workstream's review and blocked tasks, each with its note"
+          alt="An agent working through its task panel with Auto-continue on: maiTerm has just typed it the next task, and the panel shows numbered tasks in run order, tasks waiting for your review or the agent's, a blocked task and the stop line"
           width="2400"
-          height="1500"
+          height="1450"
           loading="lazy"
         />
       </div>
@@ -1251,7 +1259,7 @@ const EVERYTHING = [
           It travels over <strong>your LAN only</strong>, on an encrypted, authenticated
           channel. The single exception is a content-free push doorbell. It rings for a permission
           prompt, a question on one of an agent's tasks or a watch script waiting for you, and
-          wakes the app carrying nothing but a tab name and an event kind — never a transcript. Each phone
+          wakes the app carrying nothing but the workspace and tab names and an event kind — never a transcript. Each phone
           picks which kinds ring it: keep permission prompts, mute "agent finished". Mute a tab on
           the desktop and it rings nothing at all.
         </p>
