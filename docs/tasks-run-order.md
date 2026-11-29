@@ -26,8 +26,8 @@ file differ, this file wins.
 | "Review now" without auto-continue | Yes, on the workstream menu. |
 | Workstreams in parallel | Out of scope: asking an agent to propose a Hive for the pending tasks already does it. |
 
-Open, each on its own task blocker: overlapping the next task with running reviewers (§7), and
-whether the phone sees any of this in v1 (§8).
+Overlapping the next task with running reviewers (§7): yes, after steps 1–5 work. Open, on a
+task blocker: whether the phone sees any of this in v1 (§8).
 
 ## 2. Facts this plan rests on (read 2026-11-29)
 
@@ -159,13 +159,12 @@ Framed so the agent knows where they came from, e.g. `⟦QUEUE⟧`:
 - A fix sent back to To-do sits in an earlier workstream, so walking from the top takes fixes
   first with no special case.
 
-## 7. Step 6 (behind a blocker): start the next task while reviewers run
+## 7. Step 6: start the next task while reviewers run
 
-Only after steps 1–5 work. The review notice would ask the agent to commit, start its
-reviewers in the background against that commit, and end its turn; the turn-end then advances
-to the next workstream. Needs: the human's OK for maiTerm's notice to ask agents to commit,
-and a live check that Claude fires Stop while background subagents run (the `gate_held`
-comment suggests it does).
+**Decided 2026-11-29: yes, after steps 1–5 work.** The review notice asks the agent to commit,
+start its reviewers in the background against that commit, and end its turn; the turn-end then
+advances to the next workstream. Still needs a live check that Claude fires Stop while
+background subagents run (the `gate_held` comment suggests it does).
 
 ## 8. Phone (behind a blocker)
 
