@@ -4275,21 +4275,36 @@ fn attention_event(app: &AppState, tab_id: &str, state: &str, title: &str) -> Va
 
 // ─── helpers ────────────────────────────────────────────────────────────────────────────
 
+/// Build the bracketed-paste payload for `text`, or `None` when `text` is empty.
+/// Skipping an empty `\x1b[200~\x1b[201~` is load-bearing for Antigravity (`agy`), which treats a
+/// zero-length bracketed paste as an implicit Cmd+V and pulls media off the host clipboard.
+fn bracketed_paste_bytes(text: &str) -> Option<Vec<u8>> {
+    if text.is_empty() {
+        return None;
+    }
+    Some(format!("\x1b[200~{text}\x1b[201~").into_bytes())
+}
+
 /// Inject text into a PTY: bracketed paste, then (if submit) a deferred CR — the same
 /// convention as `agentPrompt.ts::bracketedPasteSubmit`, so a multi-line message stays one
-/// prompt and submits cleanly into the agent's TUI.
+/// prompt and submits cleanly into the agent's TUI. When `text` is empty, skip the bracketed
+/// paste and (if `submit`) write only `\r` so runtimes like Antigravity (`agy`) do not treat an
+/// empty paste as an implicit clipboard media paste.
 pub(crate) async fn inject_text(
     app: &Arc<AppState>,
     pty_id: &str,
     text: &str,
     submit: bool,
 ) -> Result<(), String> {
-    let paste = format!("\x1b[200~{text}\x1b[201~");
-    crate::pty::write_pty(app, pty_id, paste.as_bytes())?;
+    if let Some(paste) = bracketed_paste_bytes(text) {
+        crate::pty::write_pty(app, pty_id, &paste)?;
+        if submit {
+            // settle delay so the TUI finishes absorbing the paste before the CR submits it
+            let settle = 120 + (text.len() as u64 / 8).min(800);
+            tokio::time::sleep(std::time::Duration::from_millis(settle)).await;
+        }
+    }
     if submit {
-        // settle delay so the TUI finishes absorbing the paste before the CR submits it
-        let settle = 120 + (text.len() as u64 / 8).min(800);
-        tokio::time::sleep(std::time::Duration::from_millis(settle)).await;
         crate::pty::write_pty(app, pty_id, b"\r")?;
     }
     Ok(())
@@ -4391,7 +4406,8 @@ async fn inject_paths_then_text(
     }
     // Let the TUI finish attaching the final image before the caption + CR land.
     tokio::time::sleep(std::time::Duration::from_millis(IMAGE_SETTLE_MS)).await;
-    // Caption may be empty — an empty bracketed paste + CR just submits the images alone.
+    // Caption may be empty — `inject_text` skips the bracketed paste when `text` is empty (an
+    // empty `\x1b[200~\x1b[201~` triggers `agy`'s clipboard media paste) and submits `\r` directly.
     inject_text(app, pty_id, text, submit).await
 }
 
@@ -9042,5 +9058,14 @@ mod tests {
         assert!(super::supports_attachments(Some(AgentRuntime::Gemini)));
         assert!(!super::supports_attachments(Some(AgentRuntime::Codex)));
         assert!(!super::supports_attachments(None));
+    }
+
+    #[test]
+    fn bracketed_paste_bytes_skips_empty_text() {
+        assert_eq!(super::bracketed_paste_bytes(""), None);
+        assert_eq!(
+            super::bracketed_paste_bytes("look at this"),
+            Some(b"\x1b[200~look at this\x1b[201~".to_vec())
+        );
     }
 }
