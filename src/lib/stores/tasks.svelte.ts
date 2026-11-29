@@ -14,6 +14,7 @@ import { error as logError } from '@tauri-apps/plugin-log';
 import * as commands from '$lib/tauri/commands';
 import type { Task, TaskStatus, Workstream } from '$lib/tauri/types';
 import { findDuplicate, findWorkstream, isRetired, makeTask, makeWorkstream, normalizeTitle, settleBlocker, type TaskInput } from '$lib/tasks/model';
+import { moveStream, moveTasks } from '$lib/tasks/runOrder';
 
 function createTasksStore() {
   let byWorkspace = $state<Map<string, Task[]>>(new Map());
@@ -294,6 +295,28 @@ function createTasksStore() {
     /** Whole-list replace for reordering / drag-and-drop, where order IS the change. */
     reorder(workspaceId: string, list: Task[]) {
       commit(workspaceId, list);
+    },
+
+    /** Move tasks into a workstream, before `beforeId`, in the whole workspace list — the
+     *  panel's drag, "Run next" and "Move to workstream" (docs/tasks-run-order.md §4). Only
+     *  the moved rows change place; another tab's rows keep theirs. */
+    moveTasks(workspaceId: string, ids: string[], toWs: string | null, beforeId: string | null, tabId: string) {
+      const now = new Date().toISOString();
+      const moving = new Set(ids);
+      const next = moveTasks(this.forWorkspace(workspaceId), ids, toWs, beforeId, tabId).map((t) =>
+        moving.has(t.id) ? { ...t, updated_at: now } : t,
+      );
+      commit(workspaceId, next);
+    },
+
+    /** Workstream order is run order: move one before `beforeId` (null: last). */
+    moveWorkstream(workspaceId: string, id: string, beforeId: string | null) {
+      const list = this.workstreams(workspaceId);
+      const next = moveStream(list, id, beforeId);
+      if (next === list) return;
+      streamsByWorkspace.set(workspaceId, next);
+      streamsByWorkspace = new Map(streamsByWorkspace);
+      persist(workspaceId);
     },
 
     /** Apply a batch of in-place edits as ONE commit. Callers that touch many rows in a
