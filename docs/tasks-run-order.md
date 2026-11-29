@@ -26,8 +26,8 @@ file differ, this file wins.
 | "Review now" without auto-continue | Yes, on the workstream menu. |
 | Workstreams in parallel | Out of scope: asking an agent to propose a Hive for the pending tasks already does it. |
 
-Overlapping the next task with running reviewers (§7): yes, after steps 1–5 work. Open, on a
-task blocker: whether the phone sees any of this in v1 (§8).
+Overlapping the next task with running reviewers (§7): yes, after steps 1–5 work. The phone
+(§8): full controls in v1.
 
 ## 2. Facts this plan rests on (read 2026-11-29)
 
@@ -166,11 +166,22 @@ start its reviewers in the background against that commit, and end its turn; the
 advances to the next workstream. Still needs a live check that Claude fires Stop while
 background subagents run (the `gate_held` comment suggests it does).
 
-## 8. Phone (behind a blocker)
+## 8. Step 7: phone
 
-`reviewer` on a task served to the phone is a wire change, so `protocolVersion` bumps
-(docs/mailink-protocol.md §13.5). v1 proposal: serve `reviewer` and the queue-finished push;
-no phone controls for auto-continue yet.
+**Decided 2026-11-29: full phone controls in v1.** One protocol bump (docs/mailink-protocol.md
+§13.5) carrying all of it, specced in that doc's §13 before building:
+
+- Tasks carry `reviewer` (`""` | `"human"` | `"agent"`), served in run order.
+- `Chat` carries `autoContinue` (bool) and `stopAfter` (task id or null), and the panel's
+  paused/stopped reason as text.
+- `POST /chats/{tabId}/auto-continue {on}` and `POST /chats/{tabId}/stop-after {taskId|null}`.
+  Both go to the window that holds the tab (`mailink/rpc.rs`) and emit a frontend event
+  (memory: maiLink backend mutation needs a frontend event); refused for a Hive or service tab.
+  Turning it on from the phone follows §6.3 exactly, including starting the first task at an
+  idle agent.
+- A doorbell kind for "queue finished / stopped at your line", gated by mute like every push.
+- The phone app (its own repo) needs the matching UI; the desktop side ships first, and an
+  older phone simply ignores the new fields.
 
 ## 9. Docs and tests
 
