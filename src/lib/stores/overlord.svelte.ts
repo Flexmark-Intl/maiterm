@@ -3805,9 +3805,12 @@ function createOverlordStore() {
       const tabId = hit?.task.tab_id;
       if (!hit || !tabId) return 'refused';
       const step: OverlordStep = { kind: 'process', text };
+      // Only a row that is still this tab's To-do: while a notice is held the human can finish,
+      // drop, park or send the row elsewhere, and a late "typed" must not bring it back Active.
       const markActive = () => {
         const row = tasksStore.find(hit.workspaceId, id);
-        if (row && row.status !== 'active') tasksStore.update(hit.workspaceId, id, { status: 'active' });
+        if (row && row.status === 'todo' && row.tab_id === tabId) tasksStore.update(hit.workspaceId, id, { status: 'active' });
+        else logInfo(`auto-continue: ${id.slice(0, 8)} changed while its notice was held; left as it is`);
         bumpLive();
       };
       const r = await deliverHumanOutcome(tabId, text, 'auto_continue', {

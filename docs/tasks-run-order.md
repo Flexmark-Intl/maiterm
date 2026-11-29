@@ -8,7 +8,9 @@ As built, it differs from the plan below in these ways:
   its workstream and goes last in it on the other tab, which is not necessarily the end of
   that tab's list; the notice says so.
 - A held next-task notice (a draft or dialog in the way) leaves the row To-do until it is
-  typed; only then does it go Active.
+  typed; only then does it go Active, and only if it is still that tab's To-do (the human may
+  have finished, dropped or sent it meanwhile). While one is held the engine sends nothing
+  else to that tab, switch flipped or not; the notice's own typed/dropped outcome releases it.
 
 docs/tasks.md §6 "Run order, the row menu and auto-continue" is the as-built summary.
 

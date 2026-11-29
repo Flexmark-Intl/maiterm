@@ -38,6 +38,12 @@ function createAutoContinueStore() {
   /** `Review: agent` rows already sent for review in this run, so a later turn end does not
    *  ask again for the same rows while the agent is still on them. */
   const reviewAsked = new Map<string, Set<string>>();
+  /** The task whose notice is HELD (a draft or a dialog in the way) and not yet typed. Its row
+   *  stays To-do until then, so this is what stops a second advance — the switch flipped off
+   *  and on, a turn ending before the 2 s typing guard lets it through — from sending the same
+   *  task again. Cleared only by the notice's own outcome, typed or dropped: the notice is
+   *  still queued in Rust whatever the switch does meanwhile. */
+  const pending = new Map<string, string>();
   const unlisten: UnlistenFn[] = [];
 
   function setReason(tabId: string, text: string | null) {
@@ -108,6 +114,13 @@ function createAutoContinueStore() {
     if (!place) return;
     const s = tabState(tabId, place.ws);
 
+    const held = pending.get(tabId);
+    if (held) {
+      const t = s.all.find((x) => x.id === held);
+      setReason(tabId, `Waiting to hand the agent “${t?.title ?? 'the next task'}”: it goes in once the agent's input box is free.`);
+      return;
+    }
+
     const active = s.mine.find((t) => effectiveStatus(t, s.all, s.parked) === 'active');
     if (active) {
       setReason(tabId, `Paused: the agent stopped with “${active.title}” still Active.`);
@@ -149,10 +162,20 @@ function createAutoContinueStore() {
     if (next) {
       const left = runnableBeforeStop(s.order, s.stopAfter, s.all, s.parked) - 1;
       armed.set(tabId, false);
+      // Claimed before the await, like `armed`: the outcome callbacks can run before it resolves.
+      pending.set(tabId, next.id);
       const r = await overlordStore.queueTask(next.id, nextNotice(next, left, !!s.stopAfter), {
-        typed: () => setReason(tabId, null),
-        dropped: () => void stop(tabId, 'Stopped: the next task waited too long to be typed and was dropped.'),
+        typed: () => {
+          if (pending.get(tabId) === next.id) pending.delete(tabId);
+          setReason(tabId, null);
+        },
+        dropped: () => {
+          if (pending.get(tabId) === next.id) pending.delete(tabId);
+          if (workspacesStore.autoContinueOf(tabId).on) void stop(tabId, 'Stopped: the next task waited too long to be typed and was dropped.');
+        },
       });
+      // Delivered: the row is Active now, which is what holds the queue from here.
+      if (r !== 'held' && pending.get(tabId) === next.id) pending.delete(tabId);
       if (r === 'refused') return stop(tabId, 'Stopped: the agent in this tab could not be reached.');
       // Held (a draft or a dialog in the way): the row stays To-do until it is typed.
       setReason(tabId, r === 'held' ? `Waiting to hand the agent “${next.title}”: it goes in once the agent's input box is free.` : null);
