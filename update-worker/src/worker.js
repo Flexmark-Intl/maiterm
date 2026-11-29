@@ -188,7 +188,8 @@ async function handleManifest(request, env, ctx, url) {
 // Stateless. The phone wakes, opens its WS over LAN/WireGuard, and pulls the real content.
 
 // `kind` is permission | question | idle_done (docs §6.1), escalation (§13, an Overlord card) or
-// account (§14.5, a chat NOT running as the account it was meant to). maiLink registers no
+// account (§14.5, a chat NOT running as the account it was meant to), plus the later kinds below
+// (ask, script, request, queue). maiLink registers no
 // didReceiveRemoteNotification handler — iOS renders what we send, verbatim — so this table IS the
 // notification the human reads. The default sits on the URGENT end on purpose: an unrecognised kind
 // is one the desktop grew after this relay shipped, and guessing "Agent finished" would announce the
@@ -209,6 +210,9 @@ const KIND_BODY = {
   script: "Wants to run a watch script",
   // maiLink 0.23: a mesh change or a restart only the human may approve (docs/agent-requests.md).
   request: "Asks for your approval",
+  // maiLink 0.32: the task queue switched itself off (finished, hit the stop line, or stopped
+  // for any other reason). An FYI like idle_done: nobody is waiting on the human.
+  queue: "Task queue stopped",
 };
 
 // `Object.hasOwn`, not `??`: `kind` arrives over the network, and a plain object literal answers
@@ -219,8 +223,10 @@ const KIND_BODY = {
 // this relay is public and multi-tenant, so the lookup is closed rather than argued about.
 const kindBody = (kind) => (Object.hasOwn(KIND_BODY, kind) ? KIND_BODY[kind] : "Needs you");
 
-// Only a finished turn is an FYI. Every other kind, known or not, is someone waiting.
-const kindIsWaiting = (kind) => kind !== "idle_done";
+// Only a finished turn or a stopped task queue is an FYI. Every other kind, known or not, is
+// someone waiting.
+const FYI_KINDS = new Set(["idle_done", "queue"]);
+const kindIsWaiting = (kind) => !FYI_KINDS.has(kind);
 
 // Which desktop rang, for a phone paired with several (protocol §6.3). Both optional: a string
 // that is present and non-blank is passed on, capped; anything else is left out entirely, so an
