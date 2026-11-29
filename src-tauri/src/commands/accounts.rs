@@ -2510,10 +2510,10 @@ pub async fn bind_remote_account(
 /// Run one short script on the remote over a connection of its own, optionally feeding it
 /// something on **stdin**.
 ///
-/// Not `ssh_run_setup`, which passes its script as an argv entry: that is fine for the config
-/// it writes and fatal for a credential, which would then be visible in `ps` on this machine
-/// and in the remote's process list. Here argv carries only the script — `mkdir`, `chmod`, a
-/// sweep and `cat >` — and the bytes arrive out of band.
+/// Not `ssh_run_setup`, which streams its script on stdin (`sh -s`) with tighter config-setup
+/// semantics: here argv carries only the short shell harness — `mkdir`, `chmod`, a sweep and
+/// `cat >` — while the raw credential bytes arrive out of band on stdin and never touch argv,
+/// `ps`, or shell parsing.
 ///
 /// Fully independent of the user's ControlMaster socket, for the reason `start_ssh_tunnel`
 /// documents: a maiTerm connection owning that socket once broke the user's own `ssh <host>`.

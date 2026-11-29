@@ -1680,7 +1680,8 @@ pub fn build_agy_proxy_refresh_script() -> String {
 
 /// Run setup commands on a remote host via a separate background SSH connection.
 /// This avoids injecting commands into the user's interactive PTY.
-/// Spawns `ssh {ssh_args} 'setup_script'` and waits for completion.
+/// Spawns `ssh {ssh_args} 'sh -s'` and feeds `setup_script` on stdin so the script always runs
+/// under POSIX `sh` regardless of whether the remote user's login shell is zsh, bash, fish, or csh.
 #[tauri::command]
 pub async fn ssh_run_setup(
     ssh_args: String,
@@ -1689,18 +1690,37 @@ pub async fn ssh_run_setup(
     if let Some(why) = ssh_bridge_refusal() {
         return Err(why);
     }
-    log::info!("SSH setup: ssh {} <script>", ssh_args);
-    let cmd_args = setup_argv(&ssh_args, setup_script);
+    log::info!("SSH setup: ssh {} sh -s <script>", ssh_args);
+    let cmd_args = setup_argv(&ssh_args);
 
     // Killed and reaped at the deadline: a setup ssh left running on a hung host is one more
     // connection per retry.
     use crate::util::proc::{self, RunError};
-    let output = proc::output_timeout_async(
-        tokio::process::Command::new("ssh").args(&cmd_args),
-        std::time::Duration::from_secs(30),
-    )
-    .await
-    .map_err(|e| match e {
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new("ssh")
+        .args(&cmd_args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Failed to spawn SSH setup: {}", e))?;
+    // Feed stdin concurrently with draining stdout/stderr so a large script can never deadlock on
+    // pipe buffers, and drop stdin (EOF) so `sh -s` finishes cleanly.
+    let writer = child.stdin.take().map(|mut stdin| {
+        tokio::spawn(async move {
+            let _ = stdin.write_all(setup_script.as_bytes()).await;
+            if !setup_script.ends_with('\n') {
+                let _ = stdin.write_all(b"\n").await;
+            }
+            let _ = stdin.shutdown().await;
+        })
+    });
+    let output_res = proc::wait_output_timeout(child, std::time::Duration::from_secs(30)).await;
+    if let Some(w) = writer {
+        w.abort();
+    }
+    let output = output_res.map_err(|e| match e {
         RunError::TimedOut => "SSH setup timed out (30s)".to_string(),
         RunError::Spawn(e) | RunError::Io(e) => format!("Failed to spawn SSH setup: {}", e),
     })?;
@@ -1731,9 +1751,10 @@ pub async fn ssh_run_setup(
 /// `ssh_run_setup`'s argv: a fully independent connection (never the user's ControlMaster —
 /// see start_ssh_tunnel: sharing it lets the bridge poison the user's own `ssh <host>`), batch
 /// mode so a host with no usable auth fails fast, a connect bound well inside the 30 s run
-/// deadline, no terminal; then the tab's connect args and the script as one word.
-fn setup_argv(ssh_args: &str, setup_script: String) -> Vec<String> {
-    ssh_argv(independent_ssh_args_with(15), ssh_args, [setup_script])
+/// deadline, no terminal; then the tab's connect args and `sh -s` (the script travels on stdin so
+/// remote zsh/fish/csh login shells never re-parse POSIX setup syntax or trip zsh `NOMATCH`).
+fn setup_argv(ssh_args: &str) -> Vec<String> {
+    ssh_argv(independent_ssh_args_with(15), ssh_args, ["sh -s"])
 }
 
 /// Does this host take an ssh connection right now?
@@ -1998,7 +2019,7 @@ mod tests {
                 // because it prepares a real socket folder under the home directory.
                 ("tunnel tail", ssh_argv(vec!["-N".into()], &clean, std::iter::empty::<String>())),
                 ("probe", probe_argv(&clean)),
-                ("setup", setup_argv(&clean, "true".into())),
+                ("setup", setup_argv(&clean)),
                 ("capture", ssh_argv(independent_ssh_args(), &clean, ["true"])),
                 ("mux", mux_argv(&clean, &clean, "sh -s")),
                 ("files helper", crate::filetree::remote::proto::ssh_args(&clean, &clean, "true")),

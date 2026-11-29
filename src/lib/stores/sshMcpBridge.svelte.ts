@@ -623,8 +623,8 @@ function buildSetupScript(
     "-H \"x-claude-code-ide-authorization: $MAITERM_AUTH\" -H 'content-type: application/json' " +
     "--data-binary \"$MAITERM_IN\" " +
     "\"http://127.0.0.1:$MAITERM_PORT/hooks?tab_id=$MAITERM_TAB_ID&prime=1&auth_env=$MAITERM_AE\" 2>/dev/null); " +
-    "echo 'Your maiTerm tab ID is '$MAITERM_TAB_ID'. Your session ID is '$MAITERM_SID'. " +
-    "maiTerm already knows this tab and session; you do NOT need to initialize. Only if a maiTerm tool answers that it does not know your tab, call the maiterm initSession tool with this tabId and sessionId to re-bind.'\"$MAITERM_PRIME\"; " +
+    "printf '%s%s\\n' 'Your maiTerm tab ID is '\"$MAITERM_TAB_ID\"'. Your session ID is '\"$MAITERM_SID\"'. " +
+    "maiTerm already knows this tab and session; you do NOT need to initialize. Only if a maiTerm tool answers that it does not know your tab, call the maiterm initSession tool with this tabId and sessionId to re-bind.' \"$MAITERM_PRIME\"; " +
     "} || true";
 
   // SessionEnd needs no special case any more. It used to be the only other hook that ran in
@@ -744,8 +744,10 @@ function buildSetupScript(
     // Stale lockfile cleanup — uses curl to verify the server responds with HTTP.
     // /dev/tcp is unreliable with ControlMaster: dead tunnels appear alive because
     // the master keeps old port forwardings open even after the bridge process exits.
-    'for __f in ~/.claude/ide/*.lock; do',
-    '[ -f "$__f" ] || continue',
+    // Use `find` instead of `~/.claude/ide/*.lock` so an empty or missing directory
+    // never triggers zsh NOMATCH when pasted into an interactive remote zsh tab.
+    'if [ -d ~/.claude/ide ]; then',
+    'find ~/.claude/ide -maxdepth 1 -name \'*.lock\' -type f 2>/dev/null | while IFS= read -r __f; do',
     'grep -q aiTerm "$__f" 2>/dev/null || continue',
     '__p=$(grep -o \'"serverPort":[0-9]*\' "$__f" 2>/dev/null | grep -o \'[0-9]*\')',
     '__t=$(grep -o \'"authToken":"[^"]*"\' "$__f" 2>/dev/null | cut -d\'"\'  -f4)',
@@ -759,6 +761,7 @@ function buildSetupScript(
     '[ "$__code" = "000" ] || [ "$__code" = "" ] && rm -f "$__f"',
     '} 2>/dev/null',
     'done',
+    'fi',
     // Write lockfile
     'mkdir -p ~/.claude/ide',
     `printf '%s' "$__lock" > ~/.claude/ide/${remotePort}.lock`,

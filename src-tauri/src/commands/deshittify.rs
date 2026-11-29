@@ -1496,9 +1496,10 @@ fn render_remote_setup_script_with(
         lines.push("mkdir -p \"$__gh\"".into());
         // Withdraw shims from an older install that this build no longer ships —
         // ours carry the marker, anything else in there is the user's.
+        // Use `find` instead of `"$__gh"/*` so an empty directory never trips zsh NOMATCH
+        // when pasted into an interactive remote zsh tab.
         lines.push(format!("__keep=\" {keep} \""));
-        lines.push("for __f in \"$__gh\"/*; do".into());
-        lines.push("[ -f \"$__f\" ] || continue".into());
+        lines.push("find \"$__gh\" -maxdepth 1 -type f 2>/dev/null | while IFS= read -r __f; do".into());
         lines.push(format!("grep -q {MANAGED_MARKER} \"$__f\" 2>/dev/null || continue"));
         lines.push("case \"$__keep\" in *\" ${__f##*/} \"*) ;; *) rm -f \"$__f\";; esac".into());
         lines.push("done".into());
@@ -1506,15 +1507,15 @@ fn render_remote_setup_script_with(
             "cat > \"$__gh/commit-msg\" << 'MAITERMHOOKEOF'\n{}MAITERMHOOKEOF",
             commit_msg_script()
         ));
+        lines.push("chmod +x \"$__gh/commit-msg\"".into());
         lines.push(format!(
             "cat > \"$__gh/.passthrough\" << 'MAITERMPASSEOF'\n{}MAITERMPASSEOF",
             passthrough_script()
         ));
         lines.push(format!("for __h in {}; do", PASSTHROUGH_HOOKS.join(" ")));
-        lines.push("cp \"$__gh/.passthrough\" \"$__gh/$__h\"".into());
+        lines.push("cp \"$__gh/.passthrough\" \"$__gh/$__h\" && chmod +x \"$__gh/$__h\"".into());
         lines.push("done".into());
         lines.push("rm -f \"$__gh/.passthrough\"".into());
-        lines.push("chmod +x \"$__gh\"/*".into());
         lines.push("git config --global core.hooksPath \"$__gh\"".into());
         lines.push("fi".into());
     } else {
@@ -2001,6 +2002,38 @@ mod tests {
         fs::write(&msg, "Fix\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n").unwrap();
         assert!(Command::new("sh").arg(gh.join("commit-msg")).arg(&msg).current_dir(&home).status().unwrap().success());
         assert!(!fs::read_to_string(&msg).unwrap().contains("Claude"));
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Interactive "Install MCP for Current User" pastes this script into a live remote tab,
+    /// which on macOS remotes is zsh with NOMATCH on by default. An empty `~/.maiterm/githooks`
+    /// directory must not abort the script under `/bin/zsh`.
+    #[test]
+    fn remote_script_runs_cleanly_under_zsh_on_fresh_account() {
+        if !std::path::Path::new("/bin/zsh").exists() {
+            return;
+        }
+        let home = scratch("remote-zsh-on");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(home.join(".claude/settings.json"), r#"{"model":"opus"}"#).unwrap();
+
+        let script = render_remote_setup_script_from(&status_with(true), true);
+        let out = Command::new("/bin/zsh")
+            .args(["-f", "-c", &script])
+            .env("HOME", &home)
+            .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .expect("run /bin/zsh");
+        assert!(
+            out.status.success(),
+            "zsh failed on fresh remote deshittify script: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let gh = home.join(".maiterm/githooks");
+        assert!(gh.join("commit-msg").exists(), "commit-msg missing under zsh");
+        assert_eq!(git_global(&home, "core.hooksPath"), gh.to_string_lossy());
 
         let _ = fs::remove_dir_all(&home);
     }

@@ -199,6 +199,19 @@ pub fn spawn_pty(
             cmd.env("BASH_SILENCE_DEPRECATION_WARNING", "1");
         }
 
+        // Clear internal zsh shim vars so non-zsh or nested shells never inherit stale values.
+        for v in [
+            "MAITERM_TAB_HISTFILE",
+            "MAITERM_ZSH_HAD_ZDOTDIR",
+            "MAITERM_REAL_ZDOTDIR",
+            "MAITERM_ZSH_CODEX_ONLY",
+            "MAITERM_ZSH_TITLE",
+            "MAITERM_ZSH_INTEGRATION",
+            "MAITERM_ZSH_L_FN",
+        ] {
+            cmd.env_remove(v);
+        }
+
         // Set up per-tab history file
         let safe_tab_id = tab_id.replace(['/', '\\', '.'], "");
         if let Some(app_dir) = app_data_dir() {
@@ -208,8 +221,15 @@ pub fn spawn_pty(
             let history_path = history_file.to_string_lossy().to_string();
 
             match shell_name {
-                "bash" | "zsh" | "sh" | "ksh" => {
+                "bash" | "sh" | "ksh" => {
                     cmd.env("HISTFILE", &history_path);
+                }
+                "zsh" => {
+                    cmd.env("HISTFILE", &history_path);
+                    // macOS /etc/zshrc unconditionally resets HISTFILE to
+                    // ${ZDOTDIR:-$HOME}/.zsh_history before our .zshrc shim runs; keep a copy so
+                    // .zshrc restores the per-tab path before sourcing the user's .zshrc.
+                    cmd.env("MAITERM_TAB_HISTFILE", &history_path);
                 }
                 "fish" => {
                     cmd.env("fish_history", &safe_tab_id);
@@ -247,12 +267,13 @@ pub fn spawn_pty(
         }
 
         // Guarded one-time source of l() function (ls with OSC 8 file links)
-        let l_fn_prefix = match write_ls_function() {
-            Ok(path) => format!(
+        let l_fn_path = write_ls_function().ok();
+        let l_fn_prefix = match &l_fn_path {
+            Some(path) => format!(
                 r#"[[ -z "$__aiterm_l" ]] && __aiterm_l=1 && source "{}"; "#,
                 path.display()
             ),
-            Err(_) => String::new(),
+            None => String::new(),
         };
 
         match shell_name {
@@ -308,18 +329,25 @@ pub fn spawn_pty(
                 }
             }
             "zsh" => {
-                if shell_title_integration || shell_integration || codex_launcher.is_some() {
-                    if let Ok(integration_dir) = setup_zsh_integration(shell_title_integration, shell_integration) {
-                        let real_zdotdir = std::env::var("ZDOTDIR")
-                            .unwrap_or_else(|_| {
-                                dirs::home_dir()
-                                    .map(|h| h.to_string_lossy().to_string())
-                                    .unwrap_or_default()
-                            });
-                        cmd.env("MAITERM_ZSH_CODEX_ONLY", if !shell_title_integration && !shell_integration { "1" } else { "0" });
-                        cmd.env("MAITERM_REAL_ZDOTDIR", &real_zdotdir);
-                        cmd.env("ZDOTDIR", integration_dir.to_string_lossy().to_string());
+                if let Ok(integration_dir) = setup_zsh_integration() {
+                    let integration_str = integration_dir.to_string_lossy().to_string();
+                    // Preserve whether ZDOTDIR was originally set, and never treat our own shim
+                    // dir as the user's real ZDOTDIR (guards against nested-shell recursion).
+                    let real_zdotdir = std::env::var("ZDOTDIR")
+                        .ok()
+                        .filter(|z| z != &integration_str);
+                    if let Some(real) = real_zdotdir {
+                        cmd.env("MAITERM_ZSH_HAD_ZDOTDIR", "1");
+                        cmd.env("MAITERM_REAL_ZDOTDIR", real);
+                    } else {
+                        cmd.env("MAITERM_ZSH_HAD_ZDOTDIR", "0");
                     }
+                    cmd.env("MAITERM_ZSH_TITLE", if shell_title_integration { "1" } else { "0" });
+                    cmd.env("MAITERM_ZSH_INTEGRATION", if shell_integration { "1" } else { "0" });
+                    if let Some(path) = &l_fn_path {
+                        cmd.env("MAITERM_ZSH_L_FN", path.to_string_lossy().to_string());
+                    }
+                    cmd.env("ZDOTDIR", integration_str);
                 }
             }
             "fish" => {
@@ -2227,72 +2255,158 @@ if (( ${+widgets[bracketed-paste]} )) && [[ ${widgets[bracketed-paste]} != user:
 fi
 "#;
 
-/// Create zsh integration directory with shim files that source the user's
-/// real config and add precmd hooks for title and/or command completion.
 #[cfg(unix)]
-fn setup_zsh_integration(title: bool, shell_integration: bool) -> Result<std::path::PathBuf, String> {
-    let zsh_dir = app_data_dir().ok_or("No data directory")?.join("shell-integration").join("zsh");
-    std::fs::create_dir_all(&zsh_dir).map_err(|e| e.to_string())?;
+fn write_file_atomic_if_changed(path: &std::path::Path, content: &str) -> Result<(), String> {
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        if existing == content {
+            return Ok(());
+        }
+    }
+    let parent = path.parent().ok_or("No parent directory")?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let tmp = parent.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp, content).map_err(|e| e.to_string())?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+/// Write static, env-var-driven zsh shim files (`.zshenv`, `.zprofile`, `.zshrc`) into `zsh_dir`.
+///
+/// Using static files gated on per-tab env vars (`MAITERM_ZSH_TITLE`, `MAITERM_ZSH_INTEGRATION`,
+/// `MAITERM_ZSH_L_FN`, `MAITERM_TAB_HISTFILE`, `MAITERM_ZSH_HAD_ZDOTDIR`, `MAITERM_REAL_ZDOTDIR`)
+/// avoids concurrent-spawn races across tabs, preserves `~/.zprofile` (Homebrew/pyenv/PATH on
+/// macOS), honors a custom `ZDOTDIR` set in the environment or in `~/.zshenv`, restores per-tab
+/// `HISTFILE` after macOS `/etc/zshrc` clobbers it, and leaves `ZDOTDIR` + internal vars clean.
+#[cfg(unix)]
+fn setup_zsh_integration_in(zsh_dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    std::fs::create_dir_all(zsh_dir).map_err(|e| e.to_string())?;
 
     let zshenv_content = r#"# maiTerm shell integration - do not edit
-if [[ -n "$MAITERM_CODEX_LAUNCHER" ]]; then
+if [[ -n "${MAITERM_CODEX_LAUNCHER:-}" ]]; then
   function codex {
-    if [[ -r "$MAITERM_CODEX_LAUNCHER" ]]; then
+    if [[ -r "${MAITERM_CODEX_LAUNCHER:-}" ]]; then
       /bin/sh "$MAITERM_CODEX_LAUNCHER" "$@"
     else
       command codex "$@"
     fi
   }
 fi
-if [[ "$MAITERM_ZSH_CODEX_ONLY" == 1 ]]; then
-  ZDOTDIR="$MAITERM_REAL_ZDOTDIR"
-fi
-if [[ -n "$MAITERM_REAL_ZDOTDIR" ]]; then
-  [[ -f "$MAITERM_REAL_ZDOTDIR/.zshenv" ]] && source "$MAITERM_REAL_ZDOTDIR/.zshenv"
+__maiterm_shim_dir="${ZDOTDIR:-}"
+if [[ "${MAITERM_ZSH_HAD_ZDOTDIR:-0}" == 1 ]]; then
+  export ZDOTDIR="${MAITERM_REAL_ZDOTDIR:-}"
 else
-  [[ -f "$HOME/.zshenv" ]] && source "$HOME/.zshenv"
+  unset ZDOTDIR
+fi
+__maiterm_orig_zdotdir="${ZDOTDIR:-$HOME}"
+if [[ "$__maiterm_orig_zdotdir" != "$__maiterm_shim_dir" && -r "${__maiterm_orig_zdotdir}/.zshenv" ]]; then
+  builtin source "${__maiterm_orig_zdotdir}/.zshenv"
+fi
+if [[ -n "${ZDOTDIR+x}" ]]; then
+  if [[ "$ZDOTDIR" != "$__maiterm_shim_dir" ]]; then
+    export MAITERM_ZSH_HAD_ZDOTDIR=1 MAITERM_REAL_ZDOTDIR="$ZDOTDIR"
+  fi
+else
+  export MAITERM_ZSH_HAD_ZDOTDIR=0 MAITERM_REAL_ZDOTDIR=""
+fi
+if [[ -o interactive || -o login ]]; then
+  ZDOTDIR="$__maiterm_shim_dir"
+else
+  unset __maiterm_shim_dir __maiterm_orig_zdotdir MAITERM_ZSH_HAD_ZDOTDIR MAITERM_REAL_ZDOTDIR MAITERM_ZSH_TITLE MAITERM_ZSH_INTEGRATION MAITERM_ZSH_L_FN MAITERM_TAB_HISTFILE
 fi
 "#;
 
-    let mut hooks = String::new();
-    hooks.push_str("# maiTerm shell integration - do not edit\n");
-    hooks.push_str("if [[ -n \"$MAITERM_REAL_ZDOTDIR\" ]]; then\n");
-    hooks.push_str("  ZDOTDIR=\"$MAITERM_REAL_ZDOTDIR\"\n");
-    hooks.push_str("  [[ -f \"$ZDOTDIR/.zshrc\" ]] && source \"$ZDOTDIR/.zshrc\"\n");
-    hooks.push_str("else\n");
-    hooks.push_str("  ZDOTDIR=\"$HOME\"\n");
-    hooks.push_str("  [[ -f \"$HOME/.zshrc\" ]] && source \"$HOME/.zshrc\"\n");
-    hooks.push_str("fi\n\n");
-    hooks.push_str("autoload -Uz add-zsh-hook\n");
+    let zprofile_content = r#"# maiTerm shell integration - do not edit
+if [[ "${MAITERM_ZSH_HAD_ZDOTDIR:-0}" == 1 ]]; then
+  export ZDOTDIR="${MAITERM_REAL_ZDOTDIR:-}"
+else
+  unset ZDOTDIR
+fi
+__maiterm_orig_zdotdir="${ZDOTDIR:-$HOME}"
+if [[ "$__maiterm_orig_zdotdir" != "${__maiterm_shim_dir:-}" && -r "${__maiterm_orig_zdotdir}/.zprofile" ]]; then
+  builtin source "${__maiterm_orig_zdotdir}/.zprofile"
+fi
+if [[ -n "${ZDOTDIR+x}" ]]; then
+  if [[ "$ZDOTDIR" != "${__maiterm_shim_dir:-}" ]]; then
+    export MAITERM_ZSH_HAD_ZDOTDIR=1 MAITERM_REAL_ZDOTDIR="$ZDOTDIR"
+  fi
+else
+  export MAITERM_ZSH_HAD_ZDOTDIR=0 MAITERM_REAL_ZDOTDIR=""
+fi
+if [[ -o interactive ]]; then
+  ZDOTDIR="${__maiterm_shim_dir:-}"
+else
+  unset __maiterm_shim_dir __maiterm_orig_zdotdir MAITERM_ZSH_HAD_ZDOTDIR MAITERM_REAL_ZDOTDIR MAITERM_ZSH_TITLE MAITERM_ZSH_INTEGRATION MAITERM_ZSH_L_FN MAITERM_TAB_HISTFILE
+fi
+"#;
 
-    if shell_integration {
-        hooks.push_str("_aiterm_osc133_precmd() {\n");
-        hooks.push_str("  print -Pn '\\e]133;D;%?\\a\\e]133;A\\a'\n");
-        hooks.push_str("}\n");
-        hooks.push_str("add-zsh-hook precmd _aiterm_osc133_precmd\n");
-        hooks.push_str("_aiterm_osc133_preexec() {\n");
-        hooks.push_str("  print -Pn '\\e]133;B\\a'\n");
-        hooks.push_str("}\n");
-        hooks.push_str("add-zsh-hook preexec _aiterm_osc133_preexec\n");
-        hooks.push_str(ZSH_LINE_PROBE);
-    }
+    let zshrc_content = format!(
+        concat!(
+            "# maiTerm shell integration - do not edit\n",
+            "__maiterm_rc_shim_dir=\"${{__maiterm_shim_dir:-${{ZDOTDIR:-}}}}\"\n",
+            "if [[ \"${{MAITERM_ZSH_HAD_ZDOTDIR:-0}}\" == 1 ]]; then\n",
+            "  export ZDOTDIR=\"${{MAITERM_REAL_ZDOTDIR:-}}\"\n",
+            "else\n",
+            "  unset ZDOTDIR\n",
+            "fi\n",
+            "# macOS /etc/zshrc overwrites HISTFILE to ${{ZDOTDIR:-$HOME}}/.zsh_history between\n",
+            "# .zprofile and .zshrc. Restore maiTerm's per-tab HISTFILE before sourcing the user's\n",
+            "# .zshrc so per-tab history & cloning work while explicit user overrides still win.\n",
+            "if [[ -n \"${{MAITERM_TAB_HISTFILE:-}}\" ]]; then\n",
+            "  HISTFILE=\"$MAITERM_TAB_HISTFILE\"\n",
+            "fi\n",
+            "__maiterm_title=\"${{MAITERM_ZSH_TITLE:-0}}\"\n",
+            "__maiterm_integration=\"${{MAITERM_ZSH_INTEGRATION:-0}}\"\n",
+            "__maiterm_l_fn=\"${{MAITERM_ZSH_L_FN:-}}\"\n",
+            "unset __maiterm_shim_dir __maiterm_orig_zdotdir MAITERM_ZSH_HAD_ZDOTDIR MAITERM_REAL_ZDOTDIR MAITERM_ZSH_TITLE MAITERM_ZSH_INTEGRATION MAITERM_ZSH_L_FN MAITERM_TAB_HISTFILE\n\n",
+            "__maiterm_user_zdotdir=\"${{ZDOTDIR:-$HOME}}\"\n",
+            "if [[ \"$__maiterm_user_zdotdir\" != \"$__maiterm_rc_shim_dir\" && -r \"${{__maiterm_user_zdotdir}}/.zshrc\" ]]; then\n",
+            "  builtin source \"${{__maiterm_user_zdotdir}}/.zshrc\"\n",
+            "fi\n",
+            "unset __maiterm_user_zdotdir __maiterm_rc_shim_dir\n\n",
+            "if [[ \"$__maiterm_integration\" == 1 || \"$__maiterm_title\" == 1 ]]; then\n",
+            "  autoload -Uz add-zsh-hook\n",
+            "fi\n\n",
+            "if [[ \"$__maiterm_integration\" == 1 ]]; then\n",
+            "  _aiterm_osc133_precmd() {{\n",
+            "    print -Pn '\\e]133;D;%?\\a\\e]133;A\\a'\n",
+            "  }}\n",
+            "  add-zsh-hook precmd _aiterm_osc133_precmd\n",
+            "  _aiterm_osc133_preexec() {{\n",
+            "    print -Pn '\\e]133;B\\a'\n",
+            "  }}\n",
+            "  add-zsh-hook preexec _aiterm_osc133_preexec\n",
+            "{probe}",
+            "fi\n\n",
+            "if [[ \"$__maiterm_title\" == 1 ]]; then\n",
+            "  _aiterm_title_precmd() {{\n",
+            "    printf '\\033]0;%s@%s:%s\\007' \"${{USER}}\" \"${{HOST%%.*}}\" \"${{PWD/#$HOME/~}}\"\n",
+            "  }}\n",
+            "  add-zsh-hook precmd _aiterm_title_precmd\n",
+            "fi\n\n",
+            "if [[ -n \"$__maiterm_l_fn\" && -r \"$__maiterm_l_fn\" ]]; then\n",
+            "  builtin source \"$__maiterm_l_fn\"\n",
+            "fi\n",
+            "unset __maiterm_title __maiterm_integration __maiterm_l_fn\n",
+        ),
+        probe = ZSH_LINE_PROBE,
+    );
 
-    if title {
-        hooks.push_str("_aiterm_title_precmd() {\n");
-        hooks.push_str("  printf '\\033]0;%s@%s:%s\\007' \"${USER}\" \"${HOST%%.*}\" \"${PWD/#$HOME/~}\"\n");
-        hooks.push_str("}\n");
-        hooks.push_str("add-zsh-hook precmd _aiterm_title_precmd\n");
-    }
+    write_file_atomic_if_changed(&zsh_dir.join(".zshenv"), zshenv_content)?;
+    write_file_atomic_if_changed(&zsh_dir.join(".zprofile"), zprofile_content)?;
+    write_file_atomic_if_changed(&zsh_dir.join(".zshrc"), &zshrc_content)?;
 
-    // Source l() function (ls with OSC 8 file links) if available
-    if let Ok(l_fn_path) = write_ls_function() {
-        hooks.push_str(&format!("\nsource \"{}\"\n", l_fn_path.display()));
-    }
+    Ok(zsh_dir.to_path_buf())
+}
 
-    std::fs::write(zsh_dir.join(".zshenv"), zshenv_content).map_err(|e| e.to_string())?;
-    std::fs::write(zsh_dir.join(".zshrc"), &hooks).map_err(|e| e.to_string())?;
-
-    Ok(zsh_dir)
+/// Create zsh integration directory with shim files that source the user's
+/// real config and add precmd hooks for title and/or command completion.
+#[cfg(unix)]
+fn setup_zsh_integration() -> Result<std::path::PathBuf, String> {
+    let zsh_dir = app_data_dir().ok_or("No data directory")?.join("shell-integration").join("zsh");
+    setup_zsh_integration_in(&zsh_dir)
 }
 
 /// Write the `l()` shell function (ls with OSC 8 hyperlinks) to a file.
@@ -2301,7 +2415,12 @@ fi
 #[cfg(unix)]
 fn write_ls_function() -> Result<std::path::PathBuf, String> {
     let integration_dir = app_data_dir().ok_or("No data directory")?.join("shell-integration");
-    std::fs::create_dir_all(&integration_dir).map_err(|e| e.to_string())?;
+    write_ls_function_in(&integration_dir)
+}
+
+#[cfg(unix)]
+fn write_ls_function_in(integration_dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    std::fs::create_dir_all(integration_dir).map_err(|e| e.to_string())?;
 
     let path = integration_dir.join("l_function.sh");
     let content = r#"# maiTerm: ls with clickable file links (OSC 8 hyperlinks)
@@ -2312,24 +2431,32 @@ if ls --hyperlink=auto / >/dev/null 2>&1; then
 else
   # macOS/BSD fallback: post-process ls output with awk to inject OSC 8 links
   l() {
-    local _args="" _dirs=""
-    local _nondash=0
+    local _nondash=0 _d="" _after_dd=0 _a
     for _a in "$@"; do
-      case "$_a" in -*) _args="$_args $_a";; *) _nondash=$((_nondash+1)); _dirs="$_dirs
-$_a";; esac
+      if [ "$_after_dd" -eq 0 ] && [ "$_a" = "--" ]; then
+        _after_dd=1
+        continue
+      fi
+      if [ "$_after_dd" -eq 0 ]; then
+        case "$_a" in
+          -?*) continue ;;
+        esac
+      fi
+      _nondash=$((_nondash+1))
+      _d="$_a"
     done
-    # No non-flag args: list cwd
-    if [ "$_nondash" -eq 0 ]; then
-      _dirs="."
-    fi
-    # For a single directory arg, use it as the base dir for absolute paths
+    # For zero or one directory arg, use it as the base dir for absolute paths
     # For multiple args or files, use per-file resolution
     if [ "$_nondash" -le 1 ]; then
-      local _d
-      _d=$(echo "$_dirs" | tail -1)
       local _abs
-      _abs=$(cd "$_d" 2>/dev/null && pwd -P) || { ls -la "$@"; return; }
-      ls -la $_args "$_d" | awk -v dir="$_abs" '
+      if [ "$_nondash" -eq 0 ]; then
+        _abs=$(pwd -P)
+        set -- "$@" .
+      else
+        case "$_d" in ""|/*) ;; *) _d="./$_d";; esac
+        _abs=$(cd -- "$_d" 2>/dev/null && pwd -P) || { ls -la "$@"; return; }
+      fi
+      ls -la "$@" | awk -v dir="$_abs" '
         /^total / { print; next }
         /^d/ { print; next }
         /^[lcbps-]/ {
@@ -2360,7 +2487,7 @@ $_a";; esac
       # Multiple file/dir args (e.g. globs): resolve each file individually
       local _pwd
       _pwd=$(pwd -P)
-      ls -la $_args "$@" | awk -v base="$_pwd" '
+      ls -la "$@" | awk -v base="$_pwd" '
         /^$/ { print; next }
         /^total / { print; next }
         /^d/ { print; next }
@@ -2397,7 +2524,7 @@ $_a";; esac
   }
 fi
 "#;
-    std::fs::write(&path, content).map_err(|e| e.to_string())?;
+    write_file_atomic_if_changed(&path, content)?;
     Ok(path)
 }
 
@@ -2565,5 +2692,139 @@ mod fixed_size_tests {
 
         let _ = child.wait();
         assert!(!shell_pid_alive(zpid), "reaped child must stay not alive");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zsh_integration_preserves_zprofile_histfile_zdotdir_and_hooks() {
+        if !std::path::Path::new("/bin/zsh").exists() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("maiterm-zsh-test-{}", uuid::Uuid::new_v4()));
+        let home = base.join("home");
+        let shim = base.join("shim");
+        let l_dir = base.join("lfn");
+        let work = base.join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("alpha.txt"), "a").unwrap();
+        std::fs::write(work.join("beta.txt"), "b").unwrap();
+
+        setup_zsh_integration_in(&shim).unwrap();
+        let l_fn = write_ls_function_in(&l_dir).unwrap();
+        let tab_hist = base.join("tab.history");
+
+        std::fs::write(home.join(".zshenv"), "STARTS+=(env)\n").unwrap();
+        std::fs::write(home.join(".zprofile"), "STARTS+=(profile)\n").unwrap();
+        std::fs::write(home.join(".zshrc"), "STARTS+=(rc)\n").unwrap();
+        std::fs::write(home.join(".zlogin"), "STARTS+=(login)\n").unwrap();
+
+        let probe = r#"printf 'STARTS=%s\nHISTFILE=%s\nZDOTDIR_SET=%s\nLEAK=%s\nPRECMD=%s\n' "${(j:,:)STARTS}" "$HISTFILE" "${ZDOTDIR+yes}" "${MAITERM_ZSH_HAD_ZDOTDIR:-}${MAITERM_REAL_ZDOTDIR:-}${MAITERM_ZSH_TITLE:-}${MAITERM_ZSH_INTEGRATION:-}${MAITERM_ZSH_L_FN:-}${MAITERM_TAB_HISTFILE:-}" "${(j:,:)precmd_functions}""#;
+        let out = std::process::Command::new("/bin/zsh")
+            .args(["-l", "-i", "-c", probe])
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("TERM", "xterm-256color")
+            .env("HISTFILE", &tab_hist)
+            .env("MAITERM_TAB_HISTFILE", &tab_hist)
+            .env("MAITERM_ZSH_HAD_ZDOTDIR", "0")
+            .env("MAITERM_ZSH_TITLE", "1")
+            .env("MAITERM_ZSH_INTEGRATION", "1")
+            .env("MAITERM_ZSH_L_FN", &l_fn)
+            .env("ZDOTDIR", &shim)
+            .output()
+            .expect("run /bin/zsh");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "zsh failed: stdout={stdout}\nstderr={stderr}");
+        assert!(stdout.contains("STARTS=env,profile,rc,login\n"), "missing startup files: {stdout}");
+        assert!(
+            stdout.contains(&format!("HISTFILE={}\n", tab_hist.display())),
+            "HISTFILE was clobbered: {stdout}"
+        );
+        assert!(stdout.contains("ZDOTDIR_SET=\n"), "ZDOTDIR leaked into shell: {stdout}");
+        assert!(stdout.contains("LEAK=\n"), "internal MAITERM_ZSH vars leaked: {stdout}");
+        assert!(stdout.contains("_aiterm_osc133_precmd"), "missing osc133 precmd: {stdout}");
+        assert!(stdout.contains("_aiterm_title_precmd"), "missing title precmd: {stdout}");
+
+        // XDG layout: user's ~/.zshenv sets ZDOTDIR=~/.config/zsh — maiTerm must still run
+        // ~/.config/zsh/.zprofile & .zshrc, preserve ZDOTDIR, AND install its own hooks.
+        let xdg = home.join(".config").join("zsh");
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::write(home.join(".zshenv"), format!("export ZDOTDIR=\"{}\"\nXDG_STARTS+=(env)\n", xdg.display())).unwrap();
+        std::fs::write(xdg.join(".zprofile"), "XDG_STARTS+=(profile)\n").unwrap();
+        std::fs::write(xdg.join(".zshrc"), "XDG_STARTS+=(rc)\n").unwrap();
+        let xdg_probe = r#"printf 'XDG=%s\nZDOTDIR=%s\nPRECMD=%s\n' "${(j:,:)XDG_STARTS}" "${ZDOTDIR:-}" "${(j:,:)precmd_functions}""#;
+        let out2 = std::process::Command::new("/bin/zsh")
+            .args(["-l", "-i", "-c", xdg_probe])
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("TERM", "xterm-256color")
+            .env("MAITERM_ZSH_HAD_ZDOTDIR", "0")
+            .env("MAITERM_ZSH_TITLE", "0")
+            .env("MAITERM_ZSH_INTEGRATION", "1")
+            .env("MAITERM_ZSH_L_FN", &l_fn)
+            .env("ZDOTDIR", &shim)
+            .output()
+            .expect("run /bin/zsh xdg");
+        let stdout2 = String::from_utf8_lossy(&out2.stdout);
+        let stderr2 = String::from_utf8_lossy(&out2.stderr);
+        assert!(out2.status.success(), "xdg zsh failed: stdout={stdout2}\nstderr={stderr2}");
+        assert!(stdout2.contains("XDG=env,profile,rc\n"), "xdg startup skipped: {stdout2}");
+        assert!(stdout2.contains(&format!("ZDOTDIR={}\n", xdg.display())), "xdg ZDOTDIR lost: {stdout2}");
+        assert!(stdout2.contains("_aiterm_osc133_precmd"), "osc133 lost under xdg ZDOTDIR: {stdout2}");
+
+        // `l` BSD/awk fallback: with flags and dash-prefixed directory names after `--` must work
+        // under both zsh (NO_SH_WORD_SPLIT) and bash without `cd` mistaking `-P`, `-`, or relative
+        // paths for flags/$OLDPWD/CDPATH. On GNU coreutils (Linux), `l_function.sh` defines an
+        // alias instead of the BSD fallback function, so run the fallback execution check only
+        // when `ls --hyperlink=auto` is absent (macOS/BSD).
+        let gnu_ls = std::process::Command::new("ls")
+            .args(["--hyperlink=auto", "/"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !gnu_ls {
+            let dash_p = work.join("-P");
+            let dash_only = work.join("-");
+            std::fs::create_dir_all(&dash_p).unwrap();
+            std::fs::create_dir_all(&dash_only).unwrap();
+            std::fs::write(dash_p.join("inside-p.txt"), "p").unwrap();
+            std::fs::write(dash_only.join("inside-dash.txt"), "d").unwrap();
+            for shell in ["/bin/zsh", "/bin/bash"] {
+                if !std::path::Path::new(shell).exists() {
+                    continue;
+                }
+                let script = format!(
+                    "source \"{}\" && cd \"{}\" && l -t && l -t \"{}\" && l -t alpha.txt beta.txt && l -- -P && l -- - && l -",
+                    l_fn.display(),
+                    work.display(),
+                    work.display()
+                );
+                let mut args = vec!["-c", script.as_str()];
+                if shell == "/bin/zsh" {
+                    args.insert(0, "-f");
+                }
+                let res = std::process::Command::new(shell)
+                    .args(&args)
+                    .env("HOME", &home)
+                    .env("CDPATH", "/usr")
+                    .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                    .output()
+                    .expect("run shell for l()");
+                let so = String::from_utf8_lossy(&res.stdout);
+                let se = String::from_utf8_lossy(&res.stderr);
+                assert!(res.status.success(), "{shell} l failed: stdout={so}\nstderr={se}");
+                assert!(so.contains("alpha.txt") && so.contains("beta.txt"), "{shell} missing files: {so}");
+                assert!(so.contains("/-P/inside-p.txt"), "{shell} -P hyperlink pointed elsewhere: {so}");
+                assert!(so.contains("/-/inside-dash.txt"), "{shell} - hyperlink pointed elsewhere: {so}");
+                assert!(!se.contains("No such file"), "{shell} passed unsplit flags to ls: {se}");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
