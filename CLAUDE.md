@@ -225,6 +225,7 @@ Tab
 ├── overlord_exempt (per-tab Overlord exemption; the workspace flag covers all its tabs)
 ├── service_id (the stack service this tab runs — carried on reload, never on duplicate; `clone_workspace_with_id_mapping` sets None). **A tab with one is NOT in the tab strip** and is never `pane.active_tab_id`: it is seen in the console drawer (docs/stack.md §7). Anything counting or picking "a tab" must filter it out
 ├── follow_ups (docs/follow-ups.md — prompts scheduled back into this tab's agent; MOVED on reload, cleared on duplicate/clone, never in a share file; the frontend changes it only via `add_tab_follow_up`/`take_tab_follow_up` — Rust lifecycle paths (reload, import, clone) handle the rest)
+├── auto_continue, stop_after (docs/tasks-run-order.md — hand the agent its next task on each turn end, down to the stop line under task `stop_after`; carried on reload and cleared on the original, cleared on duplicate/clone; the engine is `stores/autoContinue.svelte.ts`, fired by the Stop hook EDGE, never the idle level)
 └── trigger_variables (persisted variable map from triggers)
 
 SplitNode = SplitLeaf { pane_id } | SplitBranch { id, direction, ratio, children }
