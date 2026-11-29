@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { checkProposedTools, nameFromGoal, parseProposal, proposalTarget, proposedToolPicks } from './proposal';
+import { checkProposedTools, nameFromGoal, parseProposal, proposalTarget, proposedToolPicks, resolveParentWorkspace, resolveProposalParent, shortNameForParent } from './proposal';
 
 const from = { tabId: 't1', label: 'planner', ownFolder: '/Users/me/app' };
 
@@ -103,5 +103,73 @@ describe('proposalTarget', () => {
     expect(proposalTarget(['/r/app'], [hive('a', 'active', ['/r/app'])])).toEqual({ kind: 'new' });
     expect(proposalTarget(['/r/web', '/r/app'], [hive('a', 'done', ['/r/app'])])).toEqual({ kind: 'new' });
     expect(proposalTarget([], [hive('a', 'done', ['/r/app'])])).toEqual({ kind: 'new' });
+  });
+});
+
+describe('shortNameForParent', () => {
+  it('strips a redundant leading parent-workspace prefix across common separators', () => {
+    expect(shortNameForParent('XYZ BUILD', 'XYZ')).toBe('BUILD');
+    expect(shortNameForParent('xyz build', 'XYZ')).toBe('build');
+    expect(shortNameForParent('XYZ - Build', 'XYZ')).toBe('Build');
+    expect(shortNameForParent('XYZ — Build', 'XYZ')).toBe('Build');
+    expect(shortNameForParent('XYZ: Build', 'XYZ')).toBe('Build');
+    expect(shortNameForParent('XYZ / Build', 'XYZ')).toBe('Build');
+    expect(shortNameForParent('XYZ · Build', 'XYZ')).toBe('Build');
+    expect(shortNameForParent('XYZ-BUILD', 'XYZ')).toBe('BUILD');
+    expect(shortNameForParent('My App — Auth Rewrite', 'My App')).toBe('Auth Rewrite');
+  });
+
+  it('preserves names when there is no separator boundary, no parent, or nothing slugifiable left', () => {
+    expect(shortNameForParent('XYZ', 'XYZ')).toBe('XYZ');
+    expect(shortNameForParent('XYZ - ', 'XYZ')).toBe('XYZ -');
+    expect(shortNameForParent('XYZ — 日本語', 'XYZ')).toBe('XYZ — 日本語');
+    expect(shortNameForParent('XYZPro Build', 'XYZ')).toBe('XYZPro Build');
+    expect(shortNameForParent("XYZ's Docs", 'XYZ')).toBe("XYZ's Docs");
+    expect(shortNameForParent('Build XYZ', 'XYZ')).toBe('Build XYZ');
+    expect(shortNameForParent('XYZ BUILD', null)).toBe('XYZ BUILD');
+  });
+
+  it('strips the parent prefix from a long goal before applying the 60-character limit, and keeps a valid slug on overflow', () => {
+    const p = parseProposal(
+      { goal: 'My Long Project Name: rebuild the onboarding flow so users reach their first project fast' },
+      { ...from, parentWorkspace: { id: 'w-1', name: 'My Long Project Name' } },
+    );
+    expect(p).toMatchObject({ name: 'rebuild the onboarding flow so users reach their first' });
+    const nonAsciiOverflow = parseProposal(
+      { name: `XYZ ${'日'.repeat(60)} build`, goal: 'Translate' },
+      { ...from, parentWorkspace: { id: 'w-2', name: 'XYZ' } },
+    );
+    expect(typeof nonAsciiOverflow === 'object' && nonAsciiOverflow.name.startsWith('XYZ ')).toBe(true);
+  });
+});
+
+describe('resolveParentWorkspace & resolveProposalParent', () => {
+  const workspaces = [
+    { id: 'w-xyz', name: 'XYZ', panes: [{ tabs: [{ id: 't-top' }] }] },
+    { id: 'w-sub', name: 'SUB', parent_id: 'w-xyz', panes: [{ tabs: [{ id: 't-child' }] }] },
+    { id: 'w-overlord', name: 'Overlord', overlord: true, panes: [{ tabs: [{ id: 't-ol' }] }] },
+    { id: 'w-dangling', name: 'Dangling', parent_id: 'w-gone', panes: [{ tabs: [{ id: 't-dang' }] }] },
+    { id: 'w-deep', name: 'Deep', parent_id: 'w-sub', panes: [{ tabs: [{ id: 't-deep' }] }] },
+  ];
+
+  it('returns the proposing top-level workspace or walks up one level from a nested child', () => {
+    expect(resolveProposalParent(workspaces, 't-top')).toEqual({ id: 'w-xyz', name: 'XYZ' });
+    expect(resolveProposalParent(workspaces, 't-child')).toEqual({ id: 'w-xyz', name: 'XYZ' });
+    expect(resolveProposalParent(workspaces, 't-dang')).toEqual({ id: 'w-dangling', name: 'Dangling' });
+  });
+
+  it('returns null for Overlord, unknown tabs, and deeper chains', () => {
+    expect(resolveProposalParent(workspaces, 't-ol')).toBeNull();
+    expect(resolveProposalParent(workspaces, 't-missing')).toBeNull();
+    expect(resolveProposalParent(workspaces, 't-deep')).toBeNull();
+    expect(resolveParentWorkspace(workspaces, 'w-overlord')).toBeNull();
+  });
+
+  it('strips the parent prefix and records parent metadata in parseProposal', () => {
+    const p = parseProposal(
+      { name: 'XYZ BUILD', goal: 'Ship the build' },
+      { ...from, parentWorkspace: { id: 'w-xyz', name: 'XYZ' } },
+    );
+    expect(p).toMatchObject({ name: 'BUILD', parentWorkspaceId: 'w-xyz', parentWorkspaceName: 'XYZ' });
   });
 });

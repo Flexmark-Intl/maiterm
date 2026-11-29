@@ -4,7 +4,7 @@
  * anything. The human's Create on the sheet stays the approval for the whole Hive (§7.3).
  */
 
-import { MAX_BRIEF, MAX_BRIEF_FILES } from './model';
+import { MAX_BRIEF, MAX_BRIEF_FILES, slugify } from './model';
 import { MAX_CAP } from './change';
 import { HIVE_EFFORTS, HIVE_MODELS } from './defaults';
 import { isSetupOnly } from './media';
@@ -44,6 +44,69 @@ export interface HiveProposal {
   /** What Review offers: a new Hive, or a New goal (§11.5) for a Done or paused Hive that already
    *  works in the proposal's primary folder, rather than a second Hive on the same repo. */
   target: ProposalTarget;
+  /** Sidebar parent workspace (`parent_id`) when created as a new Hive — the proposing tab's
+   *  top-level workspace (respecting one-level nesting), `null` for top-level (e.g. Overlord),
+   *  or omitted on proposals filed before sidebar nesting. */
+  parentWorkspaceId?: string | null;
+  parentWorkspaceName?: string | null;
+}
+
+/** Minimal workspace shape needed to resolve a proposal's sidebar parent. */
+export interface ParentCandidateWorkspace {
+  id: string;
+  name: string;
+  overlord?: boolean;
+  parent_id?: string | null;
+  panes?: { tabs: { id: string }[] }[];
+}
+
+/** Resolve a workspace id to the top-level sidebar parent a new Hive may nest under (one level
+ *  deep, matching Rust's `check_parent`). If `workspaceId` is itself nested under a top-level
+ *  workspace in this window, walks up to that top-level parent. Overlord workspaces, missing ids,
+ *  and deeper chains return `null` (top level). */
+export function resolveParentWorkspace(
+  workspaces: readonly ParentCandidateWorkspace[],
+  workspaceId: string | null | undefined,
+): { id: string; name: string } | null {
+  if (!workspaceId) return null;
+  const byId = new Map(workspaces.map((w) => [w.id, w]));
+  const start = byId.get(workspaceId);
+  if (!start || start.overlord) return null;
+  const parent = start.parent_id && start.parent_id !== start.id ? byId.get(start.parent_id) : undefined;
+  if (!parent) return { id: start.id, name: start.name };
+  if (parent.overlord) return null;
+  if (parent.parent_id && parent.parent_id !== parent.id && byId.has(parent.parent_id)) return null;
+  return { id: parent.id, name: parent.name };
+}
+
+/** Resolve the sidebar parent for a Hive proposed by `fromTabId`: the proposing tab's workspace,
+ *  or its top-level parent when that workspace is already nested. */
+export function resolveProposalParent(
+  workspaces: readonly ParentCandidateWorkspace[],
+  fromTabId: string,
+): { id: string; name: string } | null {
+  const caller = workspaces.find((w) => (w.panes ?? []).some((p) => p.tabs.some((t) => t.id === fromTabId)));
+  return caller ? resolveParentWorkspace(workspaces, caller.id) : null;
+}
+
+/** Strip a redundant leading parent-workspace prefix from a proposed Hive name when the Hive will
+ *  sit nested under that parent in the sidebar (e.g. `"XYZ BUILD"` under `"XYZ"` → `"BUILD"`,
+ *  `"maiDoc — Extraction"` under `"maiDoc"` → `"Extraction"`). Keeps the original name whenever
+ *  the prefix isn't followed by a clear separator or nothing meaningful remains. */
+export function shortNameForParent(name: string, parentName: string | null | undefined): string {
+  const trimmed = name.trim();
+  const parent = parentName?.trim();
+  if (!trimmed || !parent) return trimmed;
+  if (trimmed.length <= parent.length) return trimmed;
+  if (trimmed.slice(0, parent.length).toLowerCase() !== parent.toLowerCase()) return trimmed;
+  const rest = trimmed.slice(parent.length);
+  const sep = rest.match(/^[\s:\-\u2013\u2014/\u00B7|>_]+/);
+  if (!sep) return trimmed;
+  const stripped = rest.slice(sep[0].length).trim();
+  // Keep original if stripping leaves nothing slugifiable (Rust's `slugify` requires ASCII
+  // `[A-Za-z0-9]` for branch names, so stripping `"XYZ — 日本語"` → `"日本語"` would fail Create).
+  if (!stripped || !slugify(stripped)) return trimmed;
+  return stripped;
 }
 
 export type ProposalTarget = { kind: 'new' } | { kind: 'new_goal'; workspaceId: string; hiveId: string; hiveName: string };
@@ -79,13 +142,19 @@ function strings(v: unknown, field: string): string[] | string {
   return [...new Set((v as string[]).map((s) => s.trim()).filter(Boolean))];
 }
 
-/** A name from the goal's first words, when the agent gave none. */
-export function nameFromGoal(goal: string): string {
+/** A name from the goal's first words, when the agent gave none. Strips a leading parent prefix
+ *  before truncating so the parent name doesn't consume the 60-character budget. */
+export function nameFromGoal(goal: string, parentName?: string | null): string {
   const first = goal.trim().split(/[.\n]/)[0].trim();
-  if (first.length <= NAME_MAX) return first;
-  const cut = first.slice(0, NAME_MAX);
-  const space = cut.lastIndexOf(' ');
-  return (space > 20 ? cut.slice(0, space) : cut).trim();
+  const base = shortNameForParent(first, parentName);
+  const cutToLimit = (s: string): string => {
+    if (s.length <= NAME_MAX) return s;
+    const cut = s.slice(0, NAME_MAX);
+    const space = cut.lastIndexOf(' ');
+    return (space > 20 ? cut.slice(0, space) : cut).trim();
+  };
+  const candidate = cutToLimit(base);
+  return slugify(candidate) ? candidate : cutToLimit(first);
 }
 
 /** The tool's arguments as a proposal, or why they can't be one. `ownFolder` is the caller's
@@ -93,7 +162,7 @@ export function nameFromGoal(goal: string): string {
  *  the brief files exist (`hive_check_brief_files`), and the sheet detects each folder. */
 export function parseProposal(
   args: Record<string, unknown>,
-  from: { tabId: string; label: string; ownFolder: string | null },
+  from: { tabId: string; label: string; ownFolder: string | null; parentWorkspace?: { id: string; name: string } | null },
 ): HiveProposal | string {
   const goal = typeof args.goal === 'string' ? args.goal.trim() : '';
   if (!goal) return 'goal is required: what the Hive should get done.';
@@ -141,7 +210,14 @@ export function parseProposal(
   if (typeof workerSockets === 'string') return workerSockets.replace('a list of paths', 'a list of socket paths');
   const badSocket = workerSockets.find((s) => !s.startsWith('/'));
   if (badSocket) return `worker_sockets are full paths of local database sockets, such as /tmp/.s.PGSQL.5432: ${badSocket} isn't.`;
-  const name = typeof args.name === 'string' && args.name.trim() ? args.name.trim().slice(0, NAME_MAX) : nameFromGoal(goal);
+  let name: string;
+  if (typeof args.name === 'string' && args.name.trim()) {
+    const raw = args.name.trim();
+    const shortened = shortNameForParent(raw, from.parentWorkspace?.name).slice(0, NAME_MAX).trim();
+    name = shortened && slugify(shortened) ? shortened : raw.slice(0, NAME_MAX).trim();
+  } else {
+    name = nameFromGoal(goal, from.parentWorkspace?.name);
+  }
   return {
     fromTabId: from.tabId,
     fromLabel: from.label,
@@ -160,6 +236,12 @@ export function parseProposal(
     workerHosts,
     workerSockets,
     target: { kind: 'new' },
+    ...(from.parentWorkspace !== undefined
+      ? {
+          parentWorkspaceId: from.parentWorkspace?.id ?? null,
+          ...(from.parentWorkspace ? { parentWorkspaceName: from.parentWorkspace.name } : {}),
+        }
+      : {}),
   };
 }
 

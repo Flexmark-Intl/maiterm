@@ -56,6 +56,10 @@ export interface NewHivePlan {
   mediaLabels?: string[];
   /** The managed account trust is recorded for, or null for Claude's own config. */
   trustAccount: string | null;
+  /** Sidebar parent workspace (`parent_id`) the new Hive sits under, when nested; absent when top
+   *  level so plans without a parent compare equal to ones stored before sidebar nesting. */
+  parentWorkspaceId?: string;
+  parentWorkspaceName?: string;
 }
 
 export interface NewGoalPlan {
@@ -110,7 +114,8 @@ function listed(xs: string[], shown = 4): string {
 
 /** The card's one line. */
 export function proposalSummary(p: HiveProposal, plan: ProposalPlan): string {
-  return plan.kind === 'new_goal' ? `Give the Hive “${plan.hiveName}” a new goal` : `Create the Hive “${p.name}”`;
+  if (plan.kind === 'new_goal') return `Give the Hive “${plan.hiveName}” a new goal`;
+  return plan.parentWorkspaceName ? `Create the Hive “${p.name}” under “${plan.parentWorkspaceName}”` : `Create the Hive “${p.name}”`;
 }
 
 /** The agent's words, quoted on the card: the goal, then the start of the brief. */
@@ -174,7 +179,9 @@ export function proposalEffects(p: HiveProposal, plan: ProposalPlan): string[] {
     ...files,
     ...(plan.rules.trim() ? ['Rules for every agent: your default rules.'] : []),
     `On your phone: ${PHONE[plan.phone]}. Nothing in its stack yet.`,
-    'From the phone, Approve creates it as shown, in a new workspace the desktop switches to. On the desktop, Open shows it in the Create sheet to change first.',
+    plan.parentWorkspaceName
+      ? `From the phone, Approve creates it as shown, in a new workspace under “${plan.parentWorkspaceName}” that the desktop switches to. On the desktop, Open shows it in the Create sheet to change first.`
+      : 'From the phone, Approve creates it as shown, in a new workspace the desktop switches to. On the desktop, Open shows it in the Create sheet to change first.',
   ];
 }
 

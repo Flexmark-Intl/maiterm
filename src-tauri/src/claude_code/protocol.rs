@@ -1411,10 +1411,13 @@ fn propose_hive_tool() -> Value {
         "description": format!(
             "Offer your human a Hive (a coordinator agent with sandboxed workers that carries a goal through to landed \
              work) for a plan you made with them. maiTerm shows them a request card, in maiTerm and on their phone. On \
-             the desktop, Open makes a new workspace with the Hive Create sheet filled in from what you pass here, which \
-             they check, change and Create; from the phone, Approve creates it as the card shows, with their Hive \
-             defaults. If a Done or paused Hive already works in your primary folder, it is offered as that Hive's new \
-             goal instead. Nothing happens until they answer, and you are told what they did. Put the plan in brief (at most {MAX_BRIEF} characters) \
+             the desktop, Open makes a new workspace nested under your workspace in the sidebar with the Hive Create \
+             sheet filled in from what you pass here, which they check, change and Create; from the phone, Approve \
+             creates it there as the card shows, with their Hive defaults. Because a new Hive sits under your workspace \
+             in the sidebar, give `name` a short label for this effort without repeating your workspace's name (for \
+             example \"BUILD\", not \"XYZ BUILD\"). If a Done or paused Hive already works in your primary folder, it \
+             is offered as that Hive's new goal instead. Nothing happens until they answer, and you are told what they \
+             did. Put the plan in brief (at most {MAX_BRIEF} characters) \
              and/or attach your plan documents as brief_files (absolute paths, at most {MAX_BRIEF_FILES} files of 5 MB): \
              they're copied into the coordinator's own folder at Create, and the coordinator alone reads them. folders are \
              the project folders the Hive works in (default: your own folder). What the Hive may use: tools are ADDED to \
@@ -1431,7 +1434,7 @@ fn propose_hive_tool() -> Value {
             "properties": {
                 "tabId": { "type": "string", "description": "Your own tab (auto-injected)" },
                 "goal": { "type": "string", "description": "What the Hive should get done, in a sentence or two" },
-                "name": { "type": "string", "description": "The Hive's name (default: from the goal)" },
+                "name": { "type": "string", "description": "Short name for this Hive (default: from the goal). It will be nested under your workspace in the sidebar, so omit your workspace's own name (e.g. 'BUILD', not 'XYZ BUILD')" },
                 "brief": { "type": "string", "description": "The project brief: the plan, decisions made, constraints" },
                 "brief_files": { "type": "array", "items": { "type": "string" }, "description": "Absolute paths of plan documents to attach" },
                 "folders": { "type": "array", "items": { "type": "string" }, "description": "Absolute paths of the folders it works in; the first is the primary" },

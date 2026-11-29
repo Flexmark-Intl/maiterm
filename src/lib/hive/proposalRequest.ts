@@ -22,12 +22,12 @@ import {
 } from '$lib/tauri/commands';
 import { workspacesStore } from '$lib/stores/workspaces.svelte';
 import { preferencesStore } from '$lib/stores/preferences.svelte';
-import { info as logInfo, error as logError } from '@tauri-apps/plugin-log';
+import { info as logInfo, warn as logWarn, error as logError } from '@tauri-apps/plugin-log';
 import { defaultToolIds, FALLBACK_CAP, wizardStart } from './defaults';
 import { capabilityLabels, pickerTools } from './media';
 import { folderName, validateSpec } from './model';
 import { newGoalOffered } from './newGoal';
-import { proposalTarget, proposedToolPicks, type HiveCandidate, type HiveProposal } from './proposal';
+import { proposalTarget, proposedToolPicks, resolveParentWorkspace, resolveProposalParent, type HiveCandidate, type HiveProposal } from './proposal';
 import { createHive } from './create';
 import {
   proposalEffects,
@@ -92,6 +92,9 @@ async function newHivePlan(p: HiveProposal, workspaceId: string): Promise<NewHiv
   const { tools, added } = proposedToolPicks(defaultToolIds(d, detected), p.tools ?? [], detected);
   const label = new Map(detected.map((t) => [t.id, t.label]));
   const media = p.media ?? [];
+  const parent = p.parentWorkspaceId !== undefined
+    ? resolveParentWorkspace(workspacesStore.workspaces, p.parentWorkspaceId)
+    : resolveProposalParent(workspacesStore.workspaces, p.fromTabId);
   return {
     kind: 'new',
     folders,
@@ -111,6 +114,7 @@ async function newHivePlan(p: HiveProposal, workspaceId: string): Promise<NewHiv
     // stored without it.
     ...(added.length ? { addedTools: added, addedToolLabels: added.map((id) => label.get(id) ?? id) } : {}),
     trustAccount: pre.trust_account ?? null,
+    ...(parent ? { parentWorkspaceId: parent.id, parentWorkspaceName: parent.name } : {}),
     // The media rows as the sheet names them, for the card's line. Present only when media was
     // asked for, so a plan without it compares equal to one stored without it.
     ...(media.length ? { mediaLabels: capabilityLabels(media, (await hiveMediaCatalogue().catch(() => null))?.capabilities ?? []) } : {}),
@@ -178,10 +182,12 @@ export async function carryOutHiveProposal(
   if (r.decided_by !== 'phone') {
     // Dynamic: proposeHive.ts files through the request store, which imports this module.
     const { reviewProposal } = await import('./proposeHive');
-    await reviewProposal(stored);
-    return stored.target.kind === 'new_goal'
-      ? `opened in “${stored.target.hiveName}”’s New goal sheet; nothing changes until the human starts it there`
-      : 'opened in the Create sheet in a new workspace; nothing is created until the human presses Create';
+    const outcome = await reviewProposal(stored);
+    return outcome.kind === 'new_goal'
+      ? `opened in “${outcome.hiveName}”’s New goal sheet; nothing changes until the human starts it there`
+      : outcome.parentWorkspaceName
+        ? `opened in the Create sheet in a new workspace under “${outcome.parentWorkspaceName}”; nothing is created until the human presses Create`
+        : 'opened in the Create sheet in a new workspace; nothing is created until the human presses Create';
   }
   // The world as it is now, against the card the human read: a Hive since made or finished on the
   // same folder changes the target, and anything else on the card can move too.
@@ -194,7 +200,14 @@ export async function carryOutHiveProposal(
     throw new Error(`nothing was done: ${e instanceof Error ? e.message : e}`);
   }
   if (!now || p.target.kind !== stored.target.kind || !samePlan(plan, now)) {
-    const res = await refile(p);
+    const synced: HiveProposal = now?.kind === 'new'
+      ? {
+          ...p,
+          parentWorkspaceId: now.parentWorkspaceId ?? null,
+          ...(now.parentWorkspaceName ? { parentWorkspaceName: now.parentWorkspaceName } : { parentWorkspaceName: null }),
+        }
+      : p;
+    const res = await refile(synced);
     const why = 'what it would do changed after you were asked, so nothing was done';
     throw new Error('error' in res ? `${why}, and it can't be offered again: ${res.error}` : `${why}; a fresh card shows it as it is now`);
   }
@@ -222,7 +235,16 @@ async function createFromPlan(p: HiveProposal, plan: NewHivePlan): Promise<strin
     if (!info.trusted) throw new Error(`${f.path} was trusted, but Claude still reads it as untrusted; nothing was created`);
   }
   const ws = await workspacesStore.createWorkspace(p.name);
+  let nestedUnder: string | null = null;
   try {
+    if (plan.parentWorkspaceId && plan.parentWorkspaceId !== ws.id) {
+      try {
+        await workspacesStore.setWorkspaceParent(ws.id, plan.parentWorkspaceId);
+        nestedUnder = plan.parentWorkspaceName ?? null;
+      } catch (e) {
+        logWarn(`hive: couldn't nest workspace ${ws.id.slice(0, 8)} under ${plan.parentWorkspaceId.slice(0, 8)}: ${e}`);
+      }
+    }
     const pre = await hivePreflight(ws.id, [], []);
     if (!pre.eligible) throw new Error(pre.reason ?? "the new workspace can't become a Hive");
     await createHive(ws.id, specFromPlan(p, plan));
@@ -232,5 +254,6 @@ async function createFromPlan(p: HiveProposal, plan: NewHivePlan): Promise<strin
     throw new Error(`the Hive wasn't created: ${String(e instanceof Error ? e.message : e).replace(/^Error: /, '')}`);
   }
   logInfo(`hive: proposal from tab ${p.fromTabId.slice(0, 8)} created as workspace ${ws.id.slice(0, 8)} from the phone`);
-  return `created “${p.name}” in a new workspace, which the desktop switched to; its queen is starting`;
+  const where = nestedUnder ? `under “${nestedUnder}”` : 'in a new workspace';
+  return `created “${p.name}” ${where}, which the desktop switched to; its queen is starting`;
 }

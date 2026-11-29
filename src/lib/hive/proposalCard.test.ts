@@ -117,4 +117,11 @@ describe('a proposal card', () => {
     const g: NewGoalPlan = { kind: 'new_goal', workspaceId: 'w', hiveId: 'h', hiveName: 'Site', reasons: [], unlanded: 0, liveWorkers: [], instructions: '', nextChapter: 1, missingFolders: [] };
     expect(proposalEffects({ ...proposal, workerHosts: ['api.example.com'] }, g).some((l) => l.includes('tools, hosts or sockets the agent suggested are not applied'))).toBe(true);
   });
+
+  it('names the parent workspace on the card when the new Hive nests under one', () => {
+    const nestedPlan: NewHivePlan = { ...plan, parentWorkspaceId: 'ws-xyz', parentWorkspaceName: 'XYZ' };
+    expect(proposalSummary({ ...proposal, name: 'BUILD' }, nestedPlan)).toBe('Create the Hive “BUILD” under “XYZ”');
+    expect(proposalEffects({ ...proposal, name: 'BUILD' }, nestedPlan).at(-1)).toContain('in a new workspace under “XYZ”');
+    expect(samePlan(plan, nestedPlan)).toBe(false);
+  });
 });

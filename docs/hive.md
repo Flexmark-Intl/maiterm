@@ -478,7 +478,10 @@ agent offers, the human creates.
 - **What happens.** An agent request, kind `hive_propose` (docs/agent-requests.md), one per agent:
   a second call ends the first (`replace_proposals`). It waits a day, not 30 minutes. It shows in
   the Loom's Decisions and on the phone. On the desktop its button is **Open in the sheet**, which
-  makes a new workspace named for the Hive and opens the Create sheet
+  makes a new workspace named for the Hive — nested under the proposing tab's top-level workspace
+  in the sidebar (`parent_id`, respecting one-level nesting; Overlord stays top-level) with any
+  redundant leading parent-workspace prefix stripped from the proposed name (e.g. `XYZ BUILD`
+  under `XYZ` becomes `BUILD`) — and opens the Create sheet
   there, seeded with the proposal (`createDrafts.seed`, taken once). The proposal's folders are
   detected like any the human adds, and everything it doesn't name starts from the human's Hive
   defaults. The header says whose proposal it is. A proposed folder that can't be added is named on
