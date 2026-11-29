@@ -3771,6 +3771,29 @@ function createOverlordStore() {
       return { started: true, told: await relay() };
     },
 
+    /** Auto-continue's "start the next task" (docs/tasks-run-order.md §6.3): Start now on the
+     *  human's STANDING instruction, the tab's switch.
+     *
+     *  Two differences from `startTask`, both because nobody is watching when this fires. The
+     *  status moves only once the notice was delivered or is held — an Active row nobody was
+     *  told about would stall the queue with nothing on screen saying why. And there is no
+     *  Overlord relay: a queue that can't reach its agent stops and says so instead.
+     *  `onDropped` runs if a held notice is later dropped undelivered. */
+    async queueTask(id: string, text: string, onDropped?: () => void): Promise<boolean> {
+      const hit = tasksStore.findAnywhere(id);
+      const tabId = hit?.task.tab_id;
+      if (!hit || !tabId) return false;
+      const step: OverlordStep = { kind: 'process', text };
+      if (await deliverHuman(tabId, text, 'auto_continue', onDropped)) {
+        if (hit.task.status !== 'active') tasksStore.update(hit.workspaceId, id, { status: 'active' });
+        bumpLive();
+        ledger(tabId, null, 'human', 0, step, 'sent');
+        return true;
+      }
+      ledger(tabId, null, 'human', 0, step, 'blocked_no_repl');
+      return false;
+    },
+
     /** Tell a tab's agent something with the human's authority, by the same rules as a board
      *  notice (`deliverHuman`: busy or idle, held only for a dialog, a draft or the human's
      *  typing). Used for the outcome of an agent request (agentRequests.svelte.ts). Resolves

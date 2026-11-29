@@ -1,0 +1,221 @@
+/** Auto-continue (docs/tasks-run-order.md §6.3): each time a tab's agent ends a turn with
+ *  nothing Active, hand it the next task in its list, up to the stop line the human placed.
+ *  When a workstream has nothing left to start, its `Review: agent` rows get one review pass
+ *  first.
+ *
+ *  Driven by the turn ending (`agent-hook-stop`), never by the agent merely being idle: a tab
+ *  left switched on does nothing at launch until a real turn ends, and an `idle_prompt`
+ *  notification (which also reads as idle) is not a turn end. A failed turn (`error`: an API
+ *  error, a usage limit) and one a background subagent's dialog still holds (`gate_held`) do
+ *  not advance either.
+ *
+ *  Each window runs its own copy and acts only for tabs it holds — hook events broadcast to
+ *  every window. */
+import { info as logInfo } from '@tauri-apps/plugin-log';
+import { countedListen as listen } from '$lib/utils/listenCounter';
+import type { UnlistenFn } from '@tauri-apps/api/event';
+import type { Task, Workspace } from '$lib/tauri/types';
+import { tasksStore } from './tasks.svelte';
+import { workspacesStore } from './workspaces.svelte';
+import { overlordStore } from './overlord.svelte';
+import { dispatch } from './notificationDispatch';
+import { effectiveStatus } from '$lib/tasks/model';
+import { isRunnable, nextRunnable, runnableBeforeStop, runOrder } from '$lib/tasks/runOrder';
+import { isStripHidden } from '$lib/workspace/hiddenTabs';
+
+interface Place {
+  ws: Workspace;
+  tabName: string;
+}
+
+function createAutoContinueStore() {
+  /** Why a tab's queue is paused or has stopped, shown in its panel. Cleared on the next
+   *  advance or when the switch is turned on again. */
+  let reasons = $state<Map<string, string>>(new Map());
+  /** A turn has started since the last advance. One advance per turn: hook events can arrive
+   *  twice, and a second stop for the same turn must not start a second task. */
+  const armed = new Map<string, boolean>();
+  /** `Review: agent` rows already sent for review in this run, so a later turn end does not
+   *  ask again for the same rows while the agent is still on them. */
+  const reviewAsked = new Map<string, Set<string>>();
+  const unlisten: UnlistenFn[] = [];
+
+  function setReason(tabId: string, text: string | null) {
+    const next = new Map(reasons);
+    if (text) next.set(tabId, text);
+    else next.delete(tabId);
+    reasons = next;
+  }
+
+  function placeOf(tabId: string): Place | null {
+    for (const ws of workspacesStore.workspaces) {
+      for (const pane of ws.panes) {
+        const tab = pane.tabs.find((t) => t.id === tabId);
+        if (tab) {
+          // Never a Hive or a service tab, and never inside a parked workspace.
+          if (isStripHidden(tab) || ws.suspended) return null;
+          return { ws, tabName: tab.name };
+        }
+      }
+    }
+    return null;
+  }
+
+  function tabState(tabId: string, ws: Workspace) {
+    const all = tasksStore.forWorkspace(ws.id);
+    const mine = all.filter((t) => t.tab_id === tabId);
+    const parked = workspacesStore.parkedTaskIds;
+    const order = runOrder(mine, tasksStore.workstreams(ws.id));
+    const { stopAfter } = workspacesStore.autoContinueOf(tabId);
+    // Everything at or above the line is in this run; nothing below it is.
+    const cut = stopAfter ? order.findIndex((t) => t.id === stopAfter) : -1;
+    const scope = cut >= 0 ? order.slice(0, cut + 1) : order;
+    return { all, mine, parked, order, scope, stopAfter: cut >= 0 ? stopAfter : null };
+  }
+
+  const isAgentReview = (t: Task) => t.status === 'review' && (t.reviewer ?? '') === 'agent';
+
+  function nextNotice(t: Task, left: number, line: boolean): string {
+    return (
+      `⟦QUEUE⟧ Next in your task list: "${t.title}" (task id ${t.id}). I've moved it to Active.` +
+      (t.detail ? `\n\n${t.detail}\n\n` : ' ') +
+      `Keep its status current with the maiTerm task tools. When it's finished, mark it done, or ` +
+      `move it to review: reviewer "agent" if you can check it yourself with a fresh reviewer, ` +
+      `"human" if only your human can judge it. ` +
+      (left > 0
+        ? `${left} more ${line ? 'before the stop line' : 'after this'}.`
+        : line ? 'This is the last one before the stop line.' : 'This is the last one in the list.')
+    );
+  }
+
+  function reviewNotice(name: string | null, rows: Task[]): string {
+    const list = rows.map((t) => `- "${t.title}" (task id ${t.id})`).join('\n');
+    return (
+      `⟦REVIEW⟧ ${name ? `The workstream "${name}" is` : 'Your loose tasks are'} finished. Review ` +
+      `these with a reviewer that hasn't seen the work (in Claude, run reviewer subagents, in ` +
+      `parallel where you can):\n${list}\n\nFor each one, record what the review found as a note ` +
+      `on the task, then mark it done, send it back to todo with the fix to make, or set ` +
+      `reviewer "human" if it needs your human. Fix what you can before moving on.`
+    );
+  }
+
+  /** Decide and act for one tab: pause, review a finished workstream, start the next task,
+   *  or stop. */
+  async function advance(tabId: string): Promise<void> {
+    const ac = workspacesStore.autoContinueOf(tabId);
+    if (!ac.on) return;
+    const place = placeOf(tabId);
+    if (!place) return;
+    const s = tabState(tabId, place.ws);
+
+    const active = s.mine.find((t) => effectiveStatus(t, s.all, s.parked) === 'active');
+    if (active) {
+      setReason(tabId, `Paused: the agent stopped with “${active.title}” still Active.`);
+      return;
+    }
+
+    // A workstream with nothing left to start in this run gets its review pass first.
+    const asked = reviewAsked.get(tabId) ?? new Set<string>();
+    const streamKeys = [...new Set(s.scope.map((t) => t.workstream_id ?? null))];
+    for (const key of streamKeys) {
+      const inStream = s.scope.filter((t) => (t.workstream_id ?? null) === key);
+      const startable = inStream.some((t) => isRunnable(t, s.all, s.parked));
+      const toReview = inStream.filter((t) => isAgentReview(t) && !asked.has(t.id));
+      if (startable || !toReview.length) continue;
+      const name = key ? (tasksStore.workstream(place.ws.id, key)?.name ?? null) : null;
+      const ok = await overlordStore.tellTab(tabId, reviewNotice(name, toReview), 'auto_continue_review');
+      if (!ok) return stop(tabId, 'Stopped: the review notice could not reach the agent.');
+      for (const t of toReview) asked.add(t.id);
+      reviewAsked.set(tabId, asked);
+      armed.set(tabId, false);
+      setReason(tabId, null);
+      logInfo(`auto-continue: review pass for ${toReview.length} task(s) on ${tabId.slice(0, 8)}`);
+      return;
+    }
+
+    const next = nextRunnable(s.order, s.stopAfter, s.all, s.parked);
+    if (next) {
+      const left = runnableBeforeStop(s.order, s.stopAfter, s.all, s.parked) - 1;
+      armed.set(tabId, false);
+      const ok = await overlordStore.queueTask(next.id, nextNotice(next, left, !!s.stopAfter), () =>
+        void stop(tabId, 'Stopped: the next task waited too long to be typed and was dropped.'),
+      );
+      if (!ok) return stop(tabId, 'Stopped: the agent in this tab could not be reached.');
+      setReason(tabId, null);
+      logInfo(`auto-continue: started ${next.id.slice(0, 8)} on ${tabId.slice(0, 8)}`);
+      return;
+    }
+
+    const forYou = s.mine.filter((t) => t.status === 'review' && (t.reviewer ?? '') !== 'agent').length;
+    const tail = forYou ? ` ${forYou} waiting for your review.` : '';
+    await stop(tabId, (s.stopAfter ? 'Stopped at your line.' : 'Queue finished.') + tail, true);
+  }
+
+  async function stop(tabId: string, why: string, finished = false): Promise<void> {
+    reviewAsked.delete(tabId);
+    await workspacesStore.setAutoContinue(tabId, false, null);
+    setReason(tabId, `${why} Auto-continue is off.`);
+    // Through dispatch with the tab as source, so a muted tab stays quiet (docs/mute.md).
+    void dispatch(finished ? 'Task queue finished' : 'Task queue stopped', why, finished ? 'success' : 'info', { tabId });
+  }
+
+  return {
+    /** Why this tab's queue is paused or stopped, if it is. */
+    reasonFor(tabId: string): string | null {
+      return reasons.get(tabId) ?? null;
+    },
+
+    /** The panel's switch. Turning it on at an idle agent with nothing Active starts the
+     *  first task now — no turn end is coming to do it. */
+    async setOn(tabId: string, on: boolean, agentIdle: boolean) {
+      const { stopAfter } = workspacesStore.autoContinueOf(tabId);
+      await workspacesStore.setAutoContinue(tabId, on, stopAfter);
+      setReason(tabId, null);
+      reviewAsked.delete(tabId);
+      if (on && agentIdle) {
+        armed.set(tabId, true);
+        await advance(tabId);
+      }
+    },
+
+    async setStopAfter(tabId: string, taskId: string | null) {
+      const { on } = workspacesStore.autoContinueOf(tabId);
+      await workspacesStore.setAutoContinue(tabId, on, taskId);
+    },
+
+    /** "Review now" on a workstream, with or without the switch on. */
+    async reviewNow(tabId: string, workspaceId: string, wsId: string | null): Promise<number> {
+      const rows = tasksStore
+        .forWorkspace(workspaceId)
+        .filter((t) => t.tab_id === tabId && (t.workstream_id ?? null) === wsId && isAgentReview(t));
+      if (!rows.length) return 0;
+      const name = wsId ? (tasksStore.workstream(workspaceId, wsId)?.name ?? null) : null;
+      const ok = await overlordStore.tellTab(tabId, reviewNotice(name, rows), 'review_now');
+      if (!ok) return -1;
+      const asked = reviewAsked.get(tabId) ?? new Set<string>();
+      for (const t of rows) asked.add(t.id);
+      reviewAsked.set(tabId, asked);
+      return rows.length;
+    },
+
+    async init() {
+      unlisten.push(
+        await listen<{ tab_id: string | null; gate_held?: boolean; error?: string | null }>('agent-hook-stop', (e) => {
+          const { tab_id, gate_held, error } = e.payload;
+          if (!tab_id || gate_held || error) return;
+          if (armed.get(tab_id) === false) return;
+          void advance(tab_id);
+        }),
+        await listen<{ tab_id: string | null }>('agent-hook-user-prompt', (e) => {
+          if (e.payload.tab_id) armed.set(e.payload.tab_id, true);
+        }),
+      );
+    },
+
+    destroy() {
+      for (const u of unlisten.splice(0)) u();
+    },
+  };
+}
+
+export const autoContinueStore = createAutoContinueStore();
