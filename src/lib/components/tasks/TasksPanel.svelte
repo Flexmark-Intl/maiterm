@@ -385,6 +385,10 @@
   /** The selection in run order, minus anything no longer on screen (finished, collapsed,
    *  gone Active, sent away). */
   const selectedInOrder = $derived(selectableIds.filter((id) => selectedSet.has(id)));
+  /** What the selection really holds right now. A row selected and then gone Active (into
+   *  Now) or finished stays in `selected` but is out of every bulk action, so it must not
+   *  look selected or make its own menu act on the others. */
+  const liveSelected = $derived(new Set(selectedInOrder));
 
   function toggleSelect(t: Task, range: boolean) {
     if (range && selected.length) {
@@ -398,7 +402,7 @@
     selected = selectedSet.has(t.id) ? selected.filter((x) => x !== t.id) : [...selected, t.id];
   }
   /** The rows an action from `t`'s menu applies to: the whole selection when `t` is in it. */
-  const targetsFor = (t: Task) => (selectedSet.has(t.id) && selectedInOrder.length > 1 ? selectedInOrder : [t.id]);
+  const targetsFor = (t: Task) => (liveSelected.has(t.id) && selectedInOrder.length > 1 ? selectedInOrder : [t.id]);
 
   // ── Moving ─────────────────────────────────────────────────────────────────────────────
 
@@ -512,7 +516,7 @@
       .filter((t) => t.id !== tabId && (t.tab_type ?? 'terminal') === 'terminal' && !isStripHidden(t));
   });
 
-  /** Hand rows to another tab: they join the end of its list, and its agent is told — the
+  /** Hand rows to another tab: each goes last in its own workstream there, and its agent is told — the
    *  HUMAN pressed this, so the notice carries the human's authority the way Start now does
    *  (docs/tasks-run-order.md §5). It does not start them. */
   async function sendTo(ids: string[], target: { id: string; name: string; custom_name?: boolean }) {
@@ -626,15 +630,17 @@
       });
       items.push({ label: '', action: () => {}, separator: true });
       if (isDropped(t.status)) {
-        items.push({ label: 'Restore to To-do', action: each((r) => tasksStore.update(workspaceId, r.id, { status: 'todo' })) });
+        // Only the dropped rows in a mixed selection: a Review or Blocked row beside them keeps its
+        // status (a plain write would skip `setStatus` and the reviewer bookkeeping).
+        items.push({ label: 'Restore to To-do', action: each((r) => { if (isDropped(r.status)) tasksStore.update(workspaceId, r.id, { status: 'todo' }); }) });
       } else if (!finished) {
         items.push(
           isParked(t.status)
             ? {
                 label: 'Unpark',
-                // Per row, not only the clicked one: a dependency-blocked row elsewhere in the
-                // selection keeps the hold the old ↑ button gave it.
-                action: each((r) => { if (!hasUnmetDeps(r, all, parkedIds)) tasksStore.update(workspaceId, r.id, { status: 'todo' }); }),
+                // Per row, not only the clicked one: only parked rows, and a dependency-blocked
+                // one elsewhere in the selection keeps the hold the old ↑ button gave it.
+                action: each((r) => { if (isParked(r.status) && !hasUnmetDeps(r, all, parkedIds)) tasksStore.update(workspaceId, r.id, { status: 'todo' }); }),
                 disabled: depBlocked,
               }
             : { label: 'Park for later', action: each((r) => setStatus(r, 'backlog')), disabled: depBlocked },
@@ -710,7 +716,8 @@
   }
 
   function rowClick(e: MouseEvent, t: Task, isUnclaimed: boolean) {
-    if (isUnclaimed) return;
+    // Only rows a bulk action can act on: not the Now section, not finished or collapsed ones.
+    if (isUnclaimed || !selectableIds.includes(t.id)) return;
     if (e.shiftKey || e.metaKey || e.ctrlKey) {
       e.preventDefault();
       toggleSelect(t, e.shiftKey);
@@ -1004,7 +1011,7 @@
         class:done={t.status === 'done'}
         class:parked={isParked(t.status)}
         class:dropped={isDropped(t.status)}
-        class:sel={selectedSet.has(t.id)}
+        class:sel={liveSelected.has(t.id)}
         class:menu-open={menu?.forId === t.id}
         class:drag-src={drag?.active && drag.ids.includes(t.id)}
         data-row-id={inNow ? undefined : t.id}
@@ -1022,9 +1029,9 @@
               onpointerdown={(e) =>
                 beginDrag(e, {
                   kind: 'task',
-                  ids: selectedSet.has(t.id) && selectedInOrder.length > 1 ? selectedInOrder : [t.id],
+                  ids: liveSelected.has(t.id) && selectedInOrder.length > 1 ? selectedInOrder : [t.id],
                   wsId: wsOf(t),
-                  label: selectedSet.has(t.id) && selectedInOrder.length > 1 ? `${selectedInOrder.length} tasks` : t.title,
+                  label: liveSelected.has(t.id) && selectedInOrder.length > 1 ? `${selectedInOrder.length} tasks` : t.title,
                 })}
             >⠿</span>
           {:else}
