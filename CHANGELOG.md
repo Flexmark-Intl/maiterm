@@ -1,5 +1,35 @@
 # Changelog
 
+## v3.20.0
+
+The Tasks panel is now the order your agent works in. Arrange it, then switch on Auto-continue, and the agent takes the next task each time it finishes one, down to a stop line you place.
+
+### Tasks panel
+
+- **The list is the run order.** Workstreams and tasks show in the order they'll be worked, no longer alphabetically. Tasks the agent will start are numbered. Tasks it will pass over are marked with the reason: waiting for your review, for an agent review, blocked, or waiting on another task.
+- **Drag to arrange.** Drag tasks to reorder them, move them to another workstream or start a new one. Drag a whole workstream to change when it runs. Shift- or Cmd-click selects several tasks to move together.
+- **Send a task to another tab** from its menu, or drag it onto that tab in the tab strip. If an agent is running there, it's told it has new work.
+- **Auto-continue.** A switch in the panel's header. Each time the agent ends a turn with nothing in progress, maiTerm hands it the next task. It stops at the stop line, which you drag to where you want it.
+- **Who reviews a task.** A task can wait for your review or for the agent's. Under Auto-continue, or when you choose Review now, maiTerm asks the agent to check a finished workstream with fresh reviewers, then mark each task done or send it back with the fix. Agents choose the reviewer, and are told to ask for you when they can't check the work themselves.
+- **One menu per task.** Right-click, `⋯` or Shift+F10 opens it: Start now, Move to top, Stop after this, Send to tab, Move to workstream, Set status, Park for later, Unassign from this tab, Delete. The row of small buttons on each task is gone.
+- **On your phone too**, with a maiLink app that supports it: the run order, Auto-continue and the stop line.
+
+### Stack
+
+- **A port that's already taken is caught before a service starts**, when maiTerm knows the service's port. If the program holding it looks like this service, you can adopt it or stop it and start fresh. If it's something else, you can retry or start anyway.
+- **Services stop cleanly** when you quit maiTerm or close their tab. On macOS and Linux one that ignores ^C is terminated.
+- **Web services keep their launch button** when they have a ready pattern, and an address is read only from the service's own startup output.
+
+### Fixes
+
+- **zsh:** your `~/.zprofile` (Homebrew, PATH) still runs, a custom `ZDOTDIR` is honoured, and each tab keeps its own history even though macOS's `/etc/zshrc` resets it. Setting up an ssh host whose login shell is zsh works too.
+- **No false "Needs permission approval" from Codex.** Codex reports a permission request for calls it then approves on its own, without ever asking you. maiTerm now alerts only when Codex's approval prompt is actually on screen.
+- **Messages to Antigravity and Codex agents in a mesh are delivered** as soon as their session connects, including after Antigravity updates itself.
+- **Phone alerts name the workspace before the tab**, so two tabs both called "Claude Code" can be told apart.
+- **Phone:** maiTerm tells the app when a chat is muted, so an app that supports it shows no banner for it. You can send images and files to Antigravity agents.
+- **"Locate moved project" asks less:** it no longer pops up in unrelated windows, or on restart for Hive and stack worktrees that were deleted on purpose.
+- **Sidebar:** the tree line under a nested workspace stays visible when its row is hovered or selected.
+
 ## v3.19.0
 
 A reworked sidebar: a filter box, one stack panel, Hives shown under their projects, and every action in the right-click menu. Plus a progress bar for each Hive, Codex's screen in Agent Defaults, and a run of Antigravity fixes.
