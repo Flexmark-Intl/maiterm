@@ -123,11 +123,23 @@ function createAutoContinueStore() {
       const toReview = inStream.filter((t) => isAgentReview(t) && !asked.has(t.id));
       if (startable || !toReview.length) continue;
       const name = key ? (tasksStore.workstream(place.ws.id, key)?.name ?? null) : null;
-      const ok = await overlordStore.tellTab(tabId, reviewNotice(name, toReview), 'auto_continue_review');
-      if (!ok) return stop(tabId, 'Stopped: the review notice could not reach the agent.');
+      // Claimed BEFORE the await, both of them. The agent's review turn can start (and re-arm)
+      // while the delivery is still resolving — with the maiterm-tab mod it always has — so
+      // disarming afterwards would swallow that turn's end and stall the queue. And a second
+      // stop for the same turn arriving mid-await must find these rows already asked.
+      armed.set(tabId, false);
       for (const t of toReview) asked.add(t.id);
       reviewAsked.set(tabId, asked);
-      armed.set(tabId, false);
+      const forget = () => { for (const t of toReview) reviewAsked.get(tabId)?.delete(t.id); };
+      const ok = await overlordStore.tellTab(tabId, reviewNotice(name, toReview), 'auto_continue_review', () => {
+        // Held, then dropped undelivered: these rows were never asked after all.
+        forget();
+        void stop(tabId, 'Stopped: the review request waited too long to be typed and was dropped.');
+      });
+      if (!ok) {
+        forget();
+        return stop(tabId, 'Stopped: the review notice could not reach the agent.');
+      }
       setReason(tabId, null);
       logInfo(`auto-continue: review pass for ${toReview.length} task(s) on ${tabId.slice(0, 8)}`);
       return;
@@ -137,11 +149,13 @@ function createAutoContinueStore() {
     if (next) {
       const left = runnableBeforeStop(s.order, s.stopAfter, s.all, s.parked) - 1;
       armed.set(tabId, false);
-      const ok = await overlordStore.queueTask(next.id, nextNotice(next, left, !!s.stopAfter), () =>
-        void stop(tabId, 'Stopped: the next task waited too long to be typed and was dropped.'),
-      );
-      if (!ok) return stop(tabId, 'Stopped: the agent in this tab could not be reached.');
-      setReason(tabId, null);
+      const r = await overlordStore.queueTask(next.id, nextNotice(next, left, !!s.stopAfter), {
+        typed: () => setReason(tabId, null),
+        dropped: () => void stop(tabId, 'Stopped: the next task waited too long to be typed and was dropped.'),
+      });
+      if (r === 'refused') return stop(tabId, 'Stopped: the agent in this tab could not be reached.');
+      // Held (a draft or a dialog in the way): the row stays To-do until it is typed.
+      setReason(tabId, r === 'held' ? `Waiting to hand the agent “${next.title}”: it goes in once the agent's input box is free.` : null);
       logInfo(`auto-continue: started ${next.id.slice(0, 8)} on ${tabId.slice(0, 8)}`);
       return;
     }
@@ -190,11 +204,15 @@ function createAutoContinueStore() {
         .filter((t) => t.tab_id === tabId && (t.workstream_id ?? null) === wsId && isAgentReview(t));
       if (!rows.length) return 0;
       const name = wsId ? (tasksStore.workstream(workspaceId, wsId)?.name ?? null) : null;
-      const ok = await overlordStore.tellTab(tabId, reviewNotice(name, rows), 'review_now');
-      if (!ok) return -1;
       const asked = reviewAsked.get(tabId) ?? new Set<string>();
       for (const t of rows) asked.add(t.id);
       reviewAsked.set(tabId, asked);
+      const forget = () => { for (const t of rows) reviewAsked.get(tabId)?.delete(t.id); };
+      const ok = await overlordStore.tellTab(tabId, reviewNotice(name, rows), 'review_now', forget);
+      if (!ok) {
+        forget();
+        return -1;
+      }
       return rows.length;
     },
 

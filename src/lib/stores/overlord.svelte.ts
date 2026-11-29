@@ -1210,7 +1210,7 @@ function createOverlordStore() {
   /** One board notice at a time per tab (see `deleteTask`). Rejections are swallowed on
    *  the stored tail so one failed notice can't poison the next. */
   const noticeChain = new Map<string, Promise<unknown>>();
-  function serializeNotice(tabId: string, fn: () => Promise<boolean>): Promise<boolean> {
+  function serializeNotice<T>(tabId: string, fn: () => Promise<T>): Promise<T> {
     const prev = noticeChain.get(tabId) ?? Promise.resolve();
     const next = prev.then(fn, fn);
     noticeChain.set(tabId, next.catch(() => {}));
@@ -1282,6 +1282,18 @@ function createOverlordStore() {
   }
 
   async function deliverHuman(tabId: string, text: string, what: string, onDropped?: () => void): Promise<boolean> {
+    return (await deliverHumanOutcome(tabId, text, what, { dropped: onDropped })) !== 'refused';
+  }
+
+  /** `deliverHuman`, saying WHICH of delivered / held / refused happened, with callbacks for a
+   *  held message's later fate (`typed` once it reaches the agent, `dropped` if it never does).
+   *  For callers that must not act on a held message as though it had been typed. */
+  async function deliverHumanOutcome(
+    tabId: string,
+    text: string,
+    what: string,
+    later: { typed?: () => void; dropped?: () => void } = {},
+  ): Promise<'delivered' | 'held' | 'refused'> {
     listenForInboxOutcomes();
     return serializeNotice(tabId, async () => {
       const r = await commands
@@ -1289,13 +1301,14 @@ function createOverlordStore() {
         .catch((e): commands.AgentDelivery => ({ status: 'refused', reason: String(e) }));
       if (r.status === 'refused') {
         logInfo(`overlord: ${what} for ${tabId.slice(0, 8)} not delivered (${r.reason})`);
-        return false;
+        return 'refused';
       }
       if (r.status === 'held') {
         logInfo(`overlord: ${what} for ${tabId.slice(0, 8)} held (${r.reason}) — typed when that clears`);
-        if (onDropped) heldOutcome.set(r.msg_id, { dropped: onDropped });
+        if (later.typed || later.dropped) heldOutcome.set(r.msg_id, later);
+        return 'held';
       }
-      return true;
+      return 'delivered';
     });
   }
 
@@ -3775,31 +3788,47 @@ function createOverlordStore() {
      *  human's STANDING instruction, the tab's switch.
      *
      *  Two differences from `startTask`, both because nobody is watching when this fires. The
-     *  status moves only once the notice was delivered or is held — an Active row nobody was
-     *  told about would stall the queue with nothing on screen saying why. And there is no
-     *  Overlord relay: a queue that can't reach its agent stops and says so instead.
-     *  `onDropped` runs if a held notice is later dropped undelivered. */
-    async queueTask(id: string, text: string, onDropped?: () => void): Promise<boolean> {
+     *  status moves to Active only once the notice has REACHED the agent: at once when it was
+     *  delivered, when it is typed if it was held (a draft, a dialog). A held notice can be
+     *  dropped — after 30 minutes, when its terminal goes, or with the queue on a restart, which
+     *  reports nothing at all — and an Active row nobody was told about would stall the queue
+     *  ("still Active") with nothing on screen saying why. And there is no Overlord relay: a
+     *  queue that can't reach its agent stops and says so instead.
+     *  Resolves 'delivered' | 'held' | 'refused'; `later.dropped` runs if a held one never
+     *  arrives, `later.typed` when it does. */
+    async queueTask(
+      id: string,
+      text: string,
+      later: { typed?: () => void; dropped?: () => void } = {},
+    ): Promise<'delivered' | 'held' | 'refused'> {
       const hit = tasksStore.findAnywhere(id);
       const tabId = hit?.task.tab_id;
-      if (!hit || !tabId) return false;
+      if (!hit || !tabId) return 'refused';
       const step: OverlordStep = { kind: 'process', text };
-      if (await deliverHuman(tabId, text, 'auto_continue', onDropped)) {
-        if (hit.task.status !== 'active') tasksStore.update(hit.workspaceId, id, { status: 'active' });
+      const markActive = () => {
+        const row = tasksStore.find(hit.workspaceId, id);
+        if (row && row.status !== 'active') tasksStore.update(hit.workspaceId, id, { status: 'active' });
         bumpLive();
-        ledger(tabId, null, 'human', 0, step, 'sent');
-        return true;
+      };
+      const r = await deliverHumanOutcome(tabId, text, 'auto_continue', {
+        typed: () => { markActive(); later.typed?.(); },
+        dropped: later.dropped,
+      });
+      if (r === 'refused') {
+        ledger(tabId, null, 'human', 0, step, 'blocked_no_repl');
+        return r;
       }
-      ledger(tabId, null, 'human', 0, step, 'blocked_no_repl');
-      return false;
+      if (r === 'delivered') markActive();
+      ledger(tabId, null, 'human', 0, step, 'sent');
+      return r;
     },
 
     /** Tell a tab's agent something with the human's authority, by the same rules as a board
      *  notice (`deliverHuman`: busy or idle, held only for a dialog, a draft or the human's
      *  typing). Used for the outcome of an agent request (agentRequests.svelte.ts). Resolves
      *  whether it was delivered or is held to be. */
-    async tellTab(tabId: string, text: string, _what: string): Promise<boolean> {
-      return deliverHuman(tabId, text, 'request');
+    async tellTab(tabId: string, text: string, _what: string, onDropped?: () => void): Promise<boolean> {
+      return deliverHuman(tabId, text, 'request', onDropped);
     },
 
     /**
