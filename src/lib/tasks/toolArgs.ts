@@ -72,6 +72,7 @@ export const CREATE_TASK_ITEM_KEYS = new Set([
   'assign_to_me',
   'blocker',
   'workstream',
+  'reviewer',
 ]);
 export const UPDATE_TASKS_KEYS = new Set(['tabId', 'updates']);
 export const UPDATE_TASK_ITEM_KEYS = new Set([
@@ -86,6 +87,7 @@ export const UPDATE_TASK_ITEM_KEYS = new Set([
   'unblock_from',
   'blocker',
   'assign_to',
+  'reviewer',
 ]);
 export const DELETE_TASKS_KEYS = new Set(['tabId', 'ids', 'workstreams']);
 export const BLOCKER_KEYS = new Set(['kind', 'question', 'context', 'options', 'pick', 'command', 'run_in']);
