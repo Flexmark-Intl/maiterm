@@ -1,4 +1,9 @@
-# Tasks run order and auto-continue (PLAN, 2026-11-29, nothing built)
+# Tasks run order and auto-continue (2026-11-29; steps 1–6 built, not yet tried live)
+
+As built, two names differ from the plan below: the row menu says **Move to top** (not "Run
+next": loose rows always run last, so for them "next" would have been untrue) and the
+workstream menu carries **Run this workstream next**. docs/tasks.md §6 "Run order, the row
+menu and auto-continue" is the as-built summary.
 
 The tab tasks panel becomes the list the agent works through, top to bottom. Four parts:
 

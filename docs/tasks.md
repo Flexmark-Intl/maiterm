@@ -1012,6 +1012,42 @@ The add modal is **not** that picker returning: it never asks where the task goe
 `effectiveStatus` still resolves against the whole workspace list, since a prerequisite
 can live on another tab; that list is simply never rendered.
 
+### Run order, the row menu and auto-continue (2026-11-29)
+
+Full design and decisions: `docs/tasks-run-order.md`. What changed in this panel:
+
+- **The panel is the run order.** Workstreams render in their STORED order (the loose group
+  last), no longer alphabetically; tasks in the workspace list's order. Rows the queue would
+  start are numbered; rows it walks past show `↷` and say why (Review: you, Review: agent,
+  Blocked, waiting on a prerequisite). The order logic is pure, in `src/lib/tasks/runOrder.ts`,
+  shared by the panel and the engine so they cannot disagree about what is next.
+- **The row strip is gone.** Park, Do it, unassign, delete and the origin glyph moved into ONE
+  menu (`ContextMenu`, opened by right-click, `⋯` or Shift+F10). The status chip no longer
+  cycles on click; status is a "Set status" submenu. The guards are the ones the buttons had: a
+  dependency-blocked row cannot be started, parked or have its status set. Age and origin show
+  in the expanded detail.
+- **The panel now organizes.** This reverses the 2026-08-24 trim ("organizing belongs to the
+  board") on purpose: once the list is the order the agent works in, arranging it is this tab's
+  business. Drag (pointer events, committed once on release) reorders rows, moves them between
+  workstreams, reorders workstream blocks, and starts a new workstream from a drop zone; rows
+  can be multi-selected (Shift/Cmd-click). Every move goes through `tasksStore.moveTasks` /
+  `moveWorkstream`, which splice the WHOLE workspace vector and move only the dragged rows.
+  Workstream order is workspace-wide, so reordering in one tab's panel reorders it for all.
+- **New workstreams are named before they exist.** The name is typed in place first and the
+  workstream created then (`ensureWorkstream`), because `ensureWorkstream` dedupes by name and
+  a placeholder would collide. An empty heading made here stays component-only until a row
+  lands in it: Rust drops a workstream with no tasks when it saves.
+- **Send to tab** (menu, selection bar, or a drag onto a tab in the strip, found by its
+  `data-tab-id`) writes `tab_id`, appends the rows to the end of that tab's order, and types a
+  short notice into its agent through `overlordStore.tellTab`. That is the HUMAN's act, like Do
+  it, so it carries their authority; an agent's `assign_to` still only announces (§5). Same
+  workspace only; never a Hive or service tab.
+- **Auto-continue** is the header switch. `stores/autoContinue.svelte.ts` advances on the
+  `agent-hook-stop` EDGE (never the idle level; not on `error` or `gate_held`), at most once per
+  turn (re-armed by `agent-hook-user-prompt`), through `overlordStore.queueTask`, which moves the
+  row to Active only once the notice went through or is held. The stop line is
+  `Tab.stop_after`; it is drawn under its task and dragged like a row.
+
 ## 7. As built
 
 | Stage | Commits |
