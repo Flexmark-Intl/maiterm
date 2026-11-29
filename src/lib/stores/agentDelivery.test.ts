@@ -271,4 +271,22 @@ describe('agentDelivery — tryDeliverNow (follow-ups: inject now or not at all)
     await vi.advanceTimersByTimeAsync(10_000);
     expect(h.textsFor('A')).toEqual(['f1']); // the one failed attempt, never retried by the controller
   });
+
+  it('flushes queued mesh messages when a rehydrated agy tab transitions live via markReadyOrCreate', async () => {
+    const h = makeHarness();
+    // Cold restart: rehydrate() claims slot before agy finishes MCP init → ready=false.
+    h.ctl.claim('agy-tab', 'mesh', false);
+    expect(await h.ctl.deliver('agy-tab', 'from-maistarter-1')).toBe('queued');
+    expect(await h.ctl.deliver('agy-tab', 'from-maistarter-2')).toBe('queued');
+    expect(h.textsFor('agy-tab')).toEqual([]);
+
+    // agy connects MCP (`source: 'mcp_init'`) → agentStateStore marks it live and fires
+    // `onSessionLive` → agentMesh calls `markReadyOrCreate` (no Stop hook required).
+    h.live.add('agy-tab');
+    h.ctl.markReadyOrCreate('agy-tab', 'mesh');
+    await vi.runAllTimersAsync();
+
+    expect(h.ctl.isReady('agy-tab')).toBe(true);
+    expect(h.textsFor('agy-tab')).toEqual(['from-maistarter-1', 'from-maistarter-2']);
+  });
 });

@@ -243,9 +243,27 @@ function createAgentStateStore() {
     sessions.set(tabId, { ...s, read: true });
   }
 
-  function setState(tabId: string, sessionId: string, state: AgentState, toolName?: string, toolDetail?: string, runtime: AgentRuntime = 'claude', activity = true, freshStart = false) {
+  // Lifecycle subscribers notified synchronously AFTER `sessions` (and runtime/cwd) are updated.
+  // Used by agentMesh and agentBridge so `delivery.ready` stays in lockstep with live sessions
+  // across `mcp_init` (resumed agy/codex that never fire `SessionStart` hooks), reload `backfill`,
+  // and stale-filtered `removeSession` (a stale `SessionEnd` never marks a newer session dormant).
+  const sessionLiveListeners = new Set<(tabId: string) => void>();
+  const sessionEndedListeners = new Set<(tabId: string) => void>();
+  function notifySessionLive(tabId: string) {
+    for (const fn of sessionLiveListeners) {
+      try { fn(tabId); } catch (e) { logWarn(`Agent state: onSessionLive listener error: ${e}`); }
+    }
+  }
+  function notifySessionEnded(tabId: string) {
+    for (const fn of sessionEndedListeners) {
+      try { fn(tabId); } catch (e) { logWarn(`Agent state: onSessionEnded listener error: ${e}`); }
+    }
+  }
+
+  function setState(tabId: string, sessionId: string, state: AgentState, toolName?: string, toolDetail?: string, runtime: AgentRuntime = 'claude', activity = true, freshStart = false, notify = true) {
     noteEvent(tabId);
     const current = sessions.get(tabId);
+    const wasLive = !!current;
     // `freshStart` (a SessionStart) never short-circuits: a relaunch that resumes the SAME
     // session id over a stale idle entry (its SessionEnd never arrived) is still a new start.
     // A stale-cleared tool never short-circuits: the real PostToolUse that follows reads the same
@@ -287,6 +305,10 @@ function createAgentStateStore() {
         }
       }, getDescriptor(runtime).toolStaleTimeoutMs));
     }
+
+    if (notify && (!wasLive || freshStart)) {
+      notifySessionLive(tabId);
+    }
   }
 
   function clearStaleTimer(tabId: string) {
@@ -322,12 +344,13 @@ function createAgentStateStore() {
         if ((tabEventAt.get(s.tab_id) ?? 0) > askedAt || sessions.get(s.tab_id)) continue;
         seeded++;
         // A working agent is active now; an idle one did nothing new (as at SessionStart).
-        setState(s.tab_id, s.session_id, s.state, s.tool_name ?? undefined, s.tool_detail ?? undefined, s.runtime, s.state !== 'idle');
+        setState(s.tab_id, s.session_id, s.state, s.tool_name ?? undefined, s.tool_detail ?? undefined, s.runtime, s.state !== 'idle', false, false);
         const cur = sessions.get(s.tab_id);
         if (cur && s.cwd && !cur.cwd) sessions.set(s.tab_id, { ...cur, cwd: s.cwd });
         // Coming back after a reload is not a result the human missed (as at SessionStart).
         if (s.state === 'idle') markReadInternal(s.tab_id);
         workspacesStore.setTabRuntimeLocal(s.tab_id, s.runtime);
+        notifySessionLive(s.tab_id);
       }
       logInfo(`Agent state: reload backfill — Rust tracks ${live.length} of ${ask.length} asked tab(s), seeded ${seeded}`);
     }).catch((e) => {
@@ -337,23 +360,29 @@ function createAgentStateStore() {
     });
   }
 
-  function removeSession(tabId: string, expectedSessionId?: string) {
+  function removeSession(tabId: string, expectedSessionId?: string): boolean {
     noteEvent(tabId);
     const was = sessions.get(tabId);
-    if (!was) return;
+    if (!was) return false;
     // A synthetic/stale SessionEnd may name a session already superseded in this
     // tab (e.g. Codex exited and auto-resume started a NEW session before the
     // dormancy reaper's end for the OLD one landed). Only clear when the end
     // refers to the session we're currently showing.
-    if (expectedSessionId && was.sessionId !== expectedSessionId) return;
+    if (expectedSessionId && was.sessionId !== expectedSessionId) return false;
     clearStaleTimer(tabId);
     clearAsks(tabId);
     answered.delete(tabId);
+    mainTurnOpen.delete(tabId);
+    mainTurnClosedAt.delete(tabId);
+    openBeforeCompact.delete(tabId);
+    readBeforeCompact.delete(tabId);
     sessions.delete(tabId);
     // Clean up tab state if session ended while in permission state
     if (was.state === 'permission') {
       activityStore.clearTabState(tabId);
     }
+    notifySessionEnded(tabId);
+    return true;
   }
 
   /** Bucket every in-scope Claude session by state. Idle is split into
@@ -505,6 +534,19 @@ function createAgentStateStore() {
       return computeBreakdown(scope);
     },
 
+    /** Subscribe to a tab becoming live in this store (SessionStart / mcp_init / reload backfill /
+     *  first hook). Fires synchronously AFTER `sessions` and `tab.runtime` are updated. */
+    onSessionLive(fn: (tabId: string) => void): () => void {
+      sessionLiveListeners.add(fn);
+      return () => { sessionLiveListeners.delete(fn); };
+    },
+
+    /** Subscribe to a tab's active session actually ending (after stale session_id filtering). */
+    onSessionEnded(fn: (tabId: string) => void): () => void {
+      sessionEndedListeners.add(fn);
+      return () => { sessionEndedListeners.delete(fn); };
+    },
+
     /** Mark a finished (idle) Claude result as read — called when the user
      *  views the tab. No-op unless the tab is currently idle and still unread. */
     markRead(tabId: string) {
@@ -534,6 +576,7 @@ function createAgentStateStore() {
         const { session_id, tab_id, source, cwd, active } = e.payload;
         if (!tab_id) return;
         const runtime = runtimeOf(e.payload);
+        const wasLive = !!sessions.get(tab_id);
         // A session that has just STARTED is up and waiting for input — idle, not active.
         // Compaction (`source === 'compact'`) fires either mid-turn (auto-compaction while active)
         // or at an idle prompt (manual `/compact`, Overlord checkpoint, or Claude's idle
@@ -570,7 +613,7 @@ function createAgentStateStore() {
         // Only a mid-turn compaction is activity; a start, resume, or idle compaction is not
         // (see `updatedAt`). `freshStart` is false on idle compaction so an already-idle tab keeps
         // its stretch, while an active→idle return clears the temporary compaction state.
-        setState(tab_id, session_id, started, undefined, undefined, runtime, started === 'active', started === 'idle' && source !== 'compact');
+        setState(tab_id, session_id, started, undefined, undefined, runtime, started === 'active', started === 'idle' && source !== 'compact', false);
         // Keep the folder the hook reported (the field is the runtime's, so check its type).
         if (typeof cwd === 'string' && cwd) {
           const s = sessions.get(tab_id);
@@ -586,6 +629,9 @@ function createAgentStateStore() {
         // Tag the tab's runtime live so getTabRuntime (bridge adapter, resume) is right
         // even when the agent never calls initSession (e.g. Codex via the hook path).
         workspacesStore.setTabRuntimeLocal(tab_id, runtime);
+        if (!wasLive || started === 'idle') {
+          notifySessionLive(tab_id);
+        }
         logInfo(`Claude state: session ${session_id.slice(0, 8)} started (${source ?? 'unknown'}) → tab ${tab_id.slice(0, 8)} = ${started}`);
       });
       unlisteners.push(u1);
@@ -593,11 +639,7 @@ function createAgentStateStore() {
       const u2 = await listen<{ session_id: string; tab_id: string | null }>('agent-hook-session-end', (e) => {
         const { session_id, tab_id } = e.payload;
         if (!tab_id) return;
-        removeSession(tab_id, session_id);
-        mainTurnOpen.delete(tab_id);
-        mainTurnClosedAt.delete(tab_id);
-        openBeforeCompact.delete(tab_id);
-        readBeforeCompact.delete(tab_id);
+        if (!removeSession(tab_id, session_id)) return;
         setVariable(tab_id, 'claudeAction', '');
         logInfo(`Claude state: session ended → tab ${tab_id.slice(0, 8)} removed`);
       });

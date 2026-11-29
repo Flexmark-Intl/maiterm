@@ -21,6 +21,24 @@ import { error as logError, info as logInfo } from '@tauri-apps/plugin-log';
 export const DELIVERY_OWNER_BRIDGE = 'bridge';
 export const DELIVERY_OWNER_MESH = 'mesh';
 
+/** Tabs currently in an agentBridge fork-init handshake (`pendingOpeners`). Shared here so
+ *  both `agentBridge` and `agentMesh` avoid marking the shared delivery slot ready or
+ *  injecting a mesh opener before the fork completes its MCP `initSession` handshake. */
+const pendingHandshakeTabs = new Set<string>();
+
+export function setDeliveryHandshakePending(tabId: string, pending: boolean) {
+  if (pending) pendingHandshakeTabs.add(tabId);
+  else pendingHandshakeTabs.delete(tabId);
+}
+
+export function isDeliveryHandshakePending(tabId: string): boolean {
+  return pendingHandshakeTabs.has(tabId);
+}
+
+export function clearDeliveryHandshakes() {
+  pendingHandshakeTabs.clear();
+}
+
 /** Write a prompt into a tab's PTY as a bracketed paste, then submit with CR. Bracketed
  *  paste keeps multi-line content as one prompt (newlines don't submit early); the deferred,
  *  settle-scaled CR submits it. Shares bracketedPasteSubmit with the composer dock so the

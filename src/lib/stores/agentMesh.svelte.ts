@@ -7,7 +7,11 @@ import { claudeStateStore } from '$lib/stores/agentState.svelte';
 import { getAdapter } from '$lib/agents/adapter';
 import { bracketedPasteSubmit } from '$lib/utils/agentPrompt';
 import { waitQuiet } from '$lib/agents/wake';
-import { agentDelivery as deliveryCtl, DELIVERY_OWNER_MESH as OWNER } from '$lib/stores/agentDeliveryLive';
+import {
+  agentDelivery as deliveryCtl,
+  DELIVERY_OWNER_MESH as OWNER,
+  isDeliveryHandshakePending,
+} from '$lib/stores/agentDeliveryLive';
 import { createMeshRouter, roleName, MESH_ONBOARDED_VAR, MESH_FORMER_ROLES_VAR, type MeshMember, type MeshRouter } from '$lib/stores/meshRouting';
 import { performMeshSend, type MeshEdge, type MeshSendResult } from '$lib/stores/meshSend';
 import { createLoopController, type LoopReason } from '$lib/stores/meshLoopControl';
@@ -516,14 +520,33 @@ function createAgentMeshStore() {
 
   // ─── Membership lifecycle ───────────────────────────────────────────────────
 
-  /** Hold a delivery slot for a member (idempotent), created ready iff its agent is live. */
+  /** Hold a delivery slot for a member (idempotent), created ready iff its agent is live
+   *  and not currently held by an agentBridge fork-init handshake. */
   function ensureMember(tabId: string) {
-    deliveryCtl.claim(tabId, OWNER, !!claudeStateStore.getState(tabId));
+    deliveryCtl.claim(tabId, OWNER, !!claudeStateStore.getState(tabId) && !isDeliveryHandshakePending(tabId));
   }
 
   /** Let go of the mesh's hold; a bridge holding the same slot keeps it (and its queue). */
   function removeMember(tabId: string) {
     deliveryCtl.release(tabId, OWNER);
+  }
+
+  /** Whether this tab has already received its mesh opener. Checks runtime trigger variables
+   *  when the tab's TerminalPane has mounted, falling back to persisted `tab.trigger_variables`
+   *  before mount (or when `loadTabVariables` skipped an empty persisted map) so reload /
+   *  cross-window move backfill cannot treat an already-onboarded tab as new. */
+  function isOnboarded(tabId: string): boolean {
+    const vars = getVariables(tabId);
+    if (vars?.get(MESH_ONBOARDED_VAR) === '1') return true;
+    if (!terminalsStore.get(tabId) || !vars) {
+      for (const w of workspacesStore.workspaces) {
+        for (const p of w.panes) {
+          const t = p.tabs.find((x) => x.id === tabId);
+          if (t) return t.trigger_variables?.[MESH_ONBOARDED_VAR] === '1';
+        }
+      }
+    }
+    return false;
   }
 
   /** Prime a member on join: introduce it to the mesh once by injecting the opener. Idempotent
@@ -537,9 +560,14 @@ function createAgentMeshStore() {
     if (!ws) return;
     const member = membersOf(ws).find((m) => m.tabId === tabId);
     if (!member || !member.live) return; // not a named, live agent yet — re-check on next Stop
+    // Do not prime before TerminalPane mounts (`loadTabVariables` hasn't hydrated persisted
+    // `meshOnboarded`, `injectPrompt` would only queue, and `setVariable` cannot persist to
+    // Rust until `terminalsStore.get(tabId)` exists) or while an agentBridge fork handshake is
+    // still running. Re-checked on `rehydrate()` (post-mount in window moves) and next hook/Stop.
+    if (!terminalsStore.get(tabId) || isDeliveryHandshakePending(tabId)) return;
     primed.add(tabId); // mark before the await so a racing event can't double-prime
     ensureMember(tabId);
-    if (getVariables(tabId)?.get(MESH_ONBOARDED_VAR) === '1') { bump(); return; } // onboarded before
+    if (isOnboarded(tabId)) { bump(); return; } // onboarded before
     const peers = membersOf(ws).filter((m) => m.tabId !== tabId);
     const status = await deliveryCtl.deliver(tabId, buildMeshOpener(member, peers));
     if (status === 'failed') { primed.delete(tabId); return; } // allow a retry on the next event
@@ -594,15 +622,13 @@ function createAgentMeshStore() {
     logInfo(`agentMesh: workspace ${wsId.slice(0, 8)} mesh ${enabled ? 'enabled' : 'disabled'}`);
   }
 
-  const onboarded = (tabId: string) => getVariables(tabId)?.get(MESH_ONBOARDED_VAR) === '1';
-
   /** Tell each ONBOARDED member of `to` something (queued if busy) — and each one whose opener
    *  is in flight (`primed`, the onboarded mark not yet written): that opener was built from
    *  the roster before this change, and the notice queues behind it. Members not yet primed
    *  get the opener later, which already carries the current roster. */
   function notifyMembers(to: MeshMember[], text: string) {
     for (const m of to) {
-      if (!onboarded(m.tabId) && !primed.has(m.tabId)) continue;
+      if (!isOnboarded(m.tabId) && !primed.has(m.tabId)) continue;
       ensureMember(m.tabId);
       void deliveryCtl.deliver(m.tabId, text);
     }
@@ -1143,7 +1169,7 @@ function createAgentMeshStore() {
     async handleTabRenamed(tabId: string, prev: { name: string; custom_name: boolean }) {
       const ws = meshWorkspaceForTab(tabId);
       if (!ws) return;
-      const onboarded = getVariables(tabId)?.get(MESH_ONBOARDED_VAR) === '1';
+      const onboarded = isOnboarded(tabId);
       const member = membersOf(ws).find((m) => m.tabId === tabId);
       if (!member) {
         // Not an agent, or its name was RESET to a default (custom_name → false), which drops it
@@ -1187,10 +1213,32 @@ function createAgentMeshStore() {
     },
 
     async init() {
-      // A mesh member's agent came online (fresh start or resume) → it can receive now.
-      const u1 = await listen<{ tab_id: string | null; session_id: string }>('agent-init-session', (e) => {
+      // Subscribe synchronously BEFORE any `await listen(...)` so startup `mcp_init` / `backfill`
+      // events cannot slip past during mount. Antigravity (`agy --conversation`) and Codex 0.172+
+      // seed their idle session via `agent-hook-session-start` (`source: 'mcp_init'`) without
+      // firing `agent-init-session` until a turn runs; reload backfill seeds directly via Rust.
+      // Wiring delivery readiness here keeps `delivery.ready` in lockstep with `claudeStateStore`
+      // and avoids stale `agent-hook-session-end` events marking a newer session dormant.
+      unlisteners.push(
+        claudeStateStore.onSessionLive((tabId) => {
+          if (!meshWorkspaceForTab(tabId) || isDeliveryHandshakePending(tabId)) return;
+          deliveryCtl.markReadyOrCreate(tabId, OWNER);
+          void tryPrime(tabId);
+          bump();
+        }),
+      );
+      unlisteners.push(
+        claudeStateStore.onSessionEnded((tabId) => {
+          if (!meshWorkspaceForTab(tabId)) return;
+          deliveryCtl.markDormant(tabId);
+          bump();
+        }),
+      );
+
+      // A mesh member's agent came online (fresh start, resume, or manual /maiterm init) → it can receive now.
+      const u1 = await listen<{ tab_id: string | null; session_id: string; source?: string }>('agent-init-session', (e) => {
         const tabId = e.payload.tab_id;
-        if (!tabId || !meshWorkspaceForTab(tabId)) return;
+        if (!tabId || !meshWorkspaceForTab(tabId) || isDeliveryHandshakePending(tabId)) return;
         deliveryCtl.markReadyOrCreate(tabId, OWNER);
         void tryPrime(tabId); // a member just came online → prime it (idempotent)
         bump();
@@ -1201,20 +1249,11 @@ function createAgentMeshStore() {
       // Also a re-check point: an agent named AFTER it started becomes primeable here.
       const u2 = await listen<{ session_id: string; tab_id: string | null }>('agent-hook-stop', (e) => {
         const tabId = e.payload.tab_id;
-        if (!tabId || !meshWorkspaceForTab(tabId)) return;
+        if (!tabId || !meshWorkspaceForTab(tabId) || isDeliveryHandshakePending(tabId)) return;
         deliveryCtl.markReady(tabId);
         void tryPrime(tabId);
       });
       unlisteners.push(u2);
-
-      // Session ended → suspend delivery (the agent may auto-resume and re-bind). Topics stay.
-      const u3 = await listen<{ session_id: string; tab_id: string | null }>('agent-hook-session-end', (e) => {
-        const tabId = e.payload.tab_id;
-        if (!tabId || !meshWorkspaceForTab(tabId)) return;
-        deliveryCtl.markDormant(tabId);
-        bump();
-      });
-      unlisteners.push(u3);
 
       // Hourly topic-lifecycle sweep for long-running sessions (rehydrate covers app start).
       const sweepInterval = setInterval(() => {
@@ -1229,7 +1268,14 @@ function createAgentMeshStore() {
       for (const wsId of meshRepresentatives()) {
         const ws = getWorkspace(wsId);
         if (!ws || !routerFor(wsId)) continue;
-        for (const m of membersOf(ws)) ensureMember(m.tabId);
+        for (const m of membersOf(ws)) {
+          if (claudeStateStore.getState(m.tabId) && !isDeliveryHandshakePending(m.tabId)) {
+            deliveryCtl.markReadyOrCreate(m.tabId, OWNER);
+            void tryPrime(m.tabId);
+          } else {
+            ensureMember(m.tabId);
+          }
+        }
         sweepTopics(wsId);
         count++;
       }

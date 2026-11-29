@@ -7,7 +7,13 @@ import { claudeStateStore } from '$lib/stores/agentState.svelte';
 import { agentMeshStore } from '$lib/stores/agentMesh.svelte';
 import { getAdapter } from '$lib/agents/adapter';
 import type { AgentRuntime } from '$lib/agents/types';
-import { agentDelivery as deliveryCtl, injectPrompt, DELIVERY_OWNER_BRIDGE as OWNER } from '$lib/stores/agentDeliveryLive';
+import {
+  agentDelivery as deliveryCtl,
+  injectPrompt,
+  DELIVERY_OWNER_BRIDGE as OWNER,
+  setDeliveryHandshakePending,
+  clearDeliveryHandshakes,
+} from '$lib/stores/agentDeliveryLive';
 import { roleName } from '$lib/stores/meshRouting';
 import { frameEscape, oneLine } from '$lib/hive/frame';
 import { error as logError, info as logInfo } from '@tauri-apps/plugin-log';
@@ -99,6 +105,14 @@ function createAgentBridgeStore() {
   const bridges = new Map<string, BridgeEntry>();
   // Forked partners awaiting init → opener-into-caller (keyed by fork tab id).
   const pendingOpeners = new Map<string, { callerTabId: string }>();
+  function setPendingOpener(tabId: string, opener: { callerTabId: string }) {
+    pendingOpeners.set(tabId, opener);
+    setDeliveryHandshakePending(tabId, true);
+  }
+  function clearPendingOpener(tabId: string) {
+    pendingOpeners.delete(tabId);
+    setDeliveryHandshakePending(tabId, false);
+  }
   // Best-effort cwd label when live OSC cwd isn't available yet.
   const cwdHint = new Map<string, string>();
   // Reactive version bump so UI ($derived) can react to bridge changes.
@@ -299,13 +313,16 @@ function createAgentBridgeStore() {
     const ok = await injectPrompt(forkTabId, getAdapter(workspacesStore.getTabRuntime(forkTabId)).buildForkInitDirective(forkTabId, peerLabel));
     if (!ok) {
       logError(`agentBridge: failed to prime fork ${forkTabId.slice(0, 8)}`);
+      const po = pendingOpeners.get(forkTabId);
+      clearPendingOpener(forkTabId);
+      if (po && tabExists(po.callerTabId)) void deliveryCtl.deliver(po.callerTabId, buildBridgeFailedNote(forkTabId));
       return;
     }
     // Backstop: if the fork doesn't re-init on this instance, don't leave the caller waiting.
     setTimeout(() => {
       const po = pendingOpeners.get(forkTabId);
       if (!po) return;                                        // handshake completed
-      pendingOpeners.delete(forkTabId);
+      clearPendingOpener(forkTabId);
       if (tabExists(po.callerTabId)) void deliveryCtl.deliver(po.callerTabId, buildBridgeFailedNote(forkTabId));
     }, FORK_INIT_TIMEOUT_MS);
   }
@@ -315,7 +332,7 @@ function createAgentBridgeStore() {
   function cleanup(tabId: string) {
     deliveryCtl.release(tabId, OWNER);
     bridges.delete(tabId);
-    pendingOpeners.delete(tabId);
+    clearPendingOpener(tabId);
     cwdHint.delete(tabId);
   }
 
@@ -394,7 +411,13 @@ function createAgentBridgeStore() {
       // Re-key anything else keyed by the old id (pending opener, cwd hint), and any
       // opener that referenced the old id as its caller.
       const po = pendingOpeners.get(oldTabId);
-      if (po) { pendingOpeners.delete(oldTabId); pendingOpeners.set(newTabId, po); }
+      if (po) {
+        clearPendingOpener(oldTabId);
+        setPendingOpener(newTabId, po);
+        // The previous primeFork(oldTabId) poll/timeout exits once oldTabId leaves pendingOpeners;
+        // re-arm for the reloaded tab id so it completes its handshake or times out cleanly.
+        void primeFork(newTabId);
+      }
       for (const [forkId, o] of pendingOpeners) {
         if (o.callerTabId === oldTabId) pendingOpeners.set(forkId, { callerTabId: newTabId });
       }
@@ -530,7 +553,7 @@ function createAgentBridgeStore() {
       const callerCwd = getCwd(callerTabId);
       if (callerCwd) cwdHint.set(callerTabId, callerCwd);
       // The opener fires when the fork actually initializes; primeFork forces that init.
-      pendingOpeners.set(partnerTabId, { callerTabId });
+      setPendingOpener(partnerTabId, { callerTabId });
       bump();
       // Persist both sides so the bridge survives a restart (rehydrate rebuilds it).
       void persistBridge(callerTabId);
@@ -583,10 +606,12 @@ function createAgentBridgeStore() {
 
       // Symmetric bridge between two established agents — both ready, both trust
       // claudeState immediately, each records the other's live session id.
+      clearPendingOpener(callerTabId);
+      clearPendingOpener(targetTabId);
       bridges.set(callerTabId, { partnerTabId: targetTabId, partnerLabel: targetLabel, turn: callerTurn, partnerSessionId: targetState.sessionId, role: 'caller', purpose: purpose?.trim() || undefined });
       bridges.set(targetTabId, { partnerTabId: callerTabId, partnerLabel: callerLabel, turn: targetTurn, partnerSessionId: callerState?.sessionId, role: 'peer' });
-      deliveryCtl.claim(callerTabId, OWNER, true);
-      deliveryCtl.claim(targetTabId, OWNER, true);
+      deliveryCtl.markReadyOrCreate(callerTabId, OWNER);
+      deliveryCtl.markReadyOrCreate(targetTabId, OWNER);
       const callerCwd = getCwd(callerTabId); if (callerCwd) cwdHint.set(callerTabId, callerCwd);
       const targetCwd = getCwd(targetTabId); if (targetCwd) cwdHint.set(targetTabId, targetCwd);
 
@@ -673,6 +698,25 @@ function createAgentBridgeStore() {
     },
 
     async init() {
+      // Keep bridged tabs' delivery readiness in lockstep with `claudeStateStore` across
+      // `mcp_init` (resumed agy/codex that never fire `SessionStart` hooks), reload `backfill`,
+      // and stale-filtered session-end. Pending fork handshakes stay gated on Case 1 below.
+      unlisteners.push(
+        claudeStateStore.onSessionLive((tabId) => {
+          if (pendingOpeners.has(tabId) || !bridges.has(tabId)) return;
+          deliveryCtl.markReadyOrCreate(tabId, OWNER);
+          bump();
+        }),
+      );
+      unlisteners.push(
+        claudeStateStore.onSessionEnded((tabId) => {
+          if (!bridges.has(tabId)) return;
+          deliveryCtl.markDormant(tabId);
+          bump();
+          logInfo(`agentBridge: ${tabId.slice(0, 8)} session ended → bridge dormant (awaiting resume)`);
+        }),
+      );
+
       // claude-init-session lands in two situations we care about:
       //   1. A fresh fork completing its handshake (primeFork forced the init).
       //   2. An already-bridged tab re-initializing after a resume (or a rehydrated
@@ -693,7 +737,7 @@ function createAgentBridgeStore() {
           // an agent that cannot yet read it, AND clear pendingOpeners, which makes
           // primeFork return before it injects the re-init directive at all.
           if (e.payload.source === 'hook') return;
-          pendingOpeners.delete(tab_id);
+          clearPendingOpener(tab_id);
           const callerBridge = bridges.get(po.callerTabId);
           if (callerBridge) { callerBridge.partnerSessionId = session_id; void persistBridge(po.callerTabId); }
           deliveryCtl.markReady(tab_id);
@@ -724,23 +768,10 @@ function createAgentBridgeStore() {
       // message lands at the turn boundary instead of waiting out the cooldown.
       const u2 = await listen<{ session_id: string; tab_id: string | null }>('agent-hook-stop', (e) => {
         const tabId = e.payload.tab_id;
-        if (!tabId) return;
+        if (!tabId || pendingOpeners.has(tabId)) return;
         deliveryCtl.markReady(tabId);
       });
       unlisteners.push(u2);
-
-      // Session ended (process exit). DON'T tear the bridge down — the agent may resume
-      // (app-restart auto-resume or a manual resume) and re-bind via Case 2 above.
-      // Just suspend live delivery; the durable pairing is kept so it can come back.
-      // Only an explicit disconnect or a closed tab removes the bridge permanently.
-      const u3 = await listen<{ session_id: string; tab_id: string | null }>('agent-hook-session-end', (e) => {
-        const tabId = e.payload.tab_id;
-        if (!tabId || !bridges.has(tabId)) return;
-        deliveryCtl.markDormant(tabId);
-        bump();
-        logInfo(`agentBridge: ${tabId.slice(0, 8)} session ended → bridge dormant (awaiting resume)`);
-      });
-      unlisteners.push(u3);
     },
 
     /** Rebuild in-memory bridges from persisted agent_bridge fields. Call once after
@@ -780,7 +811,8 @@ function createAgentBridgeStore() {
         // up yet → ready=false; the init handler flips it on resume. If already live
         // (e.g. webview reload), start ready.
         const live = !!claudeStateStore.getState(tabId);
-        deliveryCtl.claim(tabId, OWNER, live);
+        if (live && !pendingOpeners.has(tabId)) deliveryCtl.markReadyOrCreate(tabId, OWNER);
+        else deliveryCtl.claim(tabId, OWNER, false);
         restored++;
       }
       if (restored) { bump(); logInfo(`agentBridge: rehydrated ${restored / 2} bridge(s) from persisted state`); }
@@ -792,6 +824,7 @@ function createAgentBridgeStore() {
       // The shared delivery controller is torn down once by +layout, not per store.
       bridges.clear();
       pendingOpeners.clear();
+      clearDeliveryHandshakes();
       cwdHint.clear();
     },
   };

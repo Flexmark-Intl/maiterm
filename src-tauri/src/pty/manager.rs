@@ -2429,6 +2429,23 @@ fn is_background_shell_command(cmd: &str) -> bool {
     cmd.contains("shell-snapshots/snapshot-")
 }
 
+/// Whether a lowercased process basename `actual` matches an expected agent CLI binary name
+/// `expected`. Handles exact matches (`"agy"`) and in-place self-update renames (`"agy.<digits>.old"`)
+/// so an auto-updated running `agy` binary is not falsely reaped as dormant.
+fn proc_name_matches(actual: &str, expected: &str) -> bool {
+    if actual == expected {
+        return true;
+    }
+    if let Some(rest) = actual.strip_prefix(expected).and_then(|s| s.strip_prefix('.')) {
+        if let Some(digits) = rest.strip_suffix(".old") {
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Whether a command line is an agent CLI invocation (`claude`, `claude --resume …`). Matches on
 /// the argv0 basename so a path-qualified launch counts, while a mention of "claude" inside some
 /// other command's arguments does not.
@@ -2439,8 +2456,11 @@ fn is_agent_command(cmd: &str) -> bool {
             let base = std::path::Path::new(argv0)
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or(argv0);
-            AGENT_PROCESS_NAMES.contains(&base)
+                .unwrap_or(argv0)
+                .to_ascii_lowercase();
+            AGENT_PROCESS_NAMES
+                .iter()
+                .any(|&expected| proc_name_matches(&base, expected))
         })
         .unwrap_or(false)
 }
@@ -2817,7 +2837,7 @@ pub fn agent_process_alive(shell_pid: u32, proc_names: &[&str]) -> bool {
         }
         let matched = proc_names.iter().any(|c| {
             let c = c.to_ascii_lowercase();
-            row.name == c || row.argv0 == c
+            proc_name_matches(&row.name, &c) || proc_name_matches(&row.argv0, &c)
         });
         is_agent.insert(row.pid, matched);
     }
@@ -3381,6 +3401,18 @@ mod tests {
         // wildly out-of-range pid has no descendants — both must read as gone.
         assert!(!agent_process_alive(u32::MAX, &["codex"]));
         assert!(!agent_process_alive(1, &["definitely-not-a-real-binary-xyz"]));
+    }
+
+    #[test]
+    fn proc_name_matches_handles_exact_and_self_updated_agy_binary() {
+        assert!(proc_name_matches("agy", "agy"));
+        assert!(proc_name_matches("agy.1795971629710575000.old", "agy"));
+        assert!(is_agent_command("/Users/me/.local/bin/agy.1795971629710575000.old --conversation abc"));
+        assert!(!proc_name_matches("agy-hook.sh", "agy"));
+        assert!(!proc_name_matches("agy.old", "agy"));
+        assert!(!proc_name_matches("agy.sh", "agy"));
+        assert!(!proc_name_matches("myagy", "agy"));
+        assert!(!is_agent_command("/Users/me/.gemini/config/plugins/maiterm/agy-hook.sh"));
     }
 }
 
