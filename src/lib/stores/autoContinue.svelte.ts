@@ -183,6 +183,15 @@ function createAutoContinueStore() {
       return;
     }
 
+    // A review pass still running. Claude runs reviewer subagents in the background and ends
+    // its turn while they work (seen live 2026-11-29), so this turn end is not the review's
+    // end: stay on, and finish when a later turn end finds those rows settled.
+    const reviewing = s.scope.filter((t) => isAgentReview(t) && asked.has(t.id)).length;
+    if (reviewing) {
+      setReason(tabId, `Waiting for the agent's review of ${reviewing} task${reviewing === 1 ? '' : 's'}.`);
+      return;
+    }
+
     const forYou = s.mine.filter((t) => t.status === 'review' && (t.reviewer ?? '') !== 'agent').length;
     const tail = forYou ? ` ${forYou} waiting for your review.` : '';
     await stop(tabId, (s.stopAfter ? 'Stopped at your line.' : 'Queue finished.') + tail, true);
