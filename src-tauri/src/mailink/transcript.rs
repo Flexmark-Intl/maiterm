@@ -2009,7 +2009,19 @@ fn push_agy_line_messages(line_no: u64, v: &Value, tools: ToolRender, out: &mut 
             if text.is_empty() {
                 return;
             }
-            if let Some(env) = parse_peer_envelope(text) {
+            // Strip leading maiLink-staged attachment paths (`.../maiterm-mailink-<uuid>.<ext>`)
+            // so the echoed user turn matches the phone's optimistic caption. When an attachment
+            // was sent with no caption, still emit an empty user turn so the phone reconciles it.
+            let trimmed = text.trim_start();
+            let cleaned = strip_leading_image_refs(trimmed);
+            let stripped_attachment = cleaned.len() < trimmed.len();
+            if cleaned.trim().is_empty() {
+                if stripped_attachment {
+                    out.push(msg(format!("ag{line_no}"), "user", "", ts));
+                }
+                return;
+            }
+            if let Some(env) = parse_peer_envelope(cleaned) {
                 out.push(peer_msg(
                     format!("ag{line_no}"),
                     "in",
@@ -2020,10 +2032,10 @@ fn push_agy_line_messages(line_no: u64, v: &Value, tools: ToolRender, out: &mut 
                 ));
                 return;
             }
-            if is_system_noise(text) {
+            if is_system_noise(cleaned) {
                 return;
             }
-            out.push(msg(format!("ag{line_no}"), "user", text, ts));
+            out.push(msg(format!("ag{line_no}"), "user", cleaned, ts));
         }
         "PLANNER_RESPONSE" => {
             if let Some(content) = v.get("content").and_then(|c| c.as_str()) {
@@ -4504,5 +4516,41 @@ mod tests {
         let cleared_facts = agy_tail_facts(&cleared_tail);
         assert_eq!(cleared_facts.todos, Some(json!([])));
         assert_eq!(cleared_facts.todos_ts, Some(rfc3339_to_ms("2026-11-27T16:17:00Z") as u64));
+    }
+
+    #[test]
+    fn agy_user_turns_strip_mailink_image_paths_and_keep_empty_caption_echoes() {
+        let mut out = Vec::new();
+        let with_caption = json!({
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "created_at": "2026-11-28T19:45:00Z",
+            "content": "<USER_REQUEST>\n/var/folders/yz/T/maiterm-mailink-111.png /tmp/maiterm-mailink-222.jpg look at this\n</USER_REQUEST>"
+        });
+        push_agy_line_messages(10, &with_caption, ToolRender::Marker, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["role"], "user");
+        assert_eq!(out[0]["text"], "look at this");
+
+        let image_only = json!({
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "created_at": "2026-11-28T19:46:00Z",
+            "content": "<USER_REQUEST>\n/var/folders/yz/T/maiterm-mailink-333.png\n</USER_REQUEST>"
+        });
+        push_agy_line_messages(20, &image_only, ToolRender::Marker, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1]["role"], "user");
+        assert_eq!(out[1]["text"], "");
+
+        let ordinary_path = json!({
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "created_at": "2026-11-28T19:47:00Z",
+            "content": "<USER_REQUEST>\n/tmp/screenshot.png check this\n</USER_REQUEST>"
+        });
+        push_agy_line_messages(30, &ordinary_path, ToolRender::Marker, &mut out);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[2]["text"], "/tmp/screenshot.png check this");
     }
 }

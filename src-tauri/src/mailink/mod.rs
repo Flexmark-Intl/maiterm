@@ -1338,12 +1338,12 @@ async fn post_message(
     if let Some(reply) = phone_hive_send(&s, &headers, &tab_id, &body).await? {
         return Ok(Json(reply));
     }
-    // Image attach: Claude only. Gate BEFORE touching the PTY, and before the wake (a refused send
-    // must not relaunch an exited agent), and return a machine-readable `status:"unsupported"`
-    // (HTTP 200) so the phone reframes it as an in-app notice — never a "do it on the desktop"
-    // deferral. Text-only messages are unchanged for all runtimes.
+    // Image/file attach: Claude and Antigravity (`agy`). Gate BEFORE touching the PTY, and before
+    // the wake (a refused send must not relaunch an exited agent), and return a machine-readable
+    // `status:"unsupported"` (HTTP 200) so the phone reframes it as an in-app notice — never a
+    // "do it on the desktop" deferral. Text-only messages are unchanged for all runtimes.
     if !body.images.is_empty() {
-        if runtime_for_tab(&s.app, &tab_id) != Some(AgentRuntime::Claude) {
+        if !supports_attachments(runtime_for_tab(&s.app, &tab_id)) {
             return Ok(Json(json!({ "status": "unsupported", "reason": "unsupported_runtime",
                 "detail": "This agent can't accept images yet." })));
         }
@@ -4398,13 +4398,19 @@ async fn inject_paths_then_text(
 /// The largest single file the Loom composer copies to an SSH tab's host.
 const MAX_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
 
+/// Runtimes whose TUI accepts staged absolute file/image paths typed ahead of the caption.
+/// Claude Code and Antigravity (`agy`) both read typed image/file paths natively; Codex stays
+/// refused until verified end to end.
+fn supports_attachments(rt: Option<AgentRuntime>) -> bool {
+    matches!(rt, Some(AgentRuntime::Claude | AgentRuntime::Gemini))
+}
+
 /// The paths to type for a Loom composer's attachments: the local files as they are, or on an
 /// SSH tab, copies staged on the remote host over the bridge (the phone's image route, for any
 /// file). The remote copy keeps the file's name after a unique prefix, so the agent sees a
-/// recognisable name and Claude still sniffs images by extension.
+/// recognisable name and Claude/agy still sniff images by extension.
 async fn stage_files_for_tab(app: &Arc<AppState>, tab_id: &str, pty: &str, files: &[String]) -> Result<Vec<String>, Value> {
-    // Typed paths become attachments only in Claude's input box (the phone's image gate).
-    if runtime_for_tab(app, tab_id) != Some(AgentRuntime::Claude) {
+    if !supports_attachments(runtime_for_tab(app, tab_id)) {
         return Err(json!({ "status": "unsupported", "reason": "unsupported_runtime",
             "detail": "This agent can't take attachments yet." }));
     }
@@ -9028,5 +9034,13 @@ mod tests {
             extract_reply_after_prompt(&peer_out, AgentRuntime::Gemini, prompt, sec, Some(400)),
             (Some(sec), None, true)
         );
+    }
+
+    #[test]
+    fn supports_attachments_allows_claude_and_agy_only() {
+        assert!(super::supports_attachments(Some(AgentRuntime::Claude)));
+        assert!(super::supports_attachments(Some(AgentRuntime::Gemini)));
+        assert!(!super::supports_attachments(Some(AgentRuntime::Codex)));
+        assert!(!super::supports_attachments(None));
     }
 }

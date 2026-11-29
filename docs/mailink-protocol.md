@@ -1396,12 +1396,14 @@ shortcut; this guarantees it can't corrupt a TUI mid-prompt.
 - **Free-text message / proactive command** (`POST .../message {text, submit:true}`):
   bracketed-paste `text`, settle, send `\r`. If the tab is busy/dormant it **queues** and
   flushes on the next `Stop`/re-init (same as bridge messages). Returns `queued|delivered`.
-- **Image attachment** (`POST .../message {text?, images:[{data,ext}]}`): the desktop writes each
-  image to a temp file named **`maiterm-mailink-<uuid>.<ext>`** (`mod.rs:974`, via `temp_dir()`)
-  and injects the file path(s) followed by `text` on the same rails — the "raw-path inject". Claude
-  Code does **not** reliably convert a programmatically-typed path into a native `[Image #N]` chip
-  (that's a paste/drag heuristic in the interactive composer), so the path usually stays literal in
-  the persisted user turn as `<path…> <caption>`. **The `maiterm-mailink-` filename stem is a shared
+- **Image attachment** (`POST .../message {text?, images:[{data,ext}]}`): supported for Claude Code
+  and Antigravity (`agy`); other runtimes return `{status:"unsupported", reason:"unsupported_runtime"}`.
+  The desktop writes each image to a temp file named **`maiterm-mailink-<uuid>.<ext>`** (`mod.rs`,
+  via `temp_dir()`) and injects the file path(s) followed by `text` on the same rails — the
+  "raw-path inject". Claude Code does **not** reliably convert a programmatically-typed path into a
+  native `[Image #N]` chip (that's a paste/drag heuristic in the interactive composer), and `agy`
+  reads pasted paths via `read_file`, so the path stays literal in the persisted user turn as
+  `<path…> <caption>`. **The `maiterm-mailink-` filename stem is a shared
   cross-repo contract**: the desktop distiller strips a leading run of these paths from the echoed
   user turn (`transcript.rs` `strip_leading_image_refs`, keyed on that marker) so the persisted echo
   is the bare caption, and the app's `captionFromEcho` strips the same marker for its optimistic
