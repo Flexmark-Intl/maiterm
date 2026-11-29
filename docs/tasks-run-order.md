@@ -151,7 +151,7 @@ returns null at the stop line), `workstreamFinished(order, wsId)`.
   stopped with ‹title› still Active" in the panel. No nagging.
 - Otherwise, in order: if the workstream of the task that just left Active is finished and has
   `reviewer: "agent"` rows → send the **review notice** (§6.4). Else if the stop line was reached
-  → stop. Else `nextRunnable` → send the **next-task notice**. Else → queue finished.
+  → stop. Else `nextRunnable` → send the **next-task notice**. Else, if a review notice was the last thing sent and its rows are still in review, wait one turn end for background reviewers (§7). Else → queue finished, naming what is still in review.
 - **Turning the switch on at an idle agent with nothing Active starts the first task at once**
   (no stop is coming). Turning it on mid-turn waits for the turn to end.
 - **Delivery**: a new `overlordStore.queueTask(id)` beside `startTask`, sharing
@@ -185,9 +185,13 @@ then fires another Stop after it has handled that reviewer's report. So:
 - The commit-and-background wording goes into the review notice only when something else is
   left to start in this run. With nothing left, the agent may as well wait for its reviewers.
 - That first turn end advances to the next workstream as usual.
-- If nothing is left, rows sent for review and still in review keep the queue on, with the
-  reason "Waiting for the agent's review of N tasks". It finishes at the turn end that finds
-  them settled. Before this rule, the queue said "Queue finished" in the middle of the review.
+- If nothing is left and the review notice was the last thing sent, the queue waits one turn
+  end ("Waiting for the agent's review of N tasks") for the background reviewers' report. It
+  finishes at the next turn end either way, and the message says how many are still in the
+  agent's review. It waits only once: a row the agent never settles must not keep the queue on
+  forever. Before this rule, the queue said "Queue finished" in the middle of the review.
+- A row that leaves the agent's review between turn ends gets a fresh review pass if it comes
+  back to Review.
 - A review that sends a row back to To-do makes it runnable again, in its place in the run
   order.
 

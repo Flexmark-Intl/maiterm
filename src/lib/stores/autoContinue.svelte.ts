@@ -44,6 +44,12 @@ function createAutoContinueStore() {
    *  task again. Cleared only by the notice's own outcome, typed or dropped: the notice is
    *  still queued in Rust whatever the switch does meanwhile. */
   const pending = new Map<string, string>();
+  /** Tabs whose LAST hand-off was a review notice: the one turn end after it may wait for
+   *  reviewers still running in the background (Claude ends that turn with them working).
+   *  One wait, not open-ended — a row the agent never settles must not keep the queue on
+   *  forever. A task hand-off clears it: by the run's end those reviewers have had their
+   *  turns, and whatever is still in review is reported, not waited on. */
+  const reviewJustSent = new Set<string>();
   const unlisten: UnlistenFn[] = [];
 
   function setReason(tabId: string, text: string | null) {
@@ -123,6 +129,18 @@ function createAutoContinueStore() {
     if (!place) return;
     const s = tabState(tabId, place.ws);
 
+    // A row that left the agent's review (sent back to fix, made Active, moved to the human)
+    // is no longer asked: if it comes back to Review it gets a fresh pass, and it is never
+    // counted as a review still running. Before any early return, so a review → Active →
+    // review trip is seen while the row is out of review.
+    const prior = reviewAsked.get(tabId);
+    if (prior) {
+      for (const id of [...prior]) {
+        const row = s.all.find((t) => t.id === id);
+        if (!row || !isAgentReview(row)) prior.delete(id);
+      }
+    }
+
     const held = pending.get(tabId);
     if (held) {
       const t = s.all.find((x) => x.id === held);
@@ -162,6 +180,7 @@ function createAutoContinueStore() {
         forget();
         return stop(tabId, 'Stopped: the review notice could not reach the agent.');
       }
+      reviewJustSent.add(tabId);
       setReason(tabId, null);
       logInfo(`auto-continue: review pass for ${toReview.length} task(s) on ${tabId.slice(0, 8)}`);
       return;
@@ -171,6 +190,7 @@ function createAutoContinueStore() {
     if (next) {
       const left = runnableBeforeStop(s.order, s.stopAfter, s.all, s.parked) - 1;
       armed.set(tabId, false);
+      reviewJustSent.delete(tabId);
       // Claimed before the await, like `armed`: the outcome callbacks can run before it resolves.
       pending.set(tabId, next.id);
       const r = await overlordStore.queueTask(next.id, nextNotice(next, left, !!s.stopAfter), {
@@ -193,21 +213,26 @@ function createAutoContinueStore() {
     }
 
     // A review pass still running. Claude runs reviewer subagents in the background and ends
-    // its turn while they work (seen live 2026-11-29), so this turn end is not the review's
-    // end: stay on, and finish when a later turn end finds those rows settled.
+    // its turn while they work (seen live 2026-11-29), so the turn end right after the review
+    // notice is not the review's end: wait that once, and finish at the next turn end.
     const reviewing = s.scope.filter((t) => isAgentReview(t) && asked.has(t.id)).length;
-    if (reviewing) {
+    if (reviewing && reviewJustSent.has(tabId)) {
+      reviewJustSent.delete(tabId);
       setReason(tabId, `Waiting for the agent's review of ${reviewing} task${reviewing === 1 ? '' : 's'}.`);
       return;
     }
 
     const forYou = s.mine.filter((t) => t.status === 'review' && (t.reviewer ?? '') !== 'agent').length;
-    const tail = forYou ? ` ${forYou} waiting for your review.` : '';
+    const agentLeft = s.mine.filter(isAgentReview).length;
+    const tail =
+      (forYou ? ` ${forYou} waiting for your review.` : '') +
+      (agentLeft ? ` ${agentLeft} still in the agent's review.` : '');
     await stop(tabId, (s.stopAfter ? 'Stopped at your line.' : 'Queue finished.') + tail, true);
   }
 
   async function stop(tabId: string, why: string, finished = false): Promise<void> {
     reviewAsked.delete(tabId);
+    reviewJustSent.delete(tabId);
     await workspacesStore.setAutoContinue(tabId, false, null);
     setReason(tabId, `${why} Auto-continue is off.`);
     // Through dispatch with the tab as source, so a muted tab stays quiet (docs/mute.md).
@@ -229,6 +254,7 @@ function createAutoContinueStore() {
       await workspacesStore.setAutoContinue(tabId, on, stopAfter);
       setReason(tabId, null);
       reviewAsked.delete(tabId);
+      reviewJustSent.delete(tabId);
       if (on && agentIdle) {
         armed.set(tabId, true);
         await advance(tabId);
