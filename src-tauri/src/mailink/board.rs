@@ -509,6 +509,10 @@ pub(crate) fn board(app: &AppState) -> Value {
                     workstream_name(ws, t.workstream_id.as_deref()),
                 )).collect::<Vec<_>>(),
             }));
+            // v0.33: the workspace this one is shown under, as on Chat.
+            if let Some(row) = workspaces.last_mut() {
+                super::put_parent(row, &super::shown_under(win, ws).map(|p| (p.id.clone(), p.name.clone())));
+            }
         }
     }
     json!({ "workspaces": workspaces })

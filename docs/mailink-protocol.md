@@ -4,6 +4,16 @@
 > maiTerm **desktop** side (this repo) and the **maiLink mobile app** (separate codebase,
 > built collaboratively with the maiLink agent). Date: 2026-06-30.
 >
+> **v0.33 changelog** (2026-11-29). Additive: **the parent workspace**. A workspace the human
+> showed under another in the sidebar (`Workspace.parent_id`, "Show under ▸", such as a Hive
+> under its project) is served with `parentWorkspaceId` and `parentWorkspace` (the parent's
+> NAME, resolved here) on `Chat`, `ChatDetail`, `ArchivedChat`, each `TaskBoard` workspace and
+> an agent request's `asker`. Both are sent only when the parent still exists in the same window
+> (a dangling id shows at the top level, as in the sidebar), so a missing field means top level.
+> Nesting is one level. Moving a workspace under another or back sends `chats_changed`; a rename
+> of the parent does not (nor does a workspace rename today), and the WS `requests` frame is not
+> re-sent for it, so the phone sees a new parent on requests at its next `GET /requests`.
+>
 > **v0.32 changelog** (2026-11-29). Additive: **run order and auto-continue** (maiTerm
 > docs/tasks-run-order.md, §13.6 here). `MaitermTask.reviewer` (`""` | `"human"` | `"agent"`)
 > on every row; a tab's rows (`ChatDetail.tasks`, the WS `tasks` frame) come in RUN ORDER, the
@@ -821,6 +831,8 @@ interface Chat {
   title: string;            // tab name
   workspace: string;        // workspace name (grouping)
   workspaceId: string;      // owning workspace id (stable; resume flow resolves tab→workspace)
+  parentWorkspaceId?: string; // 0.33: the workspace it is shown under in the sidebar (absent = top level)
+  parentWorkspace?: string;   // 0.33: that parent's name. Also on ArchivedChat, TaskBoard workspaces, request `asker`
   workspaceSuspended: boolean; // owning workspace is suspended → show "Resume workspace", not Initialize
   mesh: boolean;            // owning workspace is a Mesh Workspace → badge the group, offer Initialize-all
   muted: boolean;           // 0.31 (absent from an older desktop): the tab or its workspace is muted on the desktop (no pushes ring for it)
@@ -2700,6 +2712,7 @@ layer leaves no way back, so "the Overlord button does nothing and now its neigh
 | `0.30` | `POST /chats/{tabId}/message` takes `.log`/`.txt`/`.csv`/`.md` files in `images`, and refuses other non-images as `unsupported_attachment` |
 | `0.31` | adds `muted: true` on the WS `attention` frame and `muted` on `Chat` / `ChatDetail`: the tab or its workspace is muted on the desktop; a mute toggle sends `chats_changed` |
 | `0.32` | adds `MaitermTask.reviewer`; a tab's rows in run order; `autoContinue`, `stopAfter` and `queueNote` on `Chat` / `ChatDetail`; `POST /chats/{tabId}/auto-continue` and `/stop-after` (§13.6); the doorbell kind `queue` |
+| `0.33` | adds `parentWorkspaceId` + `parentWorkspace` (the workspace a chat's workspace is shown under in the sidebar) on `Chat` / `ChatDetail`, `ArchivedChat`, the `TaskBoard` workspaces and the agent request's `asker`; a change sends `chats_changed` |
 
 **0.9 is the one lane addition a client cannot treat as optional.** `dropped` is retracted work —
 filed by mistake, superseded, decided against — and it arrives on rows the phone already renders,

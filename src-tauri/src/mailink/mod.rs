@@ -551,7 +551,7 @@ async fn heartbeat(State(s): State<ApiState>) -> Json<Value> {
 /// stopped answering the only question it exists to answer. That is not hypothetical: `windowLabel`,
 /// `rules` and `agentTabIds` were added under an unchanged "0.5" and a phone that assumed them
 /// present crashed its Overlord screen against a desktop that predated them.
-const PROTOCOL_VERSION: &str = "0.32";
+const PROTOCOL_VERSION: &str = "0.33";
 
 /// GET /mailink/v1/chats — the maiLink-native tabs as chats, with live agent state.
 async fn chats_list(
@@ -2956,10 +2956,16 @@ async fn get_requests(State(s): State<ApiState>, headers: HeaderMap) -> Result<J
 /// list, the WS and the doorbell): an excluded tab's name and words never reach the phone. Its
 /// requests are answered on the desktop.
 fn requests_json(app: &AppState) -> Value {
+    let tabs = designated_tabs(app);
     let pending: Vec<Value> = crate::agent_requests::list()
         .iter()
-        .filter(|r| r.status == "pending" && is_designated(app, &r.tab_id))
-        .map(crate::agent_requests::wire)
+        .filter_map(|r| {
+            let meta = tabs.iter().find(|t| t.tab_id == r.tab_id).filter(|_| r.status == "pending")?;
+            let mut v = crate::agent_requests::wire(r);
+            // v0.33: the asker's workspace's parent, read now (the request keeps its own name).
+            put_parent(&mut v["asker"], &meta.parent_workspace);
+            Some(v)
+        })
         .collect();
     json!({ "requests": pending })
 }
@@ -3546,6 +3552,8 @@ async fn ws_event_loop(mut socket: WebSocket, s: ApiState, device: String) {
     let mut mesh: HashMap<String, bool> = HashMap::new();
     // The desktop mute flag (v0.31), diffed like `mesh`: muting moves nothing else.
     let mut muted: HashMap<String, bool> = HashMap::new();
+    // v0.33 the workspace a tab's workspace is shown under, diffed like `mesh`.
+    let mut parents: HashMap<String, Option<String>> = HashMap::new();
     // v0.32 auto-continue: the switch, the stop line and the note, as one key. The engine
     // switching itself off moves none of state/prompt either.
     let mut queue_keys: HashMap<String, String> = HashMap::new();
@@ -3621,6 +3629,7 @@ async fn ws_event_loop(mut socket: WebSocket, s: ApiState, device: String) {
         suspended.insert(tab.clone(), c["workspaceSuspended"].as_bool().unwrap_or(false));
         mesh.insert(tab.clone(), c["mesh"].as_bool().unwrap_or(false));
         muted.insert(tab.clone(), c["muted"].as_bool().unwrap_or(false));
+        parents.insert(tab.clone(), c["parentWorkspaceId"].as_str().map(str::to_string));
         queue_keys.insert(tab.clone(), queue_key(&c));
         asks.insert(tab.clone(), c["asks"].as_u64().unwrap_or(0));
         scripts.insert(tab.clone(), c["scriptsWaiting"].as_u64().unwrap_or(0));
@@ -3812,6 +3821,11 @@ async fn ws_event_loop(mut socket: WebSocket, s: ApiState, device: String) {
                         roster_changed = true;
                     }
                     muted.insert(tab.clone(), is_muted);
+                    let parent = c["parentWorkspaceId"].as_str().map(str::to_string);
+                    if prev.is_some() && parents.get(&tab) != Some(&parent) {
+                        roster_changed = true;
+                    }
+                    parents.insert(tab.clone(), parent);
                     let qk = queue_key(c);
                     if prev.is_some() && queue_keys.get(&tab) != Some(&qk) {
                         roster_changed = true;
@@ -3903,7 +3917,7 @@ async fn ws_event_loop(mut socket: WebSocket, s: ApiState, device: String) {
                 let removed: Vec<String> = last.keys().filter(|k| !current_ids.contains(*k)).cloned().collect();
                 if !removed.is_empty() {
                     roster_changed = true;
-                    for k in removed { last.remove(&k); titles.remove(&k); suspended.remove(&k); mesh.remove(&k); muted.remove(&k); asks.remove(&k); scripts.remove(&k); registered.remove(&k); tools.remove(&k); account_keys.remove(&k); hive_held.remove(&k); }
+                    for k in removed { last.remove(&k); titles.remove(&k); suspended.remove(&k); mesh.remove(&k); muted.remove(&k); parents.remove(&k); asks.remove(&k); scripts.remove(&k); registered.remove(&k); tools.remove(&k); account_keys.remove(&k); hive_held.remove(&k); }
                 }
                 if roster_changed {
                     let _ = socket.send(Message::Text(json!({ "type": "chats_changed" }).to_string().into())).await;
@@ -5391,6 +5405,8 @@ struct TabMeta {
     /// `Tab.stop_after`).
     auto_continue: bool,
     stop_after: Option<String>,
+    /// v0.33: the workspace this one is shown under in the sidebar, `(id, name)` (`shown_under`).
+    parent_workspace: Option<(String, String)>,
     /// A Hive or stack-service tab (`Tab::is_strip_hidden`): never driven by auto-continue.
     strip_hidden: bool,
     runtime: AgentRuntime,
@@ -5410,6 +5426,7 @@ fn designated_tabs(app: &AppState) -> Vec<TabMeta> {
     for win in &data.windows {
         for ws in &win.workspaces {
             let ws_native = ws.mailink_native;
+            let parent = shown_under(win, ws).map(|p| (p.id.clone(), p.name.clone()));
             for pane in &ws.panes {
                 for tab in &pane.tabs {
                     if !matches!(tab.tab_type, TabType::Terminal) {
@@ -5434,6 +5451,7 @@ fn designated_tabs(app: &AppState) -> Vec<TabMeta> {
                         muted: ws.muted || tab.muted,
                         auto_continue: tab.auto_continue,
                         stop_after: tab.stop_after.clone(),
+                        parent_workspace: parent.clone(),
                         strip_hidden: tab.is_strip_hidden(),
                         runtime: tab.runtime.unwrap_or_default(),
                     });
@@ -5442,6 +5460,26 @@ fn designated_tabs(app: &AppState) -> Vec<TabMeta> {
         }
     }
     out
+}
+
+/// v0.33: the workspace `ws` is shown under in the sidebar (`Workspace.parent_id`, a Hive under
+/// its project), when that id names another workspace still in the same window. A dangling id
+/// shows at the top level, as in the sidebar. Nesting is one level.
+pub(crate) fn shown_under<'a>(
+    win: &'a crate::state::workspace::WindowData,
+    ws: &crate::state::workspace::Workspace,
+) -> Option<&'a crate::state::workspace::Workspace> {
+    let pid = ws.parent_id.as_deref()?;
+    win.workspaces.iter().find(|p| p.id == pid && p.id != ws.id)
+}
+
+/// Add v0.33's `parentWorkspaceId` + `parentWorkspace` (the parent's name) to a wire object. A
+/// top-level workspace gets neither: the phone reads a missing field as top level.
+pub(crate) fn put_parent(obj: &mut Value, parent: &Option<(String, String)>) {
+    if let Some((id, name)) = parent {
+        obj["parentWorkspaceId"] = json!(id);
+        obj["parentWorkspace"] = json!(name);
+    }
 }
 
 /// Resolve an ARCHIVED tab id → its owning workspace id (searching every window/workspace's
@@ -5471,7 +5509,7 @@ fn archived_chats(app: &AppState) -> Vec<Value> {
                 if !matches!(tab.tab_type, TabType::Terminal) {
                     continue;
                 }
-                out.push(json!({
+                let mut row = json!({
                     "tabId": tab.id,
                     // The resolved name shown in the archive list (falls back to the raw tab name).
                     "name": tab.archived_name.clone().unwrap_or_else(|| tab.name.clone()),
@@ -5480,7 +5518,9 @@ fn archived_chats(app: &AppState) -> Vec<Value> {
                     "runtime": tab.runtime.map(runtime_key),
                     "archivedAt": tab.archived_at,
                     "cwd": tab.restore_cwd,
-                }));
+                });
+                put_parent(&mut row, &shown_under(win, ws).map(|p| (p.id.clone(), p.name.clone())));
+                out.push(row);
             }
         }
     }
@@ -6769,7 +6809,7 @@ fn build_chat_summaries(app: &AppState) -> Vec<Value> {
         .into_iter()
         .map(|t| {
             let v = tab_view(app, &states, &t.tab_id, t.runtime, now);
-            json!({
+            let mut summary = json!({
                 // v0.13, diffed by the WS ticker as a roster change (chats_changed).
                 "asks": asks.get(&t.tab_id).copied().unwrap_or(0),
                 // v0.15, diffed the same way.
@@ -6799,7 +6839,10 @@ fn build_chat_summaries(app: &AppState) -> Vec<Value> {
                 // §14 — diffed by the WS ticker, which is also how a switch reaches every tab
                 // whose `stale` it flipped: the field is recomputed here each tick.
                 "account": accounts::chat_account(app, &t.tab_id, t.runtime.as_key()),
-            })
+            });
+            // v0.33, diffed by the WS ticker: "Show under ▸" moves nothing else.
+            put_parent(&mut summary, &t.parent_workspace);
+            summary
         })
         .collect()
 }
@@ -6895,6 +6938,7 @@ fn build_chats(app: &AppState) -> Vec<Value> {
                 "tool": v.tool,
                 "detail": v.detail,
             });
+            put_parent(&mut chat, &t.parent_workspace);
             if let Some(meta) = build_meta(app, &t.tab_id) {
                 chat["meta"] = meta;
             }
@@ -6999,6 +7043,8 @@ fn build_chat_detail(app: &AppState, tab_id: &str) -> Option<Value> {
         // v0.25, as on Chat.
         "hive": crate::hive::phone::hive_tab(&app.app_data, tab_id),
     });
+    // v0.33, as on Chat.
+    put_parent(&mut detail, &meta.parent_workspace);
 
     // Per-agent telemetry strip (model + context gauge). See build_meta.
     let ph = std::time::Instant::now();
@@ -8594,6 +8640,47 @@ mod tests {
         assert!(m.workspace_suspended);
         assert_eq!(m.workspace_id, ws_id);
         assert!(m.mesh, "bridge_all surfaces as the mesh flag");
+    }
+
+    /// v0.33: a chat names the workspace its own is shown under, only while that parent exists
+    /// in the same window, and the wire carries neither field at the top level.
+    #[test]
+    fn a_chat_names_its_parent_workspace_only_while_the_parent_is_in_its_window() {
+        use crate::state::workspace::{WindowData, Workspace};
+        let app = AppState::new();
+        let (child_tab, orphan_tab, parent_id) = {
+            let mut data = app.app_data.write();
+            data.preferences.mailink_expose_all = true;
+            let mut win = WindowData::new("main".into());
+            let parent = Workspace::new("maiTerm".into());
+            let mut child = Workspace::new("Hive".into());
+            child.parent_id = Some(parent.id.clone());
+            let mut orphan = Workspace::new("Other".into());
+            // The parent lives in ANOTHER window, so the sidebar shows this at the top level.
+            let elsewhere = Workspace::new("Elsewhere".into());
+            orphan.parent_id = Some(elsewhere.id.clone());
+            for ws in [&mut child, &mut orphan] {
+                ws.panes[0].tabs[0].runtime = Some(AgentRuntime::Claude);
+            }
+            let ids = (child.panes[0].tabs[0].id.clone(), orphan.panes[0].tabs[0].id.clone(), parent.id.clone());
+            win.workspaces.extend([parent, child, orphan]);
+            let mut other = WindowData::new("w2".into());
+            other.workspaces.push(elsewhere);
+            data.windows.extend([win, other]);
+            ids
+        };
+        let metas = designated_tabs(&app);
+        let child = metas.iter().find(|m| m.tab_id == child_tab).unwrap();
+        assert_eq!(child.parent_workspace, Some((parent_id.clone(), "maiTerm".to_string())));
+        let orphan = metas.iter().find(|m| m.tab_id == orphan_tab).unwrap();
+        assert_eq!(orphan.parent_workspace, None);
+
+        let mut row = json!({});
+        put_parent(&mut row, &orphan.parent_workspace);
+        assert!(row.get("parentWorkspaceId").is_none() && row.get("parentWorkspace").is_none());
+        put_parent(&mut row, &child.parent_workspace);
+        assert_eq!(row["parentWorkspace"], "maiTerm");
+        assert_eq!(row["parentWorkspaceId"], parent_id.as_str());
     }
 
     #[test]
