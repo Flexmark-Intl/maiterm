@@ -1717,7 +1717,8 @@ The relay fans out by `platform` (`apns`→JWT/APNs, `fcm`→HTTP-v1/FCM). Same 
 payload either way; `cap` is the per-device capability (below).
 
 - **Payload is content-light.** No prompt text, no terminal output, no cwd — only the tab
-  `title` + `kind` (`permission`/`question`/`idle_done`), which is all the alert renders, plus
+  `title` (sent as `Workspace / Tab` since 2026-11-29, so tabs with the same name in different
+  workspaces read apart; the tab alone when it has no workspace) + `kind` (`permission`/`question`/`idle_done`), which is all the alert renders, plus
   which desktop rang (its certificate fingerprint, and the name the phone gave it — §6.3). Apple
   and the relay learn *that* an agent wants you and which tab, never the prompt. The phone wakes,
   opens the WS over LAN/WireGuard, and pulls the real content.

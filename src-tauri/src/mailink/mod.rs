@@ -7527,6 +7527,21 @@ fn ring_body(
     body
 }
 
+/// A push's title: "Workspace / Tab". The tab alone when its workspace is unknown (a window-level
+/// Overlord ring), unnamed, or already the tab's name.
+fn push_title(workspace: Option<&str>, tab_title: &str) -> String {
+    match workspace.map(str::trim) {
+        Some(ws) if !ws.is_empty() && ws != tab_title.trim() => {
+            if tab_title.trim().is_empty() {
+                ws.to_string()
+            } else {
+                format!("{ws} / {tab_title}")
+            }
+        }
+        _ => tab_title.to_string(),
+    }
+}
+
 /// POST the content-free wake to the shared relay, once per paired device that registered BOTH a
 /// push token and a relay capability (without the cap the multi-tenant relay rejects the wake).
 /// Payload carries ONLY {push_token, platform, env, cap, tab_id, kind, title, server_fp} and,
@@ -7547,6 +7562,17 @@ async fn ring_devices(
         log::debug!("[maiLink] doorbell: tab {tab_id} is muted, no push ({kind})");
         return;
     }
+    // The alert names the chat as "Workspace / Tab": tab names repeat across workspaces
+    // ("core", "Claude Code"), and the alert is all the human has to tell them apart.
+    let workspace = app
+        .app_data
+        .read()
+        .windows
+        .iter()
+        .flat_map(|w| &w.workspaces)
+        .find(|ws| ws.panes.iter().flat_map(|p| &p.tabs).any(|t| t.id == tab_id))
+        .map(|ws| ws.name.clone());
+    let title = &push_title(workspace.as_deref(), title);
     let server_fp = app.mailink_info.read().as_ref().map(|(fp, _)| fp.clone());
     let targets: Vec<(String, String, Option<String>, String, Option<String>)> = app
         .app_data
@@ -7584,6 +7610,16 @@ async fn ring_devices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_push_title_names_the_workspace_before_the_tab() {
+        assert_eq!(push_title(Some("maiTerm"), "core"), "maiTerm / core");
+        // No workspace (a window-level ring), an unnamed one, or one named like the tab.
+        assert_eq!(push_title(None, "Overlord"), "Overlord");
+        assert_eq!(push_title(Some("  "), "core"), "core");
+        assert_eq!(push_title(Some("core"), "core"), "core");
+        assert_eq!(push_title(Some("maiTerm"), ""), "maiTerm");
+    }
 
     #[test]
     fn a_directive_is_found_in_its_own_turn_however_it_was_wrapped() {
