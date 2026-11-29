@@ -50,6 +50,8 @@ function createAutoContinueStore() {
    *  forever. A task hand-off clears it: by the run's end those reviewers have had their
    *  turns, and whatever is still in review is reported, not waited on. */
   const reviewJustSent = new Set<string>();
+  /** Bumped when rows are asked, so the watcher below starts tracking them. */
+  let askedVersion = $state(0);
   const unlisten: UnlistenFn[] = [];
 
   function setReason(tabId: string, text: string | null) {
@@ -129,9 +131,9 @@ function createAutoContinueStore() {
     if (!place) return;
     const s = tabState(tabId, place.ws);
 
-    // Each `Review: agent` row is asked once per run. One the review sends back to work counts
-    // a round (`settleReviewer`), so when it returns to Review it is the human's, not a
-    // second agent pass — that rule, not this engine, is what stops review loops.
+    // An asked row stays asked only while it is in `Review: agent`; the watcher in `init`
+    // drops it the moment any writer moves it out, so a row that comes back gets a fresh pass.
+    // Loops are stopped by `settleReviewer` (the agent's second review is the human's).
 
     const held = pending.get(tabId);
     if (held) {
@@ -162,6 +164,7 @@ function createAutoContinueStore() {
       armed.set(tabId, false);
       for (const t of toReview) asked.add(t.id);
       reviewAsked.set(tabId, asked);
+      askedVersion++;
       const forget = () => { for (const t of toReview) reviewAsked.get(tabId)?.delete(t.id); };
       const ok = await overlordStore.tellTab(tabId, reviewNotice(name, toReview, !!nextRunnable(s.order, s.stopAfter, s.all, s.parked)), 'auto_continue_review', () => {
         // Held, then dropped undelivered: these rows were never asked after all.
@@ -214,7 +217,7 @@ function createAutoContinueStore() {
       return;
     }
 
-    const forYou = s.mine.filter((t) => t.status === 'review' && (t.reviewer ?? '') !== 'agent').length;
+    const forYou = s.scope.filter((t) => t.status === 'review' && (t.reviewer ?? '') !== 'agent').length;
     const agentLeft = s.scope.filter(isAgentReview).length;
     const tail =
       (forYou ? ` ${forYou} waiting for your review.` : '') +
@@ -268,6 +271,7 @@ function createAutoContinueStore() {
       const asked = reviewAsked.get(tabId) ?? new Set<string>();
       for (const t of rows) asked.add(t.id);
       reviewAsked.set(tabId, asked);
+      askedVersion++;
       const forget = () => { for (const t of rows) reviewAsked.get(tabId)?.delete(t.id); };
       const ok = await overlordStore.tellTab(tabId, reviewNotice(name, rows, false), 'review_now', forget);
       if (!ok) {
@@ -278,6 +282,23 @@ function createAutoContinueStore() {
     },
 
     async init() {
+      // Forget an asked row at the EDGE where it leaves `Review: agent` — whoever moves it
+      // (the agent, the panel, the phone) and however quickly it comes back. Sampling this at
+      // turn ends missed a row fixed and returned within one turn, and the panel's own status
+      // writes never pass through `settleReviewer`. Every task write replaces the store's map
+      // (`commit`), so each one re-runs this.
+      unlisten.push($effect.root(() => {
+        $effect(() => {
+          void askedVersion;
+          if (!reviewAsked.size) return;
+          for (const set of reviewAsked.values()) {
+            for (const id of [...set]) {
+              const hit = tasksStore.findAnywhere(id);
+              if (!hit || !isAgentReview(hit.task)) set.delete(id);
+            }
+          }
+        });
+      }));
       unlisten.push(
         await listen<{ tab_id: string | null; gate_held?: boolean; error?: string | null }>('agent-hook-stop', (e) => {
           const { tab_id, gate_held, error } = e.payload;

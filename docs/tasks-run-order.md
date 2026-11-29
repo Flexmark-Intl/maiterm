@@ -123,7 +123,7 @@ Overlapping the next task with running reviewers (§7): yes, after steps 1–5 w
   agent review pass. `"agent"` is STAMPED when a task moves into `review` without a reviewer
   (MCP `updateTasks` and the panel), per the decided default.
 - `Task.review_rounds: u32`, `serde(default)`. Incremented when an agent review sends a task
-  back to `todo`. A second agent review of the same task is turned into `reviewer: "human"`
+  back to `todo` or `active`. A second agent review of the same task is turned into `reviewer: "human"`
   by maiTerm, so an agent can't loop on its own reviews.
 - `Tab.auto_continue: bool` and `Tab.stop_after: Option<String>` (task id), `serde(default)`.
   Reload carries them (whole-record carry). Duplicate / clone clears both
@@ -190,9 +190,11 @@ then fires another Stop after it has handled that reviewer's report. So:
   finishes at the next turn end either way, and the message says how many are still in the
   agent's review. It waits only once: a row the agent never settles must not keep the queue on
   forever. Before this rule, the queue said "Queue finished" in the middle of the review.
-- Each `Review: agent` row is asked once per run. A review that sends a row back to work
-  (To-do or Active) counts a round, so when the row returns to Review it is `Review: you`:
-  the human gets the second look, never another agent pass.
+- A row stays "asked" only while it is in `Review: agent`. The engine forgets it the moment
+  any writer moves it out (the agent, the panel, the phone). A watcher on the task store does
+  this, rather than a check at turn ends, so a row that comes back gets a fresh pass. What
+  stops review loops is `settleReviewer`: an agent review that sends a row back to work
+  (To-do or Active) counts a round, and the row's next review is `Review: you`.
 - A review that sends a row back to To-do makes it runnable again, in its place in the run
   order.
 
