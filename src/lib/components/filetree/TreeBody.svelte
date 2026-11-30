@@ -213,10 +213,16 @@
     return i >= 0 ? rows[i] : null;
   }
 
+  const opensGitDiff = $derived(fileTreeStore.viewMode === 'changed');
+
   function activate(r: Row, mode: 'preview' | 'pin' | 'side') {
     if (r.kind === 'm') return;
     if (isFolderKind(r.kind)) {
       if (mode !== 'side' && isExpandable(r)) fileTreeStore.toggle(r.key);
+      return;
+    }
+    if (opensGitDiff && mode !== 'side') {
+      void fileTreeStore.compareWithHead(r.key);
       return;
     }
     void fileTreeStore.openFile(r.key, mode, mode === 'preview');
@@ -317,7 +323,7 @@
     // when previews are on, keeping the keyboard here (§10.5).
     if (!isFolderKind(r.kind)) {
       const preview = preferencesStore.fileTreePreviewTabs;
-      void fileTreeStore.openFile(r.key, preview ? 'preview' : 'pin', preview);
+      if (!opensGitDiff || e.detail <= 1) activate(r, preview ? 'preview' : 'pin');
     }
   }
 
@@ -325,7 +331,7 @@
     if (r.kind === 'm') return;
     if (isFolderKind(r.kind)) {
       if (isExpandable(r)) fileTreeStore.toggle(r.key);
-    } else {
+    } else if (!opensGitDiff) {
       void fileTreeStore.openFile(r.key, 'pin');
     }
   }
@@ -401,9 +407,9 @@
     const items: MenuItem[] = [];
     if (single && !folder) {
       items.push(
-        { label: 'Open', shortcut: '↩', action: () => void fileTreeStore.openFile(r.key, 'pin') },
+        { label: 'Open', shortcut: opensGitDiff ? undefined : '↩', action: () => void fileTreeStore.openFile(r.key, 'pin') },
         { label: 'Open to the Side', shortcut: `${modSymbol}↩`, action: () => void fileTreeStore.openFile(r.key, 'side') },
-        { label: 'Open Preview', shortcut: 'Space', action: () => void fileTreeStore.openFile(r.key, 'preview', true) },
+        { label: 'Open Preview', shortcut: opensGitDiff ? undefined : 'Space', action: () => void fileTreeStore.openFile(r.key, 'preview', true) },
       );
       if (!remote) items.push({ label: 'Open With Default App', action: () => void fileTreeStore.openWithDefaultApp(r.key) });
       items.push(SEP);
@@ -430,7 +436,7 @@
     );
     items.push(SEP, ...writeItems(r, rels, single, folder));
     const compare: MenuItem[] = [];
-    if (single && !folder && fileTreeStore.gitOn) compare.push({ label: 'Compare with HEAD', action: () => void fileTreeStore.compareWithHead(r.key) });
+    if (single && !folder && fileTreeStore.gitOn) compare.push({ label: 'Compare with HEAD', shortcut: opensGitDiff ? '↩' : undefined, action: () => void fileTreeStore.compareWithHead(r.key) });
     // Against what the file held before an agent's first edit (§14). With two agents, one
     // pair per agent, named.
     if (single && !folder) {
