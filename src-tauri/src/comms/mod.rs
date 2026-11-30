@@ -2360,6 +2360,7 @@ mod tests {
             claude_gate: Default::default(),
             model: None,
             finished_a_turn: false,
+            interrupted: false,
             connection_id: None,
         };
         {

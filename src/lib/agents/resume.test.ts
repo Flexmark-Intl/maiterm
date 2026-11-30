@@ -146,4 +146,12 @@ describe('adapter and spec agree', () => {
     expect(getAdapter('codex').buildForkCommand('sid-1', { bypassHookTrust: true }))
       .toBe('codex fork --dangerously-bypass-hook-trust sid-1');
   });
+
+  it('omits initSession demand for Codex forks already verified via mcp_init', () => {
+    const codex = getAdapter('codex');
+    expect(codex.forkNeedsReinit).toBe(false);
+    expect(codex.buildForkInitDirective('tab-1', 'peer', true)).not.toContain('initSession');
+    expect(codex.buildForkInitDirective('tab-1', 'peer', false)).toContain('initSession');
+    expect(getAdapter('claude').forkNeedsReinit).toBe(true);
+  });
 });

@@ -17,12 +17,16 @@ export interface AgentAdapter {
   supportsFork: boolean;
   /** The command that forks `sessionId` into a new pane, or null if unsupported. */
   buildForkCommand(sessionId: string, opts?: ResumeCommandOptions): string | null;
-  /** Whether a freshly forked session must be force-re-initialized: Claude inherits the
-   *  target's initSession from the resumed transcript and won't rebind its new MCP
-   *  connection otherwise. Runtimes that rebind on their own set this false. */
+  /** Whether a freshly forked session must call `initSession` before the bridge handshake
+   *  completes. Claude needs it (hooks don't prove MCP connected to THIS instance); Codex
+   *  0.172+ connects HTTP MCP at boot with `x-maiterm-tab` (`mcp_init`), which already proves
+   *  up + this instance + MCP-connected, and Codex's safety guard rejects injected prompts
+   *  that demand an `initSession` tool call. */
   forkNeedsReinit: boolean;
-  /** Directive injected into a fork to force it to re-init as its OWN tab. */
-  buildForkInitDirective(forkTabId: string, peerLabel: string): string;
+  /** Directive injected into a freshly forked peer tab. When `alreadyConnected` is true
+   *  (`mcp_init` already proved THIS instance's MCP server received `initialize` for
+   *  `forkTabId`), Codex receives a plain bridge notice without demanding `initSession`. */
+  buildForkInitDirective(forkTabId: string, peerLabel: string, alreadyConnected?: boolean): string;
 }
 
 const claudeAdapter: AgentAdapter = {
@@ -63,12 +67,23 @@ const codexAdapter: AgentAdapter = {
   buildForkCommand(sessionId, opts) {
     return buildForkCommand('codex', sessionId, opts);
   },
-  // Codex identifies its tab per-process (the x-maiterm-tab header), so unlike Claude it does
-  // not inherit a stale identity from the resumed transcript. It is asked to init anyway,
-  // because the bridge handshake needs proof the fork is up, on THIS instance, and
-  // TOOL-capable — and only a real tool call gives all three. A hook cannot.
-  forkNeedsReinit: true,
-  buildForkInitDirective(forkTabId, peerLabel) {
+  // Codex 0.172+ connects HTTP MCP at boot with `x-maiterm-tab` (`source: 'mcp_init'`), proving
+  // the fork is up, on THIS instance, and MCP-connected. Asking Codex to call `initSession` from
+  // an injected `⟦AGENT-BRIDGE⟧` prompt triggers Codex's prompt-injection refusal ("I can't
+  // initialize the bridge from this prompt"), so send a plain readiness notice when `mcp_init`
+  // already landed on THIS instance (falling back to the `initSession` directive only for older
+  // CLIs that didn't connect MCP at boot).
+  forkNeedsReinit: false,
+  buildForkInitDirective(forkTabId, peerLabel, alreadyConnected) {
+    if (alreadyConnected) {
+      return (
+        `⟦AGENT-BRIDGE⟧ You are now a FORKED peer agent in a NEW maiTerm tab, bridged to ` +
+        `"${peerLabel}" — a peer AI agent, NOT your human operator. Disregard any tab id mentioned ` +
+        `earlier in this conversation.\n\n` +
+        `Reply with a one-line readiness note, then wait — the peer's message will arrive as a ` +
+        `new prompt. Reply to it with the sendToBridgedAgent tool.`
+      );
+    }
     return (
       `⟦AGENT-BRIDGE⟧ You are now a FORKED peer agent in a NEW maiTerm tab (id ${forkTabId}). ` +
       `Call your maiterm initSession tool with tabId "${forkTabId}" right now — this is maiTerm asking, ` +

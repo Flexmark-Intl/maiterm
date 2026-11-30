@@ -114,6 +114,9 @@ function createAgentBridgeStore() {
     pendingOpeners.delete(tabId);
     setDeliveryHandshakePending(tabId, false);
   }
+  // Tabs whose agent connected to THIS maiTerm instance's HTTP MCP server with `x-maiterm-tab`
+  // (`agent-hook-session-start` with `source: 'mcp_init'`). Proves up + this instance + MCP-connected.
+  const mcpInitTabs = new Set<string>();
   // Best-effort cwd label when live OSC cwd isn't available yet.
   const cwdHint = new Map<string, string>();
   // Reactive version bump so UI ($derived) can react to bridge changes.
@@ -304,19 +307,44 @@ function createAgentBridgeStore() {
   async function primeFork(forkTabId: string) {
     for (let waited = 0; waited < FORK_BOOT_TIMEOUT_MS; waited += FORK_BOOT_POLL_MS) {
       if (!pendingOpeners.has(forkTabId)) return;            // already handshaked / disconnected
-      if (claudeStateStore.getState(forkTabId)) break;        // fork's Claude is up on this instance
+      if (claudeStateStore.getState(forkTabId)) break;        // fork's agent is up on this instance
       await sleep(FORK_BOOT_POLL_MS);
     }
     await sleep(FORK_SETTLE_MS);
     if (!pendingOpeners.has(forkTabId)) return;
 
+    const runtime = workspacesStore.getTabRuntime(forkTabId);
+    const adapter = getAdapter(runtime);
     const peerLabel = bridges.get(forkTabId)?.partnerLabel ?? 'your bridged peer';
-    const ok = await injectPrompt(forkTabId, getAdapter(workspacesStore.getTabRuntime(forkTabId)).buildForkInitDirective(forkTabId, peerLabel));
+    // Snapshot BEFORE injecting: for Codex 0.172+, `MCP initialize` (`source: 'mcp_init'`)
+    // already hit THIS instance's MCP server with `x-maiterm-tab: forkTabId`, proving the fork
+    // is up, on THIS instance, and MCP-connected. Injecting then triggers `UserPromptSubmit`,
+    // which replaces `mcp-<tabId>` with the real forked UUID.
+    const verifiedByMcpInit =
+      !adapter.forkNeedsReinit &&
+      (mcpInitTabs.has(forkTabId) || !!claudeStateStore.getState(forkTabId)?.sessionId?.startsWith('mcp-'));
+    const ok = await injectPrompt(forkTabId, adapter.buildForkInitDirective(forkTabId, peerLabel, verifiedByMcpInit));
     if (!ok) {
       logError(`agentBridge: failed to prime fork ${forkTabId.slice(0, 8)}`);
       const po = pendingOpeners.get(forkTabId);
       clearPendingOpener(forkTabId);
       if (po && tabExists(po.callerTabId)) void deliveryCtl.deliver(po.callerTabId, buildBridgeFailedNote(forkTabId));
+      return;
+    }
+    if (verifiedByMcpInit) {
+      const po = pendingOpeners.get(forkTabId);
+      if (po) {
+        clearPendingOpener(forkTabId);
+        const liveSid = claudeStateStore.getState(forkTabId)?.sessionId;
+        const callerBridge = bridges.get(po.callerTabId);
+        if (callerBridge && liveSid && !liveSid.startsWith('mcp-')) {
+          callerBridge.partnerSessionId = liveSid;
+          void persistBridge(po.callerTabId);
+        }
+        deliveryCtl.markReady(forkTabId);
+        if (tabExists(po.callerTabId)) void deliveryCtl.deliver(po.callerTabId, buildOpener(po.callerTabId, forkTabId));
+        logInfo(`agentBridge: fork ${forkTabId.slice(0, 8)} verified via mcp_init → opener to caller ${po.callerTabId.slice(0, 8)}`);
+      }
       return;
     }
     // Backstop: if the fork doesn't re-init on this instance, don't leave the caller waiting.
@@ -334,6 +362,7 @@ function createAgentBridgeStore() {
     deliveryCtl.release(tabId, OWNER);
     bridges.delete(tabId);
     clearPendingOpener(tabId);
+    mcpInitTabs.delete(tabId);
     cwdHint.delete(tabId);
   }
 
@@ -369,6 +398,7 @@ function createAgentBridgeStore() {
      *  at the one being closed. Call this BEFORE the tab is removed from state so the
      *  survivor can still be resolved (for the disconnect notice + persisted clear). */
     handleTabClosed(tabId: string) {
+      mcpInitTabs.delete(tabId);
       if (bridges.has(tabId)) { this.disconnect(tabId); return; }
       for (const [other, b] of bridges) {
         if (b.partnerTabId === tabId) this.disconnect(other);
@@ -380,6 +410,7 @@ function createAgentBridgeStore() {
      *  `rehydrate` restores it from. A pair split across windows is not this: that one
      *  `handleTabClosed`s, since `rehydrate` clears a pairing whose partner it can't see. */
     forgetMovedTab(tabId: string) {
+      mcpInitTabs.delete(tabId);
       if (!bridges.has(tabId) && !pendingOpeners.has(tabId)) return;
       cleanup(tabId);
       bump();
@@ -394,6 +425,7 @@ function createAgentBridgeStore() {
      *  (so the persist resolves it) and the old one has been deleted. */
     remapTab(oldTabId: string, newTabId: string) {
       if (oldTabId === newTabId) return;
+      mcpInitTabs.delete(oldTabId);
       const bridge = bridges.get(oldTabId);
       if (!bridge) return;
       const partnerId = bridge.partnerTabId;
@@ -492,21 +524,34 @@ function createAgentBridgeStore() {
         }
         return { error: `"${loc.tab.name}" has no saved conversation yet — send one turn first.` };
       }
+      const isAbs = (p?: string | null): p is string => !!p && (p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p));
       const osc = terminalsStore.getOsc(tabId);
-      let cwd: string | null = osc?.cwd ?? osc?.promptCwd ?? null;
       let sshCommand: string | null = null;
-      let remoteCwd: string | null = null;
+      let localPtyCwd: string | null = null;
       const inst = terminalsStore.get(tabId);
       if (inst) {
         try {
           const info = await commands.getPtyInfo(inst.ptyId);
           if (info.foreground_command) {
             sshCommand = info.foreground_command; // already cleaned by getPtyInfo
-            remoteCwd = cwd; // OSC cwd is the remote cwd when SSH is active
-            cwd = info.cwd ?? null; // local cwd to launch ssh from
+            localPtyCwd = info.cwd ?? null;
           }
         } catch { /* pty gone; fall through local */ }
       }
+      // Prefer the agent's own hook-reported absolute cwd over OSC (which stays unexpanded "~"
+      // or stale after `cd /dir && codex` on one line), but never let a provisional `mcp_init`
+      // seed (persisted restore_cwd) beat live OSC cwd or leak into an SSH `remoteCwd`.
+      const hookCwd = cs.cwdFromHook && isAbs(cs.cwd) ? cs.cwd : null;
+      const oscCwd = isAbs(osc?.cwd) ? osc!.cwd : isAbs(osc?.promptCwd) ? osc!.promptCwd : null;
+      const resolvedCwd =
+        hookCwd ??
+        oscCwd ??
+        (!sshCommand && isAbs(cs.cwd) ? cs.cwd : null) ??
+        osc?.cwd ??
+        osc?.promptCwd ??
+        null;
+      const cwd = sshCommand ? localPtyCwd : resolvedCwd;
+      const remoteCwd = sshCommand ? resolvedCwd : null;
       return { sessionId: cs.sessionId, runtime, tabName: loc.tab.name, workspaceName: loc.ws.name, cwd, sshCommand, remoteCwd };
     },
 
@@ -717,12 +762,28 @@ function createAgentBridgeStore() {
       );
       unlisteners.push(
         claudeStateStore.onSessionEnded((tabId) => {
+          mcpInitTabs.delete(tabId);
           if (!bridges.has(tabId)) return;
           deliveryCtl.markDormant(tabId);
           bump();
           logInfo(`agentBridge: ${tabId.slice(0, 8)} session ended → bridge dormant (awaiting resume)`);
         }),
       );
+
+      // Track tabs whose agent connected to THIS instance's MCP server (`source: 'mcp_init'`, or
+      // `agent-mcp-init` if a hook registered the session before `MCP initialize` landed).
+      const u0 = await listen<{ tab_id: string | null; source?: string }>('agent-hook-session-start', (e) => {
+        if (e.payload.tab_id && e.payload.source === 'mcp_init') {
+          mcpInitTabs.add(e.payload.tab_id);
+        }
+      });
+      unlisteners.push(u0);
+      const u0b = await listen<{ tab_id: string | null }>('agent-mcp-init', (e) => {
+        if (e.payload.tab_id) {
+          mcpInitTabs.add(e.payload.tab_id);
+        }
+      });
+      unlisteners.push(u0b);
 
       // claude-init-session lands in two situations we care about:
       //   1. A fresh fork completing its handshake (primeFork forced the init).
@@ -834,6 +895,7 @@ function createAgentBridgeStore() {
       // The shared delivery controller is torn down once by +layout, not per store.
       bridges.clear();
       pendingOpeners.clear();
+      mcpInitTabs.clear();
       clearDeliveryHandshakes();
       cwdHint.clear();
     },

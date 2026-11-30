@@ -83,6 +83,11 @@ export interface AgentTabSession {
    *  IPC call per tab (docs/file-tree.md §4.3). Absent when the start event carried none (the
    *  initSession re-emit) and no earlier start of the same session did. */
   cwd?: string;
+  /** True when `cwd` came from an authoritative agent hook (`SessionStart` / `UserPromptSubmit`),
+   *  false/absent when seeded provisionally from persisted tab metadata (`source: 'mcp_init'` or
+   *  reload backfill). Lets `forkTarget` prefer real hook cwd over stale OSC `"~"` without
+   *  letting a stale `restore_cwd` override live OSC cwd or leak into SSH `remoteCwd`. */
+  cwdFromHook?: boolean;
   /** Only while idle: the turn that ended was a StopFailure, of this kind (`authentication_failed`,
    *  `overloaded`, …). The next state change drops it. */
   failure?: string;
@@ -275,9 +280,10 @@ function createAgentStateStore() {
     // A new session (start, /clear) is a fresh stretch of idle even when the old one was idle.
     const sameIdleStretch = !freshStart && state === 'idle' && current?.state === 'idle' && current.sessionId === sessionId;
     const idleSince = state !== 'idle' ? undefined : sameIdleStretch ? current?.idleSince : Date.now();
-    // Only SessionStart reports the folder; every later state change of the same session keeps it.
+    // Only SessionStart / UserPromptSubmit report the folder; every later state change of the same session keeps it.
     const cwd = current?.sessionId === sessionId ? current.cwd : undefined;
-    sessions.set(tabId, { runtime, sessionId, state, toolName, toolDetail, read, updatedAt, idleSince, cwd });
+    const cwdFromHook = current?.sessionId === sessionId ? current.cwdFromHook : undefined;
+    sessions.set(tabId, { runtime, sessionId, state, toolName, toolDetail, read, updatedAt, idleSince, cwd, cwdFromHook });
 
     // Propagate permission state to activityStore tab state so workspace sidebar shows alert.
     // Clear alert when leaving permission state (but only if we set it).
@@ -607,8 +613,10 @@ function createAgentStateStore() {
         } else {
           openBeforeCompact.delete(tab_id);
           readBeforeCompact.delete(tab_id);
-          started = 'idle';
-          mainTurnOpen.set(tab_id, false);
+          // Auto-registration on `Stop`/`StopFailure` passes `source === 'resume'` + `active === true`
+          // so the immediately following `agent-hook-stop` transitions active → idle (unread).
+          started = source === 'resume' && active === true ? 'active' : 'idle';
+          mainTurnOpen.set(tab_id, started === 'active');
         }
         // Only a mid-turn compaction is activity; a start, resume, or idle compaction is not
         // (see `updatedAt`). `freshStart` is false on idle compaction so an already-idle tab keeps
@@ -617,8 +625,9 @@ function createAgentStateStore() {
         // Keep the folder the hook reported (the field is the runtime's, so check its type).
         if (typeof cwd === 'string' && cwd) {
           const s = sessions.get(tab_id);
-          if (s && s.cwd !== cwd) {
-            sessions.set(tab_id, { ...s, cwd });
+          const fromHook = source !== 'mcp_init';
+          if (s && (s.cwd !== cwd || s.cwdFromHook !== fromHook)) {
+            sessions.set(tab_id, { ...s, cwd, cwdFromHook: fromHook });
           }
         }
         // ...and mark that idle READ: "idle + unread" is the finished-something-you-have-not-
@@ -666,8 +675,8 @@ function createAgentStateStore() {
       });
       unlisteners.push(u3);
 
-      const u4 = await listen<{ session_id: string; tab_id: string | null; runtime?: string }>('agent-hook-user-prompt', (e) => {
-        const { session_id, tab_id } = e.payload;
+      const u4 = await listen<{ session_id: string; tab_id: string | null; runtime?: string; cwd?: unknown }>('agent-hook-user-prompt', (e) => {
+        const { session_id, tab_id, cwd } = e.payload;
         if (!tab_id) return;
         openBeforeCompact.delete(tab_id);
         readBeforeCompact.delete(tab_id);
@@ -675,6 +684,12 @@ function createAgentStateStore() {
         clearAsks(tab_id);
         // Clear tool state — new prompt means previous operation ended (possibly interrupted)
         setState(tab_id, session_id, 'active', undefined, undefined, runtimeOf(e.payload));
+        if (typeof cwd === 'string' && cwd) {
+          const s = sessions.get(tab_id);
+          if (s && (s.cwd !== cwd || !s.cwdFromHook)) {
+            sessions.set(tab_id, { ...s, cwd, cwdFromHook: true });
+          }
+        }
         setVariable(tab_id, 'claudeAction', '');
       });
       unlisteners.push(u4);

@@ -3792,7 +3792,7 @@ async fn ws_event_loop(mut socket: WebSocket, s: ApiState, device: String) {
                 // Summaries, not full chats: this fires forever at 1.5s, and the full build's
                 // scrollback + per-tab transcript reads were constant background lock pressure.
                 // The rare transitioning tab is enriched below.
-                let chats = build_chat_summaries(&s.app);
+                let (chats, interrupted_tabs) = build_chat_summaries_with_interrupted(&s.app);
                 let mut current_ids = std::collections::HashSet::new();
                 let mut roster_changed = false;
                 for c in &chats {
@@ -3912,7 +3912,10 @@ async fn ws_event_loop(mut socket: WebSocket, s: ApiState, device: String) {
                         // being created for the first time, must not announce "finished".
                         // A held Hive prompt that became the human's too: the attention frame's
                         // `prompt` is the card, now respondable, with no follow-up GET.
-                        if released || rings_attention(prev.as_deref(), prev_reg, &key, c["registered"].as_bool().unwrap_or(true)) {
+                        if released
+                            || (rings_attention(prev.as_deref(), prev_reg, &key, c["registered"].as_bool().unwrap_or(true))
+                                && !(st == "idle" && c["prompt"].is_null() && interrupted_tabs.contains(&tab)))
+                        {
                             let ev = attention_event(&s.app, &tab, &st, c["title"].as_str().unwrap_or_default());
                             if socket.send(Message::Text(ev.to_string().into())).await.is_err() {
                                 return;
@@ -5569,40 +5572,69 @@ struct SessionState {
     /// and "alive at an empty prompt", and the second is the resting state of every tab after a
     /// restart. See `AgentSessionInfo::finished_a_turn`.
     finished: bool,
+    /// True when the winning session row ended its last turn via `HookPhase::Interrupt` (Esc).
+    /// Snapshotted alongside `finished` so WS attention frames and the push doorbell never suffer
+    /// a TOCTOU race across `.await`s or tie-break divergence from `session_states`.
+    interrupted: bool,
 }
 
 /// tab_id → its `SessionState`, choosing the most attention-worthy session if a tab somehow has
-/// more than one tracked session.
+/// more than one tracked session. Among idle rows (`WaitingInput` vs `Stopped`), prefers the most
+/// recently seen session (`agent_session_seen`) so a stale interrupted `WaitingInput` row cannot
+/// shadow a newer normally-stopped row's `finished` flag.
 fn session_states(app: &AppState) -> HashMap<String, SessionState> {
-    let sessions = app.agent_sessions.read();
-    let mut map: HashMap<String, SessionState> = HashMap::new();
-    for sess in sessions.values() {
-        let candidate = || SessionState {
-            state: sess.state,
-            runtime: sess.runtime,
-            // An open ask IS the session's tool for every reader here, whatever started since. A
-            // background subagent's hooks carry the parent's session id, so its next call
-            // rewrote `tool_name` while the parent's AskUserQuestion stayed open: the question
-            // vanished from every surface and an answer sent then was refused as stale.
-            // `pending_question` already survives those calls (server.rs, PreToolUse).
-            tool: if sess.pending_question.is_some() {
-                Some("AskUserQuestion".to_string())
-            } else {
-                sess.tool_name.clone()
-            },
-            // The detail belongs to the tool: never the subagent's command beside the ask.
-            detail: if sess.pending_question.is_some() { None } else { sess.tool_detail.clone() },
-            finished: sess.finished_a_turn,
-        };
-        map.entry(sess.tab_id.clone())
-            .and_modify(|cur| {
-                if rank(sess.state) > rank(cur.state) {
-                    *cur = candidate();
-                }
+    let rows: Vec<(String, String, SessionState)> = {
+        let sessions = app.agent_sessions.read();
+        sessions
+            .iter()
+            .map(|(sid, sess)| {
+                let st = SessionState {
+                    state: sess.state,
+                    runtime: sess.runtime,
+                    // An open ask IS the session's tool for every reader here, whatever started since. A
+                    // background subagent's hooks carry the parent's session id, so its next call
+                    // rewrote `tool_name` while the parent's AskUserQuestion stayed open: the question
+                    // vanished from every surface and an answer sent then was refused as stale.
+                    // `pending_question` already survives those calls (server.rs, PreToolUse).
+                    tool: if sess.pending_question.is_some() {
+                        Some("AskUserQuestion".to_string())
+                    } else {
+                        sess.tool_name.clone()
+                    },
+                    // The detail belongs to the tool: never the subagent's command beside the ask.
+                    detail: if sess.pending_question.is_some() { None } else { sess.tool_detail.clone() },
+                    finished: sess.finished_a_turn && !sess.interrupted,
+                    interrupted: sess.interrupted,
+                };
+                (sid.clone(), sess.tab_id.clone(), st)
             })
-            .or_insert_with(candidate);
+            .collect()
+    };
+    let seen = app.agent_session_seen.read();
+    let priority = |sid: &str, state: AgentSessionState| {
+        let attention = match state {
+            AgentSessionState::WaitingPermission => 2u8,
+            AgentSessionState::Active => 1u8,
+            AgentSessionState::WaitingInput | AgentSessionState::Stopped => 0u8,
+        };
+        (attention, seen.get(sid).copied(), rank(state))
+    };
+    let mut best: HashMap<String, (String, SessionState)> = HashMap::new();
+    for (sid, tab_id, st) in rows {
+        match best.entry(tab_id) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert((sid, st));
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                if (priority(&sid, st.state), sid.as_str())
+                    > (priority(&o.get().0, o.get().1.state), o.get().0.as_str())
+                {
+                    *o.get_mut() = (sid, st);
+                }
+            }
+        }
     }
-    map
+    best.into_iter().map(|(tab_id, (_, st))| (tab_id, st)).collect()
 }
 
 /// What the roster shows for one tab: its tracked session when it has one, else the liveness
@@ -6813,13 +6845,23 @@ fn suspended_at_ms(app: &AppState, tab_id: &str) -> Option<u64> {
 /// tail read, and only for tabs with no session entry. Tabs that actually transition get
 /// enriched on demand (enriched_chat_state_event); full builds remain for REST + the
 /// once-per-connection WS snapshot.
+#[cfg(test)]
 fn build_chat_summaries(app: &AppState) -> Vec<Value> {
+    build_chat_summaries_with_interrupted(app).0
+}
+
+fn build_chat_summaries_with_interrupted(app: &AppState) -> (Vec<Value>, HashSet<String>) {
     let states = session_states(app);
+    let interrupted_tabs: HashSet<String> = states
+        .iter()
+        .filter(|(_, st)| st.interrupted)
+        .map(|(tab_id, _)| tab_id.clone())
+        .collect();
     let now = now_ms();
     let asks = board::asks_by_tab(app);
     let scripts = follow_ups::waiting_by_tab(app);
     let requests = crate::agent_requests::waiting_by_tab();
-    designated_tabs(app)
+    let summaries = designated_tabs(app)
         .into_iter()
         .map(|t| {
             let v = tab_view(app, &states, &t.tab_id, t.runtime, now);
@@ -6858,7 +6900,8 @@ fn build_chat_summaries(app: &AppState) -> Vec<Value> {
             put_parent(&mut summary, &t.parent_workspace);
             summary
         })
-        .collect()
+        .collect();
+    (summaries, interrupted_tabs)
 }
 
 fn build_chats(app: &AppState) -> Vec<Value> {
@@ -7440,7 +7483,7 @@ async fn doorbell_loop(app: Arc<AppState>) {
         // when it must ring). The full build_chats here was the fixed-interval "chat-list storm":
         // scrollback + per-tab transcript reads for 100 tabs, every 2s, holding the scrollback
         // mutex ~40% of wall-clock so every human-initiated fetch queued behind it.
-        let chats = build_chat_summaries(&app);
+        let (chats, interrupted_tabs) = build_chat_summaries_with_interrupted(&app);
         // v0.16: what waits on the human without moving the tab's prompt — a task question, a
         // watch script to allow. Rung for a key not seen last tick, never for a count: one
         // answered and another asked inside a tick leaves the count where it was.
@@ -7493,7 +7536,11 @@ async fn doorbell_loop(app: Arc<AppState>) {
                     Some(_) => "permission",
                     None => "idle_done",
                 };
-                if ring_due(&app, &mut last_waiting_ring, &tab, kind, tick_ms) {
+                // Pressing Esc (`Interrupt`) cancels a turn on the desktop; it must never fire a
+                // phantom `"Finished"` (`idle_done`) push even if an earlier turn completed.
+                if !(kind == "idle_done" && interrupted_tabs.contains(&tab))
+                    && ring_due(&app, &mut last_waiting_ring, &tab, kind, tick_ms)
+                {
                     ring_devices(&client, &app, &relay_url, &tab, &title, kind).await;
                 }
             }
@@ -8206,6 +8253,7 @@ mod tests {
             model: None,
             transcript_path: None,
             finished_a_turn: false,
+            interrupted: false,
             connection_id: None,
         };
         let approval = |seq: u64| PendingApproval {
@@ -8263,6 +8311,119 @@ mod tests {
     }
 
     #[test]
+    fn codex_interrupted_turn_suppresses_idle_done_and_unread() {
+        use crate::state::app_state::{AgentSessionInfo, AgentSessionState};
+        let app = AppState::new();
+        app.agent_sessions.write().insert(
+            "sid-codex".into(),
+            AgentSessionInfo {
+                runtime: AgentRuntime::Codex,
+                tab_id: "tab-codex".into(),
+                cwd: None,
+                state: AgentSessionState::WaitingInput,
+                tool_name: None,
+                tool_detail: None,
+                pending_question: None,
+                pending_question_at: None,
+                pending_approvals: Vec::new(),
+                approval_seq: 0,
+                recent_tool_calls: Vec::new(),
+                claude_gate: Default::default(),
+                model: None,
+                transcript_path: None,
+                finished_a_turn: true,
+                interrupted: true,
+                connection_id: None,
+            },
+        );
+        let states = super::session_states(&app);
+        let st = states.get("tab-codex").unwrap();
+        assert!(st.interrupted);
+        assert!(
+            !st.finished,
+            "an interrupted turn must not mark the chat unread on maiLink"
+        );
+        // Once a later turn completes normally, interrupted clears and finished restores.
+        app.agent_sessions.write().get_mut("sid-codex").unwrap().interrupted = false;
+        let states = super::session_states(&app);
+        let st = states.get("tab-codex").unwrap();
+        assert!(!st.interrupted);
+        assert!(st.finished);
+    }
+
+    #[test]
+    fn codex_stale_interrupted_row_cannot_shadow_newer_stopped_session() {
+        use crate::state::app_state::{AgentSessionInfo, AgentSessionState};
+        let app = AppState::new();
+        let older = std::time::Instant::now();
+        let newer = older + std::time::Duration::from_secs(60);
+        {
+            let mut sessions = app.agent_sessions.write();
+            // Stale older session ended via Interrupt (WaitingInput, rank 1).
+            sessions.insert(
+                "sid-stale".into(),
+                AgentSessionInfo {
+                    runtime: AgentRuntime::Codex,
+                    tab_id: "tab-multi".into(),
+                    cwd: None,
+                    state: AgentSessionState::WaitingInput,
+                    tool_name: None,
+                    tool_detail: None,
+                    pending_question: None,
+                    pending_question_at: None,
+                    pending_approvals: Vec::new(),
+                    approval_seq: 0,
+                    recent_tool_calls: Vec::new(),
+                    claude_gate: Default::default(),
+                    model: None,
+                    transcript_path: None,
+                    finished_a_turn: true,
+                    interrupted: true,
+                    connection_id: None,
+                },
+            );
+            // Live newer session completed normally via Stop (Stopped, rank 0).
+            sessions.insert(
+                "sid-live".into(),
+                AgentSessionInfo {
+                    runtime: AgentRuntime::Codex,
+                    tab_id: "tab-multi".into(),
+                    cwd: None,
+                    state: AgentSessionState::Stopped,
+                    tool_name: None,
+                    tool_detail: None,
+                    pending_question: None,
+                    pending_question_at: None,
+                    pending_approvals: Vec::new(),
+                    approval_seq: 0,
+                    recent_tool_calls: Vec::new(),
+                    claude_gate: Default::default(),
+                    model: None,
+                    transcript_path: None,
+                    finished_a_turn: true,
+                    interrupted: false,
+                    connection_id: None,
+                },
+            );
+        }
+        {
+            let mut seen = app.agent_session_seen.write();
+            seen.insert("sid-stale".into(), older);
+            seen.insert("sid-live".into(), newer);
+        }
+        let states = super::session_states(&app);
+        let st = states.get("tab-multi").unwrap();
+        assert!(
+            !st.interrupted,
+            "newer normally-stopped row must win over stale interrupted WaitingInput row"
+        );
+        assert!(
+            st.finished,
+            "newer normally-stopped row must remain finished/unread on maiLink"
+        );
+    }
+
+    #[test]
     fn a_tab_with_no_terminal_is_never_respondable() {
         // Fails closed: the cost of a false negative is answering in the terminal instead, the
         // cost of a false positive is a stray keystroke in a working agent.
@@ -8305,6 +8466,7 @@ mod tests {
             model: None,
             transcript_path: None,
             finished_a_turn: finished,
+            interrupted: false,
             connection_id: None,
         };
         {
@@ -8526,6 +8688,7 @@ mod tests {
             model: None,
             transcript_path: None,
             finished_a_turn: false,
+            interrupted: false,
             connection_id: None,
         });
         let (kind, id, _) = current_prompt(&app, "tab").expect("the ask is open");
@@ -8581,6 +8744,7 @@ mod tests {
             model: None,
             transcript_path: None,
             finished_a_turn: false,
+            interrupted: false,
             connection_id: None,
         });
         let key = format!("q_{tab}_123");
@@ -8614,6 +8778,7 @@ mod tests {
             model: None,
             transcript_path: None,
             finished_a_turn: false,
+            interrupted: false,
             connection_id: None,
         };
         {
@@ -9268,7 +9433,7 @@ mod tests {
             tool_name: None, tool_detail: None, pending_question: None, pending_question_at: None,
             pending_approvals: Vec::new(), approval_seq: 0, recent_tool_calls: Vec::new(),
             claude_gate: Default::default(), model: None, transcript_path: None,
-            finished_a_turn: false, connection_id: None,
+            finished_a_turn: false, interrupted: false, connection_id: None,
         };
         // The leftover row sits at an empty prompt; the live agent has just stopped (rank 0).
         app.agent_sessions.write().insert("stale".into(), row(AgentSessionState::WaitingInput));

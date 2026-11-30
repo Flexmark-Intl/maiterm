@@ -170,6 +170,11 @@ pub struct AgentSessionInfo {
     /// survives Claude's `idle_prompt` Notification, which rewrites the state back to
     /// `WaitingInput` ~60s after a turn ends and would otherwise un-read a real result.
     pub finished_a_turn: bool,
+    /// True when the last turn ended via `HookPhase::Interrupt` (the human pressed Esc). Cleared
+    /// on the next `UserPromptSubmit`, `Stop`, or new `SessionStart` (preserved symmetrically with
+    /// `finished_a_turn` when `SessionStart` replaces an existing live row). Prevents maiLink's
+    /// doorbell / WS attention ticker from announcing an interrupted turn as `"idle_done"` ("Finished").
+    pub interrupted: bool,
     /// Absolute path of the session's transcript JSONL *on the host where the agent runs* — a
     /// REMOTE path for SSH tabs. Every Claude hook payload carries it verbatim (even through the
     /// SSH reverse tunnel); captured/refreshed by hooks_handler so the SSH transcript mirror

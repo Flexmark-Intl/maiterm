@@ -4227,7 +4227,26 @@ fn seed_session_from_mcp_init(
 
     // Check for an existing live session BEFORE mutating persisted `tab.runtime`: a one-shot
     // `agy -p` or `codex exec` run inside a live tab must not overwrite the host tab's runtime.
-    if state.agent_sessions.read().values().any(|s| s.tab_id == tab_id) {
+    // Still notify the frontend when a same-runtime session is already registered on this tab so
+    // `mcpInitTabs` (Codex fork handshake) works even if `SessionStart` arrives before `MCP init`.
+    let existing_same_runtime: Option<bool> = {
+        let sessions = state.agent_sessions.read();
+        if sessions.values().any(|s| s.tab_id == tab_id) {
+            Some(sessions.values().any(|s| s.tab_id == tab_id && s.runtime == runtime))
+        } else {
+            None
+        }
+    };
+    if let Some(same_runtime) = existing_same_runtime {
+        if same_runtime {
+            let _ = app_handle.emit(
+                "agent-mcp-init",
+                serde_json::json!({
+                    "runtime": runtime.as_key(),
+                    "tab_id": tab_id,
+                }),
+            );
+        }
         return;
     }
 
@@ -4250,11 +4269,36 @@ fn seed_session_from_mcp_init(
                                 .get(sid_var)
                                 .filter(|s| !s.is_empty())
                                 .cloned();
-                            let cwd = t
-                                .restore_cwd
-                                .clone()
-                                .or_else(|| t.auto_resume_cwd.clone())
-                                .filter(|s| !s.is_empty());
+                            // Never seed a local `restore_cwd` onto an SSH tab (where `cwd` is a
+                            // path ON THE REMOTE HOST): pick the remote cwd instead.
+                            let is_ssh = t
+                                .restore_ssh_command
+                                .as_deref()
+                                .is_some_and(|s| !s.is_empty())
+                                || t.auto_resume_ssh_command
+                                    .as_deref()
+                                    .is_some_and(|s| !s.is_empty());
+                            let cwd = if is_ssh {
+                                t.restore_remote_cwd
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| {
+                                        t.auto_resume_remote_cwd
+                                            .as_deref()
+                                            .filter(|s| !s.is_empty())
+                                    })
+                                    .map(String::from)
+                            } else {
+                                t.restore_cwd
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| {
+                                        t.auto_resume_cwd
+                                            .as_deref()
+                                            .filter(|s| !s.is_empty())
+                                    })
+                                    .map(String::from)
+                            };
                             found = Some((sid, cwd));
                             break 'find;
                         }
@@ -4277,8 +4321,23 @@ fn seed_session_from_mcp_init(
 
     let session_id = {
         let mut sessions = state.agent_sessions.write();
-        // Re-check under the write lock in case a session registered concurrently.
+        // Re-check under the write lock in case a session registered concurrently while we
+        // were reading/saving `app_data`. Mirror the early-return `agent-mcp-init` emission
+        // when a same-runtime session already landed on `tab_id`.
         if sessions.values().any(|s| s.tab_id == tab_id) {
+            let same_runtime = sessions
+                .values()
+                .any(|s| s.tab_id == tab_id && s.runtime == runtime);
+            drop(sessions);
+            if same_runtime {
+                let _ = app_handle.emit(
+                    "agent-mcp-init",
+                    serde_json::json!({
+                        "runtime": runtime.as_key(),
+                        "tab_id": tab_id,
+                    }),
+                );
+            }
             return;
         }
         // If this tab inherited another live tab's persisted session ID (e.g. duplicateTab),
@@ -4304,6 +4363,7 @@ fn seed_session_from_mcp_init(
                 claude_gate: Default::default(),
                 model: None,
                 finished_a_turn: false,
+                interrupted: false,
                 connection_id: Some(connection_id.to_string()),
             },
         );
@@ -4640,6 +4700,7 @@ async fn process_message(
                                     // Preserved: /maiterm init on a session that already
                                     // finished a turn must not un-read that result.
                                     finished_a_turn: existing.as_ref().is_some_and(|e| e.finished_a_turn),
+                                    interrupted: existing.as_ref().is_some_and(|e| e.interrupted),
                                     // Preserved for the same reason as finished_a_turn: a
                                     // re-init mid-approval must not drop a live gate, or the
                                     // tab reports Active while Codex still waits on a decision.
@@ -4732,6 +4793,7 @@ async fn process_message(
                                     claude_gate: Default::default(),
                                     model: None,
                                     finished_a_turn: false,
+                                    interrupted: false,
                                     connection_id: Some(connection_id.to_string()),
                                 },
                             );
@@ -6417,21 +6479,28 @@ async fn hooks_handler(
     }
 
     // Antigravity (`agy --conversation <id>`) does NOT fire SessionStart on resumed sessions
-    // (verified on agy 1.5.13, docs/agy-integration-review.md). Every later hook still carries
-    // `conversationId`, `transcriptPath`, `cwd`, `modelName`, and `?tab_id=`, so register an
-    // unseen session (or rebind one moved to a new tab via reload/duplicate) before processing.
-    let mut agy_auto_registered = false;
-    if runtime == crate::state::AgentRuntime::Gemini
+    // (verified on agy 1.5.13, docs/agy-integration-review.md), and Codex (`codex fork <id>`)
+    // does NOT fire SessionStart on forked sessions (verified live on codex-cli 0.172.0: its
+    // first hook is `UserPromptSubmit` with the new forked UUID). Every later hook still carries
+    // `session_id`, `cwd`, `model`, and `?tab_id=`, so register an unseen session (or rebind one
+    // moved to a new tab via reload/duplicate) before processing — never on `SessionEnd`.
+    let mut auto_registered = false;
+    if matches!(runtime, crate::state::AgentRuntime::Gemini | crate::state::AgentRuntime::Codex)
         && !session_id.is_empty()
         && hook_event_name != "SessionStart"
+        && hook_event_name != "SessionEnd"
     {
         if let Some(tab_id) = tab_id_from_param.as_deref() {
-            let cwd = event.get("cwd").and_then(|v| v.as_str()).map(String::from);
+            let cwd = event
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from);
             let model = event.get("model").and_then(|v| v.as_str()).map(String::from);
             let (unseen, rebound_from) = {
                 use crate::state::app_state::{AgentSessionInfo, AgentSessionState};
                 let mut sessions = srv.state.agent_sessions.write();
-                MCP_SEEDED_SESSIONS.lock().remove(&session_id);
+                let was_mcp_seeded = MCP_SEEDED_SESSIONS.lock().remove(&session_id);
                 if let Some(existing) = sessions.get_mut(&session_id) {
                     // Already registered (e.g. seeded by MCP init or moved from an old tab):
                     // backfill metadata and rebind `tab_id` if the session moved (reload/duplicate).
@@ -6442,7 +6511,9 @@ async fn hooks_handler(
                     } else {
                         None
                     };
-                    if existing.cwd.is_none() {
+                    // Overwrite provisional `mcp_init` cwd (from persisted restore_cwd) once a
+                    // real hook reports the authoritative cwd.
+                    if (existing.cwd.is_none() || was_mcp_seeded) && cwd.is_some() {
                         existing.cwd = cwd.clone();
                     }
                     if existing.model.is_none() {
@@ -6454,13 +6525,21 @@ async fn hooks_handler(
                     (moved.is_some(), moved)
                 } else {
                     drop_mcp_seeded_placeholders(&mut sessions, tab_id, &session_id);
+                    // `HookPhase::Compact` never mutates `session.state`, so auto-registering an
+                    // unseen session on `PreCompact` or `PostCompact` must start `WaitingInput`
+                    // rather than stranding Rust in `Active` after an idle `/compact`.
+                    let initial_state = if matches!(hook_event_name, "PreCompact" | "PostCompact") {
+                        AgentSessionState::WaitingInput
+                    } else {
+                        AgentSessionState::Active
+                    };
                     sessions.insert(
                         session_id.clone(),
                         AgentSessionInfo {
                             runtime,
                             tab_id: tab_id.to_string(),
                             cwd: cwd.clone(),
-                            state: AgentSessionState::Active,
+                            state: initial_state,
                             tool_name: None,
                             tool_detail: None,
                             pending_question: None,
@@ -6472,6 +6551,7 @@ async fn hooks_handler(
                             claude_gate: Default::default(),
                             model,
                             finished_a_turn: false,
+                            interrupted: false,
                             connection_id: None,
                         },
                     );
@@ -6480,15 +6560,21 @@ async fn hooks_handler(
             };
             if let Some(prev) = rebound_from {
                 log::info!(
-                    "Agy hook: rebound resumed session {} from tab {} → {} on {}",
+                    "{} hook: rebound resumed session {} from tab {} → {} on {}",
+                    runtime_key,
                     &session_id[..session_id.len().min(8)],
                     prev,
                     tab_id,
                     hook_event_name
                 );
+                // Two tabs have now claimed this session — mark contested (same as SessionStart
+                // rebind) so a stale SessionEnd from `prev` cannot wipe `tab_id`'s live row.
+                let mut contested = srv.state.contested_agent_sessions.write();
+                contested.retain(|_, ts| ts.elapsed() < std::time::Duration::from_secs(24 * 3600));
+                contested.insert(session_id.clone(), std::time::Instant::now());
             }
             if unseen {
-                agy_auto_registered = true;
+                auto_registered = true;
                 let mut app_data = srv.state.app_data.write();
                 let mut changed = false;
                 'find_tab: for win in &mut app_data.windows {
@@ -6514,17 +6600,23 @@ async fn hooks_handler(
                     }
                 }
                 log::info!(
-                    "Agy hook: auto-registered resumed session {} for tab {} on {}",
+                    "{} hook: auto-registered session {} for tab {} on {}",
+                    runtime_key,
                     &session_id[..session_id.len().min(8)],
                     tab_id,
                     hook_event_name
                 );
+                // If `Stop`/`StopFailure` is the very first hook (e.g. maiTerm restarted mid-turn),
+                // announce the auto-registered session as `active: true` so the immediately following
+                // `agent-hook-stop` transitions active → idle and marks the turn unread on desktop.
+                let ending_active_turn = matches!(hook_event_name, "Stop" | "StopFailure");
                 emit_dual(&srv.app_handle, "agent-hook-session-start", "claude-hook-session-start", serde_json::json!({
                     "runtime": runtime_key,
                     "session_id": session_id,
                     "tab_id": tab_id,
                     "cwd": event.get("cwd"),
                     "source": "resume",
+                    "active": ending_active_turn,
                 }));
                 emit_dual(&srv.app_handle, "agent-init-session", "claude-init-session", serde_json::json!({
                     "runtime": runtime_key,
@@ -6590,9 +6682,11 @@ async fn hooks_handler(
                 let prior_state = sessions.get(&session_id).map(|s| s.state);
                 let started = session_start_state(source, prior_state, manual_compact);
                 started_active = matches!(started, AgentSessionState::Active);
-                // A compaction fires on a LIVE row, so a result this session already
-                // produced must survive it — this insert replaces the row wholesale.
+                // A compaction or resume replacing a LIVE row must keep both `finished_a_turn`
+                // and `interrupted` symmetric — clearing `interrupted` while keeping
+                // `finished_a_turn` would resurface a superseded earlier turn as unread.
                 let had_result = sessions.get(&session_id).is_some_and(|s| s.finished_a_turn);
+                let was_interrupted = sessions.get(&session_id).is_some_and(|s| s.interrupted);
                 sessions.insert(
                     session_id.clone(),
                     AgentSessionInfo {
@@ -6611,6 +6705,7 @@ async fn hooks_handler(
                         claude_gate: Default::default(),
                         model: model.clone(),
                         finished_a_turn: had_result,
+                        interrupted: was_interrupted,
                         connection_id: None,
                     },
                 );
@@ -6951,6 +7046,7 @@ async fn hooks_handler(
                     // Notification rewrites `state` back to WaitingInput ~60s from now, and the
                     // result is no less unread for that.
                     session.finished_a_turn = true;
+                    session.interrupted = false;
                     session.pending_question = None;
                     session.pending_question_at = None;
                     // The turn is over, so nothing is awaiting a decision — whichever way each
@@ -7069,6 +7165,7 @@ async fn hooks_handler(
                 let mut sessions = srv.state.agent_sessions.write();
                 if let Some(session) = sessions.get_mut(&session_id) {
                     session.state = AgentSessionState::Active;
+                    session.interrupted = false;
                     // A new prompt means a new turn: anything still filed belongs to a turn that
                     // has ended.
                     clear_approvals(session);
@@ -7095,6 +7192,7 @@ async fn hooks_handler(
                 "runtime": runtime_key,
                 "session_id": session_id,
                 "tab_id": tab_id,
+                "cwd": event.get("cwd"),
                 "turn": turn,
             }));
         }
@@ -7116,6 +7214,7 @@ async fn hooks_handler(
                 if let Some(session) = sessions.get_mut(&session_id) {
                     clear_approvals(session);
                     session.state = AgentSessionState::WaitingInput;
+                    session.interrupted = true;
                     session.tool_name = None;
                     session.tool_detail = None;
                     session.pending_question = None;
@@ -7570,8 +7669,9 @@ async fn hooks_handler(
                         );
                         if was_idle {
                             session.state = AgentSessionState::Active;
+                            session.interrupted = false;
                         }
-                        (Some(session.tab_id.clone()), was_idle || agy_auto_registered)
+                        (Some(session.tab_id.clone()), was_idle || auto_registered)
                     } else {
                         (None, false)
                     }
@@ -7998,6 +8098,7 @@ mod tests {
             model: None,
             transcript_path: None,
             finished_a_turn: false,
+            interrupted: false,
             connection_id: None,
         }
     }
@@ -8719,6 +8820,7 @@ mod tests {
             claude_gate: Default::default(),
             model: None,
             finished_a_turn: false,
+            interrupted: false,
             connection_id: conn.map(String::from),
         };
 
@@ -8897,6 +8999,7 @@ mod tests {
             claude_gate: Default::default(),
             model: None,
             finished_a_turn: false,
+            interrupted: false,
             connection_id: None,
         };
 

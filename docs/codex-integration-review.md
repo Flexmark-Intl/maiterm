@@ -432,3 +432,56 @@ Live checks against the running `v3.20.0` app (`codex test` peer, `codex-cli 0.1
   (1) fork a live Codex tab via the Agent Bridge picker and verify handshake + post-fork resume
   (C6); (2) trigger and answer a live Codex manual approval from maiLink on the phone and verify
   Esc interrupt clears state + drains queued delivery (C5/C7).
+
+## Live `tauri:dev` C5 & C6 verification and fixes (2026-11-30, codex-cli 0.172.0)
+
+Exercised C5 (`Interrupt`, queued delivery, `SessionEnd`) and C6 (`forkTarget`, `establishBridge`
+fork handshake, post-fork `reloadTab` resume) live inside `tauri:dev` against `codex-cli 0.172.0`.
+The first live run caught **four additional bugs** that unit tests could not expose:
+
+1. **C6 `codex fork` skips `SessionStart` (`server.rs`)**: `codex fork <sid>` never fires
+   `SessionStart` on turn 1 — its first hook is `UserPromptSubmit` carrying the new forked UUID
+   and `?tab_id=`. Extended the unseen-session auto-registration path (`Gemini | Codex`,
+   excluding `SessionStart` and `SessionEnd`) so `UserPromptSubmit` drops `mcp-<tab>`, inserts
+   the real forked session, records `contested_agent_sessions` on cross-tab rebinds (preventing a
+   stale tab's `SessionEnd` from clearing a reloaded/duplicated tab), and emits `agent-init-session`
+   (`%codexSessionId`, `auto_resume_command`, and `partnerSessionId`).
+2. **C6 Codex refuses injected `initSession` demands (`adapter.ts`, `agentBridge.svelte.ts`)**:
+   Codex's prompt-injection guard rejected `buildForkInitDirective`'s `"Call your maiterm
+   initSession tool"` (`"I can't initialize the bridge from this prompt"`), timing out
+   `pendingOpeners`. Because Codex 0.172+ already connects HTTP MCP to THIS instance at boot with
+   `x-maiterm-tab` (`source: "mcp_init"`, or `agent-mcp-init` if a hook landed first), `primeFork`
+   now verifies `mcp_init` on THIS instance, injects a plain readiness notice (no tool demand), and
+   completes the handshake while `UserPromptSubmit` wires the forked UUID (~50 ms later). Older
+   CLIs without `mcp_init` still fall back to the `initSession` path.
+3. **C6 `forkTarget` inherited unexpanded `"~"` cwd (`agentBridge.svelte.ts`, `agentState.svelte.ts`,
+   `server.rs`)**: When a user ran `cd /dir && codex` on one line, `osc.promptCwd` stayed `"~"`
+   while Codex's hook reported the real `cs.cwd`; booting `codex fork` in `~` stalled startup for
+   46 s (blowing past `FORK_BOOT_TIMEOUT_MS` and `FORK_INIT_TIMEOUT_MS`). `forkTarget` now prefers
+   hook-reported absolute `cs.cwd` (`cwdFromHook`) over live OSC cwd, while `seed_session_from_mcp_init`
+   uses `restore_remote_cwd` on SSH tabs and `hooks_handler` overwrites provisional `mcp_init` cwd
+   once a real hook arrives so provisional local `restore_cwd` never beats live OSC cwd or leaks
+   into SSH `remoteCwd`.
+4. **C5 Esc `Interrupt` fired a phantom maiLink `idle_done` APNS push (`app_state.rs`,
+   `server.rs`, `mailink/mod.rs`)**: Pressing Esc mid-turn transitioned `Active → WaitingInput`
+   on a session that had completed an earlier turn, causing maiLink's doorbell to push
+   `idle_done` ("Finished") 2 s later. Added `AgentSessionInfo::interrupted` (set on `Interrupt`,
+   cleared on `Prompt`/`Stop`, preserved symmetrically with `finished_a_turn` when `SessionStart`
+   replaces a live row) and snapshotted `interrupted` inside `session_states` (ordered by
+   `agent_session_seen` among idle rows) to suppress `idle_done` pushes, WS attention frames, and
+   unread state without any TOCTOU window.
+
+**Re-verified live in rebuilt `tauri:dev` after all four fixes:**
+- **C5 `Interrupt` + queued delivery + `SessionEnd`**: Esc mid-turn fired `agent-hook-interrupt`
+  in 55 ms, drained a queued bridge message immediately, produced **zero** `idle_done` APNS push
+  across 14 s (while Turn 1's normal `Stop` still rang), and Ctrl+C exit fired real `SessionEnd`
+  removing session state cleanly.
+- **C6 live fork + post-fork `reloadTab`**: `forkTarget` rejected `mcp-<tab>` pre-turn-1 and
+  resolved `/private/tmp/codex-e2e-verify` post-turn-1; `establishBridge` booted `codex fork` and
+  connected `mcp_init` in 1 s, completed the handshake in 4 s with zero refusal, auto-registered
+  distinct forked UUID (`01a22d0c` vs `01a22d0b`), persisted `codex resume --dangerously-bypass-hook-trust
+  %codexSessionId` + `partner_session_id`, and `reloadTab` resumed `01a22d0c` (not re-forking
+  `01a22d0b`) with the bridge remapped cleanly.
+- **Only remaining manual check**: answering a live Codex manual approval prompt from a physical
+  phone over maiLink (C7 manual-overlay path — unit-tested and header-verified against `0.172.0`
+  binary; guardian auto-approve verified live with zero phantom alerts).
