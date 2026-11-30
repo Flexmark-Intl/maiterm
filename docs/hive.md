@@ -598,7 +598,7 @@ spread to 180 workers, so the header carries two gauges (`lib/hive/progress.ts`)
     existed never reads that, so the results of her milestone tools (`hiveProposePlan`,
     `hiveLand`, `hiveLandBranch`, `hiveUndoLand`, `hiveResolve`) carry a `progress` line while her
     estimate is missing or over 20 minutes old (`progress::reminder`).
-  - Not on the phone yet: `Chat.hive` doesn't carry it (a maiLink wire change, a follow-up).
+  - On the phone as the coordinator's `ChatHive.progress` (maiLink 0.34, `hive/phone.rs`).
 - **The crew gauge**, in the top row: one bar in groups (landed, in flight, needs a look,
   waiting, undone, retired) and the words "4 landed · 6 in flight · 169 waiting · 2 retired". An
   undone land and a retired worker are never counted as landed: one was reverted, the other given up. Anything that needs a look is named

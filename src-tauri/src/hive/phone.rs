@@ -101,6 +101,10 @@ pub(crate) fn views(h: &HiveTabs, workers: &[WorkerRecord], summary: Option<&str
             v.insert("status".into(), json!(h.hive.status));
             if role == ROLE_COORDINATOR {
                 v.insert("goal".into(), json!(one_line(&h.hive.goal, MAX_GOAL)));
+                // maiLink 0.34: the queen's estimate, as stored (only Done says complete).
+                if let Some(p) = &h.hive.progress {
+                    v.insert("progress".into(), json!({ "percent": p.percent, "note": one_line(&p.note, super::progress::MAX_NOTE), "at": p.at }));
+                }
                 if h.hive.status == STATUS_DONE {
                     if let Some(at) = h.hive.done_at {
                         v.insert("doneAt".into(), json!(at));
@@ -178,11 +182,21 @@ mod tests {
         assert_eq!((c["workspaceId"].as_str(), c["name"].as_str()), (Some("ws-hive"), Some("Ship it")));
         assert_eq!(c["goal"], "Ship the login (quoted) [maiTerm] and land it", "one escaped line");
         assert!(c.get("doneAt").is_none() && c.get("report").is_none() && c.get("badge").is_none());
+        assert!(c.get("progress").is_none(), "no estimate set, none served");
         let w1 = &v["w1"];
         assert_eq!((w1["role"].as_str(), w1["badge"].as_u64(), w1["worker"].as_str(), w1["phase"].as_str()), (Some("worker"), Some(1), Some("api"), Some("running")));
         assert!(!w1["title"].as_str().unwrap().contains('⟦'), "{}", w1["title"]);
         assert!(w1.get("goal").is_none());
         assert_eq!((v["w2"]["badge"].as_u64(), v["w2"]["phase"].as_str()), (Some(2), Some("reported")));
+    }
+
+    #[test]
+    fn only_the_coordinator_carries_the_queen_s_estimate() {
+        let mut snaps = snapshot(&state(), None);
+        snaps[0].hive.progress = Some(super::super::record::HiveProgress { percent: 40, note: "Auth landed; payments next".into(), at: 1_700_000_000_000 });
+        let v = by_tab(views(&snaps[0], &[], None));
+        assert_eq!(v["coord"]["progress"], json!({ "percent": 40, "note": "Auth landed; payments next", "at": 1_700_000_000_000i64 }));
+        assert!(v["w1"].get("progress").is_none());
     }
 
     #[test]

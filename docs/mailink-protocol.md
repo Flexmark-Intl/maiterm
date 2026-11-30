@@ -4,6 +4,13 @@
 > maiTerm **desktop** side (this repo) and the **maiLink mobile app** (separate codebase,
 > built collaboratively with the maiLink agent). Date: 2026-06-30.
 >
+> **v0.34 changelog** (2026-11-29). Additive: **the queen's progress estimate**. A Hive
+> coordinator's `ChatHive` carries `progress: { percent, note, at }`, the estimate she sets with
+> `hiveSetProgress` (maiTerm docs/hive.md §4.1.1): a whole percent 0–100, one line of at most 200
+> characters (frame-escaped like `goal`), and when she set it in unix ms. It is absent until she
+> sets one and again after a New goal. It is HER claim: 100 is still an estimate, and only
+> `status: 'done'` says complete. Setting or clearing it sends `chats_changed`.
+>
 > **v0.33 changelog** (2026-11-29). Additive: **the parent workspace**. A workspace the human
 > showed under another in the sidebar (`Workspace.parent_id`, "Show under ▸", such as a Hive
 > under its project) is served with `parentWorkspaceId` and `parentWorkspace` (the parent's
@@ -916,6 +923,9 @@ interface ChatHive {        // 0.25 (maiTerm docs/hive.md). Group a Hive's chats
   goal?: string;            // coordinator only, one line (≤200)
   doneAt?: number;          // coordinator, while done
   report?: string;          // coordinator, while done: the finish report's summary (≤2,000)
+  progress?: { percent: number; note: string; at: number };  // 0.34, coordinator: the queen's
+                            //   estimate (whole percent, one line ≤200, unix ms); absent until set
+                            //   and after New goal. Her claim: only status 'done' is complete
   badge?: number;           // worker: its number on the board, never reused in the Hive
   worker?: string;          // worker: its slug
   title?: string;           // worker, one line (≤120)
@@ -2713,6 +2723,7 @@ layer leaves no way back, so "the Overlord button does nothing and now its neigh
 | `0.31` | adds `muted: true` on the WS `attention` frame and `muted` on `Chat` / `ChatDetail`: the tab or its workspace is muted on the desktop; a mute toggle sends `chats_changed` |
 | `0.32` | adds `MaitermTask.reviewer`; a tab's rows in run order; `autoContinue`, `stopAfter` and `queueNote` on `Chat` / `ChatDetail`; `POST /chats/{tabId}/auto-continue` and `/stop-after` (§13.6); the doorbell kind `queue` |
 | `0.33` | adds `parentWorkspaceId` + `parentWorkspace` (the workspace a chat's workspace is shown under in the sidebar) on `Chat` / `ChatDetail`, `ArchivedChat`, the `TaskBoard` workspaces and the agent request's `asker`; a change sends `chats_changed` |
+| `0.34` | adds `ChatHive.progress` (`{ percent, note, at }`) on a Hive coordinator: the queen's progress estimate, absent until she sets one; a set or clear sends `chats_changed` |
 
 **0.9 is the one lane addition a client cannot treat as optional.** `dropped` is retracted work —
 filed by mistake, superseded, decided against — and it arrives on rows the phone already renders,
