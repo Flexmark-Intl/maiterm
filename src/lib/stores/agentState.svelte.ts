@@ -702,13 +702,15 @@ function createAgentStateStore() {
       // initSession sets the runtime's session-id variable and configures auto-resume.
       const u6 = await listen<{ tab_id: string; session_id: string; runtime?: string }>('agent-init-session', (e) => {
         const { tab_id, session_id } = e.payload;
-        if (!tab_id || !session_id) return;
+        if (!tab_id) return;
         const runtime = runtimeOf(e.payload);
         // Update the tab's runtime live (backend already persists it) so getResumeCommand
-        // and getTabRuntime resolve correctly.
+        // and getTabRuntime resolve correctly even when `session_id` is empty (e.g. Codex
+        // with hooks disabled).
         if (e.payload.runtime) {
           workspacesStore.setTabRuntimeLocal(tab_id, runtime);
         }
+        if (!session_id) return;
         // Set the runtime's own session-id variable (claudeSessionId / codexSessionId /
         // geminiSessionId) so its resume command (e.g. `codex resume %codexSessionId`)
         // interpolates. The backend supplies this id from the SessionStart hook for

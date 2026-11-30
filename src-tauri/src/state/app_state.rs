@@ -290,7 +290,7 @@ pub struct AppState {
     // Agent hook sessions (Claude/Codex/…): session_id → session info
     pub agent_sessions: RwLock<HashMap<String, AgentSessionInfo>>,
     // Pending session IDs from SessionStart HTTP hooks awaiting initSession to assign a tab
-    pub pending_agent_sessions: RwLock<Vec<(String, Option<String>, Instant)>>, // (session_id, cwd, timestamp)
+    pub pending_agent_sessions: RwLock<Vec<(String, Option<String>, crate::state::AgentRuntime, Instant)>>, // (session_id, cwd, runtime, timestamp)
     // Session IDs seen bound to more than one tab (a duplicate/reload clone resuming the same
     // session, or a stale $MAITERM_TAB_ID). For these, and only these, a SessionEnd that cannot
     // name its own tab must not clear the mapping — it may belong to the OTHER claimant.

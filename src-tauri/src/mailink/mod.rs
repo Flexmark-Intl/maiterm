@@ -1925,7 +1925,7 @@ pub(crate) fn tab_prompt_view(app: &AppState, tab_id: &str) -> Option<Value> {
         if runtime != AgentRuntime::Codex {
             v["options"] = json!(claude_permission_options(app, tab_id));
         }
-        let (tool, detail) = prompt_tool(app, tab_id);
+        let (tool, detail) = prompt_tool(app, tab_id, runtime);
         if let Some(t) = tool {
             v["tool"] = json!(t);
         }
@@ -1950,12 +1950,20 @@ pub(crate) fn tab_prompt_view(app: &AppState, tab_id: &str) -> Option<Value> {
 }
 
 /// The tool a tab's open permission is for, and its compact detail, off its most attention-worthy
-/// session.
-fn prompt_tool(app: &AppState, tab_id: &str) -> (Option<String>, Option<String>) {
+/// session. For Codex, prefers `oldest_approval` so a parallel tool's PreToolUse/PostToolUse
+/// cannot overwrite or clear the tool description of the approval currently open on screen.
+fn prompt_tool(app: &AppState, tab_id: &str, runtime: AgentRuntime) -> (Option<String>, Option<String>) {
+    if runtime == AgentRuntime::Codex {
+        if let Some(a) = oldest_approval(app, tab_id) {
+            let tool = (!a.tool_name.is_empty()).then_some(a.tool_name);
+            let detail = a.description.or(a.detail);
+            return (tool, detail);
+        }
+    }
     let sessions = app.agent_sessions.read();
     sessions
         .iter()
-        .filter(|(_, s)| s.tab_id == tab_id)
+        .filter(|(_, s)| s.tab_id == tab_id && s.runtime == runtime)
         .max_by_key(|(_, s)| rank(s.state))
         .map(|(_, s)| (s.tool_name.clone(), s.tool_detail.clone()))
         .unwrap_or_default()
@@ -1971,7 +1979,7 @@ pub(crate) fn hive_prompt_view(app: &AppState, tab_id: &str) -> Option<crate::hi
             view.questions = pending_question_for_tab(app, tab_id).and_then(|t| t.get("questions").cloned()).unwrap_or(Value::Null);
         }
         "permission" => {
-            let (tool, detail) = prompt_tool(app, tab_id);
+            let (tool, detail) = prompt_tool(app, tab_id, runtime);
             (view.tool, view.detail) = (tool, detail);
             // The call the dialog belongs to, which stays put while the screen's digest moves.
             let asking: Vec<String> = app
@@ -5120,14 +5128,14 @@ fn oldest_approval(app: &AppState, tab_id: &str) -> Option<crate::state::app_sta
     let sessions = app.agent_sessions.read();
     let announced = sessions
         .values()
-        .filter(|s| s.tab_id == tab_id)
+        .filter(|s| s.tab_id == tab_id && s.runtime == AgentRuntime::Codex)
         .flat_map(|s| s.pending_approvals.iter().filter(|a| a.announced))
         .min_by_key(|a| a.seq)
         .cloned();
     announced.or_else(|| {
         sessions
             .values()
-            .filter(|s| s.tab_id == tab_id)
+            .filter(|s| s.tab_id == tab_id && s.runtime == AgentRuntime::Codex)
             .filter_map(|s| s.pending_approvals.last().cloned())
             .max_by_key(|a| a.seq)
     })
@@ -8230,6 +8238,28 @@ mod tests {
         // Claude files no approvals here. Its id comes from the dialog on screen, and this tab
         // has no terminal, so it falls back to the per-tab id.
         assert_eq!(super::permission_prompt_id(&app, "tab-claude"), "p_tab-claude");
+
+        // `prompt_tool` (used by `getTabPrompt` / Overlord) must also read from `oldest_approval`
+        // so a parallel tool overwriting or clearing `session.tool_name` / `tool_detail` never
+        // corrupts the description of the Codex approval currently on screen.
+        {
+            let mut s = app.agent_sessions.write();
+            let codex = s.get_mut("sid-codex").unwrap();
+            codex.tool_name = Some("Read".into());
+            codex.tool_detail = Some("unrelated.rs".into());
+            codex.pending_approvals[1].tool_name = "Bash".into();
+            codex.pending_approvals[1].detail = Some("rm -rf dist".into());
+            codex.pending_approvals[1].description = Some("Remove dist folder".into());
+        }
+        assert_eq!(
+            super::prompt_tool(&app, "tab-codex", AgentRuntime::Codex),
+            (Some("Bash".into()), Some("Remove dist folder".into()))
+        );
+        // Non-Codex runtime must not read stale Codex pending_approvals.
+        assert_eq!(
+            super::prompt_tool(&app, "tab-codex", AgentRuntime::Claude),
+            (None, None)
+        );
     }
 
     #[test]

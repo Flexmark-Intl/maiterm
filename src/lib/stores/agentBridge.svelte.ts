@@ -5,6 +5,7 @@ import { workspacesStore } from '$lib/stores/workspaces.svelte';
 import { terminalsStore } from '$lib/stores/terminals.svelte';
 import { claudeStateStore } from '$lib/stores/agentState.svelte';
 import { agentMeshStore } from '$lib/stores/agentMesh.svelte';
+import { preferencesStore } from '$lib/stores/preferences.svelte';
 import { getAdapter } from '$lib/agents/adapter';
 import type { AgentRuntime } from '$lib/agents/types';
 import {
@@ -485,6 +486,12 @@ function createAgentBridgeStore() {
       if (!cs) return { error: `"${loc.tab.name}" has no running agent session to fork.` };
       const runtime = workspacesStore.getTabRuntime(tabId);
       if (!getAdapter(runtime).supportsFork) return { error: `"${loc.tab.name}" runs an agent that cannot be forked.` };
+      if (!cs.sessionId || cs.sessionId.startsWith('mcp-')) {
+        if (runtime === 'codex' && !preferencesStore.codexHooks) {
+          return { error: `Codex hooks are disabled, so "${loc.tab.name}"'s conversation ID cannot be read — enable Codex hooks in Preferences to fork Codex tabs.` };
+        }
+        return { error: `"${loc.tab.name}" has no saved conversation yet — send one turn first.` };
+      }
       const osc = terminalsStore.getOsc(tabId);
       let cwd: string | null = osc?.cwd ?? osc?.promptCwd ?? null;
       let sshCommand: string | null = null;
@@ -739,7 +746,7 @@ function createAgentBridgeStore() {
           if (e.payload.source === 'hook') return;
           clearPendingOpener(tab_id);
           const callerBridge = bridges.get(po.callerTabId);
-          if (callerBridge) { callerBridge.partnerSessionId = session_id; void persistBridge(po.callerTabId); }
+          if (callerBridge && session_id) { callerBridge.partnerSessionId = session_id; void persistBridge(po.callerTabId); }
           deliveryCtl.markReady(tab_id);
           if (tabExists(po.callerTabId)) void deliveryCtl.deliver(po.callerTabId, buildOpener(po.callerTabId, tab_id));
           logInfo(`agentBridge: fork ${tab_id.slice(0, 8)} initialized → opener to caller ${po.callerTabId.slice(0, 8)}`);
@@ -752,7 +759,7 @@ function createAgentBridgeStore() {
         const bridge = bridges.get(tab_id);
         if (bridge) {
           const partner = bridges.get(bridge.partnerTabId);
-          if (partner && partner.partnerSessionId !== session_id) {
+          if (partner && session_id && partner.partnerSessionId !== session_id) {
             partner.partnerSessionId = session_id;
             void persistBridge(bridge.partnerTabId);
           }
@@ -763,15 +770,18 @@ function createAgentBridgeStore() {
       });
       unlisteners.push(u1);
 
-      // A turn finished → that tab is idle and alive again. A Stop proves liveness (e.g.
-      // after a webview reload) and ends any injection cooldown early, so a queued
-      // message lands at the turn boundary instead of waiting out the cooldown.
-      const u2 = await listen<{ session_id: string; tab_id: string | null }>('agent-hook-stop', (e) => {
+      // A turn finished (Stop) or was cancelled by Esc (Interrupt) → that tab is idle and alive
+      // again. Proves liveness (e.g. after a webview reload) and ends any injection cooldown
+      // early, so a queued message lands immediately instead of waiting out the cooldown.
+      const onTurnIdle = (e: { payload: { tab_id: string | null } }) => {
         const tabId = e.payload.tab_id;
         if (!tabId || pendingOpeners.has(tabId)) return;
         deliveryCtl.markReady(tabId);
-      });
+      };
+      const u2 = await listen<{ session_id: string; tab_id: string | null }>('agent-hook-stop', onTurnIdle);
       unlisteners.push(u2);
+      const u3 = await listen<{ session_id: string; tab_id: string | null }>('agent-hook-interrupt', onTurnIdle);
+      unlisteners.push(u3);
     },
 
     /** Rebuild in-memory bridges from persisted agent_bridge fields. Call once after

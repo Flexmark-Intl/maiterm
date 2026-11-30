@@ -1,6 +1,6 @@
 import type { AgentRuntime } from './types';
 import type { AgentTabSession } from '$lib/stores/agentState.svelte';
-import { buildForkCommand, supportsFork } from './resume';
+import { buildForkCommand, supportsFork, type ResumeCommandOptions } from './resume';
 
 /**
  * Per-runtime behaviors the Agent Bridge needs that genuinely differ by agent
@@ -16,7 +16,7 @@ export interface AgentAdapter {
   /** Whether this runtime can fork a session into a fresh, isolated pane. */
   supportsFork: boolean;
   /** The command that forks `sessionId` into a new pane, or null if unsupported. */
-  buildForkCommand(sessionId: string): string | null;
+  buildForkCommand(sessionId: string, opts?: ResumeCommandOptions): string | null;
   /** Whether a freshly forked session must be force-re-initialized: Claude inherits the
    *  target's initSession from the resumed transcript and won't rebind its new MCP
    *  connection otherwise. Runtimes that rebind on their own set this false. */
@@ -60,8 +60,8 @@ const codexAdapter: AgentAdapter = {
     return state.state === 'permission';
   },
   supportsFork: supportsFork('codex'),
-  buildForkCommand(sessionId) {
-    return buildForkCommand('codex', sessionId);
+  buildForkCommand(sessionId, opts) {
+    return buildForkCommand('codex', sessionId, opts);
   },
   // Codex identifies its tab per-process (the x-maiterm-tab header), so unlike Claude it does
   // not inherit a stale identity from the resumed transcript. It is asked to init anyway,

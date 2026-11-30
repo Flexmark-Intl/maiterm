@@ -965,17 +965,17 @@ function createWorkspacesStore() {
 
     /**
      * Split a pane and boot a *forked* agent session into the new tab — the core spawn for
-     * Agent Bridge. The new tab auto-resumes the runtime's fork command in the target's cwd
-     * (and SSH context if remote), giving an isolated peer with the target session's full
-     * context without disturbing the original. Returns { newPaneId, newTabId } so the caller
-     * can register the bridge, or null if this runtime cannot fork.
+     * Agent Bridge. The new tab runs the runtime's one-shot fork command via `splitCtx.launchCommand`
+     * in the target's cwd (and SSH context if remote), giving an isolated peer with the target
+     * session's full context without disturbing the original. Returns { newPaneId, newTabId } so the
+     * caller can register the bridge, or null if this runtime cannot fork.
      *
      * The command MUST come from the runtime's adapter. It was hardcoded to Claude's
      * `--fork-session` form, which was invisible while Codex could not be picked as a fork
      * target and became a broken spawn the moment it could (review C6).
      *
-     * Ordering matters: the split context + auto-resume command must be set on the
-     * backend BEFORE the reactive `workspaces` array updates (which mounts the new
+     * Ordering matters: the split context, auto-resume cwd/SSH context, and runtime must be set
+     * on the backend BEFORE the reactive `workspaces` array updates (which mounts the new
      * TerminalPane and consumes the context). So we use the low-level
      * `commands.splitPane` and refresh the store last — mirroring
      * `splitPaneWithScrollback`.
@@ -989,7 +989,9 @@ function createWorkspacesStore() {
     ): Promise<{ newPaneId: string; newTabId: string } | null> {
       // Refuse before splitting: a runtime with no fork would otherwise get a pane that
       // boots someone else's command.
-      const forkCommand = getAdapter(target.runtime).buildForkCommand(target.sessionId);
+      const forkCommand = getAdapter(target.runtime).buildForkCommand(target.sessionId, {
+        bypassHookTrust: preferencesStore.codexHooks && preferencesStore.codexHooksBypassTrust,
+      });
       if (!forkCommand) {
         logError(`forkSessionIntoSplit: ${target.runtime} cannot fork a session`);
         return null;
@@ -1000,25 +1002,33 @@ function createWorkspacesStore() {
       if (!newTabId) return null;
 
       await commands.renameTab(workspaceId, newPane.id, newTabId, tabName, true);
+      // Persist cwd / ssh / remoteCwd context so `handleEnableAutoResume` preserves them once the
+      // forked agent reports its own session id (before remote OSC 7 may arrive), WITHOUT writing
+      // the one-shot `forkCommand` into `auto_resume_command` or leaving `auto_resume_enabled`
+      // armed (`Tab::new` defaults it to `true`). Otherwise a hooks-off or `codex_auto_resume =
+      // false` fork would either re-fork on reload or show a false auto-resume badge.
       await commands.setTabAutoResumeContext(
         workspaceId, newPane.id, newTabId,
         target.cwd, target.sshCommand, target.remoteCwd,
-        forkCommand, false,
+        null, false, true,
       );
-      // setTabAutoResumeContext stores the command but may not flip the enabled
-      // flag; do it explicitly so TerminalPane fires the fork command on mount.
-      await commands.setTabAutoResumeEnabled(workspaceId, newPane.id, newTabId, true);
+      await commands.setTabAutoResumeEnabled(workspaceId, newPane.id, newTabId, false);
+      // Claim the forked tab's runtime durably before refreshing the store so Rust-side lookups
+      // and any concurrent getWindowData() refresh see target.runtime immediately (matching
+      // newConversationFrom / openAgentTab).
+      await commands.setTabRuntime(workspaceId, newPane.id, newTabId, target.runtime);
 
-      // Make the new TerminalPane run the fork command when it mounts (the split
-      // context's fireAutoResume gate — see TerminalPane onMount).
+      // Run the one-shot fork command on mount via splitCtx.launchCommand (works for both local
+      // and SSH tabs after bridge setup). `agentState` sets `auto_resume_command` once the fork's
+      // own session id arrives and auto-resume is enabled for this runtime.
       terminalsStore.setSplitContext(newTabId, {
         cwd: target.cwd,
         sshCommand: target.sshCommand,
         remoteCwd: target.remoteCwd,
-        fireAutoResume: true,
+        launchCommand: forkCommand,
       });
 
-      // Refresh store LAST → mounts the new pane with context already in place.
+      // Refresh store LAST → mounts the new pane with context + runtime already in place.
       const data = await commands.getWindowData();
       const freshWs = data.workspaces.find(w => w.id === workspaceId);
       if (freshWs) {

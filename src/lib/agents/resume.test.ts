@@ -24,6 +24,8 @@ describe('fork support by runtime', () => {
   it('builds each runtime spawn command in its own shape', () => {
     expect(buildForkCommand('claude', 'sid-1')).toBe('claude --resume sid-1 --fork-session');
     expect(buildForkCommand('codex', 'sid-1')).toBe('codex fork sid-1');
+    expect(buildForkCommand('codex', 'sid-1', { bypassHookTrust: true }))
+      .toBe('codex fork --dangerously-bypass-hook-trust sid-1');
     expect(buildForkCommand('gemini', 'sid-1')).toBeNull();
   });
 });
@@ -34,6 +36,7 @@ describe('isForkCommand', () => {
   it('recognises a fork for each runtime', () => {
     expect(isForkCommand('claude', 'claude --resume sid --fork-session')).toBe(true);
     expect(isForkCommand('codex', 'codex fork sid')).toBe(true);
+    expect(isForkCommand('codex', 'codex fork --dangerously-bypass-hook-trust sid')).toBe(true);
   });
 
   it('does not mistake a resume for a fork', () => {
@@ -67,6 +70,8 @@ describe('toForkCommand (contested session ids)', () => {
   it('rewrites the resume verb even with a command prefix', () => {
     expect(toForkCommand('codex', 'cd /srv && codex resume %codexSessionId'))
       .toBe('cd /srv && codex fork %codexSessionId');
+    expect(toForkCommand('codex', 'codex resume --dangerously-bypass-hook-trust %codexSessionId'))
+      .toBe('codex fork --dangerously-bypass-hook-trust %codexSessionId');
   });
 
   it('returns null rather than double-forking something already forked', () => {
@@ -138,5 +143,7 @@ describe('adapter and spec agree', () => {
   it('never builds one runtime a command that launches another', () => {
     expect(getAdapter('claude').buildForkCommand('sid')).toMatch(/^claude /);
     expect(getAdapter('codex').buildForkCommand('sid')).toMatch(/^codex /);
+    expect(getAdapter('codex').buildForkCommand('sid-1', { bypassHookTrust: true }))
+      .toBe('codex fork --dangerously-bypass-hook-trust sid-1');
   });
 });

@@ -26,7 +26,7 @@ interface ForkSpec {
    *  apply to this command. */
   toFork(cmd: string): string | null;
   /** Spawn command that forks `sessionId` into a fresh session. */
-  build(sessionId: string): string;
+  build(sessionId: string, opts?: ResumeCommandOptions): string;
 }
 
 const CODEX_FORK_RE = /(^|\s)codex\s+fork(\s|$)/;
@@ -42,7 +42,10 @@ const FORK_SPECS: Partial<Record<AgentRuntime, ForkSpec>> = {
     isFork: (cmd) => CODEX_FORK_RE.test(cmd),
     // Swap the verb rather than appending: `codex resume <id> --fork` is not a thing.
     toFork: (cmd) => (CODEX_RESUME_RE.test(cmd) ? cmd.replace(/(^|\s)codex\s+resume(\s|$)/, '$1codex fork$2') : null),
-    build: (sessionId) => `codex fork ${sessionId}`,
+    build: (sessionId, opts) =>
+      opts?.bypassHookTrust
+        ? `codex fork --dangerously-bypass-hook-trust ${sessionId}`
+        : `codex fork ${sessionId}`,
   },
 };
 
@@ -52,8 +55,8 @@ export function supportsFork(runtime: AgentRuntime): boolean {
 }
 
 /** The spawn command that forks `sessionId`, or null if the runtime has no fork. */
-export function buildForkCommand(runtime: AgentRuntime, sessionId: string): string | null {
-  return FORK_SPECS[runtime]?.build(sessionId) ?? null;
+export function buildForkCommand(runtime: AgentRuntime, sessionId: string, opts?: ResumeCommandOptions): string | null {
+  return FORK_SPECS[runtime]?.build(sessionId, opts) ?? null;
 }
 
 /** Rewrite a resume command so it forks instead, or null when that isn't possible. */

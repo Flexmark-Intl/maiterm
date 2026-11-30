@@ -1245,15 +1245,19 @@ function createAgentMeshStore() {
       });
       unlisteners.push(u1);
 
-      // Turn finished → idle + alive; ends any inject cooldown so a queued message lands now.
-      // Also a re-check point: an agent named AFTER it started becomes primeable here.
-      const u2 = await listen<{ session_id: string; tab_id: string | null }>('agent-hook-stop', (e) => {
+      // Turn finished (Stop) or cancelled by Esc (Interrupt) → idle + alive; ends any inject
+      // cooldown so a queued message lands now. Also a re-check point: an agent named AFTER
+      // it started becomes primeable here.
+      const onTurnIdle = (e: { payload: { tab_id: string | null } }) => {
         const tabId = e.payload.tab_id;
         if (!tabId || !meshWorkspaceForTab(tabId) || isDeliveryHandshakePending(tabId)) return;
         deliveryCtl.markReady(tabId);
         void tryPrime(tabId);
-      });
+      };
+      const u2 = await listen<{ session_id: string; tab_id: string | null }>('agent-hook-stop', onTurnIdle);
       unlisteners.push(u2);
+      const u3 = await listen<{ session_id: string; tab_id: string | null }>('agent-hook-interrupt', onTurnIdle);
+      unlisteners.push(u3);
 
       // Hourly topic-lifecycle sweep for long-running sessions (rehydrate covers app start).
       const sweepInterval = setInterval(() => {

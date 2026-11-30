@@ -697,14 +697,19 @@ fn injection_blocked_by_prompt(app: &Arc<AppState>, tab_id: &str) -> Option<&'st
     use crate::state::app_state::AgentSessionState;
     let has_pending_codex = {
         let sessions = app.agent_sessions.read();
-        let session = sessions.values().find(|s| s.tab_id == tab_id)?;
-        if session.pending_question.is_some() {
-            return Some("the agent is waiting on an answer to a question");
+        let mut pending_codex = false;
+        for session in sessions.values().filter(|s| s.tab_id == tab_id) {
+            if session.pending_question.is_some() {
+                return Some("the agent is waiting on an answer to a question");
+            }
+            if matches!(session.state, AgentSessionState::WaitingPermission) {
+                return Some("a permission prompt is open in that tab");
+            }
+            if session.runtime == crate::state::AgentRuntime::Codex && !session.pending_approvals.is_empty() {
+                pending_codex = true;
+            }
         }
-        if matches!(session.state, AgentSessionState::WaitingPermission) {
-            return Some("a permission prompt is open in that tab");
-        }
-        session.runtime == crate::state::AgentRuntime::Codex && !session.pending_approvals.is_empty()
+        pending_codex
     };
     // Guard the 0–250 ms pre-poll window before `watch_codex_permission` sets `WaitingPermission`:
     // gated on `!pending_approvals.is_empty()` so broad overlay substrings never match idle prose,
@@ -2331,5 +2336,41 @@ mod tests {
             all.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
             vec!["4", "5"]
         );
+    }
+
+    #[test]
+    fn injection_blocked_by_prompt_checks_all_session_rows_for_tab() {
+        use crate::state::app_state::{AgentSessionInfo, AgentSessionState};
+        use crate::state::AgentRuntime;
+
+        let app = Arc::new(AppState::new());
+        let mk = |state: AgentSessionState| AgentSessionInfo {
+            runtime: AgentRuntime::Codex,
+            tab_id: "tab-multi".into(),
+            cwd: None,
+            state,
+            tool_name: None,
+            tool_detail: None,
+            pending_question: None,
+            pending_question_at: None,
+            transcript_path: None,
+            pending_approvals: Vec::new(),
+            approval_seq: 0,
+            recent_tool_calls: Vec::new(),
+            claude_gate: Default::default(),
+            model: None,
+            finished_a_turn: false,
+            connection_id: None,
+        };
+        {
+            let mut s = app.agent_sessions.write();
+            // Insert multiple stale idle rows plus one live WaitingPermission row; regardless of
+            // HashMap iteration order, the live prompt must block injection.
+            for i in 0..8 {
+                s.insert(format!("stale-{i}"), mk(AgentSessionState::WaitingInput));
+            }
+            s.insert("live-perm".into(), mk(AgentSessionState::WaitingPermission));
+        }
+        assert!(injection_blocked_by_prompt(&app, "tab-multi").is_some());
     }
 }

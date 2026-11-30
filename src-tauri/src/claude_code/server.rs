@@ -1290,22 +1290,29 @@ fn stack_priming_list(state: &Arc<AppState>, tab_id: &str) -> Option<String> {
 ///   1. An entry matching the tab's persisted resume session id — a resume keeps the session
 ///      id, so a resumed agent's buffered SessionStart is identifiable even among many
 ///      (the mesh-resume case that used to mis-bind).
-///   2. Else, exactly ONE live entry → unambiguous, claim it (the same single-candidate
-///      principle as SSE reconnect recovery). Covers a fresh session whose $MAITERM_SID
-///      parse came up empty, and a Codex tab whose env vars were missing.
+///   2. Else, exactly ONE live entry for THIS runtime → unambiguous, claim it (the same
+///      single-candidate principle as SSE reconnect recovery). Covers a fresh session whose
+///      $MAITERM_SID parse came up empty, and a Codex tab whose env vars were missing.
 ///   3. Else decline — guessing would bind one agent's session to another agent's tab
 ///      (the sibling then stays "dormant" forever: per-turn hooks only get_mut an entry).
 fn claim_pending_index(
-    pending: &[(String, Option<String>, std::time::Instant)],
+    pending: &[(String, Option<String>, crate::state::AgentRuntime, std::time::Instant)],
+    runtime: crate::state::AgentRuntime,
     tab_resume_sid: Option<&str>,
 ) -> Option<usize> {
     if let Some(want) = tab_resume_sid {
-        if let Some(i) = pending.iter().position(|(sid, _, _)| sid == want) {
+        if let Some(i) = pending.iter().position(|(sid, _, rt, _)| sid == want && *rt == runtime) {
             return Some(i);
         }
     }
-    if pending.len() == 1 {
-        return Some(0);
+    let mut matching = pending
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, _, rt, _))| *rt == runtime)
+        .map(|(i, _)| i);
+    let first = matching.next()?;
+    if matching.next().is_none() {
+        return Some(first);
     }
     None
 }
@@ -4657,10 +4664,27 @@ async fn process_message(
                             );
                         }
 
+                        // Check THIS tab's live sessions first before touching the shared pending
+                        // pool: Codex's (and Claude's command-hook) SessionStart carries `?tab_id=`
+                        // and inserts directly into `agent_sessions`. Resolving an existing live
+                        // real (non-`mcp-`) session for `(tab_id, runtime)` first prevents an
+                        // `initSession` without `sessionId` (e.g. a forked Codex/Claude agent)
+                        // from accidentally claiming a sibling tab's lone buffered entry from
+                        // `pending_agent_sessions` (review C6).
+                        if init_session_id.is_empty() {
+                            let mut sessions = state.agent_sessions.write();
+                            if let Some(sid) = resolve_existing_tab_session_id(&sessions, &tab_id, runtime, true) {
+                                if let Some(info) = sessions.get_mut(&sid) {
+                                    info.connection_id = Some(connection_id.to_string());
+                                }
+                                init_session_id = sid;
+                            }
+                        }
+
                         // Claim from the pending SessionStart pool ONLY what verifiably belongs
-                        // to THIS tab. The pool is shared across every tab (Claude http hooks
-                        // carry no tab_id, so SessionStart can't insert an entry directly — it
-                        // buffers here). The old blind LIFO pop let one tab's init claim a
+                        // to THIS tab and runtime. The pool is shared across every tab (Claude http
+                        // hooks carry no tab_id, so SessionStart can't insert an entry directly —
+                        // it buffers here). The old blind LIFO pop let one tab's init claim a
                         // SIBLING's SessionStart during a mesh/SSH resume: the sibling's session
                         // got bound to the wrong tab (its hooks then flickered THAT tab's state)
                         // and the sibling itself could end up with no entry at all — reporting
@@ -4670,24 +4694,24 @@ async fn process_message(
                             let mut pending = state.pending_agent_sessions.write();
                             // Age by `elapsed`, never `now - 30s`: that subtraction panics on
                             // Windows in a machine's first 30 s of uptime.
-                            pending.retain(|(_, _, ts)| ts.elapsed() < std::time::Duration::from_secs(30));
-                            if !session_id.is_empty() {
-                                // The entry was already inserted above from the passed sessionId;
-                                // its buffered twin (if the SessionStart hook raced us here) is
-                                // redundant — drop it so no OTHER tab's init can claim it.
-                                pending.retain(|(sid, _, _)| *sid != session_id);
+                            pending.retain(|(_, _, _, ts)| ts.elapsed() < std::time::Duration::from_secs(30));
+                            if !init_session_id.is_empty() {
+                                // The entry is already bound to this tab (from passed sessionId or
+                                // a live SessionStart hook); any buffered twin is redundant — drop
+                                // it so no OTHER tab's init can claim it.
+                                pending.retain(|(sid, _, _, _)| *sid != init_session_id);
                                 None
                             } else {
                                 let resume_sid =
                                     persisted_resume_session_id(state, &tab_id, runtime);
-                                claim_pending_index(&pending, resume_sid.as_deref())
+                                claim_pending_index(&pending, runtime, resume_sid.as_deref())
                                     .map(|i| pending.remove(i))
                             }
                         };
-                        if let Some((pending_sid, pending_cwd, _)) = pending_claim {
-                            // Only reached when the agent passed no sessionId — surface the
-                            // claimed hook session id so the frontend wires
-                            // <runtime>SessionId + auto-resume.
+                        if let Some((pending_sid, pending_cwd, _, _)) = pending_claim {
+                            // Only reached when the agent passed no sessionId and had no live
+                            // session on this tab — surface the claimed hook session id so the
+                            // frontend wires <runtime>SessionId + auto-resume.
                             init_session_id = pending_sid.clone();
                             let mut sessions = state.agent_sessions.write();
                             sessions.insert(
@@ -4715,9 +4739,22 @@ async fn process_message(
                                 &pending_sid[..pending_sid.len().min(8)], &tab_id[..tab_id.len().min(8)]);
                             // Re-emit session start now that we know the tab
                             emit_dual(app_handle, "agent-hook-session-start", "claude-hook-session-start", serde_json::json!({
+                                "runtime": runtime.as_key(),
                                 "session_id": pending_sid,
                                 "tab_id": &tab_id,
                             }));
+                        }
+
+                        // Last-resort fallback: if no live session and no pending claim matched,
+                        // fall back to a Stopped real session on this tab for the same runtime.
+                        if init_session_id.is_empty() {
+                            let mut sessions = state.agent_sessions.write();
+                            if let Some(sid) = resolve_existing_tab_session_id(&sessions, &tab_id, runtime, false) {
+                                if let Some(info) = sessions.get_mut(&sid) {
+                                    info.connection_id = Some(connection_id.to_string());
+                                }
+                                init_session_id = sid;
+                            }
                         }
                     }
 
@@ -4753,21 +4790,20 @@ async fn process_message(
                     }
 
                     // Emit so the frontend sets the <runtime>SessionId trigger variable +
-                    // configures auto-resume. Uses the explicit sessionId when the agent
-                    // provided one (Claude), else the linked SessionStart-hook session
-                    // (Codex, which doesn't pass sessionId).
-                    if !init_session_id.is_empty() {
-                        emit_dual(app_handle, "agent-init-session", "claude-init-session", serde_json::json!({
-                            "runtime": runtime.as_key(),
-                            "tab_id": &tab_id,
-                            "session_id": &init_session_id,
-                            // The agent called a tool, so this proves it is up, on THIS
-                            // instance, and tool-capable — what the Agent Bridge fork
-                            // handshake waits for. The hook-sourced twin proves only that
-                            // a process started. See `source` in the hooks_handler emit.
-                            "source": "tool",
-                        }));
-                    }
+                    // configures auto-resume and completes any Agent Bridge fork handshake.
+                    // Emitted even when `init_session_id` is empty (e.g. Codex with hooks
+                    // disabled): `agentState` ignores empty `session_id`, while `agentBridge`
+                    // still receives proof the fork is up, on THIS instance, and tool-capable.
+                    emit_dual(app_handle, "agent-init-session", "claude-init-session", serde_json::json!({
+                        "runtime": runtime.as_key(),
+                        "tab_id": &tab_id,
+                        "session_id": &init_session_id,
+                        // The agent called a tool, so this proves it is up, on THIS
+                        // instance, and tool-capable — what the Agent Bridge fork
+                        // handshake waits for. The hook-sourced twin proves only that
+                        // a process started. See `source` in the hooks_handler emit.
+                        "source": "tool",
+                    }));
 
                     let mut init_text = format!(
                         "Session initialized. All subsequent tool calls on this connection will target tab {}. You no longer need to pass tabId.",
@@ -6587,7 +6623,7 @@ async fn hooks_handler(
                 // at once, and this is not the place to introduce the first nesting order.
                 drop(sessions);
                 let mut pending = srv.state.pending_agent_sessions.write();
-                pending.retain(|(sid, _, _)| *sid != session_id);
+                pending.retain(|(sid, _, _, _)| *sid != session_id);
                 log::info!("Claude hook: session {} started for tab {} ({}, {})",
                     session_id, tab_id,
                     if source.is_empty() { "unknown" } else { source },
@@ -6596,7 +6632,7 @@ async fn hooks_handler(
                 let mut pending = srv.state.pending_agent_sessions.write();
                 // Clean entries older than 30s (by `elapsed`: `now - 30s` panics on Windows in
                 // a machine's first 30 s of uptime)
-                pending.retain(|(_, _, ts)| ts.elapsed() < std::time::Duration::from_secs(30));
+                pending.retain(|(_, _, _, ts)| ts.elapsed() < std::time::Duration::from_secs(30));
 
                 // Both checks happen HERE, under the pending write lock, because both races
                 // are live: two SessionStarts now arrive per Claude session (ours carrying
@@ -6613,13 +6649,13 @@ async fn hooks_handler(
                 //     resume sid matches, one is claimed and the twin is left for a SIBLING
                 //     tab's init to take, binding this agent's session to that tab.
                 let bound = srv.state.agent_sessions.read().contains_key(&session_id);
-                let already_pending = pending.iter().any(|(sid, _, _)| *sid == session_id);
+                let already_pending = pending.iter().any(|(sid, _, _, _)| *sid == session_id);
                 if bound || already_pending {
                     log::debug!("Claude hook: session {} already {}, not buffering",
                         &session_id[..session_id.len().min(8)],
                         if bound { "bound to a tab" } else { "in the pending pool" });
                 } else {
-                    pending.push((session_id.clone(), cwd.clone(), std::time::Instant::now()));
+                    pending.push((session_id.clone(), cwd.clone(), runtime, std::time::Instant::now()));
                     log::info!("Claude hook: session {} started (pending tab assignment)", session_id);
                 }
             }
@@ -8150,31 +8186,44 @@ mod tests {
     #[test]
     fn pending_claim_matches_this_tabs_resume_sid_never_a_siblings() {
         use super::claim_pending_index;
+        use crate::state::AgentRuntime;
         let now = std::time::Instant::now();
-        let pool = |sids: &[&str]| -> Vec<(String, Option<String>, std::time::Instant)> {
-            sids.iter().map(|s| (s.to_string(), None, now)).collect()
+        let pool = |entries: &[(&str, AgentRuntime)]| -> Vec<(String, Option<String>, AgentRuntime, std::time::Instant)> {
+            entries.iter().map(|(s, rt)| (s.to_string(), None, *rt, now)).collect()
         };
 
         // Mesh resume: many tabs' SessionStarts buffered. A tab whose persisted resume sid
         // matches claims exactly ITS entry, regardless of position (the old LIFO pop
         // would have grabbed "sid-c").
-        let p = pool(&["sid-a", "sid-b", "sid-c"]);
-        assert_eq!(claim_pending_index(&p, Some("sid-b")), Some(1));
+        let p = pool(&[
+            ("sid-a", AgentRuntime::Claude),
+            ("sid-b", AgentRuntime::Claude),
+            ("sid-c", AgentRuntime::Claude),
+        ]);
+        assert_eq!(claim_pending_index(&p, AgentRuntime::Claude, Some("sid-b")), Some(1));
 
         // No resume-sid match + multiple candidates → decline (guessing mis-binds a
         // sibling's session; the display fallback covers the interim).
-        assert_eq!(claim_pending_index(&p, Some("sid-x")), None);
-        assert_eq!(claim_pending_index(&p, None), None);
+        assert_eq!(claim_pending_index(&p, AgentRuntime::Claude, Some("sid-x")), None);
+        assert_eq!(claim_pending_index(&p, AgentRuntime::Claude, None), None);
 
-        // Exactly one candidate → unambiguous, claim it even without a resume-sid match
-        // (fresh session whose $MAITERM_SID parse failed; Codex without env vars).
-        let single = pool(&["only"]);
-        assert_eq!(claim_pending_index(&single, None), Some(0));
-        assert_eq!(claim_pending_index(&single, Some("other")), Some(0));
+        // Exactly one candidate for THIS runtime → unambiguous, claim it even without a
+        // resume-sid match (fresh session whose $MAITERM_SID parse failed; Codex without env vars).
+        // Another runtime's lone entry must NEVER be claimed (e.g. hooks-off Codex vs Claude).
+        let single_claude = pool(&[("only", AgentRuntime::Claude)]);
+        assert_eq!(claim_pending_index(&single_claude, AgentRuntime::Claude, None), Some(0));
+        assert_eq!(claim_pending_index(&single_claude, AgentRuntime::Claude, Some("other")), Some(0));
+        assert_eq!(claim_pending_index(&single_claude, AgentRuntime::Codex, None), None);
+        assert_eq!(claim_pending_index(&single_claude, AgentRuntime::Codex, Some("only")), None);
+
+        // Mixed runtimes: one Codex + one Claude → each runtime sees its own sole candidate.
+        let mixed = pool(&[("claude-1", AgentRuntime::Claude), ("codex-1", AgentRuntime::Codex)]);
+        assert_eq!(claim_pending_index(&mixed, AgentRuntime::Codex, None), Some(1));
+        assert_eq!(claim_pending_index(&mixed, AgentRuntime::Claude, None), Some(0));
 
         // Empty pool → nothing to claim.
-        assert_eq!(claim_pending_index(&[], Some("sid-a")), None);
-        assert_eq!(claim_pending_index(&[], None), None);
+        assert_eq!(claim_pending_index(&[], AgentRuntime::Claude, Some("sid-a")), None);
+        assert_eq!(claim_pending_index(&[], AgentRuntime::Claude, None), None);
     }
 
     #[test]
@@ -8826,6 +8875,86 @@ mod tests {
         let (reprime, _) = super::update_agy_prime_state(Some(st_disarmed), t3, false);
         assert!(reprime, "later compaction after disarmed absorb flag must re-prime");
     }
+
+    #[test]
+    fn resolve_existing_tab_session_id_finds_codex_hook_uuid_and_skips_mcp_placeholder() {
+        use crate::state::app_state::{AgentSessionInfo, AgentSessionState};
+        use crate::state::AgentRuntime;
+
+        let mk = |tab: &str, rt: AgentRuntime, state: AgentSessionState| AgentSessionInfo {
+            runtime: rt,
+            tab_id: tab.to_string(),
+            cwd: None,
+            state,
+            tool_name: None,
+            tool_detail: None,
+            pending_question: None,
+            pending_question_at: None,
+            transcript_path: None,
+            pending_approvals: Vec::new(),
+            approval_seq: 0,
+            recent_tool_calls: Vec::new(),
+            claude_gate: Default::default(),
+            model: None,
+            finished_a_turn: false,
+            connection_id: None,
+        };
+
+        let mut map = std::collections::HashMap::new();
+        map.insert("mcp-tab-1".to_string(), mk("tab-1", AgentRuntime::Codex, AgentSessionState::WaitingInput));
+        // A live row of ANOTHER runtime on the same tab must never be hijacked by Codex.
+        map.insert("claude-live-uuid".to_string(), mk("tab-1", AgentRuntime::Claude, AgentSessionState::Active));
+        // Only placeholder + foreign-runtime row present → None (never overwrite codexSessionId).
+        assert_eq!(super::resolve_existing_tab_session_id(&map, "tab-1", AgentRuntime::Codex, true), None);
+        assert_eq!(super::resolve_existing_tab_session_id(&map, "tab-1", AgentRuntime::Codex, false), None);
+
+        // A Stopped row is skipped when `live_only = true` (so pending_claim can run first)
+        // and returned as a fallback when `live_only = false`.
+        map.insert("00000000-old-stopped".to_string(), mk("tab-1", AgentRuntime::Codex, AgentSessionState::Stopped));
+        assert_eq!(super::resolve_existing_tab_session_id(&map, "tab-1", AgentRuntime::Codex, true), None);
+        assert_eq!(
+            super::resolve_existing_tab_session_id(&map, "tab-1", AgentRuntime::Codex, false).as_deref(),
+            Some("00000000-old-stopped")
+        );
+
+        // Once SessionStart registers the real forked UUID on `tab-1`, `live_only = true` resolves
+        // it immediately before `pending_claim` ever touches the shared pool.
+        map.insert("01a21f0a-fork-uuid".to_string(), mk("tab-1", AgentRuntime::Codex, AgentSessionState::Active));
+        map.insert("other-tab-uuid".to_string(), mk("tab-2", AgentRuntime::Codex, AgentSessionState::Active));
+        assert_eq!(
+            super::resolve_existing_tab_session_id(&map, "tab-1", AgentRuntime::Codex, true).as_deref(),
+            Some("01a21f0a-fork-uuid")
+        );
+    }
+}
+
+/// Find an existing real (non-`mcp-`) session bound to `tab_id` for the SAME runtime in
+/// `agent_sessions`, preferring live sessions over stopped ones and active turns (since
+/// `initSession` runs inside an active turn). When `live_only` is true, `Stopped` rows are
+/// excluded so a fresh pending `SessionStart` can still be claimed before falling back.
+fn resolve_existing_tab_session_id(
+    sessions: &HashMap<String, crate::state::app_state::AgentSessionInfo>,
+    tab_id: &str,
+    runtime: crate::state::AgentRuntime,
+    live_only: bool,
+) -> Option<String> {
+    use crate::state::app_state::AgentSessionState;
+    sessions
+        .iter()
+        .filter(|(sid, s)| {
+            s.tab_id == tab_id
+                && s.runtime == runtime
+                && !sid.starts_with("mcp-")
+                && (!live_only || !matches!(s.state, AgentSessionState::Stopped))
+        })
+        .max_by_key(|(sid, s)| {
+            (
+                !matches!(s.state, AgentSessionState::Stopped),
+                matches!(s.state, AgentSessionState::Active),
+                sid.as_str(),
+            )
+        })
+        .map(|(sid, _)| sid.clone())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

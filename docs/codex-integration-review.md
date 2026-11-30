@@ -348,7 +348,7 @@ Source inspection of `codex-rust-v0.172.0` and live probes confirmed:
 **Fix:**
 - Local and SSH interactive shells inside maiTerm route `codex` through a POSIX launcher
   (`src-tauri/resources/codex/launch.sh`) that probes `command codex --help` for `--no-daemon`
-  at launch (so older CLIs such as `0.161.0` on `ews@nova` pass through untouched) and prepends
+  at launch (so older CLIs without `--no-daemon` pass through untouched) and prepends
   `--no-daemon` for interactive / `resume` / `fork` invocations while leaving non-TUI
   subcommands (`exec`, `mcp`, `app-server`, `queue`, etc.) untouched.
 - `server.rs` seeds an idle `Codex` session on `MCP initialize` (matching `Agy`, dropped and
@@ -380,3 +380,55 @@ Verified live against mesh peer `codex test` (running `codex-cli 0.172.0` inside
   maiLink on the phone + verify Esc interrupt clears state (C5/C7); (3) bridge/fork two Codex
   tabs via the picker and reload/resume (C6); (4) SSH bridge against `ews@nova` with config
   backup/restore (C1/C3/C4).
+
+## Live verification & follow-up fixes (2026-11-29, v3.20.0 / codex-cli 0.172.0 & 0.161.0)
+
+Live checks against the running `v3.20.0` app (`codex test` peer, `codex-cli 0.172.0`) and
+`ews@nova` (`Python 3.8.10`, `codex-cli 0.161.0`):
+- **C1 post-restart hook trust & launcher**: After maiTerm restarted onto a new port (`26370` →
+  `55709`), `codex test` auto-resumed through `codex-launch.sh`, bound its own `x-maiterm-tab`,
+  and fired hooks with **no `/hooks` trust prompt**.
+- **C2 resumed `SessionStart` priming**: `codex test` confirmed verbatim that Overlord, task
+  board, and workspace stack priming arrived in context on its resumed turn.
+- **C7 guardian auto-approved MCP calls (`38eaff4c`)**: `codex test` ran `maiterm/listTasks` and
+  `maiterm/sendToBridgedAgent` (twice) with **zero phantom `"Needs permission approval"`
+  notifications**. All nine `CODEX_APPROVAL_HEADERS` fragments were verified verbatim in the
+  installed `codex-cli 0.172.0` binary alongside `Interrupt` and `SessionEnd` hook support.
+- **C1/C3/C4 SSH against `ews@nova` (isolated temp `HOME`, real `~/.codex` untouched)**:
+  `launch.sh` probed `codex --help` on `0.161.0` and detected `--no-daemon`; `CODEX_TOML_MERGE_PY`
+  replaced commented `[mcp_servers.maiterm] # trailing comment` leaving one table while preserving
+  comments and sibling servers on `Python 3.8.10`; `CODEX_HOOKS_MERGE_PY`, `CODEX_HOOKS_STRIP_PY`,
+  and malformed-JSON refusal all passed.
+
+**Five bugs found in audit and fixed:**
+1. **C6 Codex fork handshake (`server.rs`, `app_state.rs`, `agentBridge.svelte.ts`)**: Codex's
+   `SessionStart` hook carries `?tab_id=` and inserts directly into `agent_sessions` rather than
+   `pending_agent_sessions`, so when a forked Codex called `initSession({ tabId })` without
+   `sessionId`, `server.rs` saw `init_session_id == ""` and never emitted `agent-init-session`
+   (`source: "tool"`), causing `agentBridge`'s `pendingOpeners` handshake to time out. Fixed by
+   resolving the tab's existing live same-runtime real (non-`mcp-`) session in `initSession`
+   before consulting the runtime-scoped `pending_agent_sessions` pool (linking `connection_id`
+   and falling back to `Stopped` rows only after), always emitting `agent-init-session`
+   (`source: "tool"`) so hooks-off forks still complete the handshake without clobbering
+   `partnerSessionId`, and rejecting synthetic `mcp-` placeholder session IDs in `forkTarget`
+   before spawning `codex fork`.
+2. **C6 fork launch options, one-shot launch & durable runtime tag (`resume.ts`, `adapter.ts`,
+   `workspaces.svelte.ts`, `agentState.svelte.ts`)**: Threaded `bypassHookTrust` into
+   `buildForkCommand` (`codex fork --dangerously-bypass-hook-trust <sid>`), launched forks via
+   `splitCtx.launchCommand` instead of persisting `codex fork <orig>` into `auto_resume_command`
+   (so hooks-off or `codex_auto_resume = false` forks never re-fork on reload/restart), persisted
+   `commands.setTabRuntime` before refreshing `workspaces`, and updated `setTabRuntimeLocal` on
+   `agent-init-session` even when `session_id` is empty.
+3. **C5 `Interrupt` queued delivery (`agentBridge.svelte.ts`, `agentMesh.svelte.ts`)**: Listened
+   to `agent-hook-interrupt` alongside `agent-hook-stop` so pressing Esc ends inject cooldowns and
+   drains queued bridge/mesh messages immediately.
+4. **C7 `getTabPrompt` tool description (`mailink/mod.rs`)**: `prompt_tool` now reads
+   `oldest_approval(app, tab_id)` first (preferring `description`, then `detail`), matching
+   `build_chat_detail`.
+5. **C7 multi-row comms prompt guard (`comms/mod.rs`)**: `injection_blocked_by_prompt` now checks
+   every session row for `tab_id` instead of stopping at the first `.find(...)`.
+
+- **Remaining live checks (require a build containing the C5/C6 fixes above or a phone)**:
+  (1) fork a live Codex tab via the Agent Bridge picker and verify handshake + post-fork resume
+  (C6); (2) trigger and answer a live Codex manual approval from maiLink on the phone and verify
+  Esc interrupt clears state + drains queued delivery (C5/C7).
