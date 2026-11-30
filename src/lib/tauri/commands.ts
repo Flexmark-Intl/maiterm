@@ -1621,12 +1621,74 @@ export interface StackSuggestion {
   name: string;
   command: string;
   cwd: string;
-  source: 'package.json' | 'Procfile' | 'compose' | 'justfile' | 'Makefile' | string;
+  source: 'maiterm.yml' | 'maiterm.yaml' | 'solo.yml' | 'solo.yaml' | 'package.json' | 'Procfile' | 'compose' | 'justfile' | 'Makefile' | string;
   recommended: boolean;
+  env?: [string, string][];
+  auto_start?: boolean;
+  restart?: 'never' | 'on_crash' | string;
+  ready_pattern?: string;
 }
-/** Scan a directory for services to import: package.json scripts, Procfile, compose, justfile, Makefile. */
+/** Scan a directory for services to import: maiterm.yml, solo.yml, package.json, Procfile, compose, justfile, Makefile. */
 export async function suggestStack(cwd: string): Promise<StackSuggestion[]> {
   return invoke('suggest_stack', { cwd });
+}
+
+export interface DetectedRepoStack {
+  file_name: string;
+  path: string;
+  dir: string;
+  service_count: number;
+}
+
+/** Check `cwd` (walking up to the git root) for a checked-in `maiterm.yml` or `solo.yml`.
+ *  Passes optional OSC 7 `cwdHost` so Rust can accept local hostnames and skip remote SSH hosts. */
+export async function detectRepoStackFile(cwd: string, cwdHost?: string | null): Promise<DetectedRepoStack | null> {
+  return invoke('detect_repo_stack_file', { cwd, cwdHost: cwdHost ?? null });
+}
+
+export interface ExportServiceChoice {
+  id: string;
+  include_env_values: string[];
+}
+
+export interface ExportServiceStatus {
+  id: string;
+  name: string;
+  rel_cwd: string | null;
+  ineligible_reason: string | null;
+  env_names: string[];
+}
+
+export interface SaveStackPreview {
+  dir: string;
+  target_path: string;
+  exists: boolean;
+  services: ExportServiceStatus[];
+  yaml: string;
+  included_count: number;
+}
+
+/** Resolve the default target directory (git root of local services) for Save to repo. */
+export async function defaultStackExportDir(workspaceId: string): Promise<string> {
+  return invoke('default_stack_export_dir', { workspaceId });
+}
+
+/** Preview exporting selected workspace services to `<dir>/maiterm.yml`. */
+export async function previewSaveStackFile(
+  workspaceId: string,
+  dir: string,
+  choices: ExportServiceChoice[],
+): Promise<SaveStackPreview> {
+  return invoke('preview_save_stack_file', { workspaceId, dir, choices });
+}
+
+/** Atomically write `<dir>/maiterm.yml` from authoritative workspace stack state + choices. */
+export async function saveStackFile(
+  workspaceId: string,
+  dir: string,
+  choices: ExportServiceChoice[],
+): Promise<string> {
+  return invoke('save_stack_file', { workspaceId, dir, choices });
 }
 
 /** One copy's live status, as published to Rust for the SessionStart priming. Keyed in Rust

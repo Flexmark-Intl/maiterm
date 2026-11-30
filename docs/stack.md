@@ -777,3 +777,32 @@ A Hive's run queue is a caller of this stack, not a second one. Rust decides whe
   queued job under its sandbox. Its `stopService` stops only its own copy.
   `createService`, `updateService`, `removeService`, `startStack` and `stopStack` are refused to a
   worker outright (`hive::refuse_agent_tool`), and every stack tool is own-tab-only.
+
+## 15. Repo-checked-in stack files (`maiterm.yml` and `solo.yml`)
+
+`Workspace.stack` remains the sole source of truth: maiTerm does not watch repo files or overwrite
+workspace services on branch switches. To share a project's stack through git (or adopt an existing
+Solo config), maiTerm provides explicit **Save to repo** and **Import** (`src-tauri/src/stack/repo_file.rs`):
+
+- **Schema (`maiterm.yml` / `maiterm.yaml`)**: top-level `services:` mapping (`processes:` also
+  accepted) where each entry holds `command`, optional repo-relative `cwd` (or `working_dir`),
+  `auto_start` (`bool`), `restart` (`never` | `on_crash`), `ready_pattern`, and `env` (mapping or
+  `KEY=VALUE` list; env names validated with `valid_env_key`). Runtime and local-only fields
+  (`id`, `port`, `url`, `was_running`, `running_targets`, `shared_from`, `ssh_command`) are never
+  written.
+- **Solo compatibility (`solo.yml` / `solo.yaml`)**: parsed from `processes:` (`command`,
+  `working_dir`, `auto_start`, `auto_restart` → `restart`, `env`), ignoring Solo-only keys such as
+  `icon` and `restart_when_changed`.
+- **Import & auto-suggest**: `suggest_stack` reads `maiterm.yml` / `solo.yml` ahead of
+  `package.json`, `Procfile`, compose, `justfile`, and `Makefile`, pre-ticking declared entries and
+  carrying `env`, `auto_start`, `restart`, and `ready_pattern` into `ImportServicesModal` and MCP
+  `createService` suggestions. When an empty-stack local workspace sits inside a repo containing
+  `maiterm.yml` or `solo.yml`, `detect_repo_stack_file` (walking up to the git root, no watcher)
+  surfaces a dismissible **Import…** offer in the sidebar.
+- **Save to repo (`SaveStackModal`)**: reachable from the workspace `Stack → Save to repo…` menu
+  and the stack panel header. Re-renders `maiterm.yml` in Rust from authoritative workspace state
+  with repo-relative `cwd` paths (services outside the chosen directory are flagged ineligible so
+  absolute paths never leak), withholds all env var values as empty placeholders (`KEY: ""`) unless
+  the human explicitly ticks individual vars, refuses symlinks, and writes atomically.
+- **Workspace Share**: orthogonal — Workspace Share still exports `Workspace.stack` directly; a
+  teammate importing a repo with `maiterm.yml` into an empty workspace gets the sidebar import offer.

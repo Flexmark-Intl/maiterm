@@ -17,6 +17,7 @@
   import ContextMenu, { type MenuItem } from '$lib/components/ContextMenu.svelte';
   import ServiceModal from './ServiceModal.svelte';
   import ImportServicesModal from './ImportServicesModal.svelte';
+  import SaveStackModal from './SaveStackModal.svelte';
   import RunOnPicker from './RunOnPicker.svelte';
   import LeaseHeldChoice from './LeaseHeldChoice.svelte';
   import { stackCopyTargets, type CopyTarget, type StackSuggestion } from '$lib/tauri/commands';
@@ -49,10 +50,13 @@
   let editing = $state<Service | null>(null);
   let adding = $state(false);
   let importing = $state(false);
+  let importDirOverride = $state<string | null>(null);
+  let exporting = $state(false);
   /** "Other branch…": the picker over every branch Rust listed. */
   let picking = $state<{ service: Service; from: string; targets: CopyTarget[] } | null>(null);
 
-  const formOpen = $derived(!!editing || adding || importing || !!picking);
+  const localServices = $derived(services.filter((s) => !s.shared_from));
+  const formOpen = $derived(!!editing || adding || importing || exporting || !!picking);
   $effect(() => {
     const open = formOpen;
     untrack(() => onformchange?.(open));
@@ -264,17 +268,33 @@
     editing = null;
     adding = false;
     importing = false;
+    importDirOverride = null;
+    exporting = false;
     onsettled?.();
   }
 
   export function openAdd() { adding = true; }
-  export function openImport() { importing = true; }
+  export function openImport(dir?: string) {
+    importDirOverride = dir ?? null;
+    importing = true;
+  }
+  export function openExport() { exporting = true; }
 
   async function importRows(rows: StackSuggestion[]) {
     importing = false;
+    importDirOverride = null;
     for (const r of rows) {
       try {
-        await stackStore.createService(workspace.id, { name: r.name, command: r.command, cwd: r.cwd, auto_start: r.recommended, origin: 'suggested' });
+        await stackStore.createService(workspace.id, {
+          name: r.name,
+          command: r.command,
+          cwd: r.cwd,
+          env: r.env,
+          auto_start: r.auto_start ?? r.recommended,
+          restart: r.restart === 'never' || r.restart === 'on_crash' ? r.restart : undefined,
+          ready_pattern: r.ready_pattern ?? null,
+          origin: 'suggested',
+        });
       } catch (e) {
         logError(`stack: import ${r.name}: ${e}`);
       }
@@ -290,6 +310,11 @@
       <span class="stack-title">{workspace.name}</span>
       <span class="stack-summary">{summary}</span>
     </button>
+    {#if localServices.length > 0}
+      <Tooltip text="Save stack to maiterm.yml…">
+        <button type="button" class="stack-add stack-export" aria-label="Save stack to repo" onclick={() => { exporting = true; }}>↑</button>
+      </Tooltip>
+    {/if}
     <Tooltip text="Add service…">
       <button type="button" class="stack-add" aria-label="Add service" onclick={() => { adding = true; }}>+</button>
     </Tooltip>
@@ -373,7 +398,11 @@
 </div>
 
 {#if importing}
-  <ImportServicesModal cwd={defaultCwd()} existingNames={services.map((s) => s.name)} onsubmit={importRows} oncancel={cancelModal} />
+  <ImportServicesModal cwd={importDirOverride ?? defaultCwd()} existingNames={services.map((s) => s.name)} onsubmit={importRows} oncancel={cancelModal} />
+{/if}
+
+{#if exporting}
+  <SaveStackModal workspaceId={workspace.id} workspaceName={workspace.name} onclose={cancelModal} />
 {/if}
 
 {#if menu}

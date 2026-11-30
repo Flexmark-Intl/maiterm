@@ -723,8 +723,15 @@
     for (const f of folders) {
       for (const s of suggestions[f.path] ?? []) {
         const p = pickOf(f.path, s);
-        if (!p.on || coveredBy(s, p.command) || importVerdict({ command: p.command, cwd: s.cwd }, clashes).kind === 'refused') continue;
-        out.push(row({ name: s.name, command: p.command.trim(), cwd: s.cwd }));
+        if (!p.on || coveredBy(s, p.command) || importVerdict({ command: p.command, cwd: s.cwd, env: s.env }, clashes).kind === 'refused') continue;
+        out.push(row({
+          name: s.name,
+          command: p.command.trim(),
+          cwd: s.cwd,
+          ...(s.env?.length ? { env: s.env } : {}),
+          ...(s.restart === 'never' || s.restart === 'on_crash' ? { restart: s.restart } : {}),
+          ...(s.ready_pattern ? { ready_pattern: s.ready_pattern } : {}),
+        }));
       }
     }
     return out;
@@ -1119,7 +1126,7 @@
               </div>
               {#each list as s (s.name)}
                 {@const p = pickOf(f.path, s)}
-                {@const v = importVerdict({ command: p.command, cwd: s.cwd }, clashes)}
+                {@const v = importVerdict({ command: p.command, cwd: s.cwd, env: s.env }, clashes)}
                 {@const cover = coveredBy(s, p.command)}
                 <div class="stack-pick">
                   <label class="check">

@@ -272,10 +272,10 @@ export interface RunningElsewhere {
  *  the Hive would fight for, so it is refused and that service named. Rust (`import_stack`)
  *  re-checks the refusal against every window. */
 export function importVerdict(
-  row: { command: string; cwd: string },
+  row: { command: string; cwd: string; env?: [string, string][] },
   running: RunningElsewhere[],
 ): { kind: 'copies' | 'fixed' | 'refused'; detail: string } {
-  if (runsManyCopies({ command: row.command, env: [] })) return { kind: 'copies', detail: 'a copy per branch, each on its own port' };
+  if (runsManyCopies({ command: row.command, env: row.env ?? [] })) return { kind: 'copies', detail: 'a copy per branch, each on its own port' };
   const clash = running.find((r) => r.port != null && r.command.trim() === row.command.trim() && r.cwd === row.cwd);
   if (clash) {
     return { kind: 'refused', detail: `${clash.name} in ${clash.workspace} runs this on :${clash.port}. Add {port} to the command, or use the running one.` };

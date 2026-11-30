@@ -201,6 +201,7 @@ describe('copies (docs/hive.md §6.9)', () => {
     expect(importVerdict({ command: 'npm run dev', cwd: '/p' }, running)).toMatchObject({ kind: 'refused' });
     expect(importVerdict({ command: 'npm run dev', cwd: '/p' }, running).detail).toContain('web in Main runs this on :5173');
     expect(importVerdict({ command: 'npm run dev -- --port {port}', cwd: '/p' }, running).kind).toBe('copies');
+    expect(importVerdict({ command: 'npm run dev', cwd: '/p', env: [['PORT', '{port}']] }, running).kind).toBe('copies');
     expect(importVerdict({ command: 'npm run dev', cwd: '/other' }, running).kind).toBe('fixed');
     expect(importVerdict({ command: 'npm run dev', cwd: '/p' }, [{ ...running[0], port: null }]).kind).toBe('fixed');
   });

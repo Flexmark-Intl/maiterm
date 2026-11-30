@@ -9,6 +9,7 @@
 
 pub mod placeholders;
 pub mod ports;
+pub mod repo_file;
 pub mod target;
 
 use std::collections::HashMap;

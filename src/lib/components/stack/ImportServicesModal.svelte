@@ -4,6 +4,7 @@
    *  pre-ticked for the dev/start-shaped ones. This is what replaces Solo's yaml as the
    *  10-second first run. */
   import { suggestStack, type StackSuggestion } from '$lib/tauri/commands';
+  import { normalizeTitle } from '$lib/tasks/model';
   import { error as logError } from '@tauri-apps/plugin-log';
   import { untrack } from 'svelte';
 
@@ -24,21 +25,27 @@
   let picked = $state<Set<number>>(new Set());
   let loading = $state(false);
   let scannedDir = $state<string | null>(null);
+  let scanSeq = 0;
 
-  const existing = $derived(new Set(existingNames.map((n) => n.trim().toLowerCase())));
+  const existing = $derived(new Set(existingNames.map((n) => normalizeTitle(n))));
 
   async function scan() {
+    const seq = ++scanSeq;
+    const target = dir;
     loading = true;
     try {
-      rows = await suggestStack(dir);
-      picked = new Set(rows.map((r, i) => (r.recommended && !existing.has(r.name.toLowerCase()) ? i : -1)).filter((i) => i >= 0));
-      scannedDir = dir;
+      const next = await suggestStack(target);
+      if (seq !== scanSeq) return;
+      rows = next;
+      picked = new Set(next.map((r, i) => (r.recommended && !existing.has(normalizeTitle(r.name)) ? i : -1)).filter((i) => i >= 0));
+      scannedDir = target;
     } catch (e) {
+      if (seq !== scanSeq) return;
       logError(`stack: suggest: ${e}`);
       rows = [];
       picked = new Set();
     } finally {
-      loading = false;
+      if (seq === scanSeq) loading = false;
     }
   }
 
@@ -53,7 +60,8 @@
   }
 
   function submit() {
-    onsubmit(rows.filter((_, i) => picked.has(i) && !existing.has(rows[i].name.toLowerCase())));
+    if (loading) return;
+    onsubmit(rows.filter((_, i) => picked.has(i) && !existing.has(normalizeTitle(rows[i].name))));
   }
 
   function handleKeydown(e: KeyboardEvent) {
@@ -74,7 +82,7 @@
       <label class="field">
         <span class="label">Directory</span>
         <div class="row">
-          <input class="text-input mono" bind:value={dir} spellcheck="false" onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void scan(); } }} />
+          <input class="text-input mono" bind:value={dir} spellcheck="false" onkeydown={(e) => { if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey) { e.preventDefault(); e.stopPropagation(); if (!loading) void scan(); } }} />
           <button type="button" class="btn" onclick={() => void scan()} disabled={loading}>Scan</button>
         </div>
       </label>
@@ -83,16 +91,22 @@
         <div class="empty">Scanning…</div>
       {:else if rows.length === 0}
         <div class="empty">
-          Nothing found{#if scannedDir}{' '}in <span class="mono">{scannedDir}</span>{/if}. Looked for package.json scripts, a Procfile, a compose file, a justfile and a Makefile.
+          Nothing found{#if scannedDir}{' '}in <span class="mono">{scannedDir}</span>{/if}. Looked for maiterm.yml, solo.yml, package.json scripts, a Procfile, a compose file, a justfile and a Makefile.
         </div>
       {:else}
         <div class="list">
           {#each rows as row, i (i)}
-            {@const dup = existing.has(row.name.toLowerCase())}
+            {@const dup = existing.has(normalizeTitle(row.name))}
+            {@const extras = [
+              row.auto_start === true ? 'auto-start' : row.auto_start === false ? 'manual start' : null,
+              row.restart === 'on_crash' ? 'restart on crash' : row.restart === 'never' ? 'no restart' : null,
+              row.env?.length ? `${row.env.length} env` : null,
+              row.ready_pattern ? 'ready pattern' : null,
+            ].filter(Boolean).join(' · ')}
             <label class="item" class:dup>
               <input type="checkbox" checked={dup || picked.has(i)} disabled={dup} onchange={() => toggle(i)} />
               <span class="name">{row.name}</span>
-              <span class="cmd mono">{row.command}</span>
+              <span class="cmd mono">{row.command}{#if extras}<span class="extras"> · {extras}</span>{/if}</span>
               <span class="src">{dup ? 'already in stack' : row.source}</span>
             </label>
           {/each}
@@ -101,10 +115,10 @@
     </div>
 
     <div class="footer">
-      <span class="hint">{picked.size} selected</span>
+      <span class="hint">{loading ? 'Scanning…' : `${picked.size} selected`}</span>
       <div class="actions">
         <button type="button" class="btn" onclick={oncancel}>Cancel</button>
-        <button type="button" class="btn primary" disabled={picked.size === 0} onclick={submit}>Add {picked.size === 1 ? 'service' : 'services'}</button>
+        <button type="button" class="btn primary" disabled={loading || picked.size === 0} onclick={submit}>Add {picked.size === 1 ? 'service' : 'services'}</button>
       </div>
     </div>
   </div>
@@ -131,6 +145,7 @@
   .item input { accent-color: var(--accent); }
   .name { color: var(--fg); font-size: 0.85rem; overflow-wrap: anywhere; }
   .cmd { color: var(--fg-dim); overflow-wrap: anywhere; }
+  .extras { color: var(--accent); font-family: inherit; font-size: 0.7rem; opacity: 0.85; }
   .src { color: var(--fg-dim); font-size: 0.68rem; white-space: nowrap; }
   .footer { align-items: center; border-top: 1px solid var(--bg-light); display: flex; gap: 10px; justify-content: space-between; padding: 10px 14px; }
   .hint { color: var(--fg-dim); font-size: 0.72rem; }

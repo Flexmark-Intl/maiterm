@@ -13,7 +13,7 @@
   import { modSymbol } from '$lib/utils/platform';
   import { claudeCodeStore } from '$lib/stores/claudeCode.svelte';
   import { navHistoryStore } from '$lib/stores/navHistory.svelte';
-  import { openPreferencesWindow } from '$lib/tauri/commands';
+  import { openPreferencesWindow, detectRepoStackFile, type DetectedRepoStack } from '$lib/tauri/commands';
   import { open as shellOpen } from '@tauri-apps/plugin-shell';
   import StatusDot from '$lib/components/ui/StatusDot.svelte';
   import Tooltip from '$lib/components/Tooltip.svelte';
@@ -527,14 +527,118 @@
     stackPanelFor = workspaceId === workspacesStore.activeWorkspaceId ? null : workspaceId;
     stackPanelOpen = true;
   }
-  async function addToStack(workspaceId: string, how: 'add' | 'import') {
+  async function addToStack(workspaceId: string, how: 'add' | 'import' | 'export', importDir?: string) {
     addingStackFor = workspaceId;
     showStack(workspaceId);
     // Once the panel has mounted (or re-keyed) on that workspace: a DOM update, not a frame,
     // so it doesn't wait on a window that isn't being painted.
     await tick();
-    if (how === 'add') stackSection?.openAdd(); else stackSection?.openImport();
+    if (how === 'add') stackSection?.openAdd();
+    else if (how === 'export') stackSection?.openExport();
+    else stackSection?.openImport(importDir);
   }
+
+  // Gentle one-time offer when an empty-stack local workspace sits in a repo containing
+  // `maiterm.yml` or `solo.yml` (docs/stack.md §15). No file watcher, no auto-import:
+  // `Workspace.stack` stays authoritative and the human clicks Import or Dismiss.
+  const DISMISSED_REPO_STACK_KEY = 'maiterm.stack.dismissedRepoFiles';
+  function loadDismissedRepoFiles(): Set<string> {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(DISMISSED_REPO_STACK_KEY) ?? '[]');
+      if (Array.isArray(parsed)) return new Set(parsed.filter((x): x is string => typeof x === 'string'));
+    } catch { /* ignore */ }
+    return new Set();
+  }
+  let dismissedRepoFiles = $state<Set<string>>(loadDismissedRepoFiles());
+  let repoStackOffer = $state<(DetectedRepoStack & { workspaceId: string }) | null>(null);
+  let repoStackScanSeq = 0;
+  let lastRepoScanKey = '';
+  let repoOscTick = $state(0);
+
+  $effect(() => {
+    let lastOscKey = '';
+    return terminalsStore.onOscChange((tabId, osc) => {
+      const ws = workspacesStore.activeWorkspace;
+      if (!ws) return;
+      const pane = ws.panes.find((p) => p.id === ws.active_pane_id) ?? ws.panes[0];
+      const activeTab = pane?.tabs.find((t) => t.id === pane.active_tab_id) ?? pane?.tabs[0];
+      if (activeTab?.id !== tabId) return;
+      const key = `${tabId}\0${osc.cwd ?? ''}\0${osc.cwdHost ?? ''}`;
+      if (key === lastOscKey) return;
+      lastOscKey = key;
+      repoOscTick += 1;
+    });
+  });
+
+  function dismissRepoStackOffer(workspaceId: string, path: string) {
+    const key = `${workspaceId}\0${path}`;
+    const next = new Set(dismissedRepoFiles);
+    next.add(key);
+    const trimmed = [...next].slice(-64);
+    dismissedRepoFiles = new Set(trimmed);
+    try { localStorage.setItem(DISMISSED_REPO_STACK_KEY, JSON.stringify(trimmed)); } catch { /* ignore */ }
+    if (repoStackOffer?.workspaceId === workspaceId && repoStackOffer?.path === path) {
+      repoStackOffer = null;
+    }
+  }
+
+  $effect(() => {
+    void repoOscTick;
+    const clearOffer = () => {
+      repoStackOffer = null;
+      lastRepoScanKey = '';
+      ++repoStackScanSeq;
+    };
+    if (stackPanelWorkspace) {
+      clearOffer();
+      return;
+    }
+    const ws = workspacesStore.activeWorkspace;
+    if (!ws || ws.overlord || ws.hive || !workspaceIsLive(ws) || stackStore.services(ws.id).length > 0) {
+      clearOffer();
+      return;
+    }
+    const pane = ws.panes.find((p) => p.id === ws.active_pane_id) ?? ws.panes[0];
+    const tab = pane?.tabs.find((t) => t.id === pane.active_tab_id) ?? pane?.tabs[0];
+    if (!tab || tab.tab_type !== 'terminal' || tab.auto_resume_ssh_command || tab.restore_ssh_command) {
+      clearOffer();
+      return;
+    }
+    const osc = terminalsStore.getOsc(tab.id);
+    const fallbackCwd = tab.last_cwd || tab.restore_cwd || '';
+    const cwd = osc?.cwd || fallbackCwd;
+    const cwdHost = osc?.cwd ? (osc.cwdHost ?? null) : null;
+    if (!cwd) {
+      clearOffer();
+      return;
+    }
+    const scanKey = `${ws.id}\0${cwdHost ?? ''}\0${cwd}`;
+    const dismissedSnapshot = dismissedRepoFiles;
+    if (scanKey === lastRepoScanKey) {
+      const currentOffer = untrack(() => repoStackOffer);
+      if (currentOffer && dismissedSnapshot.has(`${currentOffer.workspaceId}\0${currentOffer.path}`)) {
+        repoStackOffer = null;
+      }
+      return;
+    }
+    lastRepoScanKey = scanKey;
+    const seq = ++repoStackScanSeq;
+    const wsId = ws.id;
+    untrack(() => {
+      detectRepoStackFile(cwd, cwdHost)
+        .then((found) => {
+          if (seq !== repoStackScanSeq) return;
+          if (!found || dismissedRepoFiles.has(`${wsId}\0${found.path}`)) {
+            repoStackOffer = null;
+            return;
+          }
+          repoStackOffer = { ...found, workspaceId: wsId };
+        })
+        .catch(() => {
+          if (seq === repoStackScanSeq) repoStackOffer = null;
+        });
+    });
+  });
   let workspaceMenu = $state<{ x: number; y: number; workspaceId: string } | null>(null);
   /** The workspace the Share dialog is open for (docs/workspace-share.md §3). */
   let shareExportFor = $state<string | null>(null);
@@ -591,6 +695,7 @@
         sep,
         { label: 'Add service…', action: () => addToStack(workspaceId, 'add') },
         { label: 'Import from project…', action: () => addToStack(workspaceId, 'import') },
+        { label: 'Save to repo…', disabled: services.filter((s) => !s.shared_from).length === 0, action: () => addToStack(workspaceId, 'export') },
       ] },
       { label: 'Mesh', action: () => {}, submenu: [
         ws?.bridge_all
@@ -1077,6 +1182,20 @@
           : null}
       />
     {/key}
+  {:else if repoStackOffer}
+    {@const offer = repoStackOffer}
+    <div class="repo-stack-offer">
+      <div class="repo-stack-info">
+        <span class="repo-stack-file">{offer.file_name}</span>
+        <span class="repo-stack-count">{offer.service_count} {offer.service_count === 1 ? 'service' : 'services'}</span>
+      </div>
+      <div class="repo-stack-actions">
+        <button type="button" class="repo-stack-import" onclick={() => void addToStack(offer.workspaceId, 'import', offer.dir)}>Import…</button>
+        <Tooltip text="Dismiss for this workspace">
+          <button type="button" class="repo-stack-dismiss" aria-label="Dismiss stack file suggestion" onclick={() => dismissRepoStackOffer(offer.workspaceId, offer.path)}>×</button>
+        </Tooltip>
+      </div>
+    </div>
   {/if}
 
   {#if deleteFor}
@@ -1646,6 +1765,69 @@
     gap: 8px;
     background: var(--bg-dark);
     position: relative;
+  }
+
+  .repo-stack-offer {
+    border-top: 1px solid var(--bg-light);
+    padding: 6px 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .repo-stack-info {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .repo-stack-file {
+    color: var(--fg);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 0.75rem;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .repo-stack-count {
+    color: var(--fg-dim);
+    font-size: 0.7rem;
+  }
+  .repo-stack-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .repo-stack-import {
+    background: var(--bg-dark);
+    border: 1px solid var(--bg-light);
+    border-radius: 4px;
+    color: var(--accent);
+    cursor: pointer;
+    font: inherit;
+    font-size: 0.74rem;
+    font-weight: 600;
+    padding: 3px 7px;
+  }
+  .repo-stack-import:hover {
+    border-color: var(--accent);
+  }
+  .repo-stack-dismiss {
+    background: none;
+    border: none;
+    border-radius: 4px;
+    color: var(--fg-dim);
+    cursor: pointer;
+    font: inherit;
+    font-size: 0.9rem;
+    line-height: 1;
+    padding: 2px 5px;
+  }
+  .repo-stack-dismiss:hover {
+    background: var(--bg-light);
+    color: var(--fg);
   }
 
   .update-text {

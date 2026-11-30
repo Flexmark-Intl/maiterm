@@ -1296,7 +1296,7 @@ function createClaudeCodeStore() {
           suggestions: suggestions.map((s) => ({ ...s, already_in_stack: existing.has(normalizeTitle(s.name)) })),
           note: suggestions.length
             ? 'Call createService with name + command for each one you want registered, then startService.'
-            : `Nothing declared in ${cwd} (looked for package.json scripts, Procfile, compose, justfile, Makefile).`,
+            : `Nothing declared in ${cwd} (looked for maiterm.yml, solo.yml, package.json scripts, Procfile, compose, justfile, Makefile).`,
         };
       } catch (e) {
         return { error: String(e) };
