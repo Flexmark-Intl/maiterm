@@ -26,6 +26,7 @@
   import type { ImportPreview } from '$lib/tauri/commands';
   import { claudeCodeStore } from '$lib/stores/claudeCode.svelte';
   import { claudeStateStore } from '$lib/stores/agentState.svelte';
+  import { programStatusStore } from '$lib/stores/programStatus.svelte';
   import { stackStore } from '$lib/stores/stack.svelte';
   import { followUpsStore } from '$lib/stores/followUps.svelte';
   import { autoContinueStore } from '$lib/stores/autoContinue.svelte';
@@ -918,6 +919,8 @@
 
     // Claude Code state tracking (hook events → per-tab Claude state)
     claudeStateStore.init();
+    // OSC 7501 Program Status Protocol (escape-code status from scripts & CLIs)
+    void programStatusStore.init();
 
     // Workspace stack (docs/stack.md): exit hooks, binding reconciliation, auto-start.
     stackStore.init();
@@ -1649,6 +1652,7 @@
       unlistenMailinkRequests?.();
       unlistenHiveRequests?.();
       claudeStateStore.destroy();
+      programStatusStore.destroy();
       stackStore.destroy();
       followUpsStore.destroy();
       autoContinueStore.destroy();

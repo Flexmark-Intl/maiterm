@@ -27,7 +27,8 @@ Frontend (xterm.js scrollback=0):
 - `handle.rs` — `TerminalHandle` wraps `Term<AitermEventProxy>`, `OscInterceptor`, VTE `Processor`
 - `event_proxy.rs` — `AitermEventProxy` implements `EventListener`, routes Title/Bell/Clipboard/PtyWrite events
 - `render.rs` — `render_viewport()` iterates grid cells, emits SGR sequences, returns `TerminalFrame`
-- `osc.rs` — `OscInterceptor` state machine scans raw bytes for OSC 7/9/133/633/1337 (incl. maiTerm's own `Maiterm*` 1337 keys for the command-line probe)
+- `osc.rs` — `OscInterceptor` state machine scans raw bytes for OSC 7/9/133/633/1337/7501 (incl. maiTerm's own `Maiterm*` 1337 keys for the command-line probe and OSC 7501 Program Status Protocol)
+- `program_status.rs` — OSC 7501 parser, capability probe reply (`OSC 7501;?` → `states=idle,working,done,blocked,error:kinds=permission,question,auth`, written to the PTY before `alacritty_terminal` runs so it always precedes a trailing DA1 response and without bumping `bytes_written`), and per-terminal `ProgramStatusTracker` (hierarchical `id`, `app` inheritance, `failed` alias → `error`, phantom bash `133;B` guard via `bytes_written`, signal-exit cleanup on `133;D` 129–192). Emits `program-status-changed` to `stores/programStatus.svelte.ts` (native agent hooks stay authoritative on agent tabs)
 - `prompt_line.rs` — bash's "is the command line empty?" read off the grid against a PS1 prompt-end mark; its `advance` is what the PTY reader feeds bytes through (see Shell Integration)
 - `search.rs` — buffer search using `RegexSearch` (replaces @xterm/addon-search)
 - `serialize.rs` — buffer serialization/restore via VTE parser (replaces @xterm/addon-serialize)

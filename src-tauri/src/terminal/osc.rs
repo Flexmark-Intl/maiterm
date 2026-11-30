@@ -1,3 +1,5 @@
+use super::program_status::{parse_osc_7501, Osc7501, ProgramStatusReport};
+
 /// Events extracted from OSC sequences in raw PTY output.
 /// These are maiTerm-specific features that alacritty_terminal doesn't handle natively.
 #[derive(Debug, Clone)]
@@ -24,6 +26,10 @@ pub enum OscEvent {
     /// judged — the tty's echo is off (keys typed ahead would sit on the line unseen) or readline
     /// is in vi mode (keys at an empty prompt are commands).
     PromptUnsafe,
+    /// OSC 7501 `?`: Program Status Protocol capability probe — reply with supported states/kinds.
+    ProgramStatusProbe,
+    /// OSC 7501 `key=value:...`: Program Status Protocol status update.
+    ProgramStatus(ProgramStatusReport),
 }
 
 /// Lightweight state machine that scans raw PTY bytes for OSC sequences.
@@ -155,6 +161,10 @@ impl OscInterceptor {
                 }
                 None
             }
+            7501 => match parse_osc_7501(data)? {
+                Osc7501::Probe => Some(OscEvent::ProgramStatusProbe),
+                Osc7501::Report(report) => Some(OscEvent::ProgramStatus(report)),
+            },
             _ => None,
         }
     }
@@ -271,5 +281,34 @@ mod line_probe_tests {
         // Malformed answers are not answers — never read as an empty line.
         assert!(i.process(b"\x1b]1337;MaitermLine=4242\x07").is_empty());
         assert!(i.process(b"\x1b]1337;MaitermLine=x;0\x07").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod osc7501_tests {
+    use super::*;
+    use crate::terminal::program_status::{BlockedKind, ProgramState};
+
+    #[test]
+    fn parses_probe_and_status_across_chunks_with_st_and_bel() {
+        let mut i = OscInterceptor::new();
+        // Probe followed by DA1 sentinel in the same chunk.
+        let ev = i.process(b"\x1b]7501;?\x1b\\\x1b[c");
+        assert_eq!(ev.len(), 1);
+        assert!(matches!(ev[0], OscEvent::ProgramStatusProbe));
+
+        // Status split across two reads, terminated by BEL.
+        assert!(i.process(b"\x1b]7501;state=blocked:kind=per").is_empty());
+        let ev2 = i.process(b"mission:app=terraform:msg=QXBwbHk/\x07");
+        assert_eq!(ev2.len(), 1);
+        match &ev2[0] {
+            OscEvent::ProgramStatus(r) => {
+                assert_eq!(r.state, ProgramState::Blocked);
+                assert_eq!(r.kind, Some(BlockedKind::Permission));
+                assert_eq!(r.app.as_deref(), Some("terraform"));
+                assert_eq!(r.msg.as_deref(), Some("Apply?"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

@@ -118,6 +118,25 @@ pub fn list_dropped_ssh(state: State<'_, Arc<AppState>>) -> Vec<pty::ssh_watch::
     pty::ssh_watch::list_dropped(&state)
 }
 
+/// Live OSC 7501 program statuses across active PTYs for `tab_ids` (reload / window-move backfill).
+#[tauri::command]
+pub fn get_live_program_statuses(
+    state: State<'_, Arc<AppState>>,
+    tab_ids: Vec<String>,
+) -> Vec<crate::terminal::program_status::TabProgramStatus> {
+    pty::live_program_statuses(&state, &tab_ids)
+}
+
+/// Dismiss / clear any active OSC 7501 program status for `tab_id`.
+#[tauri::command]
+pub fn clear_program_status(
+    app_handle: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    tab_id: String,
+) -> bool {
+    pty::clear_program_status(&app_handle, &state, &tab_id)
+}
+
 /// maiTerm is about to type this interactive ssh into the terminal (a reconnect). Recorded now
 /// because Rust's own probe looks 1.2s after the command starts, and an ssh refused sooner than
 /// that would exit 255 with nothing to credit it to.

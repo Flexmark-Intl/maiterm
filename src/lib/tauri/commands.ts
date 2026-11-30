@@ -2466,6 +2466,37 @@ export async function listDroppedSsh(): Promise<{ pty_id: string; tab_id: string
   return invoke('list_dropped_ssh');
 }
 
+export type Osc7501State = 'idle' | 'working' | 'blocked' | 'done' | 'error';
+export type Osc7501BlockedKind = 'permission' | 'question' | 'auth';
+
+export interface ProgramStatusSnapshotWire {
+  state: Osc7501State;
+  kind?: Osc7501BlockedKind;
+  progress?: number;
+  app?: string;
+  title?: string;
+  msg?: string;
+  id?: string;
+  updated_at: number;
+  active_count: number;
+}
+
+export interface TabProgramStatusWire {
+  tab_id: string;
+  pty_id: string;
+  status: ProgramStatusSnapshotWire;
+}
+
+/** Live OSC 7501 program statuses across active PTYs for `tabIds` (reload / window-move backfill). */
+export async function getLiveProgramStatuses(tabIds: string[]): Promise<TabProgramStatusWire[]> {
+  return invoke('get_live_program_statuses', { tabIds });
+}
+
+/** Clear any active OSC 7501 program status for `tabId` (e.g. Dismiss on a stuck blocked card). */
+export async function clearProgramStatus(tabId: string): Promise<boolean> {
+  return invoke('clear_program_status', { tabId });
+}
+
 export async function getMaitermSkillScripts(): Promise<MaitermSkillScripts> {
   return invoke('get_maiterm_skill_scripts');
 }

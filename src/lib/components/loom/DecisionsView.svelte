@@ -17,8 +17,16 @@
   import ScriptApprovalCard from '$lib/components/followUps/ScriptApprovalCard.svelte';
   import AgentRequestCard from '$lib/components/agentRequests/AgentRequestCard.svelte';
   import { agentRequestsStore } from '$lib/stores/agentRequests.svelte';
+  import { programStatusStore } from '$lib/stores/programStatus.svelte';
+  import { blockedKindLabel, type ProgramTabStatus } from '$lib/programStatus/model';
   import type { PendingApproval } from '$lib/stores/followUps.svelte';
   import type { AgentRequest, Task, Workspace } from '$lib/tauri/types';
+
+  export interface BlockedProgramItem {
+    tabId: string;
+    workspaceName: string;
+    status: ProgramTabStatus;
+  }
 
   interface Props {
     workspaces: Workspace[];
@@ -26,25 +34,37 @@
     /** Watch scripts waiting to be allowed, already scoped by LoomHome (see there: not limited
      *  to awake workspaces). */
     approvals: PendingApproval[];
+    /** Terminal programs waiting on user input via OSC 7501 (`state=blocked`). */
+    blockedPrograms?: BlockedProgramItem[];
   }
-  let { workspaces, tasks, approvals }: Props = $props();
+  let { workspaces, tasks, approvals, blockedPrograms = [] }: Props = $props();
 
   type Item =
     | { kind: 'task'; at: number; task: Task }
     | { kind: 'script'; at: number; approval: PendingApproval }
+    | { kind: 'program'; at: number; program: BlockedProgramItem }
     | { kind: 'request'; at: number; request: AgentRequest }
     | { kind: 'rules'; at: number; batch: PendingRuleChangeBatch };
   const itemKey = (i: Item) =>
-    i.kind === 'task' ? i.task.id : i.kind === 'script' ? i.approval.followUp.id : i.kind === 'rules' ? i.batch.id : i.request.id;
-  /** Blockers, scripts, agent requests and Overlord rule changes, oldest first: the order they
-   *  should be answered in. Requests and rule changes are not scoped by the workspace filter: a
-   *  restart, a mesh change or a supervision rule is app-wide, and a filter must never hide
-   *  something only the human can approve. */
+    i.kind === 'task'
+      ? i.task.id
+      : i.kind === 'script'
+        ? i.approval.followUp.id
+        : i.kind === 'program'
+          ? `program:${i.program.tabId}`
+          : i.kind === 'rules'
+            ? i.batch.id
+            : i.request.id;
+  /** Blockers, scripts, blocked programs, agent requests and Overlord rule changes, oldest first:
+   *  the order they should be answered in. Requests and rule changes are not scoped by the
+   *  workspace filter: a restart, a mesh change or a supervision rule is app-wide, and a filter
+   *  must never hide something only the human can approve. */
   const queue = $derived.by((): Item[] => {
     const batch = overlordStore.pendingRuleChanges;
     return [
       ...decisionsQueue(tasks).map((task): Item => ({ kind: 'task', at: Date.parse(task.blocker!.asked_at), task })),
       ...approvals.map((approval): Item => ({ kind: 'script', at: Date.parse(approval.followUp.created_at), approval })),
+      ...blockedPrograms.map((program): Item => ({ kind: 'program', at: program.status.updatedAt, program })),
       ...agentRequestsStore.pending.map((request): Item => ({ kind: 'request', at: request.requested_at, request })),
       ...(batch ? [{ kind: 'rules', at: overlordStore.pendingRuleChangesAt, batch } as Item] : []),
     ].sort((a, b) => a.at - b.at);
@@ -140,6 +160,24 @@
           onnote={(text) => (answered = [{ id: b.id, title: 'Overlord rule changes', text }, ...answered.filter((x) => x.id !== b.id)].slice(0, 5))}
         />
       </article>
+    {:else if item.kind === 'program'}
+      {@const p = item.program}
+      <article class="card">
+        <div class="who">
+          <span>{tabDisplayName(p.tabId)}</span>
+          {#if workspaces.length > 1}<span>{p.workspaceName}</span>{/if}
+          <span>{p.status.app ?? 'program'} · {blockedKindLabel(p.status.kind)}</span>
+          <span>waiting {fmtAge(new Date(p.status.updatedAt).toISOString())}</span>
+        </div>
+        <h3>{p.status.title || p.status.app || tabDisplayName(p.tabId)}</h3>
+        {#if p.status.msg}
+          <p class="prog-msg">{p.status.msg}</p>
+        {/if}
+        <div class="actions">
+          <button onclick={() => void navigateToTab(p.tabId)}>Open the tab</button>
+          <button onclick={() => void programStatusStore.dismiss(p.tabId)}>Dismiss</button>
+        </div>
+      </article>
     {:else if item.kind === 'request'}
       {@const r = item.request}
       <article class="card">
@@ -229,6 +267,7 @@
   }
   .who { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11px; color: var(--fg-dim); }
   h3 { margin: 0; font-size: 13px; font-weight: 600; color: var(--fg-dim); overflow-wrap: anywhere; }
+  .prog-msg { margin: 0; font-size: 12.5px; line-height: 1.45; color: var(--fg); overflow-wrap: anywhere; }
   .actions { display: flex; flex-wrap: wrap; gap: 6px; }
   .actions button { background: var(--bg-dark); border: 1px solid var(--bg-light); color: var(--fg); border-radius: 6px; padding: 5px 10px; font: inherit; font-size: 12px; cursor: pointer; }
   .empty { grid-column: 1 / -1; color: var(--fg-dim); text-align: center; padding: 40px 0; margin: 0; }

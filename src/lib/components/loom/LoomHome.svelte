@@ -12,6 +12,9 @@
   import { tasksStore } from '$lib/stores/tasks.svelte';
   import { workspacesStore } from '$lib/stores/workspaces.svelte';
   import { claudeStateStore } from '$lib/stores/agentState.svelte';
+  import { programStatusStore } from '$lib/stores/programStatus.svelte';
+  import { isServiceTab } from '$lib/workspace/hiddenTabs';
+  import type { ProgramTabStatus } from '$lib/programStatus/model';
   import { decisionsQueue, summarize } from '$lib/loom/model';
   import { overlordStore } from '$lib/stores/overlord.svelte';
   import { followUpsStore } from '$lib/stores/followUps.svelte';
@@ -59,10 +62,26 @@
     followUpsStore.pendingApprovals.filter((a) => !loomStore.workspaceFilter || a.workspaceId === loomStore.workspaceFilter),
   );
   const scripts = $derived(approvals.length);
+  /** Programs waiting on the human via OSC 7501 (`state=blocked`), in scope. */
+  const blockedPrograms = $derived.by(() => {
+    const out: Array<{ tabId: string; workspaceName: string; status: ProgramTabStatus }> = [];
+    for (const w of scoped) {
+      for (const p of w.panes) {
+        for (const t of p.tabs) {
+          if (t.tab_type !== 'terminal' || isServiceTab(t)) continue;
+          const status = programStatusStore.getEffective(t.id);
+          if (status?.state === 'blocked') {
+            out.push({ tabId: t.id, workspaceName: w.name, status });
+          }
+        }
+      }
+    }
+    return out;
+  });
   // Agent requests and Overlord rule changes are app-wide (a restart, a mesh change, a
   // supervision rule), so no filter hides them.
   const decisions = $derived(
-    decisionsQueue(tasks).length + scripts + agentRequestsStore.pending.length + (overlordStore.pendingRuleChanges ? 1 : 0),
+    decisionsQueue(tasks).length + scripts + blockedPrograms.length + agentRequestsStore.pending.length + (overlordStore.pendingRuleChanges ? 1 : 0),
   );
   /** Agents stopped at a permission prompt, in scope. */
   const permissions = $derived(
@@ -92,7 +111,7 @@
     </nav>
     <span class="summary">
       <span><i style="background: var(--green)"></i>{summary.active} active</span>
-      <span><i style="background: var(--orange, #ff9e64)"></i>{summary.needsYou + scripts + permissions} need you</span>
+      <span><i style="background: var(--orange, #ff9e64)"></i>{summary.needsYou + scripts + permissions + blockedPrograms.length} need you</span>
       <span><i style="background: var(--yellow)"></i>{summary.waiting} waiting</span>
       <span><i style="background: var(--fg-dim)"></i>{summary.quiet} quiet 14d+</span>
     </span>
@@ -112,7 +131,7 @@
     {:else if loomStore.mode === 'weave'}
       <LoomView workspaces={scoped} {tasks} {now} multi={scoped.length > 1} />
     {:else}
-      <DecisionsView workspaces={scoped} {tasks} {approvals} />
+      <DecisionsView workspaces={scoped} {tasks} {approvals} {blockedPrograms} />
     {/if}
   </div>
 </section>

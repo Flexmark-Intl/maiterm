@@ -6,6 +6,8 @@
   import { terminalsStore } from '$lib/stores/terminals.svelte';
   import { activityStore } from '$lib/stores/activity.svelte';
   import { claudeStateStore, type WorkspaceClaudeState } from '$lib/stores/agentState.svelte';
+  import { programStatusStore } from '$lib/stores/programStatus.svelte';
+  import { combineWorkspaceTabState, combineWorkspaceWorkState, mergeFooterBreakdown } from '$lib/programStatus/model';
   import { preferencesStore } from '$lib/stores/preferences.svelte';
   import * as commands from '$lib/tauri/commands';
   import { modSymbol } from '$lib/utils/platform';
@@ -129,6 +131,21 @@
     return ids;
   });
 
+  const windowProgramTabIds = $derived.by(() => {
+    const ids: string[] = [];
+    for (const ws of workspacesStore.workspaces)
+      for (const pane of ws.panes)
+        for (const t of pane.tabs) if (!isServiceTab(t)) ids.push(t.id);
+    return ids;
+  });
+
+  function formatActors(total: number, programCount: number): string {
+    const agentCount = total - programCount;
+    if (programCount === 0) return total === 1 ? '1 agent' : `${total} agents`;
+    if (agentCount === 0) return total === 1 ? '1 program' : `${total} programs`;
+    return `${agentCount === 1 ? '1 agent' : `${agentCount} agents`}, ${programCount === 1 ? '1 program' : `${programCount} programs`}`;
+  }
+
   type FooterDot = {
     color: 'accent' | 'green' | 'red' | 'dim';
     pulse: boolean;
@@ -144,26 +161,36 @@
   // middle and the others flank it. When nothing is signaling, a single resting
   // dot occupies the center (hollow green = all done & seen, dim = no agents).
   const footerDots = $derived.by((): (FooterDot | null)[] => {
-    const b = claudeStateStore.getClaudeStateBreakdown(windowTabIds);
+    const b = mergeFooterBreakdown(
+      claudeStateStore.getClaudeStateBreakdown(windowTabIds),
+      programStatusStore.listEffective(windowProgramTabIds),
+    );
     const cycle = (c: number) => (c > 1 ? ' (click to cycle)' : '');
 
     const working: FooterDot | null = b.active.length
       ? { color: 'accent', pulse: true, hollow: false, targets: b.active,
-          tooltip: `${b.active.length === 1 ? '1 agent' : `${b.active.length} agents`} working — click to view${cycle(b.active.length)}` }
+          tooltip: `${formatActors(b.active.length, b.programWorkingCount)} working — click to view${cycle(b.active.length)}` }
       : null;
     const waiting: FooterDot | null = b.permission.length
       ? { color: 'red', pulse: true, hollow: false, targets: b.permission,
-          tooltip: `${b.permission.length === 1 ? '1 agent needs' : `${b.permission.length} agents need`} permission — click to open${cycle(b.permission.length)}` }
+          tooltip: `${b.programWaitingCount === 0
+            ? (b.permission.length === 1 ? '1 agent needs permission' : `${b.permission.length} agents need permission`)
+            : `${formatActors(b.permission.length, b.programWaitingCount)} ${b.permission.length === 1 ? 'needs' : 'need'} attention`} — click to open${cycle(b.permission.length)}` }
       : null;
     const finished: FooterDot | null = b.idleUnread.length
       ? { color: 'green', pulse: false, hollow: false, targets: b.idleUnread,
-          tooltip: `${b.idleUnread.length === 1 ? '1 agent' : `${b.idleUnread.length} agents`} finished — click to review${cycle(b.idleUnread.length)}` }
+          tooltip: `${formatActors(b.idleUnread.length, b.programFinishedCount)} finished — click to review${cycle(b.idleUnread.length)}` }
       : null;
 
     const present = [working, waiting, finished].filter((d): d is FooterDot => d !== null);
     if (present.length === 0) {
+      const idleTooltip = b.programIdleReadCount === 0
+        ? 'All agents idle'
+        : b.programIdleReadCount === b.idleRead.length
+          ? 'All programs idle'
+          : 'All agents and programs idle';
       const resting: FooterDot = b.idleRead.length
-        ? { color: 'green', pulse: false, hollow: true, targets: b.idleRead, tooltip: 'All agents idle' }
+        ? { color: 'green', pulse: false, hollow: true, targets: b.idleRead, tooltip: idleTooltip }
         : { color: 'dim', pulse: false, hollow: false, targets: [], tooltip: 'No active agents' };
       return [null, resting, null];
     }
@@ -207,7 +234,10 @@
     const ws = workspacesStore.workspaces.find(w => w.id === workspaceId);
     if (!ws) return null;
     const tabIds = signalTabIds(ws);
-    return activityStore.getWorkspaceTabState(tabIds);
+    return combineWorkspaceTabState(
+      activityStore.getWorkspaceTabState(tabIds),
+      tabIds.map(id => programStatusStore.getEffective(id)),
+    );
   }
 
   function workspaceClaudeState(workspaceId: string): WorkspaceClaudeState | null {
@@ -215,7 +245,10 @@
     const ws = workspacesStore.workspaces.find(w => w.id === workspaceId);
     if (!ws) return null;
     const tabIds = signalTabIds(ws);
-    return claudeStateStore.getWorkspaceClaudeState(tabIds);
+    return combineWorkspaceWorkState(
+      claudeStateStore.getWorkspaceClaudeState(tabIds),
+      tabIds.map(id => programStatusStore.getEffective(id)),
+    );
   }
 
 
@@ -938,11 +971,11 @@
               {:else if wsTabState === 'question'}
                 <span class="state-emoji">&#x2753;</span>
               {:else if wsClaude === 'active'}
-                <StatusDot color="accent" pulse tooltip="Claude is working" />
+                <StatusDot color="accent" pulse tooltip="Working" />
               {:else if wsClaude === 'idle-unread'}
-                <StatusDot color="green" tooltip="Claude finished" />
+                <StatusDot color="green" tooltip="Finished" />
               {:else if wsClaude === 'idle-read'}
-                <StatusDot color="green" hollow tooltip="Claude finished (seen)" />
+                <StatusDot color="green" hollow tooltip="Finished (seen)" />
               {:else if wsActivity}
                 <StatusDot color="dim" />
               {/if}

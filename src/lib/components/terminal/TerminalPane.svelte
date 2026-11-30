@@ -26,6 +26,7 @@
   import { workspacesStore } from '$lib/stores/workspaces.svelte';
   import { preferencesStore } from '$lib/stores/preferences.svelte';
   import { activityStore } from '$lib/stores/activity.svelte';
+  import { programStatusStore } from '$lib/stores/programStatus.svelte';
   import ContextMenu from '$lib/components/ContextMenu.svelte';
   import { getTheme } from '$lib/themes';
   import { getCompiledPatterns } from '$lib/utils/promptPattern';
@@ -1569,6 +1570,14 @@
     const cs = claudeStateStore.getState(tabId);
     if (visible && cs?.state === 'idle' && !cs.read) {
       untrack(() => claudeStateStore.markRead(tabId));
+    }
+  });
+
+  // Same for OSC 7501 terminal program statuses (done / error / idle).
+  $effect(() => {
+    const ps = programStatusStore.get(tabId);
+    if (visible && ps && !ps.read && (ps.state === 'done' || ps.state === 'error' || ps.state === 'idle')) {
+      untrack(() => programStatusStore.markRead(tabId));
     }
   });
 

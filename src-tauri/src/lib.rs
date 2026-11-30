@@ -921,6 +921,8 @@ pub fn run() {
             commands::terminal::get_pty_foreground,
             commands::terminal::get_pty_foreground_job,
             commands::terminal::list_dropped_ssh,
+            commands::terminal::get_live_program_statuses,
+            commands::terminal::clear_program_status,
             commands::terminal::note_typed_ssh,
             commands::terminal::kill_pty_foreground_job,
             commands::terminal::list_live_ptys,

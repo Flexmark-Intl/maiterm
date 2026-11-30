@@ -9,6 +9,8 @@
   import { loomStore } from '$lib/stores/loom.svelte';
   import { tasksStore } from '$lib/stores/tasks.svelte';
   import { claudeStateStore } from '$lib/stores/agentState.svelte';
+  import { programStatusStore } from '$lib/stores/programStatus.svelte';
+  import { programStateShortLabel, programStatusDetail, type ProgramTabStatus } from '$lib/programStatus/model';
   import { workspacesStore, tabDisplayName, navigateToTab } from '$lib/stores/workspaces.svelte';
   import { BLOCKER_LABEL, isRetired, laneName, resolveBlockers } from '$lib/tasks/model';
   import { isQuiet, laneOf, loomAgents, type AgentTabInput } from '$lib/loom/model';
@@ -42,6 +44,35 @@
     ),
   );
   const agents = $derived(loomAgents(agentTabs, tasks));
+
+  const PROGRAM_RANK: Record<ProgramTabStatus['state'], number> = {
+    blocked: 0,
+    error: 1,
+    working: 2,
+    done: 3,
+    idle: 4,
+  };
+  const programs = $derived.by(() => {
+    const out: Array<{ tabId: string; name: string; status: ProgramTabStatus; detail: string | null }> = [];
+    for (const w of workspaces) {
+      for (const p of w.panes) {
+        for (const t of p.tabs) {
+          if (t.tab_type !== 'terminal' || isServiceTab(t)) continue;
+          const status = programStatusStore.getEffective(t.id);
+          if (!status) continue;
+          const tabName = tabDisplayName(t.id);
+          const sameName = status.app && status.app.toLowerCase() === tabName.toLowerCase();
+          out.push({
+            tabId: t.id,
+            name: status.app && !sameName ? `${tabName} · ${status.app}` : tabName,
+            status,
+            detail: programStatusDetail(status),
+          });
+        }
+      }
+    }
+    return out.sort((a, b) => PROGRAM_RANK[a.status.state] - PROGRAM_RANK[b.status.state] || a.name.localeCompare(b.name));
+  });
 
   /** Open work only: retired rows are history and backlog is the parking lot. */
   const shown = (t: Task) => !isRetired(t.status) && t.status !== 'backlog';
@@ -223,6 +254,26 @@
     {:else}
       <p class="empty">No agents in this workspace.</p>
     {/each}
+    {#if programs.length}
+      <h3 class="programs-heading">Programs</h3>
+      {#each programs as p (p.tabId)}
+        <button
+          class="agent"
+          onclick={() => void navigateToTab(p.tabId)}
+        >
+          <span class="nm">
+            <i
+              class="dot"
+              class:pulse={p.status.state === 'working' || p.status.state === 'blocked'}
+              data-state={p.status.state === 'blocked' || p.status.state === 'error' ? 'permission' : p.status.state === 'working' ? 'active' : p.status.state === 'done' ? 'done' : 'none'}
+            ></i>
+            {p.name}
+          </span>
+          <span class="st">{programStateShortLabel(p.status)}</span>
+          {#if p.detail}<span class="doing">{p.detail}</span>{/if}
+        </button>
+      {/each}
+    {/if}
   </aside>
 
   <main class="streams" bind:this={streamsEl} onscroll={draw}>
@@ -342,6 +393,7 @@
   .agents, .streams, .inspector { overflow-y: auto; padding: 14px; min-width: 0; }
   .agents { border-right: 1px solid var(--bg-light); display: flex; flex-direction: column; gap: 8px; position: relative; z-index: 2; }
   .agents h3, .inspector h4 { font-size: 10.5px; font-weight: 500; letter-spacing: 0.08em; text-transform: uppercase; color: var(--fg-dim); }
+  .agents h3.programs-heading { margin-top: 8px; }
   .agent {
     display: flex;
     flex-direction: column;
@@ -362,6 +414,7 @@
   .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--fg-dim); }
   .dot[data-state='active'] { background: var(--green); }
   .dot[data-state='permission'] { background: var(--red); }
+  .dot[data-state='done'] { background: var(--accent); }
   .pulse { animation: pulse 1.6s ease-in-out infinite; }
   @keyframes pulse { 50% { opacity: 0.35; } }
 

@@ -6,6 +6,7 @@ use tauri::{AppHandle, Emitter};
 
 use super::event_proxy::AitermEventProxy;
 use super::osc::OscInterceptor;
+use super::program_status::ProgramStatusTracker;
 use super::render::{self, FrameCache, FrameMeta};
 
 /// Dimensions implementation for creating/resizing Term instances.
@@ -30,8 +31,11 @@ impl Dimensions for TermDimensions {
 
 /// Wraps one alacritty_terminal instance with its associated state.
 pub struct TerminalHandle {
+    pub tab_id: String,
     pub term: Term<AitermEventProxy>,
     pub osc_interceptor: OscInterceptor,
+    /// OSC 7501 Program Status Protocol state reported by programs in this terminal.
+    pub program_status: ProgramStatusTracker,
     /// VTE processor for feeding bytes to the terminal.
     pub processor: vte::ansi::Processor,
     /// User selection managed externally (not on term.selection which gets
@@ -154,6 +158,7 @@ fn legacy_full_frames() -> bool {
 
 /// Create a new alacritty_terminal instance.
 pub fn create_terminal(
+    tab_id: String,
     cols: u16,
     rows: u16,
     scrollback_limit: usize,
@@ -174,8 +179,10 @@ pub fn create_terminal(
     let osc_interceptor = OscInterceptor::new();
 
     TerminalHandle {
+        tab_id,
         term,
         osc_interceptor,
+        program_status: ProgramStatusTracker::new(),
         processor,
         selection: None,
         resume_menu_handled: false,

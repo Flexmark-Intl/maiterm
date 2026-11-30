@@ -11,6 +11,7 @@ use crate::state::persistence::app_data_dir;
 use crate::terminal::event_proxy::AitermEventProxy;
 use crate::terminal::handle::{create_terminal, TerminalHandle};
 use crate::terminal::osc::OscEvent;
+use crate::terminal::program_status::{ProgramStatusSnapshot, TabProgramStatus, OSC_7501_PROBE_REPLY};
 
 /// Frame interval for coalesced emission (~60fps). During a burst of PTY output
 /// the emitter thread renders at most one frame per interval; a trailing frame is
@@ -561,9 +562,21 @@ pub fn spawn_pty(
             pty_sender: tx_for_proxy,
         };
 
-        let terminal_handle = create_terminal(cols, rows, scrollback_limit, event_proxy);
+        let terminal_handle = create_terminal(tab_id.to_string(), cols, rows, scrollback_limit, event_proxy);
         state.terminal_registry.write().insert(pty_id.to_string(), terminal_handle);
     }
+
+    // A fresh PTY starts with no OSC 7501 status; notify windows to drop any status left
+    // behind by a replaced or recently-killed PTY on the same tab.
+    let _ = app_handle.emit(
+        "program-status-changed",
+        serde_json::json!({
+            "tab_id": tab_id,
+            "pty_id": pty_id,
+            "status": serde_json::Value::Null,
+            "reset": true,
+        }),
+    );
 
     // Spawn writer thread (with PTY registry cleanup on exit)
     let master = pair.master;
@@ -696,6 +709,7 @@ pub fn spawn_pty(
 
     thread::spawn(move || {
         let mut buf = [0u8; 4096];
+        let mut had_program_status = false;
 
         loop {
             match reader.read(&mut buf) {
@@ -725,6 +739,8 @@ pub fn spawn_pty(
 
                     // Process through OscInterceptor → emit OSC events
                     let mut ssh_actions: Vec<super::ssh_watch::Action> = Vec::new();
+                    let mut status_probe_count: usize = 0;
+                    let mut program_status_update: Option<Option<ProgramStatusSnapshot>> = None;
                     let osc_events = {
                         let mut registry = state_reader.terminal_registry.write();
                         if let Some(handle) = registry.get_mut(&pty_id_clone) {
@@ -735,11 +751,26 @@ pub fn spawn_pty(
                                     OscEvent::LineReport { pid, len } => handle.line_report = Some((*pid, *len)),
                                     OscEvent::PromptMarks { pid } => handle.prompt_marks_pid = Some(*pid),
                                     OscEvent::PromptUnsafe => handle.prompt_unsafe = true,
+                                    OscEvent::ProgramStatusProbe => status_probe_count += 1,
+                                    OscEvent::ProgramStatus(report) => {
+                                        if handle.program_status.apply(report.clone(), epoch_millis(), written) {
+                                            program_status_update = Some(handle.program_status.snapshot());
+                                        }
+                                    }
                                     _ => {}
                                 }
                                 if let OscEvent::ShellIntegration { cmd, exit_code } = event {
                                     if let Some(action) = super::ssh_watch::on_shell_event(&mut handle.ssh, *cmd, *exit_code) {
                                         ssh_actions.push(action);
+                                    }
+                                    if (*cmd == 'B' || *cmd == 'C') && handle.program_status.on_command_begin(written) {
+                                        program_status_update = Some(handle.program_status.snapshot());
+                                    } else if *cmd == 'D' {
+                                        if let Some(code) = exit_code {
+                                            if handle.program_status.on_command_exit(*code) {
+                                                program_status_update = Some(handle.program_status.snapshot());
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -748,6 +779,34 @@ pub fn spawn_pty(
                             vec![]
                         }
                     };
+                    // Reply to OSC 7501 `?` probes off the terminal_registry lock and BEFORE
+                    // alacritty_terminal processes `data`: clients send `OSC 7501;? ST` + `CSI c`
+                    // (DA1) together and expect the 7501 reply strictly before the DA1 response.
+                    for _ in 0..status_probe_count {
+                        let _ = write_pty_response(&state_reader, &pty_id_clone, OSC_7501_PROBE_REPLY);
+                    }
+                    if let Some(snap) = program_status_update {
+                        // Single-lock discipline: only broadcast while this PTY is still the
+                        // tab's active PTY, so a dying superseded PTY's trap output can never
+                        // stick on a replacement PTY after `spawn_pty` emitted `reset: true`.
+                        let still_active = state_reader
+                            .tab_pty_map
+                            .read()
+                            .get(&tab_id_reader)
+                            .map(|id| id == &pty_id_clone)
+                            .unwrap_or(false);
+                        if still_active {
+                            had_program_status = snap.is_some();
+                            let _ = app_handle_clone.emit(
+                                "program-status-changed",
+                                serde_json::json!({
+                                    "tab_id": tab_id_reader,
+                                    "pty_id": pty_id_clone,
+                                    "status": snap,
+                                }),
+                            );
+                        }
+                    }
                     // Off the registry lock: each one runs a process sweep on its own thread.
                     for action in ssh_actions {
                         super::ssh_watch::run(action, &state_reader, &app_handle_clone, &pty_id_clone, &tab_id_reader);
@@ -794,8 +853,13 @@ pub fn spawn_pty(
                                     serde_json::json!({ "cwd": cwd, "host": null }),
                                 );
                             }
-                            // Recorded on the handle above; `probe_shell_line` reads them.
-                            OscEvent::LineProbe { .. } | OscEvent::LineReport { .. } | OscEvent::PromptMarks { .. } | OscEvent::PromptUnsafe => {}
+                            // Recorded on the handle above; `probe_shell_line` / `program_status` handle them.
+                            OscEvent::LineProbe { .. }
+                            | OscEvent::LineReport { .. }
+                            | OscEvent::PromptMarks { .. }
+                            | OscEvent::PromptUnsafe
+                            | OscEvent::ProgramStatusProbe
+                            | OscEvent::ProgramStatus(_) => {}
                         }
                     }
 
@@ -863,14 +927,19 @@ pub fn spawn_pty(
         // Emit final frame before closing. Even a hidden tab gets this one: the
         // handle is about to be removed, so a later reveal can't ask for a
         // catch-up frame — this is the last content the tab will ever show.
-        {
+        let still_has_program_status = {
             let mut registry = state_reader.terminal_registry.write();
             if let Some(handle) = registry.get_mut(&pty_id_clone) {
                 let was_hidden = !handle.visible;
                 handle.visible = true;
                 handle.emit_frame(&app_handle_clone, &pty_id_clone, was_hidden);
+                handle.program_status.snapshot().is_some()
+            } else {
+                // Handle was already removed by kill_pty before reader exited; fall back to
+                // whether this reader had an active status so suspend/kill clears the UI.
+                had_program_status
             }
-        }
+        };
 
         // Stop the emitter thread. The final frame above went through emit_frame
         // ourselves rather than via the dirty flag, so it can't be lost to the
@@ -888,6 +957,16 @@ pub fn spawn_pty(
             tab_map.get(&tab_id_reader).map(|id| id != &pty_id_clone).unwrap_or(false)
         };
         if !was_replaced {
+            if still_has_program_status {
+                let _ = app_handle_clone.emit(
+                    "program-status-changed",
+                    serde_json::json!({
+                        "tab_id": tab_id_reader,
+                        "pty_id": pty_id_clone,
+                        "status": serde_json::Value::Null,
+                    }),
+                );
+            }
             let event_name = format!("pty-close-{}", pty_id_clone);
             let _ = app_handle_clone.emit(&event_name, ());
         } else {
@@ -907,12 +986,87 @@ pub fn write_pty(state: &Arc<AppState>, pty_id: &str, data: &[u8]) -> Result<(),
             s.bytes_written.fetch_add(data.len() as u64, Ordering::Relaxed);
         }
     }
+    write_pty_response(state, pty_id, data)
+}
+
+/// Write a terminal escape-sequence reply (e.g. OSC 7501 `?` capability answer) to the PTY
+/// WITHOUT bumping `pty_stats.bytes_written`, mirroring `AitermEventProxy`'s `Event::PtyWrite`
+/// so prompt-empty / phantom-`133;B` checks never mistake terminal replies for human typing.
+fn write_pty_response(state: &Arc<AppState>, pty_id: &str, data: &[u8]) -> Result<(), String> {
     let registry = state.pty_registry.read();
     let handle = registry.get(pty_id).ok_or("PTY not found")?;
     handle
         .sender
         .send(PtyCommand::Write(data.to_vec()))
         .map_err(|e| e.to_string())
+}
+
+/// Snapshot of active OSC 7501 program statuses across live PTYs matching `tab_ids`.
+pub fn live_program_statuses(state: &Arc<AppState>, tab_ids: &[String]) -> Vec<TabProgramStatus> {
+    if tab_ids.is_empty() {
+        return Vec::new();
+    }
+    // Single-lock discipline: read current tab→pty pairs first, release `tab_pty_map`,
+    // then look up only those active PTYs in `terminal_registry`.
+    let active_pairs: Vec<(String, String)> = {
+        let tab_map = state.tab_pty_map.read();
+        tab_ids
+            .iter()
+            .filter_map(|tab_id| tab_map.get(tab_id).map(|pty_id| (tab_id.clone(), pty_id.clone())))
+            .collect()
+    };
+    if active_pairs.is_empty() {
+        return Vec::new();
+    }
+    let registry = state.terminal_registry.read();
+    let mut out = Vec::new();
+    for (tab_id, pty_id) in active_pairs {
+        if let Some(handle) = registry.get(&pty_id) {
+            if let Some(status) = handle.program_status.snapshot() {
+                out.push(TabProgramStatus {
+                    tab_id,
+                    pty_id,
+                    status,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Clear any active OSC 7501 program status for `tab_id` and notify all windows.
+pub fn clear_program_status(app_handle: &AppHandle, state: &Arc<AppState>, tab_id: &str) -> bool {
+    let pty_id = state.tab_pty_map.read().get(tab_id).cloned();
+    let mut cleared_pty: Option<String> = None;
+    {
+        let mut registry = state.terminal_registry.write();
+        if let Some(ref pid) = pty_id {
+            if let Some(handle) = registry.get_mut(pid) {
+                if handle.program_status.clear_all() {
+                    cleared_pty = Some(pid.clone());
+                }
+            }
+        } else {
+            for (pid, handle) in registry.iter_mut() {
+                if handle.tab_id == tab_id && handle.program_status.clear_all() {
+                    cleared_pty = Some(pid.clone());
+                }
+            }
+        }
+    }
+    if let Some(pid) = cleared_pty {
+        let _ = app_handle.emit(
+            "program-status-changed",
+            serde_json::json!({
+                "tab_id": tab_id,
+                "pty_id": pid,
+                "status": serde_json::Value::Null,
+            }),
+        );
+        true
+    } else {
+        false
+    }
 }
 
 /// Output within this window means a TUI is actively drawing — resizes are

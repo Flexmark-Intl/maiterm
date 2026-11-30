@@ -12,6 +12,8 @@
   import { isEditorDirty } from '$lib/stores/editorRegistry.svelte';
   import { getBridgeStatus } from '$lib/stores/sshMcpBridge.svelte';
   import { claudeStateStore } from '$lib/stores/agentState.svelte';
+  import { programStatusStore } from '$lib/stores/programStatus.svelte';
+  import { programStatusTooltip } from '$lib/programStatus/model';
   import { agentBridgeStore } from '$lib/stores/agentBridge.svelte';
   import { browserLinkStore } from '$lib/stores/browserLink.svelte';
   import { sshDisconnectStore, replaySsh } from '$lib/stores/sshDisconnect.svelte';
@@ -1281,6 +1283,7 @@
     {@const hasActivity = !isEditor && tab.id !== pane.active_tab_id && activityStore.hasActivity(tab.id)}
     {@const tabState = !isEditor && tab.id !== pane.active_tab_id ? activityStore.getTabState(tab.id) : undefined}
     {@const claudeState = !isEditor ? claudeStateStore.getState(tab.id) : undefined}
+    {@const programStatus = !isEditor && !isDiff ? programStatusStore.getEffective(tab.id) : undefined}
     {@const accountError = !isEditor ? claudeStateStore.getRemoteAccountError(tab.id) : undefined}
     {@const sshDropped = !isEditor ? sshDisconnectStore.isDisconnected(tab.id) : false}
     <div
@@ -1288,11 +1291,11 @@
       class:tab-suspended={isSuspendedTab}
       class:active={tab.id === pane.active_tab_id}
       class:unclamped={editingId === tab.id || tab.custom_name || oscTitles.has(tab.id)}
-      class:activity={!shellState && !tabState && hasActivity}
-      class:completed={!tabState && shellState?.state === 'completed' && shellState?.exitCode === 0}
-      class:failed={!tabState && shellState?.state === 'completed' && shellState?.exitCode !== 0}
-      class:tab-alert={tabState === 'alert'}
-      class:tab-question={tabState === 'question'}
+      class:activity={!shellState && !tabState && !claudeState && !programStatus && hasActivity}
+      class:completed={!tabState && ((!programStatus && shellState?.state === 'completed' && shellState?.exitCode === 0) || (!claudeState && tab.id !== pane.active_tab_id && programStatus?.state === 'done' && !programStatus.read))}
+      class:failed={!tabState && ((!programStatus && shellState?.state === 'completed' && shellState?.exitCode !== 0) || (!claudeState && tab.id !== pane.active_tab_id && programStatus?.state === 'error' && !programStatus.read))}
+      class:tab-alert={tabState === 'alert' || (!tabState && !claudeState && tab.id !== pane.active_tab_id && programStatus?.state === 'blocked' && programStatus.kind !== 'question')}
+      class:tab-question={tabState === 'question' || (!tabState && !claudeState && tab.id !== pane.active_tab_id && programStatus?.state === 'blocked' && programStatus.kind === 'question')}
       class:import-highlight={tab.import_highlight}
       class:dragging={dragTabId === tab.id}
       class:buttons-always={preferencesStore.tabButtonStyle === 'always'}
@@ -1366,6 +1369,16 @@
           <Tooltip text={claudeState.toolName ? `Claude: ${claudeState.toolName}${claudeState.toolDetail ? ': ' + claudeState.toolDetail : ''}` : 'Claude is working'}><span class="indicator claude-active"><Icon name="circle" size={10} /></span></Tooltip>
         {:else if claudeState?.state === 'idle'}
           <Tooltip text={claudeState.read ? 'Claude finished (seen)' : 'Claude waiting for input'}><span class="indicator claude-idle"><Icon name={claudeState.read ? 'circle-outline' : 'circle'} size={10} /></span></Tooltip>
+        {:else if programStatus?.state === 'blocked'}
+          <Tooltip text={programStatusTooltip(programStatus)}><span class="indicator" class:claude-permission={programStatus.kind !== 'question'} class:question-indicator={programStatus.kind === 'question'}><Icon name={programStatus.kind === 'question' ? 'help' : 'warning'} size={11} /></span></Tooltip>
+        {:else if programStatus?.state === 'error'}
+          <Tooltip text={programStatusTooltip(programStatus)}><span class="indicator failed-indicator" class:program-read={programStatus.read}><Icon name="cross" size={11} /></span></Tooltip>
+        {:else if programStatus?.state === 'working'}
+          <Tooltip text={programStatusTooltip(programStatus)}><span class="indicator claude-active"><Icon name="circle" size={10} /></span></Tooltip>
+        {:else if programStatus?.state === 'done'}
+          <Tooltip text={programStatusTooltip(programStatus)}><span class="indicator completed-indicator" class:program-read={programStatus.read}><Icon name="check" size={11} /></span></Tooltip>
+        {:else if programStatus?.state === 'idle'}
+          <Tooltip text={programStatusTooltip(programStatus)}><span class="indicator claude-idle"><Icon name={programStatus.read ? 'circle-outline' : 'circle'} size={10} /></span></Tooltip>
         {:else if shellState?.state === 'completed'}
           <span class="indicator" class:completed-indicator={shellState.exitCode === 0} class:failed-indicator={shellState.exitCode !== 0}>{#if shellState.exitCode === 0}<Icon name="check" size={11} />{:else}<Icon name="cross" size={11} />{/if}</span>
         {:else if hasActivity}
@@ -1952,6 +1965,10 @@
 
   .failed-indicator {
     color: var(--red, #f7768e);
+  }
+
+  .program-read {
+    opacity: 0.55;
   }
 
   .claude-active {

@@ -23,6 +23,7 @@ import { agentTaskDeleteRefusal, agentTaskWriteRefusal, appendNote, blockerNote,
 import { checkCreateTasksArgs, checkDeleteTasksArgs, checkListTasksArgs, checkUpdateTasksArgs, resolveCreateTaskWorkstream, validateOptionalStringArg, validateStringArrayArg } from '$lib/tasks/toolArgs';
 import { ESCALATED_TO_HUMAN, isReviewerAsk, settleReviewer } from '$lib/tasks/reviewer';
 import { activityStore } from '$lib/stores/activity.svelte';
+import { programStatusStore } from '$lib/stores/programStatus.svelte';
 import { toastStore } from '$lib/stores/toasts.svelte';
 import { navHistoryStore } from '$lib/stores/navHistory.svelte';
 import { getEditorRegistrySizes } from '$lib/stores/editorRegistry.svelte';
@@ -555,6 +556,7 @@ function createClaudeCodeStore() {
         store_sizes: {
           terminals: terminalsStore.getInternalSizes(),
           activity: activityStore.getInternalSizes(),
+          program_status: programStatusStore.getInternalSizes(),
           claude_state: claudeStateStore.getInternalSizes(),
           toasts: toastStore.getInternalSizes(),
           nav_history: navHistoryStore.getInternalSizes(),
