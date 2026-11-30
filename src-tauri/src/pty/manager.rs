@@ -3417,7 +3417,16 @@ if ls --hyperlink=auto / >/dev/null 2>&1; then
 else
   # macOS/BSD fallback: post-process ls output with awk to inject OSC 8 links
   l() {
-    local _nondash=0 _d="" _after_dd=0 _a
+    local _nondash=0 _d="" _after_dd=0 _ls_color=0 _a
+    if [ -t 1 ]; then
+      if [ -n "${CLICOLOR+x}" ]; then
+        _ls_color=1
+      else
+        case "$(alias ls 2>/dev/null)" in
+          *" -G"*|*" --color=auto"*|*" --color=tty"*|*" --color=if-tty"*) _ls_color=1 ;;
+        esac
+      fi
+    fi
     for _a in "$@"; do
       if [ "$_after_dd" -eq 0 ] && [ "$_a" = "--" ]; then
         _after_dd=1
@@ -3425,6 +3434,10 @@ else
       fi
       if [ "$_after_dd" -eq 0 ]; then
         case "$_a" in
+          --color=never|--color=no|--color=none) _ls_color=0; continue ;;
+          --color=auto|--color=tty|--color=if-tty) [ -t 1 ] && _ls_color=1; continue ;;
+          --?*) continue ;;
+          -*G*) [ -t 1 ] && _ls_color=1; continue ;;
           -?*) continue ;;
         esac
       fi
@@ -3442,7 +3455,8 @@ else
         case "$_d" in ""|/*) ;; *) _d="./$_d";; esac
         _abs=$(cd -- "$_d" 2>/dev/null && pwd -P) || { ls -la "$@"; return; }
       fi
-      ls -la "$@" | awk -v dir="$_abs" '
+      { if [ "$_ls_color" -eq 1 ]; then export CLICOLOR=1 CLICOLOR_FORCE=1; fi; ls -la "$@"; } | awk -v dir="$_abs" '
+        /^$/ { print; next }
         /^total / { print; next }
         /^d/ { print; next }
         /^[lcbps-]/ {
@@ -3451,14 +3465,20 @@ else
             rest = substr($0, RLENGTH + 1)
             sub(/^ +/, " ", rest)
             fname = substr(rest, 2)
-            if (fname == "." || fname == "..") { print; next }
             link_target = ""
             if (index(fname, " -> ") > 0) {
               idx = index(fname, " -> ")
               link_target = substr(fname, idx)
               fname = substr(fname, 1, idx - 1)
             }
-            fpath = dir "/" fname
+            plain = fname
+            gsub(/\033\[[0-9;]*m/, "", plain)
+            if (plain == "." || plain == "..") { print; next }
+            if (substr(plain, 1, 1) == "/") {
+              fpath = plain
+            } else {
+              fpath = dir "/" plain
+            }
             gsub(/ /, "%20", fpath)
             gsub(/\(/, "%28", fpath)
             gsub(/\)/, "%29", fpath)
@@ -3473,7 +3493,7 @@ else
       # Multiple file/dir args (e.g. globs): resolve each file individually
       local _pwd
       _pwd=$(pwd -P)
-      ls -la "$@" | awk -v base="$_pwd" '
+      { if [ "$_ls_color" -eq 1 ]; then export CLICOLOR=1 CLICOLOR_FORCE=1; fi; ls -la "$@"; } | awk -v base="$_pwd" '
         /^$/ { print; next }
         /^total / { print; next }
         /^d/ { print; next }
@@ -3483,18 +3503,20 @@ else
             rest = substr($0, RLENGTH + 1)
             sub(/^ +/, " ", rest)
             fname = substr(rest, 2)
-            if (fname == "." || fname == "..") { print; next }
             link_target = ""
             if (index(fname, " -> ") > 0) {
               idx = index(fname, " -> ")
               link_target = substr(fname, idx)
               fname = substr(fname, 1, idx - 1)
             }
-            # fname may include dir prefix from ls (e.g. "Downloads/foo.jpg")
-            if (substr(fname, 1, 1) == "/") {
-              fpath = fname
+            plain = fname
+            gsub(/\033\[[0-9;]*m/, "", plain)
+            if (plain == "." || plain == "..") { print; next }
+            # plain may include dir prefix from ls (e.g. "Downloads/foo.jpg")
+            if (substr(plain, 1, 1) == "/") {
+              fpath = plain
             } else {
-              fpath = base "/" fname
+              fpath = base "/" plain
             }
             gsub(/ /, "%20", fpath)
             gsub(/\(/, "%28", fpath)
@@ -3781,6 +3803,7 @@ mod fixed_size_tests {
         // when `ls --hyperlink=auto` is absent (macOS/BSD).
         let gnu_ls = std::process::Command::new("ls")
             .args(["--hyperlink=auto", "/"])
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -3821,6 +3844,225 @@ mod fixed_size_tests {
                 assert!(so.contains("/-/inside-dash.txt"), "{shell} - hyperlink pointed elsewhere: {so}");
                 assert!(!se.contains("No such file"), "{shell} passed unsplit flags to ls: {se}");
             }
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// On macOS/BSD (`ls` without `--hyperlink`), `l()` must preserve `CLICOLOR=1` colors when
+    /// stdout is a tty (via `CLICOLOR_FORCE=1`), strip ANSI SGR codes from OSC 8 `file://` URIs
+    /// while keeping colors in the displayed link text (single-dir and multi-arg modes, including
+    /// executables, symlinks, and filenames with spaces/parens), respect `--color=never`, and stay
+    /// free of color codes when stdout is piped.
+    #[cfg(unix)]
+    #[test]
+    fn l_function_preserves_bsd_colors_on_tty_and_strips_sgr_from_osc8_uris() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let gnu_ls = std::process::Command::new("ls")
+            .args(["--hyperlink=auto", "/"])
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if gnu_ls {
+            return;
+        }
+
+        let base = std::env::temp_dir().join(format!("maiterm-l-color-{}", uuid::Uuid::new_v4()));
+        let l_dir = base.join("lfn");
+        let work = base.join("work");
+        std::fs::create_dir_all(work.join("sub dir")).unwrap();
+        std::fs::write(work.join("plain.txt"), "hi").unwrap();
+        let exe = work.join("run (me).sh");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("plain.txt", work.join("sym (1)")).unwrap();
+
+        let l_fn = write_ls_function_in(&l_dir).unwrap();
+        let real_work = std::fs::canonicalize(&work).unwrap();
+        let real_work_str = real_work.to_string_lossy().to_string();
+
+        // Helper: run a shell command attached to a real PTY (`[ -t 1 ]` is true) and capture output.
+        let run_in_pty = |shell: &str, script: &str, extra_env: &[(&str, &str)]| -> String {
+            let pty_system = native_pty_system();
+            let pair = pty_system
+                .openpty(PtySize { rows: 40, cols: 240, pixel_width: 0, pixel_height: 0 })
+                .expect("openpty");
+            let mut cmd = CommandBuilder::new(shell);
+            if shell.ends_with("zsh") {
+                cmd.args(["-f", "-c", script]);
+            } else {
+                cmd.args(["-c", script]);
+            }
+            cmd.env_clear();
+            cmd.env("HOME", &base);
+            cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+            cmd.env("TERM", "xterm-256color");
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            let mut child = pair.slave.spawn_command(cmd).expect("spawn shell in pty");
+            drop(pair.slave);
+            let mut reader = pair.master.try_clone_reader().expect("clone reader");
+            let handle = std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = reader.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                String::from_utf8_lossy(&buf).into_owned()
+            });
+            let status = child.wait().expect("wait shell");
+            drop(pair.master);
+            let out = handle.join().unwrap();
+            assert!(status.success(), "{shell} PTY failed: {out:?}");
+            out
+        };
+
+        let assert_clean_osc8 = |output: &str, expected_uri_suffix: &str, label: &str| {
+            let marker = format!("\x1b]8;;file://{real_work_str}/{expected_uri_suffix}\x1b\\");
+            assert!(
+                output.contains(&marker),
+                "{label}: missing clean OSC 8 URI {marker:?} in output:\n{output:?}"
+            );
+            // Verify no OSC 8 URI in the output ever contains an ANSI SGR sequence.
+            for part in output.split("\x1b]8;;file://").skip(1) {
+                let uri = part.split("\x1b\\").next().unwrap_or("");
+                assert!(
+                    !uri.contains('\x1b'),
+                    "{label}: OSC 8 URI leaked escape sequence: {uri:?}"
+                );
+            }
+        };
+
+        for shell in ["/bin/zsh", "/bin/bash"] {
+            if !std::path::Path::new(shell).exists() {
+                continue;
+            }
+            // 1. Real TTY + CLICOLOR=1: single-dir and multi-arg (absolute + relative) preserve colors
+            //    and never leak CLICOLOR_FORCE into the parent shell.
+            let tty_script = format!(
+                "source \"{}\" && cd \"{}\" && l && printf '\\n---MULTI---\\n' && l \"{}/run (me).sh\" \"sym (1)\" plain.txt && printf '\\nLEAK=%s\\n' \"${{CLICOLOR_FORCE:-}}\"",
+                l_fn.display(),
+                real_work_str,
+                real_work_str,
+            );
+            let tty_out = run_in_pty(shell, &tty_script, &[("CLICOLOR", "1")]);
+            let mut parts = tty_out.split("---MULTI---");
+            let single_out = parts.next().unwrap_or("");
+            let multi_out = parts.next().unwrap_or("");
+
+            assert!(single_out.contains("\x1b["), "{shell} single-dir TTY missing ANSI colors: {single_out:?}");
+            assert!(multi_out.contains("\x1b["), "{shell} multi-arg TTY missing ANSI colors: {multi_out:?}");
+            assert!(
+                multi_out.contains("LEAK=\r\n") || multi_out.contains("LEAK=\n"),
+                "{shell} leaked CLICOLOR_FORCE into parent shell: {multi_out:?}"
+            );
+            assert_clean_osc8(single_out, "run%20%28me%29.sh", &format!("{shell} single exe"));
+            assert_clean_osc8(single_out, "sym%20%281%29", &format!("{shell} single symlink"));
+            assert_clean_osc8(single_out, "plain.txt", &format!("{shell} single plain"));
+            assert!(
+                single_out.contains("\x1b]8;;\x1b\\ -> plain.txt"),
+                "{shell} single symlink target should stay outside OSC 8 close: {single_out:?}"
+            );
+            assert_clean_osc8(multi_out, "run%20%28me%29.sh", &format!("{shell} multi abs exe"));
+            assert_clean_osc8(multi_out, "sym%20%281%29", &format!("{shell} multi rel symlink"));
+            assert_clean_osc8(multi_out, "plain.txt", &format!("{shell} multi plain"));
+            // Colored display text must still appear inside the OSC 8 link for the executable.
+            let exe_link_prefix = format!("\x1b]8;;file://{real_work_str}/run%20%28me%29.sh\x1b\\");
+            let exe_after = single_out.split(&exe_link_prefix).nth(1).unwrap_or("");
+            let exe_display = exe_after.split("\x1b]8;;\x1b\\").next().unwrap_or("");
+            assert!(
+                exe_display.contains("\x1b[") && exe_display.contains("run (me).sh"),
+                "{shell} executable display text lost color: {exe_display:?}"
+            );
+
+            // 2. Real TTY + alias ls='ls -G' (before OR after sourcing l(), CLICOLOR unset) preserves colors
+            //    and never leaks CLICOLOR or CLICOLOR_FORCE into the parent shell.
+            let alias_prefix = if shell.ends_with("bash") { "shopt -s expand_aliases\n" } else { "" };
+            let alias_script = format!(
+                "{alias_prefix}alias ls='ls -G'\nsource \"{}\"\ncd \"{}\"\nl\nprintf '\\nLEAK=%s:%s\\n' \"${{CLICOLOR:-}}\" \"${{CLICOLOR_FORCE:-}}\"",
+                l_fn.display(),
+                real_work_str
+            );
+            let alias_out = run_in_pty(shell, &alias_script, &[]);
+            assert!(
+                alias_out.contains("\x1b["),
+                "{shell} alias ls='ls -G' on TTY lost colors: {alias_out:?}"
+            );
+            assert!(
+                alias_out.contains("LEAK=:\r\n") || alias_out.contains("LEAK=:\n"),
+                "{shell} leaked CLICOLOR/CLICOLOR_FORCE into parent shell: {alias_out:?}"
+            );
+            assert_clean_osc8(&alias_out, "run%20%28me%29.sh", &format!("{shell} alias ls -G"));
+
+            let post_alias_script = format!(
+                "{alias_prefix}source \"{}\"\nalias ls='ls -G'\ncd \"{}\"\nl",
+                l_fn.display(),
+                real_work_str
+            );
+            let post_alias_out = run_in_pty(shell, &post_alias_script, &[]);
+            assert!(
+                post_alias_out.contains("\x1b["),
+                "{shell} post-definition alias ls='ls -G' on TTY lost colors: {post_alias_out:?}"
+            );
+            assert_clean_osc8(&post_alias_out, "run%20%28me%29.sh", &format!("{shell} post alias ls -G"));
+
+            // 3. Real TTY + explicit `l -G`, `l --color=auto` (without CLICOLOR/COLORTERM), and
+            //    empty `CLICOLOR=""` preserve colors.
+            let flag_script = format!("source \"{}\" && cd \"{}\" && l -G", l_fn.display(), real_work_str);
+            let flag_out = run_in_pty(shell, &flag_script, &[]);
+            assert!(flag_out.contains("\x1b["), "{shell} l -G on TTY lost colors: {flag_out:?}");
+            assert_clean_osc8(&flag_out, "run%20%28me%29.sh", &format!("{shell} l -G"));
+
+            let auto_script = format!("source \"{}\" && cd \"{}\" && l --color=auto", l_fn.display(), real_work_str);
+            let auto_out = run_in_pty(shell, &auto_script, &[]);
+            assert!(auto_out.contains("\x1b["), "{shell} l --color=auto on TTY lost colors: {auto_out:?}");
+            assert_clean_osc8(&auto_out, "run%20%28me%29.sh", &format!("{shell} l --color=auto"));
+
+            let empty_clicolor_script = format!("source \"{}\" && cd \"{}\" && l", l_fn.display(), real_work_str);
+            let empty_clicolor_out = run_in_pty(shell, &empty_clicolor_script, &[("CLICOLOR", "")]);
+            assert!(
+                empty_clicolor_out.contains("\x1b["),
+                "{shell} CLICOLOR='' on TTY lost colors: {empty_clicolor_out:?}"
+            );
+
+            // 4. Real TTY + CLICOLOR=1 + --color=never: no SGR codes, OSC 8 links still intact.
+            let never_script = format!("source \"{}\" && cd \"{}\" && l --color=never", l_fn.display(), real_work_str);
+            let never_out = run_in_pty(shell, &never_script, &[("CLICOLOR", "1")]);
+            assert!(
+                !never_out.contains("\x1b["),
+                "{shell} --color=never should emit no SGR codes: {never_out:?}"
+            );
+            assert_clean_osc8(&never_out, "run%20%28me%29.sh", &format!("{shell} --color=never"));
+
+            // 5. Piped (non-TTY) + CLICOLOR=1: no SGR codes, OSC 8 links still intact.
+            let pipe_script = format!("source \"{}\" && cd \"{}\" && l", l_fn.display(), real_work_str);
+            let mut pipe_args = vec!["-c", pipe_script.as_str()];
+            if shell.ends_with("zsh") {
+                pipe_args.insert(0, "-f");
+            }
+            let pipe_res = std::process::Command::new(shell)
+                .args(&pipe_args)
+                .env_clear()
+                .env("HOME", &base)
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .env("TERM", "xterm-256color")
+                .env("CLICOLOR", "1")
+                .output()
+                .expect("run piped l");
+            let pipe_out = String::from_utf8_lossy(&pipe_res.stdout);
+            assert!(pipe_res.status.success(), "{shell} piped l failed: {pipe_out:?}");
+            assert!(
+                !pipe_out.contains("\x1b["),
+                "{shell} piped l must not emit ANSI color codes: {pipe_out:?}"
+            );
+            assert_clean_osc8(&pipe_out, "run%20%28me%29.sh", &format!("{shell} piped exe"));
         }
 
         let _ = std::fs::remove_dir_all(&base);
