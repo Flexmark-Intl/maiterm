@@ -153,8 +153,17 @@ function hasKnownExtensionStrict(path: string): boolean {
   return FILE_EXTENSIONS.has(ext);
 }
 
+function stripTrailingForCheck(path: string): string {
+  let s = path;
+  for (;;) {
+    const next = s.replace(TRAILING_DELIM_RE, '').replace(LINE_SUFFIX_RE, '');
+    if (next === s) return s;
+    s = next;
+  }
+}
+
 function hasKnownExtension(path: string): boolean {
-  return hasKnownExtensionStrict(path.replace(TRAILING_DELIM_RE, ''));
+  return hasKnownExtensionStrict(stripTrailingForCheck(path));
 }
 
 /**
@@ -164,7 +173,7 @@ function hasKnownExtension(path: string): boolean {
  * mid-extension wraps cannot occur) and when `next` starts with a known project root dir.
  */
 function hasPlausibleFileExtension(path: string): boolean {
-  const clean = path.replace(TRAILING_DELIM_RE, '');
+  const clean = stripTrailingForCheck(path);
   const dot = clean.lastIndexOf('.');
   if (dot === -1) return false;
   const slash = clean.lastIndexOf('/');
@@ -190,7 +199,7 @@ function isKnownFilenameStrict(path: string): boolean {
 }
 
 function isKnownFilename(path: string): boolean {
-  return isKnownFilenameStrict(path.replace(TRAILING_DELIM_RE, ''));
+  return isKnownFilenameStrict(stripTrailingForCheck(path));
 }
 
 function isLikelyFile(path: string): boolean {
@@ -556,8 +565,9 @@ function joinRelation(
 
   // Helper for deciding whether a wrapped line ending in a known filename/extension
   // genuinely continues onto `headToken` (e.g. `App.ts` + `x`, `App.ts` + `x:42:5`,
-  // `foo.d` + `.ts`, `foo.ts` + `/sub`).
+  // `foo.d` + `.ts`, `foo.ts` + `/sub`). Never extends a tail that already carries `:line`.
   function extendsCompletedTail(): boolean {
+    if (LINE_SUFFIX_RE.test(cleanTail.replace(TRAILING_DELIM_RE, ''))) return false;
     const headNoLine = cleanHead.replace(LINE_SUFFIX_RE, '');
     const splitExt =
       !headNoLine.includes('/') && !headNoLine.includes('.') && hasKnownExtension(cleanTail + headNoLine);
@@ -804,11 +814,18 @@ function isSingleDelimitedPath(candidate: string, quoted: boolean): boolean {
   const firstWord = candidate.slice(0, firstSpace);
   if (!firstWord.includes('/')) return false;
 
-  // No space-separated word before the last may already be a complete filename (or file:line)
+  // No space-separated word before the last may already be a complete filename (or file:line),
+  // including non-allowlisted extensions like `.swift` or `.graphql`.
   const words = candidate.split(' ');
   for (let i = 0; i < words.length - 1; i++) {
     const w = words[i].replace(LINE_SUFFIX_RE, '');
-    if (hasKnownExtensionStrict(w) || isKnownFilenameStrict(w)) return false;
+    if (
+      hasKnownExtensionStrict(w) ||
+      hasPlausibleFileExtension(w) ||
+      isKnownFilenameStrict(w)
+    ) {
+      return false;
+    }
   }
 
   // For unquoted styled spans, reject:
@@ -925,66 +942,16 @@ function isStyledRunAtTokenBoundaries(text: string, runStart: number, runEnd: nu
 }
 
 /**
- * Peek upward from `startIdx` to determine whether `startIdx` is part of an inline-code
- * span opened mid-line by a `!wholeLineStyled` ancestor row in the same non-default style,
- * AND verify that every consecutive row from that opener down to `startIdx` actually joins
- * via `joinRelation` (preventing leaks across unjoined boundaries and ensuring upward/downward
- * symmetry for short or space-wrapped middle rows).
+ * Determine whether the trailing non-default style of `groupRows` was opened mid-line
+ * by a `!wholeLineStyled` row anywhere in the current joined group (not only the top row,
+ * since an earlier wrapped prose row may precede the opener row).
  */
-function hasOpenedInlineSpanAbove(
-  buffer: IBuffer,
-  startIdx: number,
-  style: string,
-  expectedIndent: number,
-  cols: number,
-  nullCell: IBufferCell,
-): boolean {
-  const startRow = readRow(buffer, startIdx, nullCell);
-  if (!startRow) return false;
-
-  const chain: RowInfo[] = [startRow];
-  let foundOpener = false;
-
-  for (let r = startIdx - 1; r >= 0 && startIdx - r <= MAX_SPAN_LINES; r--) {
-    const anc = readRow(buffer, r, nullCell);
-    if (!anc || !anc.trimmed || anc.lastIsDefault || anc.lastStyle !== style) break;
-    // Allow an intermediate `spilledLeadingSpace` row (`anc.indent === expectedIndent + 1`);
-    // the forward `joinRelation` verification below rejects any invalid indent step.
-    const validIndent =
-      anc.contentMargin === expectedIndent ||
-      (anc.wholeLineStyled && anc.indent === expectedIndent + 1);
-    if (!validIndent) break;
-    chain.push(anc);
-    if (!anc.wholeLineStyled) {
-      foundOpener = true;
-      break;
-    }
-  }
-
-  if (!foundOpener) return false;
-
-  chain.reverse(); // [opener, intermediate..., startRow]
-  for (let i = 0; i < chain.length - 1; i++) {
-    const join = joinRelation(chain[i], chain[i + 1], cols, {
-      expectedMargin: expectedIndent,
-      inOpenedInlineSpan: true,
-    });
-    if (join === 'none') return false;
-  }
-  return true;
-}
-
-/**
- * Determine whether the trailing non-default style of `prefixRows` (`[...upRows, center]`)
- * was opened mid-line by a `!wholeLineStyled` row anywhere in `prefixRows` (not only
- * `topRow`, since an earlier wrapped prose row may precede the opener row).
- */
-function activeInlineSpanStyleOf(prefixRows: RowInfo[]): string | null {
-  const tail = prefixRows[prefixRows.length - 1];
+function activeInlineSpanStyleOf(groupRows: RowInfo[]): string | null {
+  const tail = groupRows[groupRows.length - 1];
   if (!tail || tail.lastIsDefault) return null;
   const style = tail.lastStyle;
-  for (let i = prefixRows.length - 1; i >= 0; i--) {
-    const row = prefixRows[i];
+  for (let i = groupRows.length - 1; i >= 0; i--) {
+    const row = groupRows[i];
     if (row.lastIsDefault || row.lastStyle !== style) return null;
     if (!row.wholeLineStyled) return style;
   }
@@ -1011,94 +978,69 @@ export function detectFileLinks(
   const center = readRow(buffer, targetRow, nullCell);
   if (!center || !center.trimmed) return [];
 
-  // Walk upward to find the start of the wrapped group.
-  const upRows: RowInfo[] = [];
-  const upJoins: JoinKind[] = [];
-  let cur = center;
-  let charBudget = center.raw.length;
-
-  for (let r = targetRow - 1; r >= 0 && upRows.length < MAX_SPAN_LINES && charBudget < MAX_SPAN_CHARS; r--) {
-    const prev = readRow(buffer, r, nullCell);
-    if (!prev) break;
-
-    let expectedMargin: number | undefined;
-    if (!cur.isWrapped && prev.indent === cur.indent + 1 && r > 0) {
-      const prevPrev = readRow(buffer, r - 1, nullCell);
-      if (prevPrev && prevPrev.contentMargin === cur.indent && prevPrev.endCol >= cols - 1) {
-        const prevPrevInline =
-          !prevPrev.lastIsDefault &&
-          prevPrev.lastStyle === prev.firstStyle &&
-          (!prevPrev.wholeLineStyled ||
-            hasOpenedInlineSpanAbove(buffer, r - 1, prevPrev.lastStyle, prevPrev.contentMargin, cols, nullCell));
-        if (joinRelation(prevPrev, prev, cols, { inOpenedInlineSpan: prevPrevInline }) !== 'none') {
-          expectedMargin = prevPrev.contentMargin;
-        }
-      }
-    }
-
-    // If both `prev` and `cur` are whole-line styled in the same non-default style,
-    // check whether an ancestor row above opened an inline-code span mid-line and joins
-    // continuously down to `prev`.
-    let inOpenedInlineSpan = false;
-    if (
-      prev.wholeLineStyled &&
-      cur.wholeLineStyled &&
-      !prev.lastIsDefault &&
-      prev.lastStyle === cur.firstStyle
-    ) {
-      inOpenedInlineSpan = hasOpenedInlineSpanAbove(
-        buffer,
-        r,
-        prev.lastStyle,
-        expectedMargin ?? prev.contentMargin,
-        cols,
-        nullCell,
-      );
-    }
-
-    const join = joinRelation(prev, cur, cols, { expectedMargin, inOpenedInlineSpan });
-    if (join === 'none') break;
-    upRows.push(prev);
-    upJoins.push(join);
-    cur = prev;
-    charBudget += prev.raw.length;
+  // Read the surrounding non-blank block up to MAX_SPAN_LINES above `targetRow`,
+  // then partition strictly forward (top -> bottom) into joined groups.
+  // A single forward pass guarantees exact upward/downward symmetry regardless of
+  // which line in a multi-line path is hovered (including consecutive spilled-space
+  // rows and inline spans opened below a native soft-wrapped indented/bulleted row).
+  const aboveRows: RowInfo[] = [];
+  for (let r = targetRow - 1; r >= 0 && targetRow - r <= MAX_SPAN_LINES; r--) {
+    const row = readRow(buffer, r, nullCell);
+    if (!row || !row.trimmed) break;
+    aboveRows.push(row);
   }
-  upRows.reverse();
-  upJoins.reverse();
+  aboveRows.reverse();
 
-  // The top row of the group establishes the true block margin, while any `!wholeLineStyled`
-  // row in `[...upRows, center]` ending in the current non-default style establishes an
-  // opened inline-code span for the downward walk.
-  const prefixRows = [...upRows, center];
-  const blockMargin = prefixRows[0].contentMargin;
-  const blockInlineSpanStyle = activeInlineSpanStyleOf(prefixRows);
+  const initialRows = [...aboveRows, center];
+  let rows: RowInfo[] = [initialRows[0]];
+  let joins: JoinKind[] = [];
+  let blockMargin = initialRows[0].contentMargin;
+  let inlineSpanStyle = activeInlineSpanStyleOf(rows);
+  let groupChars = initialRows[0].raw.length;
 
-  // Walk downward to find the end of the wrapped group
-  const downRows: RowInfo[] = [];
-  const downJoins: JoinKind[] = [];
-  cur = center;
-  charBudget = center.raw.length;
-
-  for (let r = targetRow + 1; r < buffer.length && downRows.length < MAX_SPAN_LINES && charBudget < MAX_SPAN_CHARS; r++) {
-    const next = readRow(buffer, r, nullCell);
-    if (!next) break;
+  function tryAppendRow(next: RowInfo): boolean {
+    const cur = rows[rows.length - 1];
     const inOpenedInlineSpan =
-      blockInlineSpanStyle !== null &&
-      !cur.lastIsDefault &&
-      cur.lastStyle === blockInlineSpanStyle;
+      inlineSpanStyle !== null && !cur.lastIsDefault && cur.lastStyle === inlineSpanStyle;
     const join = joinRelation(cur, next, cols, {
       expectedMargin: blockMargin,
       inOpenedInlineSpan,
     });
-    if (join === 'none') break;
-    downRows.push(next);
-    downJoins.push(join);
-    cur = next;
-    charBudget += next.raw.length;
+    if (join === 'none') return false;
+    rows.push(next);
+    joins.push(join);
+    groupChars += next.raw.length;
+    // After a native soft wrap (`isWrapped: true`), subsequent non-wrapped lines
+    // align to that wrapped row's margin (typically 0) rather than an earlier bullet/indent.
+    if (next.isWrapped) {
+      blockMargin = next.contentMargin;
+    }
+    inlineSpanStyle = activeInlineSpanStyleOf(rows);
+    return true;
   }
 
-  const rows = [...upRows, center, ...downRows];
-  const joins = [...upJoins, ...downJoins];
+  for (let i = 1; i < initialRows.length; i++) {
+    const next = initialRows[i];
+    if (rows.length > MAX_SPAN_LINES || groupChars >= MAX_SPAN_CHARS || !tryAppendRow(next)) {
+      rows = [next];
+      joins = [];
+      blockMargin = next.contentMargin;
+      inlineSpanStyle = activeInlineSpanStyleOf(rows);
+      groupChars = next.raw.length;
+    }
+  }
+
+  // Continue extending the group containing `center` downward until the first non-join
+  for (
+    let r = targetRow + 1;
+    r < buffer.length && rows.length <= MAX_SPAN_LINES && groupChars < MAX_SPAN_CHARS;
+    r++
+  ) {
+    const next = readRow(buffer, r, nullCell);
+    if (!next || !next.trimmed) break;
+    if (!tryAppendRow(next)) break;
+  }
+
   const win = buildJoinedWindow(rows, joins);
   const { text } = win;
 

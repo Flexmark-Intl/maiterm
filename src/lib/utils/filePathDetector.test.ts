@@ -1182,4 +1182,90 @@ describe('detectFileLinks', () => {
       ]);
     }
   });
+
+  // --- Regression tests for Round 5 code review findings ---
+
+  it('keeps non-allowlisted extensions (.swift, .graphql) separate in Pass 1 styled and Pass 2 quoted spans (Round 5 #1)', () => {
+    const cols = 140;
+    const buf = makeBuffer(
+      [
+        { spans: [{ text: 'Compare ' }, { text: '/Users/me/ios/ContentView.swift Features/Home.swift', fg: ACCENT }] },
+        'Diff `/Users/me/api/Schema.graphql Queries/User.graphql`',
+        'Check "/Users/me/ios/ContentView.swift Features/Home.swift"',
+      ],
+      cols,
+    );
+    expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual([
+      '/Users/me/ios/ContentView.swift',
+      'Features/Home.swift',
+    ]);
+    expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual([
+      '/Users/me/api/Schema.graphql',
+      'Queries/User.graphql',
+    ]);
+    expect(detectFileLinks(buf, 3, cols).map((l) => l.text)).toEqual([
+      '/Users/me/ios/ContentView.swift',
+      'Features/Home.swift',
+    ]);
+
+    // Soft-wrapped (isWrapped: true) inline-styled .swift paths
+    const bufWrap = makeBuffer(
+      [
+        { spans: [{ text: 'See ' }, { text: '/Users/me/ios/ContentView.swift', fg: ACCENT }], isWrapped: false },
+        { spans: [{ text: 'Features/Home.swift', fg: ACCENT }], isWrapped: true },
+      ],
+      36,
+    );
+    expect(detectFileLinks(bufWrap, 1, 36).map((l) => l.text)).toEqual(['/Users/me/ios/ContentView.swift']);
+    expect(detectFileLinks(bufWrap, 2, 36).map((l) => l.text)).toEqual(['Features/Home.swift']);
+  });
+
+  it('keeps exact symmetry when an inline span opens below a soft-wrapped indented/bulleted row (Round 5 #2)', () => {
+    const cols = 45;
+    const buf = makeBuffer(
+      [
+        { spans: [{ text: '- Saved the captured screenshot file right he' }], isWrapped: false },
+        { spans: [{ text: 'at ' }, { text: '/Users/dprusak/Library/Mobile', fg: ACCENT }], isWrapped: true },
+        { spans: [{ text: 'Documents/iCloud', fg: ACCENT }], isWrapped: false },
+        { spans: [{ text: 'Drive/projects/app/notes.md', fg: ACCENT }], isWrapped: false },
+      ],
+      cols,
+    );
+    const expected = '/Users/dprusak/Library/Mobile Documents/iCloud Drive/projects/app/notes.md';
+    for (const lineNum of [2, 3, 4]) {
+      expect(detectFileLinks(buf, lineNum, cols).map((l) => l.text)).toEqual([expected]);
+    }
+  });
+
+  it('keeps exact symmetry across two consecutive spilledLeadingSpace rows (Round 5 #3)', () => {
+    const cols = 45;
+    const buf = makeBuffer(
+      [
+        { spans: [{ text: '  Path: ' }, { text: '/Users/me/dir12/very-long/Application', fg: ACCENT }] },
+        { spans: [{ text: '   ' }, { text: 'Support/com.aiterm.app/1234567/Application', fg: ACCENT }] },
+        { spans: [{ text: '   ' }, { text: 'Support/iCloud', fg: ACCENT }] },
+        { spans: [{ text: '  ' }, { text: 'Drive/screenshot.png', fg: ACCENT }] },
+      ],
+      cols,
+    );
+    const expected =
+      '/Users/me/dir12/very-long/Application Support/com.aiterm.app/1234567/Application Support/iCloud Drive/screenshot.png';
+    for (const lineNum of [1, 2, 3, 4]) {
+      expect(detectFileLinks(buf, lineNum, cols).map((l) => l.text)).toEqual([expected]);
+    }
+  });
+
+  it('does NOT concatenate exact-cols lines ending in file.ext:line with the next line (Round 5 Pre-existing)', () => {
+    const l1 = 'src/lib/components/terminal/api/foo.ts:10';
+    const l2 = 'src/lib/components/terminal/api/bar.ts:20';
+    const bufA = makeBuffer([l1, l2], l1.length);
+    expect(detectFileLinks(bufA, 1, l1.length).map((l) => l.text)).toEqual(['src/lib/components/terminal/api/foo.ts']);
+    expect(detectFileLinks(bufA, 2, l1.length).map((l) => l.text)).toEqual(['src/lib/components/terminal/api/bar.ts']);
+
+    const g1 = 'src/lib/components/terminal/api/schema.graphql:10';
+    const g2 = 'src/lib/components/terminal/api/models.graphql:20';
+    const bufB = makeBuffer([g1, g2], g1.length);
+    expect(detectFileLinks(bufB, 1, g1.length).map((l) => l.text)).toEqual(['src/lib/components/terminal/api/schema.graphql']);
+    expect(detectFileLinks(bufB, 2, g1.length).map((l) => l.text)).toEqual(['src/lib/components/terminal/api/models.graphql']);
+  });
 });
