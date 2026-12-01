@@ -185,6 +185,8 @@ The Queen keeps running after Done. Write to her in the Hive's message box, or f
 
 An agent you've been planning a project with can propose it as a Hive with `proposeHive`. You get a request naming the agent — **Make this Hive?**, or **A new goal for this Hive?** when a Done or paused Hive already works in that folder — in the [Loom](/features/loom/#decisions)'s Decisions and on your phone. On the desktop, **Open in the sheet** opens the wizard filled in from the plan, and nothing starts until you press **Create Hive**. On the phone, **Approve** creates it from exactly the plan the card shows. Either way, it's your decision, never the agent's.
 
+A new Hive made from a proposal is [shown under](/features/workspaces/) the workspace of the agent that proposed it in the sidebar — or under that workspace's own parent, since nesting is one level deep. A name that repeats the parent's is shortened: "XYZ BUILD" proposed from "XYZ" becomes "BUILD".
+
 A proposal can also say what the Hive needs: tools (MCP servers, CLIs and skills on this Mac, added to your default picks), the Queen's model and effort, and the network hosts and local database sockets workers may use. The sheet shows those grants on **Review** as chips you can remove, and the phone card names every one, since **Approve** grants them all. They're checked when the agent files the proposal, with the same rules Hive settings apply, so a card never promises access that creating the Hive would refuse.
 
 ## On your phone

@@ -52,6 +52,30 @@ maiTerm supports the FinalTerm protocol (OSC 133) for command start/finish detec
 - **OSC 8 file hyperlinks** — the `l` command wraps `ls` to emit clickable file links
 - **Remote install** — one-liner session setup or permanent `~/.bashrc`/`~/.zshrc` installation
 
+## Program Status (OSC 7501)
+
+Any program can tell maiTerm what it's doing — a build, a deploy script, a CLI tool of your own — with the OSC 7501 program status sequence, and maiTerm shows it the way it shows an agent's state:
+
+- **On the tab**: working (with a percentage, if the program sends one), finished, failed, or waiting on you — for an approval, a question or a sign-in. Hover the indicator for the program's name and message.
+- **In the sidebar**: the workspace's dots roll it up with the agents in it, so a script waiting on you there looks like an agent waiting on you.
+- **In the Loom**: a program waiting on you is listed in [Decisions](/features/loom/#decisions), with **Open the tab** and **Dismiss**.
+- **As a notification**: when a program starts waiting on you, finishes or fails in a tab you can't see (or while maiTerm isn't the focused app). A [muted](/features/workspaces/#muting-a-tab-or-workspace) tab stays quiet.
+
+A program reports with `ESC ] 7501 ; state=<state> [: key=value …] ST`:
+
+| Key | Value |
+|-----|-------|
+| `state` | `idle`, `working`, `blocked`, `done`, `error` (`failed` is accepted too), or `clear` to remove a status |
+| `kind` | With `blocked`: `permission`, `question` or `auth` |
+| `progress` | `0`–`100`, with `working` or `blocked` |
+| `app` | The program's name, as shown |
+| `title`, `msg` | Base64-encoded text, shown on the tab's tooltip, in the Loom and in notifications |
+| `id` | Optional, for several jobs in one terminal (`build/test`); the most urgent one shows. `clear` with an `id` removes that job and the ones under it |
+
+`ESC ] 7501 ; ? ST` asks whether the terminal supports it; maiTerm answers with the states and kinds it understands. A status ends when the program clears it, when you type the next command at the prompt (with shell integration on), when the terminal closes, or — for working or waiting — when the command is interrupted.
+
+In an agent tab, the agent's own status still wins: Claude Code, Codex and Antigravity are shown from their hooks, as before.
+
 ## Tab Names
 
 Tabs auto-update from terminal titles (OSC 0/2), but you can override with your own name — or combine both. Rename a tab "billing API debug" and it stays that way even as the terminal title changes underneath.

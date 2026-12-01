@@ -19,14 +19,26 @@ Right-click a workspace row and choose **Stack › Import from project…**. mai
 
 | Source | What it offers |
 |--------|----------------|
+| `maiterm.yml` / `maiterm.yaml` | The stack a project [keeps in its repo](#keeping-the-stack-in-the-repo), with each service's folder, environment, start-with-workspace and restart settings and its ready pattern |
+| `solo.yml` / `solo.yaml` | [Solo](/compare/solo/)'s process file: each process's command, working directory, auto-start, auto-restart and environment. Solo-only keys are ignored |
 | `package.json` | Service-shaped scripts — `dev`, `start`, `serve`, `watch`, `preview`, `storybook` — run through the package manager your lockfile implies (`npm`, `pnpm`, `yarn` or `bun`) |
 | `Procfile` | Every entry, as written |
 | `docker-compose.yml` / `compose.yaml` | Each service under `services:`, plus one row for `docker compose up` |
 | `justfile` / `Makefile` | Service-shaped recipes and targets |
 
-The obviously-dev ones — `dev`, `start`, `serve`, `up` — come pre-ticked; the rest are yours to pick. Anything already in the stack is shown ticked and disabled, so re-importing after you add a script is a safe thing to do.
+The obviously-dev ones — `dev`, `start`, `serve`, `up` — come pre-ticked; the rest are yours to pick. When the folder has a `maiterm.yml` or a `solo.yml`, that file speaks for the project instead: its services are listed first and pre-ticked (the `maiterm.yml` ones, when there are both), and the rest are offered unticked, minus any with the same name as one the file declares. Anything already in the stack is shown ticked and disabled, so re-importing after you add a script is a safe thing to do.
 
 **Add service…** does the same job by hand, from the workspace row's **Stack ›** menu or the `+` in the stack panel. A service is a name, a command exactly as you'd type it, a directory, optional `KEY=value` environment lines, whether it starts with the workspace, and what to do if it crashes.
+
+### Keeping the stack in the repo
+
+Once a stack is set up, it can travel with the project. **Stack › Save to repo…** on the workspace row — or the `↑` in the stack panel's header — opens **Save stack to repo**: pick the folder (usually the repository's top level), tick the services to include, check the preview, and **Save maiterm.yml** (**Overwrite maiterm.yml** when one is already there). Commit it like any other file.
+
+What goes in the file is only what describes the service: its command, its folder relative to the one you saved into, whether it starts with the workspace, its restart setting, its ready pattern, and its environment. Nothing about this machine is written — no ports, no addresses, nothing about what's running. A service whose folder is outside the one you chose can't be included, so an absolute path from your disk never lands in a repository. Environment values are written **blank** unless you tick each one to include it, so a key name can go in without its secret. A service this workspace uses from another workspace stays out.
+
+On the other side, a teammate (or you, on another machine) opens a workspace in that repository. A local workspace with no services, whose tab is inside a folder that has a `maiterm.yml` or `solo.yml` — or a parent folder up to the repository's root — shows the file in the sidebar's foot with its service count and **Import…**, which opens the import checklist on that folder. Dismiss it with **×** and it isn't offered for that workspace again.
+
+It's a save and an import, never a sync. maiTerm doesn't watch the file: editing it, or switching to a branch with a different one, changes nothing in a workspace until you import again, and changing the stack in maiTerm changes nothing in the file until you save again.
 
 ## The sidebar
 

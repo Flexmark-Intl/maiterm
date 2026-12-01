@@ -151,7 +151,7 @@ const KEY_FEATURES = [
     blurb: 'A real kanban board, shared with them',
     shot: {
       src: '/screenshots/tasks-panel.webp',
-      alt: "An agent working through its task panel: maiTerm has just handed it the next task, and the panel shows the run order, tasks waiting for review, a blocked task and the stop line",
+      alt: "An agent working through its task panel: maiTerm has just handed it the next task, and the panel shows the run order, tasks in review, a blocked task and the stop line",
       pos: 'right top',
     },
     caption: 'Your agents keep their tasks on a board you can read and edit: workstreams, lanes, what is blocked and on whom, and the order the work runs in.',
@@ -223,6 +223,13 @@ const EVERYTHING = [
     // Hive workers. Read-only — never say an agent can send or reply.
     title: 'Agents that can read your mail',
     body: 'On a Mac, let agents search and read the mail you already have in Apple Mail — a message, a whole thread, an attachment — for the accounts you tick. Read-only: nothing is sent, moved or marked read, and it stays off until you turn it on.',
+  },
+  {
+    // v3.21.0. Backed by features/terminal.md "Program Status (OSC 7501)", checked against
+    // src-tauri/src/terminal/program_status.rs and src/lib/stores/programStatus.svelte.ts.
+    // Only for programs that SEND the sequence: never imply maiTerm detects a script's state.
+    title: 'Any program can say it needs you',
+    body: 'A script or CLI that speaks the OSC 7501 status sequence shows on its tab as working, finished, failed or waiting on you, rolls up into the sidebar like an agent, waits in the Loom’s Decisions when it needs an answer, and notifies you when it finishes out of sight.',
   },
   {
     title: 'A Rust terminal underneath',
@@ -1037,7 +1044,8 @@ const EVERYTHING = [
           Point it at a directory and it offers what is already declared —
           <code>package.json</code> scripts through whichever package manager your lockfile
           implies, a <code>Procfile</code>, the services in a compose file, a
-          <code>justfile</code> or <code>Makefile</code>. Tick what you want.
+          <code>justfile</code> or <code>Makefile</code>, a Solo <code>solo.yml</code>. Tick what
+          you want, then save it to a <code>maiterm.yml</code> the next person can import.
         </p>
       </div>
       <div class="ln-card">
@@ -1112,16 +1120,19 @@ const EVERYTHING = [
           <strong>The panel is the order the work runs in.</strong> Drag tasks and workstreams
           into the order you want, send one to another tab, and switch on
           <strong>Auto-continue</strong>: each time the agent finishes a turn with nothing in
-          progress, it is handed the next task, down to a stop line you place. Mark a task for
-          your review or the agent's: with Auto-continue on, as each workstream runs out of work,
-          the agent is asked to check its own with reviewers that have not seen it.
+          progress, it is handed the next task, down to a stop line you place. With Auto-continue on,
+          as each workstream runs out of work, the agent is asked to check its own with reviewers that
+          have not seen it. Work only you can judge is marked done and flagged for your look,
+          so nothing waits on you: <strong>Looks good</strong>, or
+          <strong>Needs changes</strong> with a note, and it goes back to the agent, to do
+          next.
         </p>
         <a class="ln-cta-link" href="/features/tasks/">How the board works</a>
       </div>
       <div class="ln-shot">
         <img
           src="/screenshots/tasks-panel.webp"
-          alt="An agent working through its task panel with Auto-continue on: maiTerm has just typed it the next task, and the panel shows numbered tasks in run order, tasks waiting for your review or the agent's, a blocked task and the stop line"
+          alt="An agent working through its task panel with Auto-continue on: maiTerm has just typed it the next task, and the panel shows numbered tasks in run order, tasks in review, a blocked task and the stop line"
           width="2400"
           height="1450"
           loading="lazy"

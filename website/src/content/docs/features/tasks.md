@@ -91,9 +91,9 @@ Press `Cmd+Shift+E` — or click the lanes icon in the tab bar — to open the t
 
 The panel answers one question — *what am I doing here* — so it shows **this tab's work**, in the order the agent will do it. What's in flight sits at the top under **Now**, with a spinner and the workstream each task belongs to; the rest is grouped by workstream, in [run order](#the-list-is-the-run-order), with a count on each heading. Everything else is a pointer: the foot of the panel carries toggles for `N unclaimed`, `N parked`, `N done` and `N dropped`, which show those rows when you want them, and a closing line says how many tasks are in flight on other tabs.
 
-![An agent working through its task panel with Auto-continue on: maiTerm has just typed it the next task, and the panel shows numbered tasks in run order, tasks waiting for your review or the agent's, a blocked task and the stop line](/screenshots/tasks-panel.webp)
+![An agent working through its task panel with Auto-continue on: maiTerm has just typed it the next task, and the panel shows numbered tasks in run order, tasks in review, a blocked task and the stop line](/screenshots/tasks-panel.webp)
 
-A row is kept quiet: a drag handle, its place in the run, the title, and a chip only when the lane is something other than To-do — **Blocked**, **Review: you**, **Review: agent**, or Parked, Done and Dropped when those are shown. Click the title to open the row: its description, which you can edit in place, when the task was added and by whom, and its log. Double-click the title to rename it.
+A row is kept quiet: a drag handle, its place in the run, the title, and a chip only when the lane is something other than To-do — **Blocked**, **Agent reviewing**, or Parked, Done and Dropped when those are shown. A finished task the agent wants you to look at has no chip; it carries a strip instead (see [Checking the agent's work](#checking-the-agents-work)). Click the title to open the row: its description, which you can edit in place, when the task was added and by whom, and its log. Double-click the title to rename it.
 
 ### One menu per row
 
@@ -101,12 +101,13 @@ Everything you can do to a task is in one menu: right-click the row, click the `
 
 | Item | What it does |
 |------|--------------|
+| **Looks good** / **Needs changes…** | Only on a task waiting for [your check](#checking-the-agents-work), at the top of its menu |
 | **Start now** | Move the task to Active *and* tell this tab's agent to start on it now |
 | **Move to top** | Put the task first in its workstream, and that workstream first in this tab's run, so it's what the agent takes next. Tasks with no workstream always run last, so for them it's the top of that group |
 | **Stop after this** | Put the [stop line](#the-stop-line) under this task (**Remove the stop line** when it's already there) |
 | **Send to tab** | Hand the task to another tab in this workspace — [below](#send-to-tab) |
 | **Move to workstream** | Into another job, into **No workstream**, or into a **New workstream…** you name on the spot |
-| **Set status** | **To-do**, **Review: agent**, **Review: you**, **Done** or **Dropped (decided against)** |
+| **Set status** | **To-do**, **Agent review**, **Done** or **Dropped (decided against)** |
 | **Park for later** | Shelve it. A parked row offers **Unpark** instead, and a dropped one **Restore to To-do** |
 | **Unassign from this tab** | Hand the row back to the project so any tab can claim it. That's ownership, not status: the task stays in whatever lane it's in |
 | **Delete…** | Asks once more on the row itself: **Delete** or **Keep** |
@@ -115,7 +116,7 @@ Everything you can do to a task is in one menu: right-click the row, click the `
 
 A row held by an unfinished prerequisite can't be started, parked or have its status set: those items are greyed out, because its chip reads **Blocked** whatever is stored, and a control whose label can't move must not move the value either. An unclaimed row's menu offers **Claim for this tab** instead of the run items.
 
-Each workstream heading has a menu of its own (right-click or `⋯`): **Add a task…**, **Rename** (or **Name these tasks as a workstream…** on the loose ones), **Run this workstream next**, **Move up**, **Move down**, **Review now**, **Send workstream to tab** and **Park all**. Double-click a heading to rename it.
+Each workstream heading has a menu of its own (right-click or `⋯`): **Add a task…**, **Rename** (or **Name these tasks as a workstream…** on the loose ones), **Run this workstream next**, **Move up**, **Move down**, **Review now**, **Send workstream to tab**, and **Park all** or **Unpark all**: a workstream with parked tasks offers **Unpark all**, one with to-do tasks **Park all**, and a mixed one both. Neither touches a task still waiting on a prerequisite. Double-click a heading to rename it.
 
 The `+` in the panel header offers **Add a task…** and **New workstream…**; each workstream heading has its own `+` that files straight into that job, so the destination is never a guess. Adding opens a small dialog that takes a title, an optional description, and the lane the work starts in — **To-do**, **Active**, or **Parked**. Those are the only three offered: *Blocked* needs something to be blocked on, *Review* needs something to review, and *Done* isn't a state a new task can truthfully be in.
 
@@ -125,7 +126,7 @@ Every one of those edits is visible to the agent through the same tools it write
 
 The panel used to sort workstreams alphabetically, which said nothing about what would happen next. Now the list **is** the order the work runs in: workstreams in the order they're arranged, tasks with no workstream last, and inside each workstream the tasks in their own order. Your agent is told the same thing when its session starts — the order of its task list is the order to work in — and `listTasks` hands the list back to it in that order.
 
-Every task the agent would start, in turn, carries its number. A task it would pass over shows `↷` instead, with the reason underneath: **Waiting for your review**, **Waiting for the agent’s review pass**, **Blocked**, or the prerequisite it's waiting on.
+Every task the agent would start, in turn, carries its number. A task it would pass over shows `↷` instead, with the reason underneath: **Waiting for the agent’s review pass**, **Blocked**, or **Waiting on a prerequisite**.
 
 ### Arranging it
 
@@ -150,7 +151,7 @@ With it on, every time the agent ends a turn with nothing Active, maiTerm takes 
 
 Turn it on while the agent is idle and the first task starts straight away; turn it on mid-turn and it waits for that turn to end. If a turn ends with a task still Active, nothing new starts, and the panel says so — *Paused: the agent stopped with … still Active* — without switching off.
 
-When there's nothing left to start, the switch turns itself off and says why in the panel — *Queue finished*, or *Stopped at your line* — with how many tasks are waiting for your review, and you get a notification (none from a [muted](/features/workspaces/#muting-a-tab-or-workspace) tab). It also switches itself off, saying so, if the next task can't reach the agent. The switch is per tab, and survives a tab reload.
+When there's nothing left to start, the switch turns itself off and says why in the panel — *Queue finished*, or *Stopped at your line* — with how many tasks are *for you to check* and how many are *still in the agent's review*, and you get a notification (none from a [muted](/features/workspaces/#muting-a-tab-or-workspace) tab). It also switches itself off, saying so, if the next task can't reach the agent. The switch is per tab, and survives a tab reload.
 
 ### The stop line
 
@@ -158,18 +159,26 @@ When there's nothing left to start, the switch turns itself off and says why in 
 
 ### Who reviews a task
 
-A task in Review is waiting for one of two reviewers, and **Set status** lets you pick either:
+The Review lane is the agent's: a task there is waiting for the agent to check its own work, with reviewers that haven't seen it. Its chip reads **Agent reviewing**, and **Set status → Agent review** puts a task there. When an agent moves a task to review, it's this.
 
-- **Review: you** — only you can judge it: a UI to look at, a decision, something on a real host. Auto-continue passes it by and leaves it for you. A task that was in Review before this existed reads as yours.
-- **Review: agent** — the agent checks its own work. When an agent moves a task to review without saying who, it's this, and agents are told to choose you instead when the work needs a person.
+With Auto-continue on, when a workstream has nothing left to start, its tasks in the agent's review get one review pass before the queue moves on: the agent is asked to review them with reviewers that haven't seen the work (in Claude Code, subagents, in parallel where it can), note what each found on the task, and then mark it done, send it back to To-do with the fix to make, or mark it done for [you to check](#checking-the-agents-work) if only you can judge it. If there's more work in the run, it's asked to commit first, start the reviewers in the background, and end its turn, so it takes the next task while they work. A task sent back to To-do runs again in its place.
 
-With Auto-continue on, when a workstream has nothing left to start, its **Review: agent** tasks get one review pass before the queue moves on: the agent is asked to review them with reviewers that haven't seen the work (in Claude Code, subagents, in parallel where it can), note what each found on the task, and then mark it done, send it back to To-do with the fix to make, or hand it to you. If there's more work in the run, it's asked to commit first, start the reviewers in the background, and end its turn, so it takes the next task while they work. A task sent back to To-do runs again in its place.
+An agent can't loop on its own reviews. Once an agent review has sent a task back, the next time the agent puts it in review it becomes a question for you on that task instead: **Ship it**, **Flag it for me to check** or **Drop it**, answered like any other [decision](#when-an-agent-stops-on-a-question). It holds only that task; the queue goes on past it. **Review now** on a workstream's menu asks for the review pass at any time, with Auto-continue on or off.
 
-An agent can't loop on its own reviews: once an agent review has sent a task back, its next review is yours. **Review now** on a workstream's menu asks for the same pass at any time, with Auto-continue on or off.
+### Checking the agent's work
+
+Some work only you can judge: a UI to look at, a decision, something on a real host. The agent doesn't park that in Review. It marks the task **Done** and flags it for you to check, so it counts as done everywhere — the tasks waiting on it go ahead, and the queue doesn't stop for it.
+
+The row carries a green strip, *Done · the agent asked you to check it*, with two buttons (also at the top of the row's menu):
+
+- **Looks good** — the flag comes off, and that's all.
+- **Needs changes…** — type what needs changing and press **Send back**. The task goes back to To-do with your words in its log, first in this tab's run order (or first among the tasks with no workstream, which always run last), and the agent is told. With Auto-continue on, the queue hands it over instead, at once if the agent is idle.
+
+A flagged task shows even while Done tasks are hidden. Your own move of a task to Done is never flagged for your own check. Tasks that were in **Review: you** in an earlier version become flagged Done tasks when you update, and so do ones that arrive that way in a [shared workspace](/features/workspace-share/) from an older build.
 
 ## On your phone
 
-The same list is editable from your phone: [maiLink](/features/mailink/#what-you-can-do-from-the-phone) shows a tab's rows and lets you add, retitle, re-lane or reassign one, and the write lands in maiTerm even while the Mac's screen is asleep. With a maiLink build that supports it, the phone also shows the rows in run order with their reviewer, turns Auto-continue on and off, and moves the stop line, and the queue finishing or stopping rings the phone.
+The same list is editable from your phone: [maiLink](/features/mailink/#what-you-can-do-from-the-phone) shows a tab's rows and lets you add, retitle, re-lane or reassign one, and the write lands in maiTerm even while the Mac's screen is asleep. With a maiLink build that supports it, the phone also shows the rows in run order, turns Auto-continue on and off, and moves the stop line, and the queue finishing or stopping rings the phone. A task waiting for your check has **Looks good** and **Needs changes** there too.
 
 ## What your agent gets
 
@@ -179,7 +188,7 @@ Every agent tab — Claude Code, Codex, Antigravity, local or over SSH — gets 
 |------|-------------|
 | `listTasks` | List this project's tasks, grouped by workstream and in [run order](#the-list-is-the-run-order). `scope: 'tab'` for just this tab's work, `'workspace'` (default) for the whole project |
 | `createTasks` | Create a batch of tasks, optionally into a named workstream |
-| `updateTasks` | Update a batch — status, title, detail, workstream, assignee, dependencies, [who reviews it](#who-reviews-a-task), an appended note, and a [question for you](#when-an-agent-stops-on-a-question) |
+| `updateTasks` | Update a batch — status, title, detail, workstream, assignee, dependencies, [who reviews it](#who-reviews-a-task), an appended note, and a [question for you](#when-an-agent-stops-on-a-question) — and [arrange the list](#the-agent-can-arrange-its-list) |
 | `deleteTasks` | Remove rows for good — by id, or a whole workstream by name — within [the limits below](#deleting-is-guarded) |
 
 They're batched to keep both round trips and token cost down, and every call is scoped to the **calling tab's workspace**, so an agent can never read or write another project's list.
@@ -201,6 +210,16 @@ An agent can assign a task to another tab, claim an unclaimed row, or release on
 What doesn't happen is one agent typing into another agent's terminal. A tab can't tell an injected line from something you typed, so cross-tab injection carries your authority and stays with the tools that have it — Overlord's `driveTab`, and the panel's own **Start now** and **Send to tab**, which are you acting. An agent able to notify a peer by writing one field of a task update would hold that authority for the price of an ordinary edit.
 
 The reply says which of those happened, in words. "Nobody was told" isn't a failure — the row is assigned, it's on the board, it's on the target's panel — but the caller is told so, because the alternative is an agent that believes it delegated the work and stops tracking it.
+
+### The agent can arrange its list
+
+Ask an agent to reorder its work and it can, with `updateTasks`, the way you would in the panel:
+
+- **A task's place** in its tab's run order: the top of its workstream (under the Active task, as **Move to top**), the bottom, or directly above another task on the same tab.
+- **Workstreams**: rename one, or move it first, last or above another. As in the panel, workstream order is the project's, so it applies to every tab; tasks with no workstream always run last.
+- **Auto-continue**: switch it on for its own tab, and draw a stop line where there is none.
+
+Some of it stays yours. Only you switch Auto-continue off, and only you move or remove a stop line: an agent that needs to stop ends its turn with its task still Active, which pauses the queue, or stops on a question. **Looks good** and **Needs changes** are yours too; no agent tool reaches them.
 
 ### Deleting is guarded
 
