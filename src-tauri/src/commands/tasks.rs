@@ -52,12 +52,13 @@ pub fn set_workspace_tasks(
             t.notes.drain(..drop);
         }
         t.settle_blocker();
-        // An unknown reviewer is the human's, never an agent pass nobody asked for
-        // (docs/tasks-run-order.md §6.1); `settle_check` then makes a Review row that waits
-        // for the human a Done one awaiting their check (§6.5).
+        // An unknown reviewer is cleared, never an agent pass nobody asked for
+        // (docs/tasks-run-order.md §6.1).
         if !matches!(t.reviewer.as_str(), "" | "human" | "agent") {
             t.reviewer.clear();
         }
+        // The check flag only on a Done row (§6.5). No lane changes here: the frontend's copy
+        // would never hear of them.
         t.settle_check();
     }
     for w in workstreams.iter_mut() {

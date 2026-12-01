@@ -971,17 +971,24 @@ impl Task {
         self.settle_check();
     }
 
-    /// Review is only ever the agent's (docs/tasks-run-order.md §6.5). A row in Review that
-    /// waits for the human — `reviewer` "human", or empty on a row from before review kinds —
-    /// becomes Done and awaiting the human's check, so it no longer holds up what depends on it.
-    /// And the check flag lives only on a Done row. Mirrors `settleCheck` in
-    /// src/lib/tasks/reviewer.ts. Run on load and as the last gate before disk.
-    pub fn settle_check(&mut self) {
+    /// The one-time move off "Review: you" (docs/tasks-run-order.md §6.5), run on load only: a
+    /// row in Review that waited for the human — `reviewer` "human", or empty on a row from
+    /// before review kinds — becomes Done and awaiting the human's check. NOT for a Hive
+    /// workspace, whose `review` with no reviewer means "reported, waiting for the queen to land
+    /// it" and must stay unmet for the workers that depend on it (`hive/waiters.rs`). Never run
+    /// at the save gate: a lane Rust changed there would never reach the frontend's copy.
+    pub fn migrate_review_for_human(&mut self) {
         if self.status == "review" && self.reviewer != "agent" {
             self.status = "done".to_string();
             self.reviewer.clear();
             self.awaiting_check = true;
         }
+        self.settle_check();
+    }
+
+    /// The check flag lives only on a Done row. Changes no lane, so it is safe at the save gate:
+    /// the frontend reads the flag only on a Done row (`needsCheck`).
+    pub fn settle_check(&mut self) {
         if self.status != "done" {
             self.awaiting_check = false;
         }
@@ -2999,23 +3006,23 @@ mod run_order_schema_tests {
     }
 
     #[test]
-    fn settle_check_turns_review_for_the_human_into_a_flagged_done() {
+    fn review_for_the_human_migrates_to_a_flagged_done() {
         let mut t: Task = serde_json::from_value(serde_json::json!({
             "id": "t", "title": "x", "status": "review", "origin": "agent",
             "created_at": "2026-11-01T00:00:00Z", "updated_at": "2026-11-01T00:00:00Z",
         }))
         .unwrap();
-        t.settle_check();
+        t.migrate_review_for_human();
         assert_eq!((t.status.as_str(), t.awaiting_check), ("done", true), "an old Review row with no reviewer");
         t.status = "review".into();
         t.reviewer = "human".into();
         t.awaiting_check = false;
-        t.settle_check();
+        t.migrate_review_for_human();
         assert_eq!((t.status.as_str(), t.reviewer.as_str(), t.awaiting_check), ("done", "", true));
         t.status = "review".into();
         t.reviewer = "agent".into();
         t.awaiting_check = false;
-        t.settle_check();
+        t.migrate_review_for_human();
         assert_eq!(t.status, "review", "the agent's review stays");
         t.status = "todo".into();
         t.awaiting_check = true;

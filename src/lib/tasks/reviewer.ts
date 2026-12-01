@@ -49,6 +49,22 @@ export function escalationBlocker(now = new Date().toISOString()): TaskBlocker {
   };
 }
 
+/** A lane the HUMAN set (the panel's Set status, the board's drag and stepper). Not the agent's
+ *  rule: a human move is never an agent review round and never escalates, Review from a human
+ *  is the agent's review, and a human's own Done is not flagged for their own check. Mirrors
+ *  Rust's `Task::set_status_by_human` (the phone). */
+export function settleHumanStatus(
+  prev: { status: string; reviewer?: string | null; awaiting_check?: boolean | null },
+  status: TaskStatus,
+): Pick<Task, 'status' | 'reviewer' | 'awaiting_check'> {
+  const entering = status === 'review' && prev.status !== 'review';
+  return {
+    status,
+    reviewer: entering ? 'agent' : (prev.reviewer ?? ''),
+    awaiting_check: status === 'done' && prev.status === 'done' && !!prev.awaiting_check,
+  };
+}
+
 export interface Settled {
   /** The lane the row ends in: the one asked for, or `done` (a check) or `blocked` (a decision). */
   status: TaskStatus;
@@ -95,10 +111,11 @@ export function settleReviewer(
     return { ...base, status: 'blocked', awaiting_check: false, blocker: escalationBlocker(), notice: ESCALATED_TO_DECISION };
   }
   if (nextStatus === 'done') {
-    // Asked now, declared earlier (at creation), or already flagged and staying done.
+    // Becoming done now, asked now or declared earlier (at creation); or already flagged and
+    // staying done. A row that was already done is never flagged again: an agent re-sending its
+    // list after a compact must not re-flag a check the human already cleared.
     const check =
-      asked === 'human' ||
-      (!asked && reviewer === 'human' && prev.status !== 'done') ||
+      (prev.status !== 'done' && reviewer === 'human') ||
       (!!prev.awaiting_check && prev.status === 'done');
     return { ...base, status: 'done', reviewer: check ? '' : reviewer, awaiting_check: check };
   }

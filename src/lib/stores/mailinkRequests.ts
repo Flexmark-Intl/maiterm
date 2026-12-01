@@ -122,7 +122,7 @@ export async function handleMailinkRequest(req: MailinkRequest): Promise<void> {
           result = { error: 'note is required when ok is false' };
         } else {
           const r = ok ? looksGood(a.id) : await sendBack(a.id, note as string);
-          result = r.ok ? { told: r.told ?? null } : { error: r.error };
+          result = r.ok ? { told: r.told ?? null, place: r.place ?? null } : { error: r.error };
         }
         break;
       }

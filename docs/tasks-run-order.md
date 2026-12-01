@@ -193,8 +193,11 @@ but Set status. So:
   reviewer: "human"` (the old ask) and a plain `review` on a row declared `reviewer: "human"`
   land the same way, and the reply's `review_moved` tells the agent. One rule,
   `settleReviewer` (`src/lib/tasks/reviewer.ts`), for the MCP tools and the panel; Rust's
-  `Task::settle_check` applies the same rule on load (rows already in Review: you became
-  flagged Done rows) and as the last gate before disk. The flag lives only on a Done row.
+  `Task::migrate_review_for_human` moved rows already in Review: you to flagged Done rows
+  once, on load, outside Hives (a Hive worker's report is `review` with no reviewer until the
+  queen lands it, and must stay unmet for its dependents). Rust never changes a lane at the
+  save gate, where the frontend's copy would not hear of it; it only drops the flag from a row
+  that is not Done (`settle_check`).
 - **The row**: a green strip under it, "Done · the agent asked you to check it", with **Looks
   good** (the flag comes off) and **Needs changes…** (a note box; Send back puts the task back
   in To-do with "Needs changes: …" as the human's note, first in the tab's run order, and tells
@@ -206,6 +209,11 @@ but Set status. So:
   "Ship it" / "Flag it for me to check" / "Drop it", answered like any other and typed back to
   the agent, which acts on it. It holds only that task; the queue skips ahead.
 - The queue's finish message counts "N for you to check" instead of "waiting for your review".
+- **A human's own lane move is not the agent's rule** (`settleHumanStatus`, Rust
+  `set_status_by_human` for the phone): Review from the panel, board or phone is the agent's
+  review, a human move never counts a review round or raises the decision card, and a human's
+  own Done is never flagged for their own check. An agent re-sending its list does not re-flag
+  a Done row the human already cleared.
 
 ## 7. Step 6: start the next task while reviewers run
 

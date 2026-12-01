@@ -12,7 +12,14 @@ import { needsCheck } from '$lib/tasks/reviewer';
 import { runOrder } from '$lib/tasks/runOrder';
 
 export type CheckResult =
-  | { ok: true; title: string; told?: 'delivered' | 'held' | 'queue' | 'nobody' }
+  | {
+      ok: true;
+      title: string;
+      told?: 'delivered' | 'held' | 'queue' | 'nobody';
+      /** Where Needs changes put it: first in the run order, or (a task in no workstream, and
+       *  loose tasks always run last) first among the loose tasks. */
+      place?: 'first' | 'first_loose';
+    }
   | { ok: false; error: string };
 
 function locate(id: string) {
@@ -31,8 +38,9 @@ export function looksGood(id: string): CheckResult {
 }
 
 /** Needs changes: the row goes back to To-do with the human's words as a note, first in its
- *  tab's run order. With auto-continue on, the queue hands it over (at once when the agent is
- *  idle); otherwise the agent is told, the way Send to tab tells it. */
+ *  tab's run order (first among the loose tasks for one in no workstream: those run last).
+ *  With auto-continue on, the queue hands it over (at once when the agent is idle); otherwise
+ *  the agent is told, the way Send to tab tells it. */
 export async function sendBack(id: string, text: string): Promise<CheckResult> {
   const what = text.trim();
   if (!what) return { ok: false, error: 'Say what needs changing.' };
@@ -47,26 +55,27 @@ export async function sendBack(id: string, text: string): Promise<CheckResult> {
   });
   const tabId = task.tab_id;
   if (!tabId) return { ok: true, title: task.title, told: 'nobody' };
-
   // First in the run order: the top of its workstream, and that workstream first.
   const streams = tasksStore.workstreams(workspaceId);
   const order = runOrder(tasksStore.forWorkspace(workspaceId).filter((t) => t.tab_id === tabId), streams);
   const wsId = task.workstream_id && streams.some((w) => w.id === task.workstream_id) ? task.workstream_id : null;
+  const place = wsId ? ('first' as const) : ('first_loose' as const);
+  const where = place === 'first' ? 'at the top' : 'first among your tasks with no workstream';
   const head = order.find((t) => (t.workstream_id ?? null) === wsId && t.id !== id && t.status !== 'active');
   tasksStore.moveTasks(workspaceId, [id], wsId, head?.id ?? null, tabId);
   const firstStream = order.find((t) => t.workstream_id && streams.some((w) => w.id === t.workstream_id))?.workstream_id;
   if (wsId && firstStream && firstStream !== wsId) tasksStore.moveWorkstream(workspaceId, wsId, firstStream);
 
   const state = agentStateStore.getState(tabId);
-  if (!state) return { ok: true, title: task.title, told: 'nobody' };
+  if (!state) return { ok: true, title: task.title, told: 'nobody', place };
   if (workspacesStore.autoContinueOf(tabId).on) {
     if (state.state === 'idle') await autoContinueStore.setOn(tabId, true, true);
-    return { ok: true, title: task.title, told: 'queue' };
+    return { ok: true, title: task.title, told: 'queue', place };
   }
   const told = await overlordStore.tellTabOutcome(
     tabId,
     `Your human checked "${task.title}" (task id ${id}) and wants changes: ${what}\n` +
-      `It's back on your maiTerm task list as To-do, at the top. Finish what you're on first, then pick it up.`,
+      `It's back on your maiTerm task list as To-do, ${where}. Finish what you're on first, then pick it up.`,
   );
-  return { ok: true, title: task.title, told: told === 'refused' ? 'nobody' : told };
+  return { ok: true, title: task.title, told: told === 'refused' ? 'nobody' : told, place };
 }

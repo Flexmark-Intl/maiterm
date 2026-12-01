@@ -17,7 +17,7 @@
   import { workspacesStore } from '$lib/stores/workspaces.svelte';
   import { agentStateStore } from '$lib/stores/agentState.svelte';
   import { BLOCKER_LABEL, effectiveStatus, explainBlocked, hasUnmetDeps, isDropped, isInFlight, isParked, laneName, resolveBlockers, type ParkedLookup } from '$lib/tasks/model';
-  import { needsCheck, settleReviewer } from '$lib/tasks/reviewer';
+  import { needsCheck, settleHumanStatus } from '$lib/tasks/reviewer';
   import { looksGood as checkLooksGood, sendBack as checkSendBack } from '$lib/stores/taskCheck';
   import { isRunnable, moveTasks, runOrder, skipReason, streamOrder } from '$lib/tasks/runOrder';
   import { isStripHidden } from '$lib/workspace/hiddenTabs';
@@ -228,15 +228,8 @@
    *  value either (the board holds those cards for the same reason). */
   function setStatus(t: Task, status: TaskStatus) {
     if (hasUnmetDeps(t, all, parkedIds) && status !== 'dropped') return;
-    // The human's own move: Review from here is always the agent's, and any other lane clears
-    // a check flag (`settleReviewer`, docs/tasks-run-order.md §6.5).
-    const r = settleReviewer(t, status, status === 'review' ? 'agent' : undefined);
-    tasksStore.update(workspaceId, t.id, {
-      status: r.status,
-      reviewer: r.reviewer,
-      review_rounds: r.review_rounds,
-      awaiting_check: r.awaiting_check,
-    });
+    // The human's own move (`settleHumanStatus`, docs/tasks-run-order.md §6.5).
+    tasksStore.update(workspaceId, t.id, settleHumanStatus(t, status));
     if (isParked(status)) showParked = true;
     if (status === 'done') showDone = true;
     if (isDropped(status)) showDropped = true;
@@ -375,13 +368,14 @@
       return;
     }
     say(
-      `“${r.title}” is back in To-do, first in the queue, with your note. ` +
+      `“${r.title}” is back in To-do with your note, ` +
+        (r.place === 'first_loose' ? 'first among the tasks in no workstream (those run last). ' : 'first in the queue. ') +
         (r.told === 'delivered'
           ? 'The agent was told.'
           : r.told === 'held'
             ? 'The agent will be told once the draft or dialog in its input box clears.'
             : r.told === 'queue'
-              ? 'Auto-continue hands it over next.'
+              ? 'Auto-continue hands it over when its turn comes.'
               : 'No agent was told.'),
     );
   }

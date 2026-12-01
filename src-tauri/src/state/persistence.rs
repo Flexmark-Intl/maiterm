@@ -449,15 +449,16 @@ pub fn migrate_app_data(data: &mut AppData) {
     }
 
     // "Review: you" became "Check it" (docs/tasks-run-order.md §6.5): a Review row waiting for
-    // the human is Done and awaiting their check. Idempotent, so it needs no done-flag.
+    // the human is Done and awaiting their check. Idempotent, so it needs no done-flag. Not in a
+    // Hive, whose reviewer-less Review rows are workers' reports waiting to be landed.
     for win in data.windows.iter_mut() {
-        for ws in win.workspaces.iter_mut() {
+        for ws in win.workspaces.iter_mut().filter(|ws| ws.hive.is_none()) {
             for t in ws.tasks.iter_mut() {
-                t.settle_check();
+                t.migrate_review_for_human();
             }
             for tab in ws.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()).chain(ws.archived_tabs.iter_mut()) {
                 for t in tab.archived_tasks.iter_mut() {
-                    t.settle_check();
+                    t.migrate_review_for_human();
                 }
             }
         }

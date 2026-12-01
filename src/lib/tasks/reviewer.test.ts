@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isReviewerAsk, needsCheck, settleReviewer } from './reviewer';
+import { isReviewerAsk, needsCheck, settleHumanStatus, settleReviewer } from './reviewer';
 
 describe('settleReviewer', () => {
   it('stamps agent when a task moves into review with no reviewer asked', () => {
@@ -68,5 +68,23 @@ describe('needsCheck', () => {
     expect(needsCheck({ status: 'done', awaiting_check: true })).toBe(true);
     expect(needsCheck({ status: 'done' })).toBe(false);
     expect(needsCheck({ status: 'todo', awaiting_check: true })).toBe(false);
+  });
+});
+
+describe('review fixes from review', () => {
+  it('does not re-flag a Done row when an agent re-sends reviewer human', () => {
+    expect(settleReviewer({ status: 'done', awaiting_check: false }, 'done', 'human').awaiting_check).toBe(false);
+  });
+});
+
+describe('settleHumanStatus', () => {
+  it('makes a human Review the agent\'s, never escalates or counts a round', () => {
+    expect(settleHumanStatus({ status: 'todo', reviewer: 'agent' }, 'review')).toEqual({ status: 'review', reviewer: 'agent', awaiting_check: false });
+    expect(settleHumanStatus({ status: 'review', reviewer: 'agent' }, 'todo')).toEqual({ status: 'todo', reviewer: 'agent', awaiting_check: false });
+  });
+  it('never flags a human\'s own Done, keeps a flag that stays Done, clears it elsewhere', () => {
+    expect(settleHumanStatus({ status: 'todo', reviewer: 'human' }, 'done').awaiting_check).toBe(false);
+    expect(settleHumanStatus({ status: 'done', awaiting_check: true }, 'done').awaiting_check).toBe(true);
+    expect(settleHumanStatus({ status: 'done', awaiting_check: true }, 'todo').awaiting_check).toBe(false);
   });
 });
