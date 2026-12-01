@@ -20,7 +20,7 @@ import { workspacesStore } from './workspaces.svelte';
 import { overlordStore } from './overlord.svelte';
 import { dispatch } from './notificationDispatch';
 import { effectiveStatus } from '$lib/tasks/model';
-import { isRunnable, nextRunnable, runnableBeforeStop, runOrder, runScope, scopeAt } from '$lib/tasks/runOrder';
+import { isRunnable, nextRunnable, placeInScope, runnableBeforeStop, runOrder, runScope, scopeAt } from '$lib/tasks/runOrder';
 import { isStripHidden } from '$lib/workspace/hiddenTabs';
 import { needsCheck } from '$lib/tasks/reviewer';
 
@@ -268,15 +268,16 @@ function createAutoContinueStore() {
       await workspacesStore.setAutoContinue(tabId, on, taskId, scope);
     },
 
-    /** The human rearranged this tab's list in the panel: the run under the line becomes what
-     *  is above it now. Agents' moves never call this, so nothing they move joins a run. */
-    async rescope(tabId: string) {
-      const { stopAfter } = workspacesStore.autoContinueOf(tabId);
-      const place = stopAfter ? placeOf(tabId) : null;
-      // A line whose task is gone keeps the run it recorded: re-recording would find nothing
-      // above it and quietly lift the line.
-      if (stopAfter && place && tabState(tabId, place.ws).order.some((t) => t.id === stopAfter)) {
-        await this.setStopAfter(tabId, stopAfter);
+    /** The human placed these tasks (moved, added, sent back): each joins the run if it now sits
+     *  above the drawn line and leaves it if below. Only the tasks the human touched change, so
+     *  whatever an agent moved meanwhile stays out (§6.6). Agents' moves never call this. */
+    async humanPlaced(tabId: string, ids: string[]) {
+      const { on, stopAfter, stopScope } = workspacesStore.autoContinueOf(tabId);
+      const place = stopAfter && stopScope.length ? placeOf(tabId) : null;
+      if (!place || !ids.length) return;
+      const next = placeInScope(tabState(tabId, place.ws).order, stopAfter, stopScope, ids);
+      if (next.length !== stopScope.length || next.some((id, i) => id !== stopScope[i])) {
+        await workspacesStore.setAutoContinue(tabId, on, stopAfter, next);
       }
     },
 

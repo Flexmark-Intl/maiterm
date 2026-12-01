@@ -8,6 +8,8 @@ import {
   nextRunnable,
   placeTask,
   runnableBeforeStop,
+  lineIndex,
+  placeInScope,
   runScope,
   scopeAt,
   runOrder,
@@ -182,5 +184,35 @@ describe('scopeAt / runScope', () => {
     expect(ids(runScope(order, 'b1', []))).toEqual(['a1', 'a2', 'b1']);
     expect(ids(runScope(order, null, []))).toEqual(ids(order));
     expect(ids(runScope(order, 'gone', []))).toEqual(ids(order));
+  });
+});
+
+describe('lineIndex / placeInScope', () => {
+  const streams = [stream('A'), stream('B')];
+  const list = [task('a1', 'A'), task('a2', 'A'), task('b1', 'B'), task('b2', 'B')];
+  const order = () => runOrder(list, streams);
+
+  it('draws the line under its task, or the last recorded one when it is gone', () => {
+    expect(lineIndex(order(), 'a2', ['a1', 'a2'])).toBe(1);
+    expect(lineIndex(order().filter((t) => t.id !== 'a2'), 'a2', ['a1', 'a2'])).toBe(0);
+    expect(lineIndex(order(), null, [])).toBe(-1);
+  });
+
+  it('adds what the human placed above the line, drops what they placed below, leaves the rest', () => {
+    // b1 is above the line only because it moved there; b2 was moved by an agent (not named).
+    const moved = runOrder(placeTask(placeTask(list, 'b1', { before: 'a1' }), 'b2', { before: 'a1' }), streams);
+    expect(placeInScope(moved, 'a2', ['a1', 'a2'], ['b1'])).toEqual(['b1', 'a1', 'a2']);
+    expect(placeInScope(order(), 'a2', ['a1', 'a2'], ['a1'])).toEqual(['a1', 'a2']);
+    const a1Down = runOrder(placeTask(list, 'a1', { before: 'b1' }), streams);
+    expect(placeInScope(a1Down, 'a2', ['a1', 'a2'], ['a1'])).toEqual(['a2']);
+  });
+
+  it('still counts the human’s moves after the line’s task was deleted', () => {
+    const gone = runOrder(placeTask(list.filter((t) => t.id !== 'a2'), 'b1', { before: 'a1' }), streams);
+    expect(placeInScope(gone, 'a2', ['a1', 'a2'], ['b1'])).toEqual(['b1', 'a1', 'a2']);
+  });
+
+  it('leaves a line with no recorded run alone', () => {
+    expect(placeInScope(order(), 'a2', [], ['b1'])).toEqual([]);
   });
 });

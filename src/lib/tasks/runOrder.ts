@@ -185,3 +185,29 @@ export function runScope(order: Task[], stopAfter: string | null, stopScope: str
   const cut = stopAfter ? order.findIndex((t) => t.id === stopAfter) : -1;
   return cut >= 0 ? order.slice(0, cut + 1) : order;
 }
+
+/** Where the stop line is drawn in `order`: under its own task, or, when that task is gone,
+ *  under the last task of the run it recorded. -1: no line. */
+export function lineIndex(order: Task[], stopAfter: string | null, stopScope: string[]): number {
+  if (!stopAfter) return -1;
+  const i = order.findIndex((t) => t.id === stopAfter);
+  if (i >= 0 || !stopScope.length) return i;
+  const scope = new Set(stopScope);
+  return order.findLastIndex((t) => scope.has(t.id));
+}
+
+/** The recorded run after the HUMAN placed `ids` (moved, added, sent back): each of those
+ *  joins the run if it now sits at or above the drawn line, and leaves it if below. Nothing
+ *  else changes, so whatever an agent moved meanwhile stays out (§6.6). */
+export function placeInScope(order: Task[], stopAfter: string | null, stopScope: string[], ids: string[]): string[] {
+  const at = lineIndex(order, stopAfter, stopScope);
+  if (at < 0 || !stopScope.length) return stopScope;
+  const scope = new Set(stopScope);
+  for (const id of ids) {
+    const i = order.findIndex((t) => t.id === id);
+    if (i < 0) continue;
+    if (i <= at) scope.add(id);
+    else scope.delete(id);
+  }
+  return order.filter((t) => scope.has(t.id)).map((t) => t.id).concat(stopScope.filter((id) => !order.some((t) => t.id === id)));
+}

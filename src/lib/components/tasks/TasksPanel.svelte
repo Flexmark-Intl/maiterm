@@ -19,7 +19,7 @@
   import { BLOCKER_LABEL, effectiveStatus, explainBlocked, hasUnmetDeps, isDropped, isInFlight, isParked, laneName, resolveBlockers, type ParkedLookup } from '$lib/tasks/model';
   import { needsCheck, settleHumanStatus } from '$lib/tasks/reviewer';
   import { looksGood as checkLooksGood, sendBack as checkSendBack } from '$lib/stores/taskCheck';
-  import { isRunnable, moveTasks, runOrder, runScope, skipReason, streamOrder } from '$lib/tasks/runOrder';
+  import { isRunnable, lineIndex, moveTasks, runOrder, runScope, skipReason, streamOrder } from '$lib/tasks/runOrder';
   import { isStripHidden } from '$lib/workspace/hiddenTabs';
   import { fmtAge } from '$lib/overlord/format';
   import type { Task, TaskStatus } from '$lib/tauri/types';
@@ -155,13 +155,8 @@
    *  check row, a hidden Done row), the nearest row above it that is. Same place in the run: the
    *  rows in between are finished. The stored line is left as the human drew it. */
   const lineAt = $derived.by(() => {
-    let i = ac.stopAfter ? order.findIndex((t) => t.id === ac.stopAfter) : -1;
-    // Its task deleted: the recorded run still bounds the queue, so the line stays under the
-    // last task of that run.
-    if (i < 0 && ac.stopAfter && ac.stopScope.length) {
-      const scope = new Set(ac.stopScope);
-      i = order.findLastIndex((t) => scope.has(t.id));
-    }
+    // Under its task, or under the last task of its recorded run once that task is deleted.
+    const i = lineIndex(order, ac.stopAfter, ac.stopScope);
     for (let j = i; j >= 0; j--) {
       const t = order[j];
       if (!needsCheck(t) && visible([t]).length) return t.id;
@@ -353,7 +348,7 @@
     });
     const merged = existing.has(row.id);
     // Added by the human: it joins the run if it landed above their stop line.
-    void autoContinueStore.rescope(tabId);
+    void autoContinueStore.humanPlaced(tabId, [row.id]);
     if (merged) {
       // The lane is the human's instruction and applies either way. The description only
       // fills a gap — overwriting one the row already carries would lose whatever it said.
@@ -504,16 +499,17 @@
    *  the top of the loose group. */
   const urlsIn = (text: string) => [...new Set(linkParts(text).flatMap((p) => ('url' in p ? [p.url] : [])))];
 
-  /** Every move the human makes here re-records the run under their stop line as the list now
-   *  stands (docs/tasks-run-order.md §6.6): arranging the list is deciding what runs. Agents'
-   *  moves don't go through here, so nothing they move joins a run. */
+  /** A move the human makes here puts the moved tasks in or out of the run under their stop
+   *  line by where they land (docs/tasks-run-order.md §6.6). Only the tasks moved: what an agent
+   *  moved meanwhile stays out. Agents' moves don't go through here. */
   function humanMoveTasks(...a: Parameters<typeof tasksStore.moveTasks>) {
     tasksStore.moveTasks(...a);
-    void autoContinueStore.rescope(tabId);
+    void autoContinueStore.humanPlaced(tabId, a[1]);
   }
   function humanMoveWorkstream(...a: Parameters<typeof tasksStore.moveWorkstream>) {
     tasksStore.moveWorkstream(...a);
-    void autoContinueStore.rescope(tabId);
+    // The whole workstream moved: each of this tab's rows in it is placed.
+    void autoContinueStore.humanPlaced(tabId, mine.filter((t) => t.workstream_id === a[1]).map((t) => t.id));
   }
 
   function moveToTop(ids: string[]) {
@@ -1148,7 +1144,7 @@
         tabindex="0"
         onkeydown={(e) => { if (e.target === e.currentTarget) rowKeydown(e, t, isUnclaimed); }}
         onclick={(e) => rowClick(e, t, isUnclaimed)}
-        onpointerdowncapture={() => (pressIn = t.id)}
+        onpointerdowncapture={(e) => (pressIn = (e.target as Element | null)?.closest?.('textarea.detail') ? null : t.id)}
         oncontextmenu={(e) => { e.preventDefault(); openMenuAt(e, null, taskMenu(t, isUnclaimed), t.id); }}
       >
         <div class="task-main">
@@ -1283,7 +1279,6 @@
 
         {#if detailFor === t.id}
           <textarea
-            onfocus={() => (pressIn = null)}
             class="detail"
             placeholder="Notes, acceptance criteria, links…"
             bind:value={detailValue}

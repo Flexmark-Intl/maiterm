@@ -234,9 +234,14 @@ run.
   joins the run, and a run whose line task was deleted still holds (the panel draws the line
   under the last task of the run).
 - Every way of drawing a line records it (`autoContinueStore.setStopAfter`: the panel, the
-  phone, an agent's first line). The human's own moves in the panel (drag, Move to top,
-  Alt+arrows, Move to workstream, workstream order, Add a task) and Needs changes re-record
-  it (`rescope`): arranging the list is the human deciding what runs.
+  phone, an agent's first line).
+- The human's own placements change the run task by task (`humanPlaced` → `placeInScope`):
+  a task they move (drag, Move to top, Alt+arrows, Move to workstream, a workstream's order),
+  add, or send back with Needs changes joins the run if it lands above the drawn line and
+  leaves it if below. Only what they touched: re-recording everything above the line at
+  their next move let in whatever an agent had put there meanwhile (review, 2026-12-01).
+  The drawn line is under its task, or under the last task of the run once that is deleted
+  (`lineIndex`), and both the panel and `placeInScope` use that one place.
 - A line saved before this has no scope and bounds by position, as before.
 
 ## 7. Step 6: start the next task while reviewers run
