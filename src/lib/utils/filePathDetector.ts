@@ -356,8 +356,8 @@ interface RowInfo {
   lastStyle: string;
   firstIsDefault: boolean;
   lastIsDefault: boolean;
-  /** Trimmed trailing space cells within `cols` (for native `isWrapped` joins) */
-  trailingCells: Array<{ col: number; style: string; isDefault: boolean }>;
+  /** Trimmed trailing space/empty cells within `cols` (for native `isWrapped` joins) */
+  trailingCells: Array<{ col: number; style: string; isDefault: boolean; isEmpty: boolean }>;
   /** True when every cell from the first content cell onward shares the same non-default style */
   wholeLineStyled: boolean;
 }
@@ -375,6 +375,7 @@ function readRow(buffer: IBuffer, row: number, nullCell: IBufferCell, cols: numb
   const cellWidths: number[] = [];
   const cellStyles: string[] = [];
   const cellIsDefault: boolean[] = [];
+  const cellIsEmpty: boolean[] = [];
 
   let lastNonSpaceStrLen = 0;
   let endCol = 0;
@@ -387,7 +388,9 @@ function readRow(buffer: IBuffer, row: number, nullCell: IBufferCell, cols: numb
     if (col === 0 && width > 0) col0CellWidth = width;
     if (width === 0) continue; // trailing spacer of a wide character
 
-    const ch = cell.getChars() || ' ';
+    const rawChars = cell.getChars();
+    const isEmpty = rawChars === '';
+    const ch = rawChars || ' ';
     const { key, isDefault } = cellStyleKey(cell);
 
     chars.push(ch);
@@ -396,6 +399,7 @@ function readRow(buffer: IBuffer, row: number, nullCell: IBufferCell, cols: numb
       cellWidths.push(width);
       cellStyles.push(key);
       cellIsDefault.push(isDefault);
+      cellIsEmpty.push(isEmpty);
     }
 
     if (ch !== ' ' && ch !== '\t' && ch !== '\0') {
@@ -404,10 +408,15 @@ function readRow(buffer: IBuffer, row: number, nullCell: IBufferCell, cols: numb
     }
   }
 
-  const trailingCells: Array<{ col: number; style: string; isDefault: boolean }> = [];
+  const trailingCells: Array<{ col: number; style: string; isDefault: boolean; isEmpty: boolean }> = [];
   for (let i = lastNonSpaceStrLen; i < cellStyles.length; i++) {
     if (cellCols[i] >= cols) break;
-    trailingCells.push({ col: cellCols[i], style: cellStyles[i], isDefault: cellIsDefault[i] });
+    trailingCells.push({
+      col: cellCols[i],
+      style: cellStyles[i],
+      isDefault: cellIsDefault[i],
+      isEmpty: cellIsEmpty[i],
+    });
   }
 
   const raw = chars.join('').slice(0, lastNonSpaceStrLen);
@@ -525,6 +534,22 @@ interface JoinContext {
 }
 
 /**
+ * Effective stream width of `cur` when `next` is a native soft wrap (`next.isWrapped`).
+ * When a wide character (`col0CellWidth === 2`) wraps early, xterm leaves col `cols - 1`
+ * as an untouched empty cell (`isEmpty === true`) rather than a written space, so effective
+ * width is `cols - 1`. A written space at `cols - 1` (`isEmpty === false`) is real stream content.
+ */
+function effectiveColsForWrap(cur: RowInfo, next: RowInfo, cols: number): number {
+  if (next.col0CellWidth === 2) {
+    const last = cur.trailingCells[cur.trailingCells.length - 1];
+    if (last && last.col === cols - 1 && last.isEmpty) {
+      return cols - 1;
+    }
+  }
+  return cols;
+}
+
+/**
  * Determine whether `next` is a wrapped continuation of `cur` and whether
  * the join needs an inserted space (`'space'`), multiple spaces (`'multi-space'`),
  * or direct concatenation (`'concat'`).
@@ -538,10 +563,8 @@ function joinRelation(
   if (!cur.trimmed || !next.trimmed) return 'none';
 
   // Native xterm soft wrap (preserved when xterm itself wraps text).
-  // When a wide character (`col0CellWidth === 2`) wraps early, col `cols - 1` is an untouched
-  // wrap spacer rather than a stream space, so effective row width is `cols - 1`.
   if (next.isWrapped) {
-    const effectiveCols = next.col0CellWidth === 2 ? cols - 1 : cols;
+    const effectiveCols = effectiveColsForWrap(cur, next, cols);
     if (cur.endCol >= effectiveCols) return 'concat';
     // Single trailing space vs multi-space padding (preserve multi-space so
     // tabular/padded columns cannot be merged as a single-space path).
@@ -582,17 +605,48 @@ function joinRelation(
 
   const tailHasLineSuffix = LINE_SUFFIX_RE.test(cleanTail.replace(TRAILING_DELIM_RE, ''));
 
-  // Helper for deciding whether a completed filename ending with a trailing `.`
-  // (e.g. `README.` + `md`, `vite.config.` + `ts`) genuinely wraps right after the dot,
-  // rather than ending a sentence before prose (`Makefile.` + `Go`, `app.ts.` + `Go`,
-  // `app.ts.` + `.env`, `schema.graphql.` + `Next`, `(Makefile).` + `md`).
-  function extendsTrailingDotCompletedTail(): boolean {
+  // Helper for deciding whether a wrapped line ending with `.` genuinely continues across
+  // the dot (e.g. `README.` + `md`, `vite.config.` + `local.ts`, `com.aiterm.` + `app/...`,
+  // `com.apple.` + `Safari/cache.json`, `schema.v2.` + `graphql`) rather than ending a
+  // sentence before next-line prose (`Makefile.` + `Go`, `app.ts.` + `Go`, `app.ts.` + `.env`,
+  // `schema.graphql.` + `Next`, `.gitignore.` + `Next`, `src/utils.` + `Next`, `(Makefile).` + `md`).
+  function extendsTrailingDotTail(): boolean {
     if (tailHasLineSuffix) return false;
     if (TRAILING_DELIM_RE.test(cleanTail.slice(0, -1))) return false;
-    if (LEADING_DELIM_RE.test(headToken)) return false;
+    if (LEADING_DELIM_RE.test(headToken) || headToken.startsWith('.')) return false;
+    if (isSeparatePathStart(headToken)) return false;
+
+    const headSlash = headToken.indexOf('/');
+    const headFirstSeg = headSlash > 0 ? headToken.slice(0, headSlash) : '';
+    const isDirDotContinuation = headSlash > 0 && DIR_DOT_SUFFIXES.has(headFirstSeg);
+    if (!isDirDotContinuation && startsWithCommonProjectDir(headToken)) return false;
+
     const headNoLine = cleanHead.replace(LINE_SUFFIX_RE, '');
-    if (!/^[a-z][a-z0-9]*$/.test(headNoLine)) return false;
-    return hasKnownExtensionStrict(cleanTail + headNoLine);
+    const tailIsTerminalFile =
+      hasKnownExtension(cleanTail) ||
+      isKnownFilename(cleanTail) ||
+      isDotfile(stripTrailingForCheck(cleanTail));
+
+    // 1) Dotted directory continuation (`com.aiterm.` + `app/...`, `com.apple.` + `Safari/cache.json`)
+    if (!tailIsTerminalFile && headToken.includes('/')) {
+      return true;
+    }
+    // 2) Multi-dot filename continuation (`vite.config.` + `local.ts`, `Button.module.` + `css.d.ts`)
+    if (!hasKnownExtension(cleanTail) && headNoLine.includes('.') && hasKnownExtension(cleanTail + headNoLine)) {
+      return true;
+    }
+    // 3) Lowercase extension word right after the dot (`README.` + `md`, `schema.v2.` + `graphql`)
+    if (/^[a-z][a-z0-9]*$/.test(headNoLine)) {
+      if (hasKnownExtensionStrict(cleanTail + headNoLine)) return true;
+      if (
+        !tailIsTerminalFile &&
+        /^[a-z][a-z0-9]{1,7}$/.test(headNoLine) &&
+        !PROSE_STOP_WORDS.has(headNoLine)
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   // Helper for deciding whether a wrapped line ending in a known extension
@@ -600,7 +654,6 @@ function joinRelation(
   // `foo.d` + `.ts`, `foo.ts` + `/sub`). Never extends a tail that already carries `:line`.
   function extendsCompletedTail(): boolean {
     if (tailHasLineSuffix) return false;
-    if (cleanTail.endsWith('.')) return extendsTrailingDotCompletedTail();
     const headNoLine = cleanHead.replace(LINE_SUFFIX_RE, '');
     const splitExt =
       !headNoLine.includes('/') && !headNoLine.includes('.') && hasKnownExtension(cleanTail + headNoLine);
@@ -614,10 +667,9 @@ function joinRelation(
   // Helper for deciding whether a wrapped line ending in an extensionless KNOWN_FILENAMES
   // word (`configure`, `README`, `Dockerfile`, `Makefile`, ...) genuinely continues mid-token
   // (e.g. `configure` + `Store.ts`, `README` + `_DEV.md`, `Dockerfile` + `-prod`,
-  // `configure` + `Auth/index.ts`, `README.` + `md`) rather than starting prose or another path.
+  // `configure` + `Auth/index.ts`) rather than starting prose or another path.
   function extendsKnownFilenameTail(): boolean {
     if (tailHasLineSuffix) return false;
-    if (cleanTail.endsWith('.')) return extendsTrailingDotCompletedTail();
     if (LEADING_DELIM_RE.test(headToken)) return false;
     if (isSeparatePathStart(headToken) || startsWithCommonProjectDir(headToken)) return false;
     const headNoLine = cleanHead.replace(LINE_SUFFIX_RE, '');
@@ -649,8 +701,9 @@ function joinRelation(
     // opened inline-code span
     if (fullWidthWrap || (!cur.trimmed.includes(' ') && cur.endCol >= 40)) {
       if (tailHasLineSuffix) return 'none';
-      if (isSeparatePathStart(cleanHeadStart)) {
-        return 'none';
+      if (isSeparatePathStart(cleanHeadStart)) return 'none';
+      if (cleanTail.endsWith('.')) {
+        return extendsTrailingDotTail() ? 'concat' : 'none';
       }
       if (hasKnownExtension(cleanTail)) {
         return extendsCompletedTail() ? 'concat' : 'none';
@@ -658,13 +711,11 @@ function joinRelation(
       if (isKnownFilename(cleanTail)) {
         return extendsKnownFilenameTail() ? 'concat' : 'none';
       }
-      if (hasPlausibleFileExtension(cleanTail)) {
-        if (cleanTail.endsWith('.')) {
-          return extendsTrailingDotCompletedTail() ? 'concat' : 'none';
-        }
-        if (LEADING_DELIM_RE.test(headToken) || startsWithCommonProjectDir(cleanHeadStart)) {
-          return 'none';
-        }
+      if (
+        hasPlausibleFileExtension(cleanTail) &&
+        (LEADING_DELIM_RE.test(headToken) || startsWithCommonProjectDir(cleanHeadStart))
+      ) {
+        return 'none';
       }
       return 'concat';
     }
@@ -720,6 +771,11 @@ function joinRelation(
       return 'none';
     }
 
+    // Guard any trailing `.` (sentence period vs mid-path/extension wrap across a dot)
+    if (cleanTail.endsWith('.')) {
+      return extendsTrailingDotTail() ? 'concat' : 'none';
+    }
+
     // If `cleanTail` already ends with a known extension (e.g. `openFile.ts`, `README.md`,
     // `CMakeLists.txt`), only concat when `headToken` clearly extends it.
     if (hasKnownExtension(cleanTail)) {
@@ -733,20 +789,16 @@ function joinRelation(
     }
 
     // Refuse gluing a completed non-allowlisted filename (`schema.graphql`) at exact `cols`
-    // to sentence-ending prose (`schema.graphql.` + `Next`), a delimited token (`(src/lib/app.ts)`),
-    // or a new relative project path (`src/...`).
-    if (hasPlausibleFileExtension(cleanTail)) {
-      if (cleanTail.endsWith('.')) {
-        return extendsTrailingDotCompletedTail() ? 'concat' : 'none';
-      }
-      if (LEADING_DELIM_RE.test(headToken) || startsWithCommonProjectDir(cleanHeadStart)) {
-        return 'none';
-      }
+    // to a delimited token (`(src/lib/app.ts)`) or a new relative project path (`src/...`).
+    if (
+      hasPlausibleFileExtension(cleanTail) &&
+      (LEADING_DELIM_RE.test(headToken) || startsWithCommonProjectDir(cleanHeadStart))
+    ) {
+      return 'none';
     }
 
     const headPlausible =
       cleanTail.endsWith('/') ||
-      cleanTail.endsWith('.') ||
       cleanTail.endsWith('-') ||
       cleanTail.endsWith('_') ||
       headToken.startsWith('/') ||
@@ -837,7 +889,7 @@ function buildJoinedWindow(rows: RowInfo[], joins: JoinKind[], cols: number): Jo
       const prevInfo = rows[r - 1];
       const minCount = joins[r - 1] === 'space' ? 1 : 2;
       if (info.isWrapped) {
-        const effectiveCols = info.col0CellWidth === 2 ? cols - 1 : cols;
+        const effectiveCols = effectiveColsForWrap(prevInfo, info, cols);
         const realTrailing = prevInfo.trailingCells.filter((c) => c.col < effectiveCols);
         if (realTrailing.length >= minCount) {
           pushSyntheticSpaces(realTrailing.length, prevInfo.row, realTrailing);
@@ -1115,7 +1167,7 @@ export function detectFileLinks(
     if (next.isWrapped) {
       let logStart = rows.length - 1;
       while (logStart > 0 && rows[logStart].isWrapped) logStart--;
-      const effectiveCols = next.col0CellWidth === 2 ? cols - 1 : cols;
+      const effectiveCols = effectiveColsForWrap(cur, next, cols);
       const trailingDiffers =
         join !== 'concat' &&
         cur.trailingCells.some((c) => c.col < effectiveCols && c.style !== cur.lastStyle);

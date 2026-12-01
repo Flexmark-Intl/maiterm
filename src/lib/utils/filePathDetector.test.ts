@@ -1751,4 +1751,102 @@ describe('detectFileLinks', () => {
       ]);
     }
   });
+
+  // --- Regression tests for Round 10 code review findings ---
+
+  it('distinguishes written trailing spaces at cols - 1 from empty wide-char wrap spacers (Round 10 #1)', () => {
+    // 2 real written spaces at cols 26..27 before wide char must stay multi-space (not merged)
+    const bufTwoSpaces = makeBuffer(
+      [
+        { spans: [{ text: 'See ' }, { text: '/Users/me/my files/dir  ', fg: ACCENT }], isWrapped: false },
+        { spans: [{ text: '中文/notes.md', fg: ACCENT }], isWrapped: true },
+      ],
+      28,
+    );
+    expect(detectFileLinks(bufTwoSpaces, 1, 28).map((l) => l.text)).toEqual([
+      '/Users/me/my',
+      'files/dir',
+    ]);
+    expect(detectFileLinks(bufTwoSpaces, 2, 28).map((l) => l.text)).toEqual(['中文/notes.md']);
+
+    // Default written space at cols - 1 before wide char still marks a style transition
+    const bufStyleAtEnd = makeBuffer(
+      [
+        { spans: [{ text: '/Users/me/my files/a.md ', fg: ACCENT }, { text: ' ' }], isWrapped: false },
+        { spans: [{ text: '中文/b.md', fg: ACCENT }], isWrapped: true },
+      ],
+      25,
+    );
+    expect(detectFileLinks(bufStyleAtEnd, 1, 25).map((l) => l.text)).toEqual(['/Users/me/my files/a.md']);
+    expect(detectFileLinks(bufStyleAtEnd, 2, 25).map((l) => l.text)).toEqual(['中文/b.md']);
+
+    // 1 real written space at cols - 1 before wide char preserves the space (not concat)
+    const bufOneSpace = makeBuffer(
+      [
+        { spans: [{ text: 'See ' }, { text: '/Users/me/my files/dir ', fg: ACCENT }], isWrapped: false },
+        { spans: [{ text: '中文/notes.md', fg: ACCENT }], isWrapped: true },
+      ],
+      27,
+    );
+    for (const lineNum of [1, 2]) {
+      expect(detectFileLinks(bufOneSpace, lineNum, 27).map((l) => l.text)).toEqual([
+        '/Users/me/my files/dir 中文/notes.md',
+      ]);
+    }
+  });
+
+  it('stitches wrapped dotted directories and multi-dot filenames while guarding dotfiles/extensionless sentence dots (Round 10 #2 & Pre-existing)', () => {
+    const stitchCases: Array<[string, string, string]> = [
+      ['See /Users/me/Library/Logs/com.aiterm.', 'dev/aiterm-dev.log', '/Users/me/Library/Logs/com.aiterm.dev/aiterm-dev.log'],
+      ['See /Users/me/Library/Caches/com.apple.', 'Safari/cache.json', '/Users/me/Library/Caches/com.apple.Safari/cache.json'],
+      ['See /Users/me/Library/Logs/com.aiterm.', 'app/accounts/shot.png', '/Users/me/Library/Logs/com.aiterm.app/accounts/shot.png'],
+      ['Check src/config/vite.config.', 'local.ts for details', 'src/config/vite.config.local.ts'],
+      ['Check src/styles/Button.module.', 'css.d.ts', 'src/styles/Button.module.css.d.ts'],
+      ['Check api/v1/graphql/schema.v2.', 'graphql for details', 'api/v1/graphql/schema.v2.graphql'],
+    ];
+    for (const [line1, line2, expected] of stitchCases) {
+      const cols = line1.length;
+      const buf = makeBuffer([line1, line2], cols);
+      for (const lineNum of [1, 2]) {
+        expect(detectFileLinks(buf, lineNum, cols).map((l) => l.text)).toEqual([expected]);
+      }
+    }
+
+    // Inline-styled dotted directory wrap
+    const p1 = '/Users/me/Library/Logs/com.aiterm.';
+    const p2 = 'dev/aiterm-dev.log';
+    const bufStyledDotDir = makeBuffer(
+      [
+        { spans: [{ text: 'See ' }, { text: p1, fg: ACCENT }] },
+        { spans: [{ text: p2, fg: ACCENT }] },
+      ],
+      4 + p1.length,
+    );
+    for (const lineNum of [1, 2]) {
+      expect(detectFileLinks(bufStyledDotDir, lineNum, 4 + p1.length).map((l) => l.text)).toEqual([
+        p1 + p2,
+      ]);
+    }
+
+    // Sentence-ending dot on dotfile and extensionless path must not glue prose
+    const gi = 'Check /Users/me/project/.gitignore.';
+    const bufGi = makeBuffer([gi, 'Next sentence here.'], gi.length);
+    expect(detectFileLinks(bufGi, 1, gi.length).map((l) => l.text)).toEqual(['/Users/me/project/.gitignore']);
+    expect(detectFileLinks(bufGi, 2, gi.length)).toEqual([]);
+
+    const bufGiStyled = makeBuffer(
+      [
+        { spans: [{ text: 'Check ' }, { text: '/Users/me/project/.gitignore.', fg: ACCENT }] },
+        { spans: [{ text: 'Next sentence here.', fg: ACCENT }] },
+      ],
+      gi.length,
+    );
+    expect(detectFileLinks(bufGiStyled, 1, gi.length).map((l) => l.text)).toEqual(['/Users/me/project/.gitignore']);
+    expect(detectFileLinks(bufGiStyled, 2, gi.length)).toEqual([]);
+
+    const extless = 'Check /Users/me/project/src/utils.';
+    const bufExtless = makeBuffer([extless, 'Next sentence here.'], extless.length);
+    expect(detectFileLinks(bufExtless, 1, extless.length).map((l) => l.text)).toEqual(['/Users/me/project/src/utils']);
+    expect(detectFileLinks(bufExtless, 2, extless.length)).toEqual([]);
+  });
 });
