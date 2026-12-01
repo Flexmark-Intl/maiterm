@@ -21,7 +21,7 @@ import { normalizeTabBatch } from '$lib/stores/tabBatch';
 import { tasksStore } from '$lib/stores/tasks.svelte';
 import { agentTaskDeleteRefusal, agentTaskWriteRefusal, appendNote, blockerNote, blocking, coerceStatus, effectiveStatus, findWorkstream, hasUnmetDeps, isDelegation, isInFlight, isReservedTaskTitle, isRetired, normalizeTitle, parseBlocker, resolveBlockers, resolveEdges, TASK_NOTE_CAP, type BlockerInput } from '$lib/tasks/model';
 import { checkCreateTasksArgs, checkDeleteTasksArgs, checkListTasksArgs, checkUpdateTasksArgs, resolveCreateTaskWorkstream, validateOptionalStringArg, validateStringArrayArg } from '$lib/tasks/toolArgs';
-import { ESCALATED_TO_HUMAN, isReviewerAsk, settleReviewer } from '$lib/tasks/reviewer';
+import { isReviewerAsk, settleReviewer } from '$lib/tasks/reviewer';
 import { activityStore } from '$lib/stores/activity.svelte';
 import { programStatusStore } from '$lib/stores/programStatus.svelte';
 import { toastStore } from '$lib/stores/toasts.svelte';
@@ -2047,8 +2047,9 @@ function createClaudeCodeStore() {
       ...(blockers.length ? { blocked_by: blockers } : {}),
       ...(waiters.length ? { blocking: waiters.map((w) => ({ id: w.id, title: w.title })) } : {}),
       ...(t.blocker ? { blocker: t.blocker } : {}),
-      // Omitted when empty, like the other optional fields: empty is plain human review.
+      // Omitted when empty, like the other optional fields.
       ...(t.reviewer ? { reviewer: t.reviewer } : {}),
+      ...(t.awaiting_check && t.status === 'done' ? { awaiting_check: true } : {}),
       // The tail of the log, not all of it. A workspace-scope list carries every row, and
       // the newest few notes are what says why a task is where it is — the older ones are
       // history the agent can ask for by narrowing to `scope: 'tab'`.
@@ -2243,15 +2244,21 @@ function createClaudeCodeStore() {
     // Review kinds (docs/tasks-run-order.md §6.2), the same rule as updateTasks: a row filed
     // straight into review defaults to the agent's own review. `addMany` returns one row per
     // input, in order; a re-sent item whose row didn't change lane only takes an explicit ask.
-    const reviewPatches = new Map<string, { reviewer: string; review_rounds: number }>();
-    const reviewNotices: { id: string; reviewer: string; detail: string }[] = [];
+    const reviewPatches = new Map<string, Partial<Task>>();
+    const reviewNotices: { id: string; status: string; detail: string }[] = [];
     rows.forEach((row, i) => {
       const ask = indexedInputs[i]?.t.reviewer;
       const prior = priorRows.get(row.id) ?? { status: '' };
       if (!ask && !(row.status === 'review' && prior.status !== 'review')) return;
       const r = settleReviewer(prior, row.status, isReviewerAsk(ask) ? ask : undefined);
-      reviewPatches.set(row.id, { reviewer: r.reviewer, review_rounds: r.review_rounds });
-      if (r.escalated) reviewNotices.push({ id: row.id, reviewer: 'human', detail: ESCALATED_TO_HUMAN });
+      reviewPatches.set(row.id, {
+        status: r.status,
+        reviewer: r.reviewer,
+        review_rounds: r.review_rounds,
+        awaiting_check: r.awaiting_check,
+        ...(r.blocker ? { blocker: r.blocker } : {}),
+      });
+      if (r.notice) reviewNotices.push({ id: row.id, status: r.status, detail: r.notice });
     });
     if (reviewPatches.size) {
       tasksStore.mutate(loc.workspace.id, (list) => {
@@ -2287,10 +2294,12 @@ function createClaudeCodeStore() {
           title: r.title,
           status: r.status,
           ...(ws ? { workstream: ws } : {}),
+          ...(reviewPatches.get(r.id)?.status ? { status: reviewPatches.get(r.id)!.status } : {}),
           ...(reviewPatches.get(r.id)?.reviewer ? { reviewer: reviewPatches.get(r.id)!.reviewer } : {}),
+          ...(reviewPatches.get(r.id)?.awaiting_check ? { awaiting_check: true } : {}),
         };
       }),
-      ...(reviewNotices.length ? { reviewer_changed: reviewNotices } : {}),
+      ...(reviewNotices.length ? { review_moved: reviewNotices } : {}),
       ...warnField,
     };
   }
@@ -2323,8 +2332,9 @@ function createClaudeCodeStore() {
      *  rather than silently dropped: an agent that hands work to a tab and is told nothing
      *  believes the hand-off happened and stops tracking the task. */
     const refused: { id: string; reason: string; detail: string }[] = [];
-    /** Rows whose reviewer maiTerm changed from what was asked (a second agent review). */
-    const reviewNotices: { id: string; reviewer: string; detail: string }[] = [];
+    /** Rows that did not land where the agent asked: review for the human became Done awaiting
+     *  their check, a second agent review became a decision (docs/tasks-run-order.md §6.5). */
+    const reviewNotices: { id: string; status: string; detail: string }[] = [];
     /** Task id → the tab that owned it when this call began.
      *
      *  Hand-offs are DERIVED from this against the committed list after the batch, never
@@ -2508,7 +2518,10 @@ function createClaudeCodeStore() {
           );
           patch.reviewer = r.reviewer;
           patch.review_rounds = r.review_rounds;
-          if (r.escalated) reviewNotices.push({ id: u.id!, reviewer: 'human', detail: ESCALATED_TO_HUMAN });
+          patch.awaiting_check = r.awaiting_check;
+          if (r.status !== (patch.status ?? list[idx].status)) patch.status = r.status;
+          if (r.blocker) patch.blocker = r.blocker;
+          if (r.notice) reviewNotices.push({ id: u.id!, status: r.status, detail: r.notice });
         }
         list[idx] = { ...list[idx], ...patch };
         updated.push(u.id!);
@@ -2547,7 +2560,7 @@ function createClaudeCodeStore() {
       ...(missing.length ? { missing } : {}),
       ...(refused.length ? { refused } : {}),
       ...(handoffs.length ? { handoffs } : {}),
-      ...(reviewNotices.length ? { reviewer_changed: reviewNotices } : {}),
+      ...(reviewNotices.length ? { review_moved: reviewNotices } : {}),
       ...warnField,
     };
   }

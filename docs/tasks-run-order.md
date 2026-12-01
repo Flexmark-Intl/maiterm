@@ -14,6 +14,12 @@ As built, it differs from the plan below in these ways:
 
 docs/tasks.md §6 "Run order, the row menu and auto-continue" is the as-built summary.
 
+**2026-11-30: "Review: you" is gone (§6.5).** Review held up whatever depended on the row and
+left the human with nothing to press once they had looked. Review is now only the agent's; work
+for the human's look is Done with a "Check it" flag (Looks good / Needs changes), and a second
+agent review is a decision card. Where §1–§8 below say "Review: you" or `reviewer: "human"`
+waits in review, §6.5 overrides them.
+
 The tab tasks panel becomes the list the agent works through, top to bottom. Four parts:
 
 1. **One row menu** in place of the strip of glyph buttons on every row.
@@ -36,7 +42,8 @@ file differ, this file wins.
 | Name | Auto-continue. |
 | Drag a row onto a tab in the tab strip | Sends it there (same as the menu's Send to tab). |
 | When the review pass runs | When each **workstream** finishes (nothing left to start in it), or the stop line is reached inside it. |
-| Default reviewer | **agent**. The priming tells the agent to set `reviewer: "human"` when it cannot check the work itself. |
+| Default reviewer | **agent**. The priming tells the agent to mark the task done with `reviewer: "human"` when it cannot check the work itself (§6.5: Check it). |
+| Review for the human (2026-11-30) | Not a review lane. Done with a Check it flag; nothing waits on it. A second agent review is a decision card. |
 | "Review now" without auto-continue | Yes, on the workstream menu. |
 | Workstreams in parallel | Out of scope: asking an agent to propose a Hive for the pending tasks already does it. |
 
@@ -172,6 +179,33 @@ Framed so the agent knows where they came from, e.g. `⟦QUEUE⟧`:
   on its task — Done, back to To-do with the finding as a note, or `reviewer: "human"`.
 - A fix sent back to To-do sits in an earlier workstream, so walking from the top takes fixes
   first with no special case.
+
+### 6.5 Check it, instead of Review: you (Darryl, 2026-11-30)
+
+"Review: you" stopped progression (a task depending on the row read Blocked, and the queue
+skipped it) and wasn't really a review: once the human had looked there was nothing to press
+but Set status. So:
+
+- **Review is only the agent's.** `review` + `reviewer: "agent"` is unchanged.
+- **Work for the human's look is Done + `Task.awaiting_check`** (Rust `serde(default)`, TS
+  `awaiting_check?`). Done counts as done everywhere: prerequisites, the queue, the board's
+  lanes. The agent asks for it with `status: "done", reviewer: "human"`; `status: "review",
+  reviewer: "human"` (the old ask) and a plain `review` on a row declared `reviewer: "human"`
+  land the same way, and the reply's `review_moved` tells the agent. One rule,
+  `settleReviewer` (`src/lib/tasks/reviewer.ts`), for the MCP tools and the panel; Rust's
+  `Task::settle_check` applies the same rule on load (rows already in Review: you became
+  flagged Done rows) and as the last gate before disk. The flag lives only on a Done row.
+- **The row**: a green strip under it, "Done · the agent asked you to check it", with **Looks
+  good** (the flag comes off) and **Needs changes…** (a note box; Send back puts the task back
+  in To-do with "Needs changes: …" as the human's note, first in the tab's run order, and tells
+  the agent — or, with auto-continue on, leaves it to the queue, starting it at once if the
+  agent is idle). The same two are at the top of the row menu. A flagged row shows even while
+  Done rows are hidden. Both live in `src/lib/stores/taskCheck.ts`, shared with the phone's
+  `POST /tasks/{id}/check` (maiLink 0.35).
+- **A second agent review** (a round already counted) becomes a `decision` blocker on the task:
+  "Ship it" / "Flag it for me to check" / "Drop it", answered like any other and typed back to
+  the agent, which acts on it. It holds only that task; the queue skips ahead.
+- The queue's finish message counts "N for you to check" instead of "waiting for your review".
 
 ## 7. Step 6: start the next task while reviewers run
 

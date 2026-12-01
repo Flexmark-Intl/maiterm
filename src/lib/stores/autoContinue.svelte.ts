@@ -22,6 +22,7 @@ import { dispatch } from './notificationDispatch';
 import { effectiveStatus } from '$lib/tasks/model';
 import { isRunnable, nextRunnable, runnableBeforeStop, runOrder } from '$lib/tasks/runOrder';
 import { isStripHidden } from '$lib/workspace/hiddenTabs';
+import { needsCheck } from '$lib/tasks/reviewer';
 
 interface Place {
   ws: Workspace;
@@ -94,8 +95,9 @@ function createAutoContinueStore() {
       `⟦QUEUE⟧ Next in your task list: "${t.title}" (task id ${t.id}). I'm moving it to Active.` +
       (t.detail ? `\n\n${t.detail}\n\n` : ' ') +
       `Keep its status current with the maiTerm task tools. When it's finished, mark it done, or ` +
-      `move it to review: reviewer "agent" if you can check it yourself with a fresh reviewer, ` +
-      `"human" if only your human can judge it. ` +
+      `move it to review (reviewer "agent") to check it yourself with a fresh reviewer. If only ` +
+      `your human can judge it, mark it done with reviewer "human": it is flagged for them to ` +
+      `check and the queue moves on. ` +
       (left > 0
         ? `${left} more ${line ? 'before the stop line' : 'after this'}.`
         : line ? 'This is the last one before the stop line.' : 'This is the last one in the list.')
@@ -117,8 +119,8 @@ function createAutoContinueStore() {
           `record each result as below.\n\n`
         : '') +
       `For each one, record what the review found as a note on the task, then mark it done, ` +
-      `send it back to todo with the fix to make, or set reviewer "human" if it needs your ` +
-      `human. Fix what you can before moving on.`
+      `send it back to todo with the fix to make, or mark it done with reviewer "human" if only ` +
+      `your human can judge it (it is flagged for them to check). Fix what you can before moving on.`
     );
   }
 
@@ -133,7 +135,7 @@ function createAutoContinueStore() {
 
     // An asked row stays asked only while it is in `Review: agent`; the watcher in `init`
     // drops it the moment any writer moves it out, so a row that comes back gets a fresh pass.
-    // Loops are stopped by `settleReviewer` (the agent's second review is the human's).
+    // Loops are stopped by `settleReviewer` (a second agent review becomes a decision card).
 
     const held = pending.get(tabId);
     if (held) {
@@ -217,10 +219,10 @@ function createAutoContinueStore() {
       return;
     }
 
-    const forYou = s.scope.filter((t) => t.status === 'review' && (t.reviewer ?? '') !== 'agent').length;
+    const forYou = s.scope.filter(needsCheck).length;
     const agentLeft = s.scope.filter(isAgentReview).length;
     const tail =
-      (forYou ? ` ${forYou} waiting for your review.` : '') +
+      (forYou ? ` ${forYou} for you to check.` : '') +
       (agentLeft ? ` ${agentLeft} still in the agent's review.` : '');
     await stop(tabId, (s.stopAfter ? 'Stopped at your line.' : 'Queue finished.') + tail, true);
   }

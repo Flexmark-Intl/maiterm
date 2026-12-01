@@ -453,11 +453,14 @@ export interface Task {
    *  `status` is 'blocked' (`settleBlocker`); dependencies are derived from `blocked_by`. */
   blocker?: TaskBlocker | null;
   /** Who judges it in Review (docs/tasks-run-order.md §6.1): 'agent' | 'human' | ''. Omitted
-   *  by Rust when empty — read `task.reviewer ?? ''`. Empty is plain review that waits for the
-   *  human, never an agent pass. */
+   *  by Rust when empty — read `task.reviewer ?? ''`. Only an 'agent' row stays in Review: one
+   *  for the human becomes Done + `awaiting_check` (`settleReviewer`, §6.5). */
   reviewer?: string;
   /** How many agent reviews sent it back to To-do; omitted when 0. */
   review_rounds?: number;
+  /** "Check it" (§6.5): Done, and the human was asked to look. Only on a Done row; omitted
+   *  when false. Done counts as done everywhere — this is a flag, never a hold. */
+  awaiting_check?: boolean;
 }
 
 /** 'decision': the human chooses. 'action': only the human can do it (a sudo, a login).

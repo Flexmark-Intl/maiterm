@@ -15,6 +15,7 @@ import * as commands from '$lib/tauri/commands';
 import type { Task, TaskStatus, Workstream } from '$lib/tauri/types';
 import { findDuplicate, findWorkstream, isRetired, makeTask, makeWorkstream, normalizeTitle, settleBlocker, type TaskInput } from '$lib/tasks/model';
 import { moveStream, moveTasks } from '$lib/tasks/runOrder';
+import { settleReviewer } from '$lib/tasks/reviewer';
 
 function createTasksStore() {
   let byWorkspace = $state<Map<string, Task[]>>(new Map());
@@ -248,8 +249,19 @@ function createTasksStore() {
       return true;
     },
 
+    /** A lane the HUMAN set (the board's drag between lanes, the Overlord's board actions).
+     *  Review from a human is the agent's review, and any lane but Done clears a check flag
+     *  (`settleReviewer`, docs/tasks-run-order.md §6.5). */
     setStatus(workspaceId: string, id: string, status: TaskStatus): boolean {
-      return this.update(workspaceId, id, { status });
+      const row = this.find(workspaceId, id);
+      if (!row) return false;
+      const r = settleReviewer(row, status, status === 'review' ? 'agent' : undefined);
+      return this.update(workspaceId, id, {
+        status: r.status,
+        reviewer: r.reviewer,
+        review_rounds: r.review_rounds,
+        awaiting_check: r.awaiting_check,
+      });
     },
 
     /** Delete one row. Dangling `blocked_by` edges are cleaned up so no task is left blocked

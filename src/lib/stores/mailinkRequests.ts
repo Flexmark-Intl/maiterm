@@ -17,6 +17,7 @@ import { overlordStore } from '$lib/stores/overlord.svelte';
 import { tasksStore } from '$lib/stores/tasks.svelte';
 import { workspacesStore } from '$lib/stores/workspaces.svelte';
 import { autoContinueStore } from '$lib/stores/autoContinue.svelte';
+import { looksGood, sendBack } from '$lib/stores/taskCheck';
 import { agentStateStore } from '$lib/stores/agentState.svelte';
 import { isStripHidden } from '$lib/workspace/hiddenTabs';
 import type { Tab, Workspace } from '$lib/tauri/types';
@@ -107,6 +108,21 @@ export async function handleMailinkRequest(req: MailinkRequest): Promise<void> {
           // a result it read as accepted, and a client following the envelope rule showed a stale
           // answer as delivered.
           result = r.answered ? r : { error: r.detail ?? 'That answer was not accepted.' };
+        }
+        break;
+      }
+      case 'tasks.check': {
+        // v0.35: the phone's Looks good / Needs changes on a Done row awaiting the human's check
+        // (docs/tasks-run-order.md §6.5). The same code as the panel's strip.
+        const ok = (req.args ?? {}).ok;
+        const note = (req.args ?? {}).note;
+        if (typeof a.id !== 'string' || typeof ok !== 'boolean') {
+          result = { error: 'id and ok are required' };
+        } else if (!ok && (typeof note !== 'string' || !note.trim())) {
+          result = { error: 'note is required when ok is false' };
+        } else {
+          const r = ok ? looksGood(a.id) : await sendBack(a.id, note as string);
+          result = r.ok ? { told: r.told ?? null } : { error: r.error };
         }
         break;
       }

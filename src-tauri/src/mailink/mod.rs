@@ -395,6 +395,7 @@ fn build_router(api: ApiState) -> Router {
         .route("/mailink/v1/tasks/{task_id}/answer", post(post_task_answer))
         .route("/mailink/v1/tasks/{task_id}/run", post(post_task_run))
         .route("/mailink/v1/tasks/{task_id}/dismiss", post(post_task_dismiss))
+        .route("/mailink/v1/tasks/{task_id}/check", post(post_task_check))
         // The Overlord engine mirror, every window (mailink/overlord.rs). Baseline on connect;
         // the WS `overlord` frame carries changes inline.
         .route("/mailink/v1/overlord", get(overlord_windows))
@@ -551,7 +552,7 @@ async fn heartbeat(State(s): State<ApiState>) -> Json<Value> {
 /// stopped answering the only question it exists to answer. That is not hypothetical: `windowLabel`,
 /// `rules` and `agentTabIds` were added under an unchanged "0.5" and a phone that assumed them
 /// present crashed its Overlord screen against a desktop that predated them.
-const PROTOCOL_VERSION: &str = "0.34";
+const PROTOCOL_VERSION: &str = "0.35";
 
 /// GET /mailink/v1/chats — the maiLink-native tabs as chats, with live agent state.
 async fn chats_list(
@@ -903,6 +904,36 @@ async fn post_task_dismiss(
     let args = json!({ "id": task_id, "askedAt": body.asked_at });
     let mut out = overlord_act(&s, &window, "tasks.dismiss", args).await;
     log_task_write("dismiss", &task_id, &out);
+    attach_confirmed_row(&s, &task_id, &mut out);
+    Ok(out)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskCheckBody {
+    /// true: Looks good. false: Needs changes, with `note` saying what.
+    ok: bool,
+    note: Option<String>,
+}
+
+/// `POST /tasks/{id}/check` (v0.35) — the human's answer to a Done task `awaitingCheck`
+/// (docs/tasks-run-order.md §6.5). `ok:true` clears the flag; `ok:false` with a `note` sends the
+/// task back to To-do, first in its tab's order, with the note on it, and tells the agent (or
+/// leaves it to auto-continue). The panel's strip runs the same code (`stores/taskCheck.ts`).
+/// Human-only like `/answer`: it can type into a terminal. `result.told` is `delivered` |
+/// `held` | `queue` | `nobody`, or null for `ok:true`. A row no longer awaiting a check is
+/// `accepted:false` with the sentence as `reason`.
+async fn post_task_check(
+    State(s): State<ApiState>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+    Json(body): Json<TaskCheckBody>,
+) -> Result<Json<Value>, StatusCode> {
+    authorize_human(&s, &headers)?;
+    let window = board::window_for_task(&s.app, &task_id).ok_or(StatusCode::NOT_FOUND)?;
+    let args = json!({ "id": task_id, "ok": body.ok, "note": body.note });
+    let mut out = overlord_act(&s, &window, "tasks.check", args).await;
+    log_task_write("check", &task_id, &out);
     attach_confirmed_row(&s, &task_id, &mut out);
     Ok(out)
 }
@@ -7905,6 +7936,7 @@ mod tests {
             ("/mailink/v1/chats/some-tab/respond", r#"{"choice":"1"}"#),
             ("/mailink/v1/tasks/some-task/answer", r#"{"askedAt":"x","option":0}"#),
             ("/mailink/v1/tasks/some-task/dismiss", r#"{"askedAt":"x"}"#),
+            ("/mailink/v1/tasks/some-task/check", r#"{"ok":true}"#),
             ("/mailink/v1/requests/some-request/approve", ""),
             ("/mailink/v1/chats/some-tab/auto-continue", r#"{"on":true}"#),
             ("/mailink/v1/chats/some-tab/stop-after", r#"{"taskId":null}"#),

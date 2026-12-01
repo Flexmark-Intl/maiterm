@@ -804,17 +804,26 @@ pub struct Task {
     /// here; it is derived from `blocked_by`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocker: Option<TaskBlocker>,
-    /// Who judges this task once it is in Review (docs/tasks-run-order.md §6.1): `"agent"`
-    /// (the agent checks its own work with fresh reviewers), `"human"`, or `""`. EMPTY means
-    /// plain review that waits for the human, so rows already in Review before this field
-    /// existed are never swept into an agent review pass. A String, never an enum: an older
-    /// build meeting an unknown variant would load empty state.
+    /// Who judges this task once it is in Review (docs/tasks-run-order.md §6.1). Only `"agent"`
+    /// stays in Review (the agent checks its own work with fresh reviewers). A task that needs
+    /// the human's look is Done with `awaiting_check` instead (§6.5): `settle_check` turns a
+    /// Review row with any other reviewer into that. A String, never an enum: an older build
+    /// meeting an unknown variant would load empty state.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reviewer: String,
-    /// How many agent reviews sent this task back to To-do. Once it is 1, maiTerm turns a
-    /// second `reviewer: "agent"` into `"human"`, so an agent can't loop on its own reviews.
+    /// How many agent reviews sent this task back to To-do. Once it is 1, the next agent review
+    /// becomes a decision for the human, so an agent can't loop on its own reviews.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub review_rounds: u32,
+    /// "Check it" (docs/tasks-run-order.md §6.5): the task is Done, and the human has been asked
+    /// to look at it. Done counts as done everywhere (prerequisites, the queue); this only puts a
+    /// flag and Looks good / Needs changes on the row. Lives only while `status` is "done".
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub awaiting_check: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn is_zero_u32(n: &u32) -> bool {
@@ -948,6 +957,34 @@ impl Task {
         }
         b.options.retain(|o| !o.label.trim().is_empty());
         b.options.truncate(BLOCKER_OPTION_CAP);
+    }
+
+    /// A lane the HUMAN set (the phone's task writes). Moving into Review asks for the agent's
+    /// review, as the panel's "Agent review" does: review for the human no longer exists
+    /// (docs/tasks-run-order.md §6.5). Leaving Done clears a check flag.
+    pub fn set_status_by_human(&mut self, status: String) {
+        if status == "review" && self.status != "review" && self.reviewer != "agent" {
+            self.reviewer = "agent".to_string();
+        }
+        self.status = status;
+        self.settle_blocker();
+        self.settle_check();
+    }
+
+    /// Review is only ever the agent's (docs/tasks-run-order.md §6.5). A row in Review that
+    /// waits for the human — `reviewer` "human", or empty on a row from before review kinds —
+    /// becomes Done and awaiting the human's check, so it no longer holds up what depends on it.
+    /// And the check flag lives only on a Done row. Mirrors `settleCheck` in
+    /// src/lib/tasks/reviewer.ts. Run on load and as the last gate before disk.
+    pub fn settle_check(&mut self) {
+        if self.status == "review" && self.reviewer != "agent" {
+            self.status = "done".to_string();
+            self.reviewer.clear();
+            self.awaiting_check = true;
+        }
+        if self.status != "done" {
+            self.awaiting_check = false;
+        }
     }
 
     pub fn normalize_title(title: &str) -> String {
@@ -2950,7 +2987,7 @@ mod run_order_schema_tests {
             "created_at": "2026-11-01T00:00:00Z", "updated_at": "2026-11-01T00:00:00Z",
         }))
         .expect("an old task loads");
-        assert_eq!(task.reviewer, "", "an old Review row waits for the human");
+        assert_eq!(task.reviewer, "", "an old Review row loads with no reviewer (settle_check makes it a check)");
         assert_eq!(task.review_rounds, 0);
 
         let mut tab = serde_json::to_value(Tab::new("t".to_string())).unwrap();
@@ -2959,6 +2996,31 @@ mod run_order_schema_tests {
         obj.remove("stop_after");
         let tab: Tab = serde_json::from_value(tab).expect("an old tab loads");
         assert!(!tab.auto_continue && tab.stop_after.is_none());
+    }
+
+    #[test]
+    fn settle_check_turns_review_for_the_human_into_a_flagged_done() {
+        let mut t: Task = serde_json::from_value(serde_json::json!({
+            "id": "t", "title": "x", "status": "review", "origin": "agent",
+            "created_at": "2026-11-01T00:00:00Z", "updated_at": "2026-11-01T00:00:00Z",
+        }))
+        .unwrap();
+        t.settle_check();
+        assert_eq!((t.status.as_str(), t.awaiting_check), ("done", true), "an old Review row with no reviewer");
+        t.status = "review".into();
+        t.reviewer = "human".into();
+        t.awaiting_check = false;
+        t.settle_check();
+        assert_eq!((t.status.as_str(), t.reviewer.as_str(), t.awaiting_check), ("done", "", true));
+        t.status = "review".into();
+        t.reviewer = "agent".into();
+        t.awaiting_check = false;
+        t.settle_check();
+        assert_eq!(t.status, "review", "the agent's review stays");
+        t.status = "todo".into();
+        t.awaiting_check = true;
+        t.settle_check();
+        assert!(!t.awaiting_check, "the flag lives only on a Done row");
     }
 
     #[test]
@@ -3179,6 +3241,7 @@ mod task_tests {
             }),
             reviewer: String::new(),
             review_rounds: 0,
+            awaiting_check: false,
         }
     }
 

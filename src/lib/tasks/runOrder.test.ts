@@ -70,12 +70,9 @@ describe('nextRunnable', () => {
 });
 
 describe('skipReason', () => {
-  it('names who the review waits on', () => {
-    const all = [task('h', null, { status: 'review', reviewer: 'human' }), task('a', null, { status: 'review', reviewer: 'agent' }), task('e', null, { status: 'review' })];
-    expect(skipReason(all[0], all)).toBe('Waiting for your review');
-    expect(skipReason(all[1], all)).toBe('Waiting for the agent’s review pass');
-    // An empty reviewer (rows from before the field existed) waits for the human.
-    expect(skipReason(all[2], all)).toBe('Waiting for your review');
+  it('says a row in review waits for the agent: review is only ever the agent\'s', () => {
+    const all = [task('a', null, { status: 'review', reviewer: 'agent' })];
+    expect(skipReason(all[0], all)).toBe('Waiting for the agent’s review pass');
   });
 });
 

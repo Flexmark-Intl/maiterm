@@ -40,7 +40,7 @@ export function isRunnable(t: Task, all: Task[], parked?: ReadonlySet<string>): 
 export function skipReason(t: Task, all: Task[], parked?: ReadonlySet<string>): string | null {
   const eff = effectiveStatus(t, all, parked);
   if (eff === 'review') {
-    return t.reviewer === 'agent' ? 'Waiting for the agent’s review pass' : 'Waiting for your review';
+    return 'Waiting for the agent’s review pass';
   }
   if (eff === 'blocked') return t.status === 'blocked' ? 'Blocked' : 'Waiting on a prerequisite';
   return null;

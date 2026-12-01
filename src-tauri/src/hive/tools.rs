@@ -867,6 +867,7 @@ fn worker_task(w: &WorkerRecord, brief: &str, tab_id: Option<&str>, now: &str) -
         blocker: None,
         reviewer: String::new(),
         review_rounds: 0,
+        awaiting_check: false,
     }
 }
 

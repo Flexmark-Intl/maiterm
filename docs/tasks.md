@@ -1018,8 +1018,9 @@ Full design and decisions: `docs/tasks-run-order.md`. What changed in this panel
 
 - **The panel is the run order.** Workstreams render in their STORED order (the loose group
   last), no longer alphabetically; tasks in the workspace list's order. Rows the queue would
-  start are numbered; rows it walks past show `↷` and say why (Review: you, Review: agent,
-  Blocked, waiting on a prerequisite). The order logic is pure, in `src/lib/tasks/runOrder.ts`,
+  start are numbered; rows it walks past show `↷` and say why (the agent's review,
+  Blocked, waiting on a prerequisite). Done work the agent asked the human to look at is not
+  in review: it is Done with a "Check it" strip, Looks good / Needs changes (tasks-run-order.md §6.5). The order logic is pure, in `src/lib/tasks/runOrder.ts`,
   shared by the panel and the engine so they cannot disagree about what is next.
 - **The row strip is gone.** Park, Do it, unassign, delete and the origin glyph moved into ONE
   menu (`ContextMenu`, opened by right-click, `⋯` or Shift+F10). The status chip no longer

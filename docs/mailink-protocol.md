@@ -4,6 +4,17 @@
 > maiTerm **desktop** side (this repo) and the **maiLink mobile app** (separate codebase,
 > built collaboratively with the maiLink agent). Date: 2026-06-30.
 >
+> **v0.35 changelog** (2026-11-30). **"Check it" replaces review for the human** (maiTerm
+> docs/tasks-run-order.md §6.5, §13.6.1 here). A task in `review` is now only ever the agent's
+> (`reviewer: "agent"`). Work the agent wants the human to look at is `status: "done"` with the
+> new `MaitermTask.awaitingCheck: true`: it counts as done everywhere (what depends on it runs,
+> the queue moves on), and the human answers it with the new `POST /tasks/{id}/check`
+> `{ ok: true }` (Looks good: the flag comes off) or `{ ok: false, note }` (Needs changes: back
+> to To-do, first in its tab's order, with the note, and the agent is told). Rows in review for
+> the human became Done with the flag when a 0.35 desktop first loaded. A second agent review of
+> one task is now a decision blocker, never review for the human. A 0.34 phone keeps working: it
+> shows such rows as plain Done.
+>
 > **v0.34 changelog** (2026-11-29). Additive: **the queen's progress estimate**. A Hive
 > coordinator's `ChatHive` carries `progress: { percent, note, at }`, the estimate she sets with
 > `hiveSetProgress` (maiTerm docs/hive.md §4.1.1): a whole percent 0–100, one line of at most 200
@@ -146,7 +157,7 @@
 > `POST /requests/{id}/deny`, the WS `requests` frame, `Chat.requestsWaiting`, and the doorbell
 > kind `request`. **The routes that stand for the human's answer take a paired device's token
 > only, and answer `403` to the dev token:** request approve/deny, script approve/reject,
-> `/chats/{tabId}/respond`, `/tasks/{id}/answer` and `/tasks/{id}/dismiss`. Any local agent can
+> `/chats/{tabId}/respond`, `/tasks/{id}/answer`, `/tasks/{id}/dismiss` and (0.35) `/tasks/{id}/check`. Any local agent can
 > read the dev token, so with it an agent could answer its own request or another tab's prompt.
 >
 > **v0.22 changelog** (2026-10-08). Additive: **`pendingPrompt.delivery: "agent" | "keys"`**.
@@ -1378,11 +1389,15 @@ interface MaitermTask {
     askedAt: string;                // ISO; the stale guard for /answer — send it back verbatim
     askedBy: 'human' | 'agent' | 'overlord';
   } | null;
-  // 0.32. Who reviews the task once it is in `review`: 'agent' (the agent runs a review pass with
-  // a fresh reviewer; auto-continue asks for it), 'human' (it waits for a person), '' (not set:
-  // plain review that waits for the human — rows already in review before 0.32 are ''). Always
-  // present on a 0.32 desktop; treat absent as ''.
+  // 0.32. Who reviews the task once it is in `review`. Since 0.35 a row in `review` is always
+  // 'agent' (the agent runs a review pass with a fresh reviewer; auto-continue asks for it);
+  // '' or 'human' can still appear on rows in other lanes and mean nothing there. Always present
+  // on a 0.32 desktop; treat absent as ''.
   reviewer: '' | 'human' | 'agent';
+  // 0.35. "Check it" (§13.6.1): Done, and the agent asked the human to look at it. Only ever
+  // true with status 'done'. Show it with Looks good / Needs changes, answered by
+  // POST /tasks/{id}/check. Always present on a 0.35 desktop; treat absent as false.
+  awaitingCheck: boolean;
 }
 
 // GET /tasks — the whole board. Only workspaces with at least one DESIGNATED tab appear, and
@@ -2566,6 +2581,7 @@ interface OutstandingDirective {
 | `POST /tasks/{id}` | `{ status?, title?, detail?: string\|null, tabId?: string\|null, workstreamId?: string\|null }` | `{ tasks: [MaitermTask] }` |
 | `POST /tasks/{id}/start` | `{}` | `{ accepted, confirmed, result?: { started, told, task } }` — see below |
 | `POST /tasks/{id}/answer` | `{ askedAt: string, option?: number, options?: number[], text?: string }` (0.13; `options` 0.26: the ticked `picks` of a `pick:"many"` question, `[]` for none of them; refused on a pick-one question, as `option` is on a pick-several one; `text` alone answers either) | `{ accepted, confirmed, reason?, result?: { answered: true, told, task } }` — see below |
+| `POST /tasks/{id}/check` | `{ ok: boolean, note?: string }` (0.35) | `{ accepted, confirmed, reason?, result?: { told: 'delivered' \| 'held' \| 'queue' \| 'nobody' \| null, task } }` — the human's answer to a task `awaitingCheck` (§13.6.1). `ok: true` is Looks good: the flag comes off, nothing is typed (`told: null`). `ok: false` needs a non-empty `note` and is Needs changes: the task goes back to To-do, first in its tab's run order, with the note on it as the human's; `told` says whether its agent was told (`held`: once the draft or dialog in its input box clears), whether auto-continue hands it over (`queue`), or `nobody`. A row no longer awaiting a check is `accepted: false` with the sentence as `reason`. A paired phone's only (`403` for the dev token) |
 | `POST /tasks/{id}/dismiss` | `{ askedAt: string }` (0.17) | `{ accepted, confirmed, reason?, result?: { dismissed: true, task } }` — "Already handled in the tab": the blocker is cleared and the task goes back to Active with the note "Handled in the tab by the human". NOTHING is typed to the agent. Any blocker kind (`decision`, `action`, `external`), as on the desktop's card. Refusals as for `/answer` (stale `askedAt`, no longer blocked), `reason` verbatim |
 | `POST /tasks/{id}/run` | `{ askedAt: string }` (0.27) | `{ accepted, confirmed, reason?, result?: { ran: "agent" \| "tab", task } }` — the card's Run, where `blocker.run` says. `agent`: typed into the agent's tab as a shell-mode line and the task goes back to Active (the agent saw the output); refused, never held, while the agent has a dialog open, or has a draft or the human's typing in its box. `tab`: a new terminal tab opens beside the agent on the desktop, behind the human's work, and the task stays Blocked for `/answer`. Refusals as for `/answer` (stale `askedAt`, no longer blocked, not an action), `reason` verbatim |
 
@@ -2724,6 +2740,7 @@ layer leaves no way back, so "the Overlord button does nothing and now its neigh
 | `0.32` | adds `MaitermTask.reviewer`; a tab's rows in run order; `autoContinue`, `stopAfter` and `queueNote` on `Chat` / `ChatDetail`; `POST /chats/{tabId}/auto-continue` and `/stop-after` (§13.6); the doorbell kind `queue` |
 | `0.33` | adds `parentWorkspaceId` + `parentWorkspace` (the workspace a chat's workspace is shown under in the sidebar) on `Chat` / `ChatDetail`, `ArchivedChat`, the `TaskBoard` workspaces and the agent request's `asker`; a change sends `chats_changed` |
 | `0.34` | adds `ChatHive.progress` (`{ percent, note, at }`) on a Hive coordinator: the queen's progress estimate, absent until she sets one; a set or clear sends `chats_changed` |
+| `0.35` | adds `MaitermTask.awaitingCheck` and `POST /tasks/{id}/check` (§13.6.1): review for the human became Done with a check flag; `review` is only the agent's |
 
 **0.9 is the one lane addition a client cannot treat as optional.** `dropped` is retracted work —
 filed by mistake, superseded, decided against — and it arrives on rows the phone already renders,
@@ -2791,6 +2808,25 @@ other kind: only while no phone holds the WS, never for a tab or workspace muted
 (docs/mute.md), and not to a device that muted `queue` (§6.2). It is an FYI, like `idle_done`:
 it does not collapse a real ask that follows it. A turn end that stops the queue usually also
 rings `idle_done` for the same turn.
+
+
+### 13.6.1 Check it (v0.35)
+
+maiTerm docs/tasks-run-order.md §6.5. Review no longer waits for the human. When only a person
+can judge finished work (a UI to look at, something on a real host), the agent marks it Done and
+asks the human to check it: `status: "done"`, `awaitingCheck: true`. Done counts as done
+everywhere: tasks that depend on it run, and auto-continue moves on. Show the row as done with
+a "Check it" mark and two actions:
+
+- **Looks good**: `POST /tasks/{id}/check { ok: true }`. The flag comes off; nothing is typed.
+- **Needs changes**: `POST /tasks/{id}/check { ok: false, note }`, the note being what to change
+  (required). The task goes back to To-do, first in its tab's run order, with the note. With the
+  tab's auto-continue on, the queue hands it over (at once if the agent is idle); otherwise the
+  agent is told.
+
+Something the agent cannot continue without is still a blocker (§13.3), not a check. A second
+agent review of the same task is now a `decision` blocker the agent raises through maiTerm
+("Ship it" / "Flag it for me to check" / "Drop it"), answered with `/answer` like any other.
 
 ## 14. v0.10 — Which account a chat is running as (shipped desktop-side 2026-09-22)
 

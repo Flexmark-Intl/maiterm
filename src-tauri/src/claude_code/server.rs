@@ -1140,8 +1140,10 @@ fn session_priming_text(state: &Arc<AppState>, tab_id: &str) -> String {
              say what any number or name from your own code or data refers to. The order of \
              your task list is the order to work in. When you move a task to review it \
              defaults to your own review (reviewer \"agent\": check it with a reviewer that \
-             has not seen the work); set reviewer \"human\" when it needs a person, such as a UI \
-             to look at, a decision, or something on a real host.",
+             has not seen the work). When only a person can judge finished work, such as a UI \
+             to look at or something on a real host, mark it done with reviewer \"human\": it \
+             is flagged for your human to check and you move on. If they want changes it comes \
+             back to your list. Anything you cannot get past without them is a blocker.",
         );
         // One asker, one channel (2026-10-23): agents asked the same question as a blocker AND
         // with AskUserQuestion, or a blocker AND a needs_human escalation, and the human was
@@ -8020,7 +8022,7 @@ mod tests {
         let plain_text = super::session_priming_text(&state, &plain);
         assert!(plain_text.contains("replyToOverlord with kind:") && plain_text.contains("createFollowUp"), "the fixture primes an ordinary tab with both: {plain_text}");
         // Run order and review kinds (docs/tasks-run-order.md §6.2).
-        assert!(plain_text.contains("order of your task list is the order to work in") && plain_text.contains("set reviewer \"human\""), "{plain_text}");
+        assert!(plain_text.contains("order of your task list is the order to work in") && plain_text.contains("done with reviewer \"human\""), "{plain_text}");
         let text = super::session_priming_text(&state, &worker);
         assert!(!text.contains("Call replyToOverlord") && !text.contains("createFollowUp") && !text.contains("createService"), "{text}");
         let text = super::session_priming_text(&state, &coord);

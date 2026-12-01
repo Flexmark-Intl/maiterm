@@ -17,6 +17,8 @@
   import { workspacesStore } from '$lib/stores/workspaces.svelte';
   import { agentStateStore } from '$lib/stores/agentState.svelte';
   import { BLOCKER_LABEL, effectiveStatus, explainBlocked, hasUnmetDeps, isDropped, isInFlight, isParked, laneName, resolveBlockers, type ParkedLookup } from '$lib/tasks/model';
+  import { needsCheck, settleReviewer } from '$lib/tasks/reviewer';
+  import { looksGood as checkLooksGood, sendBack as checkSendBack } from '$lib/stores/taskCheck';
   import { isRunnable, moveTasks, runOrder, skipReason, streamOrder } from '$lib/tasks/runOrder';
   import { isStripHidden } from '$lib/workspace/hiddenTabs';
   import { fmtAge } from '$lib/overlord/format';
@@ -70,7 +72,7 @@
   const visible = (list: Task[]) =>
     list.filter(
       (t) =>
-        (showDone || t.status !== 'done') &&
+        (showDone || t.status !== 'done' || needsCheck(t)) &&
         (showParked || !isParked(t.status)) &&
         (showDropped || !isDropped(t.status)),
     );
@@ -181,11 +183,9 @@
   function chipOf(t: Task): { text: string; cls: string } | null {
     const eff = effectiveStatus(t, all, parkedIds);
     if (eff === 'todo' || eff === 'active') return null;
-    if (eff === 'review') {
-      return t.reviewer === 'agent'
-        ? { text: 'Review: agent', cls: 'review-agent' }
-        : { text: 'Review: you', cls: 'review-you' };
-    }
+    // The check strip under the row says it; a Done chip beside it would say less.
+    if (needsCheck(t)) return null;
+    if (eff === 'review') return { text: 'Agent reviewing', cls: 'review-agent' };
     return { text: STATUS_LABEL[eff], cls: eff };
   }
 
@@ -226,11 +226,17 @@
   /** Set a row's lane from the menu. A dependency-blocked row does not move at all: its chip
    *  reads Blocked whatever is stored, and a control whose label cannot move must not move the
    *  value either (the board holds those cards for the same reason). */
-  function setStatus(t: Task, status: TaskStatus, reviewer?: 'human' | 'agent') {
+  function setStatus(t: Task, status: TaskStatus) {
     if (hasUnmetDeps(t, all, parkedIds) && status !== 'dropped') return;
-    const patch: Partial<Task> = { status };
-    if (status === 'review') patch.reviewer = reviewer ?? 'agent';
-    tasksStore.update(workspaceId, t.id, patch);
+    // The human's own move: Review from here is always the agent's, and any other lane clears
+    // a check flag (`settleReviewer`, docs/tasks-run-order.md §6.5).
+    const r = settleReviewer(t, status, status === 'review' ? 'agent' : undefined);
+    tasksStore.update(workspaceId, t.id, {
+      status: r.status,
+      reviewer: r.reviewer,
+      review_rounds: r.review_rounds,
+      awaiting_check: r.awaiting_check,
+    });
     if (isParked(status)) showParked = true;
     if (status === 'done') showDone = true;
     if (isDropped(status)) showDropped = true;
@@ -341,6 +347,43 @@
   function say(text: string) {
     receipt = text;
     setTimeout(() => { if (receipt === text) receipt = null; }, 7000);
+  }
+
+  // ── Check it (docs/tasks-run-order.md §6.5) ────────────────────────────────────────────
+  // A Done row the agent asked the human to look at. It already counts as done; these two
+  // are what the human does once they have looked.
+  let changesFor = $state<string | null>(null);
+  let changesText = $state('');
+
+  function looksGood(t: Task) {
+    const r = checkLooksGood(t.id);
+    if (!r.ok) say(r.error);
+  }
+
+  function openChanges(t: Task) {
+    changesFor = t.id;
+    changesText = '';
+    focusSoon('textarea[data-changes]');
+  }
+
+  async function sendBack(t: Task, text: string) {
+    if (!text.trim()) return;
+    changesFor = null;
+    const r = await checkSendBack(t.id, text);
+    if (!r.ok) {
+      say(r.error);
+      return;
+    }
+    say(
+      `“${r.title}” is back in To-do, first in the queue, with your note. ` +
+        (r.told === 'delivered'
+          ? 'The agent was told.'
+          : r.told === 'held'
+            ? 'The agent will be told once the draft or dialog in its input box clears.'
+            : r.told === 'queue'
+              ? 'Auto-continue hands it over next.'
+              : 'No agent was told.'),
+    );
   }
 
   /** "Start now": move the row to Active and tell this tab's agent to start on it now.
@@ -587,6 +630,13 @@
     const otherStreams = streams.filter((w) => w.id !== wsOf(t));
     const items: MenuItem[] = [];
     if (many) items.push({ label: `${targetsFor(t).length} selected`, action: () => {}, disabled: true });
+    if (needsCheck(t) && !many) {
+      items.push(
+        { label: 'Looks good', action: () => looksGood(t) },
+        { label: 'Needs changes…', action: () => openChanges(t) },
+        { label: '', action: () => {}, separator: true },
+      );
+    }
     if (isUnclaimed) {
       items.push({ label: many ? 'Claim for this tab' : 'Claim for this tab', action: () => ids().forEach((id) => tasksStore.update(workspaceId, id, { tab_id: tabId })) });
     } else {
@@ -631,8 +681,7 @@
         disabled: depBlocked,
         submenu: [
           { label: 'To-do', action: each((r) => setStatus(r, 'todo')) },
-          { label: 'Review: agent', action: each((r) => setStatus(r, 'review', 'agent')) },
-          { label: 'Review: you', action: each((r) => setStatus(r, 'review', 'human')) },
+          { label: 'Agent review', action: each((r) => setStatus(r, 'review')) },
           { label: 'Done', action: each((r) => setStatus(r, 'done')) },
           { label: 'Dropped (decided against)', action: each((r) => setStatus(r, 'dropped')) },
         ],
@@ -1025,7 +1074,7 @@
       <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
       <li
         class="task"
-        class:done={t.status === 'done'}
+        class:done={t.status === 'done' && !needsCheck(t)}
         class:parked={isParked(t.status)}
         class:dropped={isDropped(t.status)}
         class:sel={liveSelected.has(t.id)}
@@ -1137,6 +1186,34 @@
             <span class="wk">{BLOCKER_LABEL[t.blocker.kind]} · {fmtAge(t.blocker.asked_at)}</span>
             <span class="wq"><TaskText text={t.blocker.question} of={t.id} /></span>
           </button>
+        {/if}
+
+        {#if needsCheck(t) && !inNow}
+          <div class="check-slot">
+            {#if changesFor === t.id}
+              <textarea
+                class="changes"
+                data-changes
+                rows="2"
+                placeholder="What needs changing?"
+                bind:value={changesText}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void sendBack(t, changesText); }
+                  if (e.key === 'Escape') { e.stopPropagation(); changesFor = null; }
+                }}
+              ></textarea>
+              <span class="check-actions">
+                <button class="check-btn primary" disabled={!changesText.trim()} onclick={() => void sendBack(t, changesText)}>Send back</button>
+                <button class="check-btn" onclick={() => (changesFor = null)}>Cancel</button>
+              </span>
+            {:else}
+              <span class="check-label">Done · the agent asked you to check it</span>
+              <span class="check-actions">
+                <button class="check-btn primary" onclick={() => looksGood(t)}>Looks good</button>
+                <button class="check-btn" onclick={() => openChanges(t)}>Needs changes…</button>
+              </span>
+            {/if}
+          </div>
         {/if}
 
         {#if detailFor === t.id}
@@ -1878,7 +1955,6 @@
     vertical-align: 1px;
   }
   .chip.blocked { background: color-mix(in srgb, var(--red, #f7768e) 15%, transparent); color: var(--red, #f7768e); }
-  .chip.review-you { background: color-mix(in srgb, var(--purple, #bb9af7) 15%, transparent); color: var(--purple, #bb9af7); }
   .chip.review-agent { background: color-mix(in srgb, var(--cyan, #7dcfff) 13%, transparent); color: var(--cyan, #7dcfff); }
   .chip.done { background: color-mix(in srgb, var(--green, #9ece6a) 14%, transparent); color: var(--green, #9ece6a); }
   .chip.backlog, .chip.dropped { background: var(--bg-light); color: var(--fg-dim); }
@@ -1940,6 +2016,49 @@
   }
 
   .blocker-slot { margin: 4px 0 2px 34px; width: calc(100% - 42px); }
+
+  /* Check it (docs/tasks-run-order.md §6.5): done work the agent asked the human to look at.
+     Green, not a warning colour: nothing waits on it. */
+  .check-slot {
+    --kind: var(--green, #9ece6a);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    margin: 4px 0 2px 34px;
+    width: calc(100% - 42px);
+    padding: 4px 8px;
+    border-left: 3px solid var(--kind);
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--kind) 10%, transparent);
+    font-size: 11px;
+  }
+  .check-label { color: var(--kind); flex: 1 1 auto; overflow-wrap: anywhere; }
+  .check-actions { display: flex; gap: 6px; }
+  .check-btn {
+    background: none;
+    border: 1px solid color-mix(in srgb, var(--kind) 45%, transparent);
+    border-radius: 3px;
+    color: var(--fg);
+    cursor: pointer;
+    font: inherit;
+    font-size: 11px;
+    padding: 1px 8px;
+  }
+  .check-btn.primary { background: color-mix(in srgb, var(--kind) 22%, transparent); }
+  .check-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--kind) 32%, transparent); }
+  .check-btn:disabled { opacity: 0.5; cursor: default; }
+  .changes {
+    flex: 1 1 100%;
+    background: var(--bg-dark);
+    border: 1px solid var(--bg-light);
+    border-radius: 3px;
+    color: var(--fg);
+    font-family: inherit;
+    font-size: 11px;
+    padding: 4px 6px;
+    resize: vertical;
+  }
 
   .detail {
     background: var(--bg-dark);

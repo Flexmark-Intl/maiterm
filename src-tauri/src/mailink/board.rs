@@ -148,9 +148,12 @@ fn task_view(
         // "blocked" (`Task::settle_blocker`). `decision` and `action` are the human's to
         // answer, through `POST /tasks/{id}/answer` with `askedAt` as the stale guard.
         "blocker": t.blocker.as_ref().map(|b| blocker_view(b, &named, claude, run_in_title)),
-        // v0.32: who reviews it once it is in review — "" (unset: waits for the human),
-        // "human" or "agent". Always stated.
+        // v0.32: who reviews it once it is in review. Since v0.35 a row in review is always
+        // the agent's ("agent"); "" or "human" may still appear on rows in other lanes.
         "reviewer": t.reviewer,
+        // v0.35: Done, and the agent asked the human to look at it ("Check it",
+        // docs/tasks-run-order.md §6.5). Answered with `POST /tasks/{id}/check`. Always stated.
+        "awaitingCheck": t.awaiting_check,
     })
 }
 
@@ -429,6 +432,7 @@ pub(crate) fn tab_change_keys(app: &AppState) -> HashMap<String, u64> {
                 t.updated_at.hash(h);
                 t.workstream_id.hash(h);
                 t.reviewer.hash(h);
+                t.awaiting_check.hash(h);
                 workstream_name(ws, t.workstream_id.as_deref()).hash(h);
                 titles.get(tab).copied().hash(h);
                 // A re-ask stamps a new asked_at; that is what the phone has to hear about.
@@ -713,8 +717,7 @@ fn create_in(
             if dup.tab_id.is_none() && want_tab.is_some() {
                 dup.tab_id = want_tab.map(str::to_string);
                 if let Some(s) = &spec.status {
-                    dup.status = s.clone();
-                    dup.settle_blocker();
+                    dup.set_status_by_human(s.clone());
                 }
                 touched = true;
             }
@@ -736,7 +739,7 @@ fn create_in(
             title,
             normalized_title: normalized,
             detail: spec.detail.filter(|d| !d.trim().is_empty()),
-            status: spec.status.unwrap_or_else(|| "todo".to_string()),
+            status: spec.status.clone().unwrap_or_else(|| "todo".to_string()),
             tab_id: want_tab.map(str::to_string),
             blocked_by: Vec::new(),
             origin: "human".to_string(),
@@ -745,8 +748,10 @@ fn create_in(
             workstream_id: stream_id.clone(),
             notes: Vec::new(),
             blocker: None,
-            reviewer: String::new(),
+            // Review is only ever the agent's (docs/tasks-run-order.md §6.5).
+            reviewer: if spec.status.as_deref() == Some("review") { "agent".to_string() } else { String::new() },
             review_rounds: 0,
+            awaiting_check: false,
         });
         ids.push(id);
     }
@@ -880,8 +885,7 @@ fn update_in(
     let ws = &mut data.windows[wi].workspaces[si];
     let t = &mut ws.tasks[ti];
     if let Some(s) = patch.status {
-        t.status = s;
-        t.settle_blocker();
+        t.set_status_by_human(s);
     }
     if let Some(title) = patch.title {
         t.title = title.trim().to_string();
@@ -1001,6 +1005,7 @@ mod tests {
             blocker: None,
             reviewer: String::new(),
             review_rounds: 0,
+            awaiting_check: false,
         }
     }
 

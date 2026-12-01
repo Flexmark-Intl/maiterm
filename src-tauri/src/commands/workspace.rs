@@ -4161,6 +4161,7 @@ mod reload_carry_tests {
                 blocker: None,
                 reviewer: String::new(),
                 review_rounds: 0,
+                awaiting_check: false,
             }],
             wake_on_resume: true,
             // A reload carries the service binding: the replacement is the same tab to the

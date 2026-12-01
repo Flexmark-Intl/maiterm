@@ -448,6 +448,21 @@ pub fn migrate_app_data(data: &mut AppData) {
         }
     }
 
+    // "Review: you" became "Check it" (docs/tasks-run-order.md §6.5): a Review row waiting for
+    // the human is Done and awaiting their check. Idempotent, so it needs no done-flag.
+    for win in data.windows.iter_mut() {
+        for ws in win.workspaces.iter_mut() {
+            for t in ws.tasks.iter_mut() {
+                t.settle_check();
+            }
+            for tab in ws.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()).chain(ws.archived_tabs.iter_mut()) {
+                for t in tab.archived_tasks.iter_mut() {
+                    t.settle_check();
+                }
+            }
+        }
+    }
+
     // Shrink grown ssh commands in the saved state itself (active, suspended, never-opened,
     // and archived tabs) without touching `auto_resume_enabled`. Earlier builds could grow
     // stored commands behind a shell alias (`alias ssh='ssh -x -C'` / `alias ssh='ssh -t'`);
@@ -609,6 +624,7 @@ pub fn migrate_app_data(data: &mut AppData) {
                 blocker: None,
                 reviewer: String::new(),
                 review_rounds: 0,
+                awaiting_check: false,
             });
             moved += 1;
         }
