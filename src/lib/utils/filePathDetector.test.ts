@@ -894,13 +894,15 @@ describe('detectFileLinks', () => {
     }
   });
 
-  it('does NOT merge /bin/node index.js styled commands into one path (Pre-existing #1)', () => {
+  it('does NOT merge /bin/node index.js styled commands into one path (Pre-existing #1 & Round 3 #5)', () => {
     const cols = 120;
     const buf = makeBuffer(
       [
         { spans: [{ text: 'Run ' }, { text: '/opt/homebrew/bin/node index.js', fg: ACCENT }] },
         { spans: [{ text: 'Run ' }, { text: '/bin/sh build.sh', fg: ACCENT }] },
         { spans: [{ text: 'Run ' }, { text: '/Users/me/venv/bin/python app.py', fg: ACCENT }] },
+        { spans: [{ text: 'Run ' }, { text: '/opt/homebrew/bin/node tools/build.ts', fg: ACCENT }] },
+        { spans: [{ text: 'Run ' }, { text: '/Users/me/proj/node_modules/.bin/tsc index.ts', fg: ACCENT }] },
       ],
       cols,
     );
@@ -908,5 +910,170 @@ describe('detectFileLinks', () => {
     expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual(['/opt/homebrew/bin/node', 'index.js']);
     expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(['/bin/sh', 'build.sh']);
     expect(detectFileLinks(buf, 3, cols).map((l) => l.text)).toEqual(['/Users/me/venv/bin/python', 'app.py']);
+    expect(detectFileLinks(buf, 4, cols).map((l) => l.text)).toEqual(['/opt/homebrew/bin/node', 'tools/build.ts']);
+    expect(detectFileLinks(buf, 5, cols).map((l) => l.text)).toEqual([
+      '/Users/me/proj/node_modules/.bin/tsc',
+      'index.ts',
+    ]);
+  });
+
+  // --- Regression tests for Round 3 code review findings ---
+
+  it('preserves mid-extension, compound-extension, and dotted-dir wraps (Round 3 #1)', () => {
+    // Full-width unstyled mid-extension wraps
+    const cases: Array<[string, string]> = [
+      ['/Users/dprusak/DATA/IDE/maiTerm/src/lib/utils/filePathDetector.te', 'st.ts'],
+      ['/Users/dprusak/DATA/IDE/maiTerm/src/lib/stores/workspaces.sv', 'elte.ts'],
+      ['/Users/dprusak/Library/Application Support/com.aiterm.ap', 'p/accounts/foo.png'],
+      ['/Users/dprusak/DATA/IDE/maiTerm/api/schema.graph', 'ql'],
+    ];
+    for (const [r1, r2] of cases) {
+      const buf = makeBuffer([r1, r2], r1.length);
+      for (const lineNum of [1, 2]) {
+        expect(detectFileLinks(buf, lineNum, r1.length).map((l) => l.text)).toEqual([r1 + r2]);
+      }
+    }
+
+    // Narrow-column inline-code wraps landing on `.dev`, `.sv`, or `.ts`+`x`
+    const cols = 200;
+    const bufDev = makeBuffer(
+      [
+        { spans: [{ text: '  The file is at ' }, { text: '/Users/dprusak/Library/Application', fg: ACCENT }] },
+        { spans: [{ text: '  ' }, { text: 'Support/very-long-directory-name/com.aiterm.dev', fg: ACCENT }] },
+        { spans: [{ text: '  ' }, { text: '/accounts/foo.png', fg: ACCENT }] },
+      ],
+      cols,
+    );
+    for (const lineNum of [1, 2, 3]) {
+      expect(detectFileLinks(bufDev, lineNum, cols).map((l) => l.text)).toEqual([
+        '/Users/dprusak/Library/Application Support/very-long-directory-name/com.aiterm.dev/accounts/foo.png',
+      ]);
+    }
+
+    const bufSv = makeBuffer(
+      [
+        { spans: [{ text: '  The file is at ' }, { text: '/Users/dprusak/Library/Application', fg: ACCENT }] },
+        { spans: [{ text: '  ' }, { text: 'Support/com.aiterm.app/src/components/TerminalPane.sv', fg: ACCENT }] },
+        { spans: [{ text: '  ' }, { text: 'elte', fg: ACCENT }] },
+      ],
+      cols,
+    );
+    for (const lineNum of [1, 2, 3]) {
+      expect(detectFileLinks(bufSv, lineNum, cols).map((l) => l.text)).toEqual([
+        '/Users/dprusak/Library/Application Support/com.aiterm.app/src/components/TerminalPane.svelte',
+      ]);
+    }
+
+    const bufTsx = makeBuffer(
+      [
+        { spans: [{ text: '  The file is at ' }, { text: '/Users/dprusak/Library/Application', fg: ACCENT }] },
+        { spans: [{ text: '  ' }, { text: 'Support/com.aiterm.app/src/components/App.ts', fg: ACCENT }] },
+        { spans: [{ text: '  ' }, { text: 'x', fg: ACCENT }] },
+      ],
+      cols,
+    );
+    for (const lineNum of [1, 2, 3]) {
+      expect(detectFileLinks(bufTsx, lineNum, cols).map((l) => l.text)).toEqual([
+        '/Users/dprusak/Library/Application Support/com.aiterm.app/src/components/App.tsx',
+      ]);
+    }
+  });
+
+  it('does NOT leak inOpenedInlineSpan across unjoined row boundaries (Round 3 #2)', () => {
+    const cols = 200;
+    const buf = makeBuffer(
+      [
+        { spans: [{ text: '  Files in ' }, { text: '/Users/me/Library/Application', fg: ACCENT }] },
+        { spans: [{ text: '  ' }, { text: 'Support/com.aiterm.app/accounts/claude/dir1', fg: ACCENT }] },
+        { spans: [{ text: '  ' }, { text: '/Users/me/DATA/IDE/maiTerm/src/lib/utils/dir2', fg: ACCENT }] },
+        { spans: [{ text: '  ' }, { text: 'src/lib/components/terminal/TerminalPane.svelte', fg: ACCENT }] },
+      ],
+      cols,
+    );
+
+    expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual([
+      '/Users/me/Library/Application Support/com.aiterm.app/accounts/claude/dir1',
+    ]);
+    expect(detectFileLinks(buf, 3, cols).map((l) => l.text)).toEqual([
+      '/Users/me/DATA/IDE/maiTerm/src/lib/utils/dir2',
+    ]);
+    expect(detectFileLinks(buf, 4, cols).map((l) => l.text)).toEqual([
+      'src/lib/components/terminal/TerminalPane.svelte',
+    ]);
+  });
+
+  it('keeps upward and downward walks symmetric on short/spaced middle inline rows (Round 3 #3)', () => {
+    const cols = 200;
+    const buf = makeBuffer(
+      [
+        { spans: [{ text: '  The file is at ' }, { text: '/Users/dprusak/Library/Mobile', fg: ACCENT }] },
+        { spans: [{ text: '  ' }, { text: 'Documents/iCloud', fg: ACCENT }] },
+        { spans: [{ text: '  ' }, { text: 'Drive/projects/app/notes.md', fg: ACCENT }] },
+      ],
+      cols,
+    );
+
+    for (const lineNum of [1, 2, 3]) {
+      expect(detectFileLinks(buf, lineNum, cols).map((l) => l.text)).toEqual([
+        '/Users/dprusak/Library/Mobile Documents/iCloud Drive/projects/app/notes.md',
+      ]);
+    }
+  });
+
+  it('does NOT treat Markdown bullets or diff deletions as shell commands (Round 3 #4)', () => {
+    const cols = 140;
+    const buf = makeBuffer(
+      [
+        '- open /Users/me/Library/Application Support/com.aiterm.app/foo.png',
+        '- file /Users/me/Library/Application Support/com.aiterm.app/foo.png',
+      ],
+      cols,
+    );
+
+    expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual([
+      '/Users/me/Library/Application Support/com.aiterm.app/foo.png',
+    ]);
+    expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual([
+      '/Users/me/Library/Application Support/com.aiterm.app/foo.png',
+    ]);
+  });
+
+  it('handles wide-char wrap spacers on styled and indented non-isWrapped rows (Round 3 #6)', () => {
+    // Inline styled wide-char wrap spacer
+    const colsA = 19;
+    const bufA = makeBuffer(
+      [
+        { spans: [{ text: 'See ' }, { text: '/Users/me/dir/', fg: ACCENT }], isWrapped: false },
+        { spans: [{ text: '中文.md', fg: ACCENT }], isWrapped: false },
+      ],
+      colsA,
+    );
+    for (const lineNum of [1, 2]) {
+      expect(detectFileLinks(bufA, lineNum, colsA).map((l) => l.text)).toEqual(['/Users/me/dir/中文.md']);
+    }
+
+    // Indented unstyled wide-char wrap spacer
+    const colsB = 21;
+    const bufB = makeBuffer(
+      [
+        { spans: [{ text: '  See /Users/me/dir/' }], isWrapped: false },
+        { spans: [{ text: '  中文.md' }], isWrapped: false },
+      ],
+      colsB,
+    );
+    for (const lineNum of [1, 2]) {
+      expect(detectFileLinks(bufB, lineNum, colsB).map((l) => l.text)).toEqual(['/Users/me/dir/中文.md']);
+    }
+  });
+
+  it('handles double-quoted spaced paths inside backticks (Pre-existing backtick boundary)', () => {
+    const cols = 140;
+    const buf = makeBuffer(
+      ['`"/Users/me/My Folder/My Photo.png" is missing`'],
+      cols,
+    );
+    expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual([
+      '/Users/me/My Folder/My Photo.png',
+    ]);
   });
 });
