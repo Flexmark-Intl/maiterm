@@ -27,7 +27,7 @@ const KNOWN_FILENAMES = new Set([
 
 /** Max lines to look above/below the hovered line when stitching wrapped paths */
 const MAX_SPAN_LINES = 10;
-/** Max characters in a stitched multi-line window (matches xterm WebLinksAddon) */
+/** Max characters to look above/below the hovered line when stitching wrapped paths */
 const MAX_SPAN_CHARS = 2048;
 
 /**
@@ -425,8 +425,11 @@ function readRow(buffer: IBuffer, row: number, nullCell: IBufferCell): RowInfo |
 
   let wholeLineStyled = !firstIsDefault && trimmed.length > 0;
   if (wholeLineStyled) {
-    for (let i = indent; i < raw.length; i++) {
-      if (raw[i] !== ' ' && cellStyles[i] !== firstStyle) {
+    // On a native soft-wrapped row, leading spaces at col 0 are stream content rather than
+    // margin indent, so a different style on those spaces marks an inline style transition.
+    const styleStart = line.isWrapped ? 0 : indent;
+    for (let i = styleStart; i < raw.length; i++) {
+      if (i < indent ? cellStyles[i] !== firstStyle : raw[i] !== ' ' && cellStyles[i] !== firstStyle) {
         wholeLineStyled = false;
         break;
       }
@@ -597,16 +600,17 @@ function joinRelation(
       return 'space';
     }
 
-    const tailCompleted = hasKnownExtension(cleanTail) || isKnownFilename(cleanTail);
-
     // Exact full-width wrap OR narrower-column space-free wrap (>= 40 cols) inside an
     // opened inline-code span
     if (fullWidthWrap || (!cur.trimmed.includes(' ') && cur.endCol >= 40)) {
       if (tailHasLineSuffix) return 'none';
-      if (tailCompleted) {
+      if (hasKnownExtension(cleanTail)) {
         return extendsCompletedTail() ? 'concat' : 'none';
       }
-      if (hasPlausibleFileExtension(cleanTail) && startsWithCommonProjectDir(headToken)) {
+      if (
+        (hasPlausibleFileExtension(cleanTail) || isKnownFilename(cleanTail)) &&
+        startsWithCommonProjectDir(headToken)
+      ) {
         return 'none';
       }
       if (isSeparatePathStart(headToken)) {
@@ -619,8 +623,9 @@ function joinRelation(
     if (
       !startsNewPathRoot(headToken) &&
       !tailHasLineSuffix &&
-      !tailCompleted &&
+      !hasKnownExtension(cleanTail) &&
       !hasPlausibleFileExtension(cleanTail) &&
+      !isKnownFilename(cleanTail) &&
       (startsNewPathRoot(cleanTail) || cleanTail.includes('/')) &&
       (cur.endCol + 1 + headToken.length > cols || headToken.includes('/') || hasKnownExtension(cleanHead))
     ) {
@@ -665,15 +670,18 @@ function joinRelation(
       return 'none';
     }
 
-    // If `cleanTail` already ends with a known extension or filename (e.g. `openFile.ts`,
-    // `README.md`, `Makefile`), only concat when `headToken` clearly extends it.
-    if (hasKnownExtension(cleanTail) || isKnownFilename(cleanTail)) {
+    // If `cleanTail` already ends with a known extension (e.g. `openFile.ts`, `README.md`,
+    // `CMakeLists.txt`), only concat when `headToken` clearly extends it.
+    if (hasKnownExtension(cleanTail)) {
       return extendsCompletedTail() ? 'concat' : 'none';
     }
 
-    // Refuse gluing a completed non-allowlisted filename (`schema.graphql`) at exact `cols`
-    // to a new relative project path (`src/.../models.graphql`) on the next line.
-    if (hasPlausibleFileExtension(cleanTail) && startsWithCommonProjectDir(headToken)) {
+    // Refuse gluing a completed non-allowlisted filename (`schema.graphql`) or extensionless
+    // known filename (`Makefile`) at exact `cols` to a new relative project path (`src/...`).
+    if (
+      (hasPlausibleFileExtension(cleanTail) || isKnownFilename(cleanTail)) &&
+      startsWithCommonProjectDir(headToken)
+    ) {
       return 'none';
     }
 
@@ -689,7 +697,7 @@ function joinRelation(
       headToken.includes('/') ||
       hasKnownExtension(combined) ||
       isKnownFilename(combined) ||
-      !next.trimmed.includes(' ');
+      (!isKnownFilename(cleanTail) && !next.trimmed.includes(' '));
 
     return headPlausible ? 'concat' : 'none';
   }
@@ -1027,7 +1035,14 @@ export function detectFileLinks(
       inOpenedInlineSpan,
     });
     if (join === 'none') return false;
-    rows.push(next);
+    // A native soft-wrapped row whose uniform non-default style differs from the preceding
+    // row's trailing style represents an inline style transition within the same logical line
+    // (not a whole-line colored log).
+    const effectiveNext =
+      next.isWrapped && next.wholeLineStyled && cur.lastStyle !== next.firstStyle
+        ? { ...next, wholeLineStyled: false }
+        : next;
+    rows.push(effectiveNext);
     joins.push(join);
     // Native soft wraps (`isWrapped: true`) always wrap to column 0, so any subsequent
     // non-wrapped continuation aligns to column 0 rather than an earlier bullet/indent.

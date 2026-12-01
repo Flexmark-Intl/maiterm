@@ -124,6 +124,7 @@ function makeCell(): MutableCell {
 
 const ACCENT = 0x89b4fa;
 const GREEN = 0x9ece6a;
+const RED = 0xf38ba8;
 
 describe('detectFileLinks', () => {
   const FULL_SCREENSHOT_PATH =
@@ -1357,5 +1358,124 @@ describe('detectFileLinks', () => {
         '/Users/dprusak/Library/Mobile Documents/iCloud/notes.md',
       ]);
     }
+  });
+
+  // --- Regression tests for Round 7 code review findings ---
+
+  it('stitches exact-cols wraps of filenames/dirs starting with extensionless KNOWN_FILENAMES while guarding separate paths (Round 7 #1)', () => {
+    // Unstyled exact-cols wraps
+    const cases: Array<[string, string, string]> = [
+      ['Check this file: src/lib/utils/configure', 'Store.ts for details', 'src/lib/utils/configureStore.ts'],
+      ['Check this guide: docs/references/README', '_DEV.md for details', 'docs/references/README_DEV.md'],
+      ['Build using this file: deploy/Dockerfile', '-prod in CI', 'deploy/Dockerfile-prod'],
+      ['Check this file: src/hooks/configure', 'Auth/index.ts for details', 'src/hooks/configureAuth/index.ts'],
+    ];
+    for (const [line1, line2, expected] of cases) {
+      const cols = line1.length;
+      const buf = makeBuffer([line1, line2], cols);
+      for (const lineNum of [1, 2]) {
+        expect(detectFileLinks(buf, lineNum, cols).map((l) => l.text)).toEqual([expected]);
+      }
+    }
+
+    // Inline-styled exact-cols wraps
+    const styledCases: Array<[string, string, string, string, string]> = [
+      ['Check this file: ', 'src/lib/utils/configure', 'Store.ts', ' for details', 'src/lib/utils/configureStore.ts'],
+      ['Build using this file: ', 'deploy/Dockerfile', '-prod', ' in CI', 'deploy/Dockerfile-prod'],
+    ];
+    for (const [prefix, p1, p2, suffix, expected] of styledCases) {
+      const cols = prefix.length + p1.length;
+      const buf = makeBuffer(
+        [
+          { spans: [{ text: prefix }, { text: p1, fg: ACCENT }] },
+          { spans: [{ text: p2, fg: ACCENT }, { text: suffix }] },
+        ],
+        cols,
+      );
+      for (const lineNum of [1, 2]) {
+        expect(detectFileLinks(buf, lineNum, cols).map((l) => l.text)).toEqual([expected]);
+      }
+    }
+
+    // Separate paths / trailing prose after exact-cols extensionless known filename stay separate
+    const mk = 'build/project/subdir/Makefile';
+    const bufProject = makeBuffer([mk, 'src/lib/app.ts'], mk.length);
+    expect(detectFileLinks(bufProject, 1, mk.length).map((l) => l.text)).toEqual([mk]);
+    expect(detectFileLinks(bufProject, 2, mk.length).map((l) => l.text)).toEqual(['src/lib/app.ts']);
+
+    const bufWord = makeBuffer([mk, 'done.'], mk.length);
+    expect(detectFileLinks(bufWord, 1, mk.length).map((l) => l.text)).toEqual([mk]);
+    expect(detectFileLinks(bufWord, 2, mk.length)).toEqual([]);
+
+    const mkLine = 'build/project/subdir/Makefile:10';
+    const bufLineSuffix = makeBuffer([mkLine, '-prod'], mkLine.length);
+    expect(detectFileLinks(bufLineSuffix, 1, mkLine.length).map((l) => l.text)).toEqual([mk]);
+  });
+
+  it('recognizes inline-styled spans starting at col 0 or after a spilled default space on isWrapped rows (Round 7 Pre-existing)', () => {
+    const cols = 45;
+    const expected = '/Users/dprusak/my files/shared folder/notes.md';
+
+    // Spilled default space at col 0 of isWrapped row followed by ACCENT path
+    const bufA = makeBuffer(
+      [
+        { spans: [{ text: 'Saved the captured screenshot file right here' }], isWrapped: false },
+        { spans: [{ text: ' ' }, { text: '/Users/dprusak/my files/shared', fg: ACCENT }], isWrapped: true },
+        { spans: [{ text: 'folder/notes.md', fg: ACCENT }], isWrapped: false },
+      ],
+      cols,
+    );
+    for (const lineNum of [2, 3]) {
+      const links = detectFileLinks(bufA, lineNum, cols);
+      expect(links.map((l) => l.text)).toEqual([expected]);
+      expect(links[0].range).toEqual({
+        start: { x: 2, y: 2 },
+        end: { x: 15, y: 3 },
+      });
+    }
+
+    // Trailing space on default row 0, ACCENT path starts at col 0 of isWrapped row 1
+    const bufB = makeBuffer(
+      [
+        { spans: [{ text: 'Saved the captured screenshot file right her ' }], isWrapped: false },
+        { spans: [{ text: '/Users/dprusak/my files/shared', fg: ACCENT }], isWrapped: true },
+        { spans: [{ text: 'folder/notes.md', fg: ACCENT }], isWrapped: false },
+      ],
+      cols,
+    );
+    for (const lineNum of [2, 3]) {
+      const links = detectFileLinks(bufB, lineNum, cols);
+      expect(links.map((l) => l.text)).toEqual([expected]);
+      expect(links[0].range).toEqual({
+        start: { x: 1, y: 2 },
+        end: { x: 15, y: 3 },
+      });
+    }
+
+    // Whole-line colored soft-wrapped log stays wholeLineStyled and does NOT merge via Pass 1
+    const bufRed = makeBuffer(
+      [
+        { spans: [{ text: 'ERROR: failed opening /Users/me/dir/first.ts ', fg: RED }], isWrapped: false },
+        { spans: [{ text: 'and /Users/me/dir/second.ts today', fg: RED }], isWrapped: true },
+      ],
+      cols,
+    );
+    expect(detectFileLinks(bufRed, 1, cols).map((l) => l.text)).toEqual(['/Users/me/dir/first.ts']);
+    expect(detectFileLinks(bufRed, 2, cols).map((l) => l.text)).toEqual(['/Users/me/dir/second.ts']);
+
+    // Whole-line RED soft-wrapped non-path + spaced path still falls through to Pass 3 (no Pass 1)
+    const bufRedSpaced = makeBuffer(
+      [
+        { spans: [{ text: 'Saved the captured screenshot file right her ', fg: RED }], isWrapped: false },
+        { spans: [{ text: '/Users/dprusak/my files/shared', fg: RED }], isWrapped: true },
+        { spans: [{ text: 'folder/notes.md', fg: RED }], isWrapped: false },
+      ],
+      cols,
+    );
+    expect(detectFileLinks(bufRedSpaced, 2, cols).map((l) => l.text)).toEqual([
+      '/Users/dprusak/my',
+      'files/shared',
+    ]);
+    expect(detectFileLinks(bufRedSpaced, 3, cols).map((l) => l.text)).toEqual(['folder/notes.md']);
   });
 });
