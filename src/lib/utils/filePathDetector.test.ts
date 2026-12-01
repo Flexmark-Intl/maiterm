@@ -1069,11 +1069,117 @@ describe('detectFileLinks', () => {
   it('handles double-quoted spaced paths inside backticks (Pre-existing backtick boundary)', () => {
     const cols = 140;
     const buf = makeBuffer(
-      ['`"/Users/me/My Folder/My Photo.png" is missing`'],
+      [
+        '`"/Users/me/My Folder/My Photo.png" is missing`',
+        'Edit `src/lib/utils/filePathDetector.ts` now and Check {src/app.ts}',
+      ],
       cols,
     );
     expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual([
       '/Users/me/My Folder/My Photo.png',
     ]);
+    expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual([
+      'src/lib/utils/filePathDetector.ts',
+      'src/app.ts',
+    ]);
+  });
+
+  // --- Regression tests for Round 4 code review findings ---
+
+  it('keeps non-allowlisted extensions (.swift, .graphql) separate across spaces and exact-cols wraps (Round 4 #1)', () => {
+    const cols = 140;
+    const bufSingle = makeBuffer(
+      [
+        'Compare /Users/me/ios/ContentView.swift Features/Home.swift',
+        'Diff /Users/me/api/Schema.graphql Queries/User.graphql',
+      ],
+      cols,
+    );
+    expect(detectFileLinks(bufSingle, 1, cols).map((l) => l.text)).toEqual([
+      '/Users/me/ios/ContentView.swift',
+      'Features/Home.swift',
+    ]);
+    expect(detectFileLinks(bufSingle, 2, cols).map((l) => l.text)).toEqual([
+      '/Users/me/api/Schema.graphql',
+      'Queries/User.graphql',
+    ]);
+
+    // Exact-cols consecutive .graphql relative paths
+    const g1 = 'src/lib/components/terminal/api/schema.graphql';
+    const g2 = 'src/lib/components/terminal/api/models.graphql';
+    const bufExact = makeBuffer([g1, g2], g1.length);
+    expect(detectFileLinks(bufExact, 1, g1.length).map((l) => l.text)).toEqual([g1]);
+    expect(detectFileLinks(bufExact, 2, g1.length).map((l) => l.text)).toEqual([g2]);
+  });
+
+  it('does NOT open bogus spans on Markdown double-backtick inline code or triple-backtick fences (Round 4 #2)', () => {
+    const cols = 140;
+    const buf1 = makeBuffer(['Check ``old`` /Users/me/dir report.md ``new``'], cols);
+    expect(detectFileLinks(buf1, 1, cols).map((l) => l.text)).toEqual(['/Users/me/dir', 'report.md']);
+
+    const buf2 = makeBuffer(['``` /Users/me/dir', 'report.md ```'], cols);
+    expect(detectFileLinks(buf2, 1, cols).map((l) => l.text)).toEqual(['/Users/me/dir']);
+    expect(detectFileLinks(buf2, 2, cols).map((l) => l.text)).toEqual(['report.md']);
+  });
+
+  it('keeps upward/downward inline-span symmetry across spilledLeadingSpace and openers below topRow (Round 4 #3)', () => {
+    // 4-line inline span with intermediate spilledLeadingSpace row
+    const colsA = 45;
+    const bufA = makeBuffer(
+      [
+        { spans: [{ text: '  Path: ' }, { text: '/Users/me/dir12/very-long/Application', fg: ACCENT }] },
+        { spans: [{ text: '   ' }, { text: 'Support/com.aiterm.app/accounts/claude/aaa', fg: ACCENT }] },
+        { spans: [{ text: '  ' }, { text: 'bbbbbbbb/iCloud', fg: ACCENT }] },
+        { spans: [{ text: '  ' }, { text: 'Drive/screenshot.png', fg: ACCENT }] },
+      ],
+      colsA,
+    );
+    const expectedA =
+      '/Users/me/dir12/very-long/Application Support/com.aiterm.app/accounts/claude/aaabbbbbbbb/iCloud Drive/screenshot.png';
+    for (const lineNum of [1, 2, 3, 4]) {
+      expect(detectFileLinks(bufA, lineNum, colsA).map((l) => l.text)).toEqual([expectedA]);
+    }
+
+    // Inline span opened on Row 2 (below wrapped default prose Row 1)
+    const colsB = 45;
+    const bufB = makeBuffer(
+      [
+        { spans: [{ text: 'Saved the captured screenshot file right here' }], isWrapped: false },
+        { spans: [{ text: 'at ' }, { text: '/Users/dprusak/Library/Mobile', fg: ACCENT }], isWrapped: true },
+        { spans: [{ text: 'Documents/iCloud', fg: ACCENT }], isWrapped: false },
+        { spans: [{ text: 'Drive/projects/app/notes.md', fg: ACCENT }], isWrapped: false },
+      ],
+      colsB,
+    );
+    const expectedB = '/Users/dprusak/Library/Mobile Documents/iCloud Drive/projects/app/notes.md';
+    for (const lineNum of [2, 3, 4]) {
+      expect(detectFileLinks(bufB, lineNum, colsB).map((l) => l.text)).toEqual([expectedB]);
+    }
+  });
+
+  it('handles multi-colored wide-char wrap spacers and split extensions with :line:col suffixes (Round 4 Nit & Pre-existing)', () => {
+    // Multi-colored wide-char wrap spacer (fd/eza dim dir + default CJK filename)
+    const DIM = 0x565f89;
+    const colsA = 15;
+    const bufA = makeBuffer(
+      [
+        { spans: [{ text: '/Users/me/dir/', fg: DIM }], isWrapped: false },
+        { spans: [{ text: '中文.md' }], isWrapped: false },
+      ],
+      colsA,
+    );
+    for (const lineNum of [1, 2]) {
+      expect(detectFileLinks(bufA, lineNum, colsA).map((l) => l.text)).toEqual(['/Users/me/dir/中文.md']);
+    }
+
+    // Split extension followed by :line:col (`App.ts` + `x:42:5`)
+    const line1 = '/Users/dprusak/DATA/IDE/maiSoft/maiTerm/src/components/App.ts';
+    const line2 = 'x:42:5 error TS2304';
+    const bufB = makeBuffer([line1, line2], line1.length);
+    for (const lineNum of [1, 2]) {
+      expect(detectFileLinks(bufB, lineNum, line1.length).map((l) => l.text)).toEqual([
+        '/Users/dprusak/DATA/IDE/maiSoft/maiTerm/src/components/App.tsx',
+      ]);
+    }
   });
 });

@@ -59,6 +59,11 @@ const COMMON_ROOT_DIRS = new Set([
 /** Directory names whose entries are executables (not spaced filenames in Pass 1) */
 const BINARY_DIRS = new Set(['bin', 'sbin', '.bin']);
 
+/** Dot-suffixes that routinely belong to directories/bundles rather than leaf files */
+const DIR_DOT_SUFFIXES = new Set([
+  'app', 'dev', 'noindex', 'd', 'git', 'bundle', 'framework', 'xcodeproj', 'xcworkspace',
+]);
+
 /** Common English words that indicate prose rather than a filename with spaces */
 const PROSE_STOP_WORDS = new Set([
   'is', 'was', 'are', 'were', 'not', 'in', 'on', 'at', 'to', 'for',
@@ -106,7 +111,7 @@ const WORD_CHAR = '[\\p{L}\\p{N}_]';
 const PATH_SEG = `(?:\\\\ |[\\p{L}\\p{N}_.\\-+@~])`;
 const PATH_BODY = `(?:\\\\ |[\\p{L}\\p{N}_.\\-+@~\\/])`;
 const COMBINED_PATTERN = new RegExp(
-  '(?:^|[\\s\'"({\\[,:=])(' +
+  '(?:^|[\\s\'"`({\\[,:=])(' +
     // Absolute or home paths: /foo/bar or ~/foo/bar
     `(?:~\\/|\\/)${PATH_BODY}+` +
     '|' +
@@ -121,7 +126,7 @@ const COMBINED_PATTERN = new RegExp(
     '|' +
     // Known extensionless filenames
     '(?:Makefile|Dockerfile|Containerfile|Vagrantfile|Procfile|Gemfile|Rakefile|Brewfile|Justfile|Taskfile|LICENSE|LICENCE|COPYING|AUTHORS|CONTRIBUTORS|CHANGELOG|CHANGES|HISTORY|NEWS|README|INSTALL|TODO|HACKING|configure|gradlew)' +
-  ')(?=[\\s\'"\\)\\],:;?!]|$)',
+  ')(?=[\\s\'"`\\)\\]},:;?!]|$)',
   'gu',
 );
 
@@ -150,6 +155,28 @@ function hasKnownExtensionStrict(path: string): boolean {
 
 function hasKnownExtension(path: string): boolean {
   return hasKnownExtensionStrict(path.replace(TRAILING_DELIM_RE, ''));
+}
+
+/**
+ * True when `path` ends with a plausible file extension outside `FILE_EXTENSIONS`
+ * (e.g. `.swift`, `.graphql`, `.proto`, `.zip`), excluding known directory suffixes
+ * such as `.app`, `.dev`, `.noindex`, `.d`. Used only at space-join boundaries (where
+ * mid-extension wraps cannot occur) and when `next` starts with a known project root dir.
+ */
+function hasPlausibleFileExtension(path: string): boolean {
+  const clean = path.replace(TRAILING_DELIM_RE, '');
+  const dot = clean.lastIndexOf('.');
+  if (dot === -1) return false;
+  const slash = clean.lastIndexOf('/');
+  if (dot <= slash + 1) return false; // ignore dotfiles like `.env`
+  const ext = clean.slice(dot + 1).toLowerCase();
+  if (DIR_DOT_SUFFIXES.has(ext)) return false;
+  return /^[a-z][a-z0-9]{0,7}$/.test(ext);
+}
+
+function startsWithCommonProjectDir(token: string): boolean {
+  const slash = token.indexOf('/');
+  return slash > 0 && COMMON_PROJECT_DIRS.has(token.slice(0, slash));
 }
 
 function isDotfile(path: string): boolean {
@@ -440,9 +467,16 @@ function hasUnclosedQuotedPath(trimmed: string): boolean {
       continue;
     }
     if (openQuote === null) {
-      if ((ch === '"' || ch === "'" || ch === '`') && (i === 0 || LEFT_BOUNDARY_RE.test(trimmed[i - 1]))) {
-        openQuote = ch;
-        openIdx = i;
+      if (ch === '"' || ch === "'" || ch === '`') {
+        // Skip runs of 2+ identical quotes (Markdown ``...`` / ``` fences, "", '')
+        if (trimmed[i + 1] === ch) {
+          while (i + 1 < trimmed.length && trimmed[i + 1] === ch) i++;
+          continue;
+        }
+        if (i === 0 || (LEFT_BOUNDARY_RE.test(trimmed[i - 1]) && trimmed[i - 1] !== ch)) {
+          openQuote = ch;
+          openIdx = i;
+        }
       }
     } else if (ch === openQuote) {
       openQuote = null;
@@ -496,9 +530,15 @@ function joinRelation(
   const spilledLeadingSpace = next.indent === margin + 1 && cur.endCol >= cols - 1;
   if (next.indent !== margin && !spilledLeadingSpace) return 'none';
 
-  // Unless a raw col-0 full-width wrap (e.g. `rg --color` highlighting a substring),
-  // require matching cell styles across the line break.
-  const rawFullWidth = cur.endCol >= cols && cur.indent === 0 && next.indent === 0;
+  // Full-width mid-token wrap: require strictly `cur.endCol >= cols` (or a 1-cell wide-char
+  // spacer with `next.firstContentCellWidth === 2`). Never concat lines that ended short of
+  // `cols`, which avoids corrupting `server.js` + `on` -> `server.json` or gluing separate paths.
+  const fullWidthWrap =
+    cur.endCol >= cols || (cur.endCol === cols - 1 && next.firstContentCellWidth === 2);
+
+  // Unless a raw col-0 full-width wrap (e.g. `rg --color` highlighting a substring,
+  // including wide-char wrap spacers), require matching cell styles across the line break.
+  const rawFullWidth = fullWidthWrap && cur.indent === 0 && next.indent === 0;
   if (!rawFullWidth && cur.lastStyle !== next.firstStyle) return 'none';
 
   const tailToken = getTailToken(cur.trimmed);
@@ -509,22 +549,18 @@ function joinRelation(
   // If the previous line ends with terminating punctuation, do not join
   if (LINE_END_TERMINATOR_RE.test(tailToken)) return 'none';
 
-  // Full-width mid-token wrap: require strictly `cur.endCol >= cols` (or a 1-cell wide-char
-  // spacer with `next.firstContentCellWidth === 2`). Never concat lines that ended short of
-  // `cols`, which avoids corrupting `server.js` + `on` -> `server.json` or gluing separate paths.
-  const fullWidthWrap =
-    cur.endCol >= cols || (cur.endCol === cols - 1 && next.firstContentCellWidth === 2);
-
   const sameNonDefaultStyle = !cur.lastIsDefault && cur.lastStyle === next.firstStyle;
   const inlineSpanActive =
     sameNonDefaultStyle &&
     (!cur.wholeLineStyled || !next.wholeLineStyled || !!ctx.inOpenedInlineSpan);
 
   // Helper for deciding whether a wrapped line ending in a known filename/extension
-  // genuinely continues onto `headToken` (e.g. `App.ts` + `x`, `foo.d` + `.ts`, `foo.ts` + `/sub`).
+  // genuinely continues onto `headToken` (e.g. `App.ts` + `x`, `App.ts` + `x:42:5`,
+  // `foo.d` + `.ts`, `foo.ts` + `/sub`).
   function extendsCompletedTail(): boolean {
+    const headNoLine = cleanHead.replace(LINE_SUFFIX_RE, '');
     const splitExt =
-      !cleanHead.includes('/') && !cleanHead.includes('.') && hasKnownExtension(cleanTail + cleanHead);
+      !headNoLine.includes('/') && !headNoLine.includes('.') && hasKnownExtension(cleanTail + headNoLine);
     return (
       splitExt ||
       (headToken.startsWith('.') && !startsNewPathRoot(headToken)) ||
@@ -534,7 +570,12 @@ function joinRelation(
 
   // --- Inline styled span continuation (e.g. Claude Code inline code) ---
   if (inlineSpanActive) {
-    if (spilledLeadingSpace) return 'space';
+    if (spilledLeadingSpace) {
+      if (hasKnownExtension(cleanTail) || hasPlausibleFileExtension(cleanTail) || isKnownFilename(cleanTail)) {
+        return 'none';
+      }
+      return 'space';
+    }
 
     const tailCompleted = hasKnownExtension(cleanTail) || isKnownFilename(cleanTail);
 
@@ -543,6 +584,9 @@ function joinRelation(
     if (fullWidthWrap || (!cur.trimmed.includes(' ') && cur.endCol >= 40)) {
       if (tailCompleted) {
         return extendsCompletedTail() ? 'concat' : 'none';
+      }
+      if (hasPlausibleFileExtension(cleanTail) && startsWithCommonProjectDir(headToken)) {
+        return 'none';
       }
       if (isSeparatePathStart(headToken)) {
         return 'none';
@@ -554,6 +598,7 @@ function joinRelation(
     if (
       !startsNewPathRoot(headToken) &&
       !tailCompleted &&
+      !hasPlausibleFileExtension(cleanTail) &&
       (startsNewPathRoot(cleanTail) || cleanTail.includes('/')) &&
       (cur.endCol + 1 + headToken.length > cols || headToken.includes('/') || hasKnownExtension(cleanHead))
     ) {
@@ -571,6 +616,7 @@ function joinRelation(
     if (
       !startsNewPathRoot(headToken) &&
       !hasKnownExtension(cleanTail) &&
+      !hasPlausibleFileExtension(cleanTail) &&
       !isKnownFilename(cleanTail) &&
       (startsNewPathRoot(cleanTail) || cleanTail.includes('/')) &&
       (headToken.includes('/') || hasKnownExtension(cleanHead))
@@ -598,6 +644,12 @@ function joinRelation(
     // only concat when `headToken` clearly extends that filename/path.
     if (hasKnownExtension(cleanTail)) {
       return extendsCompletedTail() ? 'concat' : 'none';
+    }
+
+    // Refuse gluing a completed non-allowlisted filename (`schema.graphql`) at exact `cols`
+    // to a new relative project path (`src/.../models.graphql`) on the next line.
+    if (hasPlausibleFileExtension(cleanTail) && startsWithCommonProjectDir(headToken)) {
+      return 'none';
     }
 
     const headPlausible =
@@ -628,6 +680,7 @@ function joinRelation(
   if (
     isAbsoluteOrHomePath(cleanTail) &&
     !hasKnownExtension(cleanTail) &&
+    !hasPlausibleFileExtension(cleanTail) &&
     !isKnownFilename(cleanTail) &&
     !startsNewPathRoot(headToken) &&
     !headToken.startsWith('-') &&
@@ -895,7 +948,12 @@ function hasOpenedInlineSpanAbove(
   for (let r = startIdx - 1; r >= 0 && startIdx - r <= MAX_SPAN_LINES; r--) {
     const anc = readRow(buffer, r, nullCell);
     if (!anc || !anc.trimmed || anc.lastIsDefault || anc.lastStyle !== style) break;
-    if (anc.contentMargin !== expectedIndent) break;
+    // Allow an intermediate `spilledLeadingSpace` row (`anc.indent === expectedIndent + 1`);
+    // the forward `joinRelation` verification below rejects any invalid indent step.
+    const validIndent =
+      anc.contentMargin === expectedIndent ||
+      (anc.wholeLineStyled && anc.indent === expectedIndent + 1);
+    if (!validIndent) break;
     chain.push(anc);
     if (!anc.wholeLineStyled) {
       foundOpener = true;
@@ -914,6 +972,23 @@ function hasOpenedInlineSpanAbove(
     if (join === 'none') return false;
   }
   return true;
+}
+
+/**
+ * Determine whether the trailing non-default style of `prefixRows` (`[...upRows, center]`)
+ * was opened mid-line by a `!wholeLineStyled` row anywhere in `prefixRows` (not only
+ * `topRow`, since an earlier wrapped prose row may precede the opener row).
+ */
+function activeInlineSpanStyleOf(prefixRows: RowInfo[]): string | null {
+  const tail = prefixRows[prefixRows.length - 1];
+  if (!tail || tail.lastIsDefault) return null;
+  const style = tail.lastStyle;
+  for (let i = prefixRows.length - 1; i >= 0; i--) {
+    const row = prefixRows[i];
+    if (row.lastIsDefault || row.lastStyle !== style) return null;
+    if (!row.wholeLineStyled) return style;
+  }
+  return null;
 }
 
 export interface DetectedFileLink {
@@ -949,13 +1024,15 @@ export function detectFileLinks(
     let expectedMargin: number | undefined;
     if (!cur.isWrapped && prev.indent === cur.indent + 1 && r > 0) {
       const prevPrev = readRow(buffer, r - 1, nullCell);
-      if (
-        prevPrev &&
-        prevPrev.contentMargin === cur.indent &&
-        prevPrev.endCol >= cols - 1 &&
-        joinRelation(prevPrev, prev, cols) !== 'none'
-      ) {
-        expectedMargin = prevPrev.contentMargin;
+      if (prevPrev && prevPrev.contentMargin === cur.indent && prevPrev.endCol >= cols - 1) {
+        const prevPrevInline =
+          !prevPrev.lastIsDefault &&
+          prevPrev.lastStyle === prev.firstStyle &&
+          (!prevPrev.wholeLineStyled ||
+            hasOpenedInlineSpanAbove(buffer, r - 1, prevPrev.lastStyle, prevPrev.contentMargin, cols, nullCell));
+        if (joinRelation(prevPrev, prev, cols, { inOpenedInlineSpan: prevPrevInline }) !== 'none') {
+          expectedMargin = prevPrev.contentMargin;
+        }
       }
     }
 
@@ -989,12 +1066,12 @@ export function detectFileLinks(
   upRows.reverse();
   upJoins.reverse();
 
-  // The top row of the group establishes the true block margin and whether an
-  // inline-code span was opened mid-line by a `!wholeLineStyled` row.
-  const topRow = upRows.length > 0 ? upRows[0] : center;
-  const blockMargin = topRow.contentMargin;
-  const blockInlineSpanStyle =
-    !topRow.wholeLineStyled && !topRow.lastIsDefault ? topRow.lastStyle : null;
+  // The top row of the group establishes the true block margin, while any `!wholeLineStyled`
+  // row in `[...upRows, center]` ending in the current non-default style establishes an
+  // opened inline-code span for the downward walk.
+  const prefixRows = [...upRows, center];
+  const blockMargin = prefixRows[0].contentMargin;
+  const blockInlineSpanStyle = activeInlineSpanStyleOf(prefixRows);
 
   // Walk downward to find the end of the wrapped group
   const downRows: RowInfo[] = [];
@@ -1110,7 +1187,12 @@ export function detectFileLinks(
   for (const quoteChar of ['"', "'", '`'] as const) {
     for (let i = 0; i < text.length; i++) {
       if (text[i] !== quoteChar) continue;
-      if (i > 0 && !LEFT_BOUNDARY_RE.test(text[i - 1])) continue;
+      // Skip runs of 2+ identical quotes (Markdown ``...`` / ``` fences, "", '')
+      if (text[i + 1] === quoteChar) {
+        while (i + 1 < text.length && text[i + 1] === quoteChar) i++;
+        continue;
+      }
+      if (i > 0 && (!LEFT_BOUNDARY_RE.test(text[i - 1]) || text[i - 1] === quoteChar)) continue;
 
       let closeIdx = -1;
       for (let j = i + 1; j < text.length; j++) {
@@ -1166,6 +1248,7 @@ export function detectFileLinks(
       let currentPath = rawPath;
       while (
         !hasKnownExtensionStrict(currentPath) &&
+        !hasPlausibleFileExtension(currentPath) &&
         !isKnownFilenameStrict(currentPath) &&
         !currentPath.endsWith('.')
       ) {
