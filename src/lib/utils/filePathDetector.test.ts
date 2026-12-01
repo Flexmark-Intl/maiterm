@@ -500,4 +500,271 @@ describe('detectFileLinks', () => {
       'Makefile',
     ]);
   });
+
+  // --- Regression tests for Round 1 code review findings ---
+
+  it('does NOT split multi-colored paths from fd/vitest/rg/grep (Finding #1)', () => {
+    const cols = 120;
+    const DIM = 0x565f89;
+    const RED = 0xf7768e;
+    const MAGENTA = 0xbb9af7;
+
+    const buf = makeBuffer(
+      [
+        // fd/vitest dimmed dir + default filename
+        { spans: [{ text: 'src/lib/utils/', fg: DIM }, { text: 'filePathDetector.ts' }] },
+        // fd/eza dir in one color + filename in another color
+        { spans: [{ text: 'src/lib/utils/', fg: ACCENT }, { text: 'screenshot.png', fg: MAGENTA }] },
+        // rg/grep highlighting match inside a path
+        { spans: [{ text: 'Checking /Users/me/proj/my' }, { text: 'app.ts', fg: RED }] },
+        { spans: [{ text: '/Users/me/proj/' }, { text: 'lib/utils', fg: RED }, { text: '/openFile.ts' }] },
+      ],
+      cols,
+    );
+
+    expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual(['src/lib/utils/filePathDetector.ts']);
+    expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(['src/lib/utils/screenshot.png']);
+    expect(detectFileLinks(buf, 3, cols).map((l) => l.text)).toEqual(['/Users/me/proj/myapp.ts']);
+    expect(detectFileLinks(buf, 4, cols).map((l) => l.text)).toEqual(['/Users/me/proj/lib/utils/openFile.ts']);
+  });
+
+  it('does NOT concatenate consecutive independent styled or near-edge path lines (Finding #2)', () => {
+    // 2a: colored relative paths >= 40 chars and non-allowlisted extensions
+    const bufA = makeBuffer(
+      [
+        { spans: [{ text: 'src/lib/components/terminal/TerminalPane.svelte', fg: ACCENT }] },
+        { spans: [{ text: 'src/lib/components/terminal/TerminalTabs.svelte', fg: ACCENT }] },
+        { spans: [{ text: '/Users/dprusak/DATA/IDE/maiTerm/api/schema.graphql', fg: ACCENT }] },
+        { spans: [{ text: '/Users/dprusak/DATA/IDE/maiTerm/api/models.graphql', fg: ACCENT }] },
+      ],
+      120,
+    );
+    expect(detectFileLinks(bufA, 1, 120).map((l) => l.text)).toEqual(['src/lib/components/terminal/TerminalPane.svelte']);
+    expect(detectFileLinks(bufA, 2, 120).map((l) => l.text)).toEqual(['src/lib/components/terminal/TerminalTabs.svelte']);
+    expect(detectFileLinks(bufA, 3, 120).map((l) => l.text)).toEqual(['/Users/dprusak/DATA/IDE/maiTerm/api/schema.graphql']);
+    expect(detectFileLinks(bufA, 4, 120).map((l) => l.text)).toEqual(['/Users/dprusak/DATA/IDE/maiTerm/api/models.graphql']);
+
+    // 2b: colored dir listings, ./ paths, dotfiles, extensionless dirs
+    const bufB = makeBuffer(
+      [
+        { spans: [{ text: 'src/', fg: ACCENT }] },
+        { spans: [{ text: 'docs/', fg: ACCENT }] },
+        { spans: [{ text: 'website/', fg: ACCENT }] },
+        { spans: [{ text: './foo.ts', fg: ACCENT }] },
+        { spans: [{ text: './bar.ts', fg: ACCENT }] },
+        { spans: [{ text: '.bashrc', fg: ACCENT }] },
+        { spans: [{ text: '.zshrc', fg: ACCENT }] },
+        { spans: [{ text: '/Users/me/dir1', fg: ACCENT }] },
+        { spans: [{ text: '/Users/me/dir2', fg: ACCENT }] },
+      ],
+      80,
+    );
+    // Colored bare dir names (`src/`, `docs/`, `website/`) must NOT be glued into `src/docs/website/`
+    expect(detectFileLinks(bufB, 1, 80)).toEqual([]);
+    expect(detectFileLinks(bufB, 2, 80)).toEqual([]);
+    expect(detectFileLinks(bufB, 3, 80)).toEqual([]);
+    expect(detectFileLinks(bufB, 4, 80).map((l) => l.text)).toEqual(['./foo.ts']);
+    expect(detectFileLinks(bufB, 5, 80).map((l) => l.text)).toEqual(['./bar.ts']);
+    expect(detectFileLinks(bufB, 6, 80).map((l) => l.text)).toEqual(['.bashrc']);
+    expect(detectFileLinks(bufB, 8, 80).map((l) => l.text)).toEqual(['/Users/me/dir1']);
+
+    // 2c & 2d: near-edge (cols-2 / cols-1) styled & unstyled completed files
+    const p1 = '/Users/dprusak/DATA/IDE/maiTerm/src/lib/utils/openFile.ts';
+    const p2 = '/Users/dprusak/DATA/IDE/maiTerm/src/lib/utils/pathForm.ts';
+    const bufC = makeBuffer(
+      [
+        { spans: [{ text: '  ' }, { text: p1, fg: ACCENT }] },
+        { spans: [{ text: '  ' }, { text: p2, fg: ACCENT }] },
+      ],
+      p1.length + 3,
+    );
+    expect(detectFileLinks(bufC, 1, p1.length + 3).map((l) => l.text)).toEqual([p1]);
+    expect(detectFileLinks(bufC, 2, p1.length + 3).map((l) => l.text)).toEqual([p2]);
+
+    const bufD = makeBuffer([p1, p2], p1.length + 2);
+    expect(detectFileLinks(bufD, 1, p1.length + 2).map((l) => l.text)).toEqual([p1]);
+    expect(detectFileLinks(bufD, 2, p1.length + 2).map((l) => l.text)).toEqual([p2]);
+
+    const bufE = makeBuffer([p1, 'src/lib/utils/pathForm.ts'], p1.length + 2);
+    expect(detectFileLinks(bufE, 1, p1.length + 2).map((l) => l.text)).toEqual([p1]);
+    expect(detectFileLinks(bufE, 2, p1.length + 2).map((l) => l.text)).toEqual(['src/lib/utils/pathForm.ts']);
+  });
+
+  it('strips trailing punctuation, :line suffixes, and separates delimiter-joined styled tokens (Finding #3)', () => {
+    const cols = 120;
+    const buf = makeBuffer(
+      [
+        { spans: [{ text: 'See ' }, { text: 'src/app.ts:42.', fg: ACCENT }] },
+        { spans: [{ text: 'See ' }, { text: 'src/app.ts:42:5:', fg: ACCENT }] },
+        { spans: [{ text: 'See ' }, { text: 'package.json:', fg: ACCENT }, { text: ' ok' }] },
+        { spans: [{ text: 'See ' }, { text: 'Makefile,', fg: ACCENT }, { text: ' foo.ts?' }] },
+        { spans: [{ text: 'See ' }, { text: 'foo.ts)', fg: ACCENT }] },
+        { spans: [{ text: 'Host ' }, { text: 'user@host:/home/me/a.ts', fg: ACCENT }] },
+        { spans: [{ text: 'Err ' }, { text: 'error:/tmp/a.ts', fg: ACCENT }] },
+        { spans: [{ text: 'Both ' }, { text: 'a/b.ts,c/d.ts', fg: ACCENT }] },
+        { spans: [{ text: 'Both ' }, { text: '(a/dir),(c/dir)', fg: ACCENT }] },
+      ],
+      cols,
+    );
+
+    expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual(['src/app.ts']);
+    expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(['src/app.ts']);
+    expect(detectFileLinks(buf, 3, cols).map((l) => l.text)).toEqual(['package.json']);
+    expect(detectFileLinks(buf, 4, cols).map((l) => l.text)).toEqual(['Makefile', 'foo.ts']);
+    expect(detectFileLinks(buf, 5, cols).map((l) => l.text)).toEqual(['foo.ts']);
+    expect(detectFileLinks(buf, 6, cols).map((l) => l.text)).toEqual(['/home/me/a.ts']);
+    expect(detectFileLinks(buf, 7, cols).map((l) => l.text)).toEqual(['/tmp/a.ts']);
+    expect(detectFileLinks(buf, 8, cols).map((l) => l.text)).toEqual(['a/b.ts', 'c/d.ts']);
+    expect(detectFileLinks(buf, 9, cols).map((l) => l.text)).toEqual(['a/dir', 'c/dir']);
+  });
+
+  it('does NOT over-merge multi-word styled spans, tabular rows, or inline commands (Finding #4)', () => {
+    const cols = 120;
+    const buf = makeBuffer(
+      [
+        { spans: [{ text: 'Refs: ' }, { text: 'src/a.ts:10:5 src/b.ts:20:3', fg: ACCENT }] },
+        { spans: [{ text: 'Run ' }, { text: './node_modules/.bin/vitest src/foo.test.ts', fg: ACCENT }] },
+        { spans: [{ text: 'src/dir     src/file.ts', fg: GREEN }] },
+        { spans: [{ text: '/Users/dprusak/dir failed src/error.log', fg: GREEN }] },
+        { spans: [{ text: 'src/old/dir → src/new/file.ts', fg: GREEN }] },
+        { spans: [{ text: 'Note: ' }, { text: 'src/foo/bar imports baz.ts', fg: ACCENT }] },
+      ],
+      cols,
+    );
+
+    expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual(['src/a.ts', 'src/b.ts']);
+    expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(['./node_modules/.bin/vitest', 'src/foo.test.ts']);
+    expect(detectFileLinks(buf, 3, cols).map((l) => l.text)).toEqual(['src/dir', 'src/file.ts']);
+    expect(detectFileLinks(buf, 4, cols).map((l) => l.text)).toEqual(['/Users/dprusak/dir', 'src/error.log']);
+    expect(detectFileLinks(buf, 5, cols).map((l) => l.text)).toEqual(['src/old/dir', 'src/new/file.ts']);
+    expect(detectFileLinks(buf, 6, cols).map((l) => l.text)).toEqual(['src/foo/bar', 'baz.ts']);
+  });
+
+  it('stitches 3+ line wraps with spilledLeadingSpace when hovering any of the 3 rows (Finding #5)', () => {
+    const row0 = 'Path is /Users/dprusak/Library/Application';
+    const cols = row0.length; // 42
+    const row1 = ' Support/com.aiterm.app/accounts/claude/aa';
+    const row2 = 'bbbbbbbbbbbb/tool-results/screenshot.png';
+    const expected = '/Users/dprusak/Library/Application Support/com.aiterm.app/accounts/claude/aabbbbbbbbbbbb/tool-results/screenshot.png';
+
+    const buf = makeBuffer([row0, row1, row2], cols);
+    for (const lineNum of [1, 2, 3]) {
+      const links = detectFileLinks(buf, lineNum, cols);
+      expect(links).toHaveLength(1);
+      expect(links[0].text).toBe(expected);
+      expect(links[0].range).toEqual({
+        start: { x: 9, y: 1 },
+        end: { x: row2.length, y: 3 },
+      });
+    }
+  });
+
+  it('handles native isWrapped wide-char wrap spacers and multi-space padding accurately (Finding #6)', () => {
+    // Wide char wrapped early: cols = 15, `/Users/me/dir/` is 14 cols, col 14 blank spacer,
+    // next row starts with 2-cell CJK `中`
+    const colsA = 15;
+    const bufA = makeBuffer(
+      [
+        { spans: [{ text: '/Users/me/dir/' }], isWrapped: false },
+        { spans: [{ text: '中文.md' }], isWrapped: true },
+      ],
+      colsA,
+    );
+    expect(detectFileLinks(bufA, 1, colsA).map((l) => l.text)).toEqual(['/Users/me/dir/中文.md']);
+
+    // Multi-space padding (e.g. printf "%-40s%s") must NOT collapse to 1 space and merge
+    const colsB = 40;
+    const bufB = makeBuffer(
+      [
+        { spans: [{ text: '/Users/me/Application' }], isWrapped: false },
+        { spans: [{ text: 'Support/foo.png' }], isWrapped: true },
+      ],
+      colsB,
+    );
+    expect(detectFileLinks(bufB, 1, colsB).map((l) => l.text)).toEqual(['/Users/me/Application']);
+    expect(detectFileLinks(bufB, 2, colsB).map((l) => l.text)).toEqual(['Support/foo.png']);
+  });
+
+  it('handles contractions before single-quoted paths and nested quotes in Pass 2 (Finding #7)', () => {
+    const cols = 140;
+    const buf = makeBuffer(
+      [
+        "Don't edit '/Users/me/My Folder/My Photo.png' directly",
+        "It's in '/Users/me/My Folder/a.png' and '/Users/me/My Folder/b.png'",
+        "I've saved 'docs/My Notes/plan.md' here.",
+        `Error: "cannot open '/Users/me/My Folder/My Photo.png' now"`,
+      ],
+      cols,
+    );
+
+    expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual(['/Users/me/My Folder/My Photo.png']);
+    expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual([
+      '/Users/me/My Folder/a.png',
+      '/Users/me/My Folder/b.png',
+    ]);
+    expect(detectFileLinks(buf, 3, cols).map((l) => l.text)).toEqual(['docs/My Notes/plan.md']);
+    expect(detectFileLinks(buf, 4, cols).map((l) => l.text)).toEqual(['/Users/me/My Folder/My Photo.png']);
+  });
+
+  it('stops Pass 3 space-continuation before ?/!, prose and/or, and shell multi-arg commands (Finding #8)', () => {
+    const cols = 140;
+    const buf = makeBuffer(
+      [
+        'Is /Users/me/Library/Application Support/foo.png?',
+        'See /Users/me/Library/Application Support/foo.png!',
+        'Check /Users/me/project and/or run tests',
+        'ls /Users/me/dir src/app.ts',
+        'rm -rf /tmp/build dist/out',
+        'diff -U 3 /tmp/a src/b.ts',
+        'rsync -e ssh /tmp/a dest/b',
+        'git add /tmp/dir src/a.ts',
+        'cp /tmp/a /tmp/b src/c.ts',
+        'tar -cf /tmp/out src/a.ts',
+      ],
+      cols,
+    );
+
+    expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual(['/Users/me/Library/Application Support/foo.png']);
+    expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(['/Users/me/Library/Application Support/foo.png']);
+    expect(detectFileLinks(buf, 3, cols).map((l) => l.text)).toEqual(['/Users/me/project', 'and/or']);
+    expect(detectFileLinks(buf, 4, cols).map((l) => l.text)).toEqual(['/Users/me/dir', 'src/app.ts']);
+    expect(detectFileLinks(buf, 5, cols).map((l) => l.text)).toEqual(['/tmp/build', 'dist/out']);
+    expect(detectFileLinks(buf, 6, cols).map((l) => l.text)).toEqual(['/tmp/a', 'src/b.ts']);
+    expect(detectFileLinks(buf, 7, cols).map((l) => l.text)).toEqual(['/tmp/a', 'dest/b']);
+    expect(detectFileLinks(buf, 8, cols).map((l) => l.text)).toEqual(['/tmp/dir', 'src/a.ts']);
+    expect(detectFileLinks(buf, 9, cols).map((l) => l.text)).toEqual(['/tmp/a', '/tmp/b', 'src/c.ts']);
+    expect(detectFileLinks(buf, 10, cols).map((l) => l.text)).toEqual(['/tmp/out', 'src/a.ts']);
+  });
+
+  it('does NOT match CLI flags with slashes or +/- as relative file paths (Finding #9)', () => {
+    const cols = 120;
+    const buf = makeBuffer(
+      [
+        'gcc -I/usr/include -L/usr/lib main.c',
+        'foo --config/bar tolerance +/- 5%',
+      ],
+      cols,
+    );
+
+    expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual(['main.c']);
+    expect(detectFileLinks(buf, 2, cols)).toEqual([]);
+  });
+
+  it('skips path-like substrings inside URLs with commas, parens, or assignments', () => {
+    const cols = 140;
+    const buf = makeBuffer(
+      [
+        'url=https://example.com:8080/api/v1',
+        'https://cdn.example.com/image/upload/w_800,h_600/photo.png',
+        'https://example.com/docs/(a/guide.md)',
+        's3://my-bucket/a,b/data.csv',
+      ],
+      cols,
+    );
+
+    expect(detectFileLinks(buf, 1, cols)).toEqual([]);
+    expect(detectFileLinks(buf, 2, cols)).toEqual([]);
+    expect(detectFileLinks(buf, 3, cols)).toEqual([]);
+    expect(detectFileLinks(buf, 4, cols)).toEqual([]);
+  });
 });

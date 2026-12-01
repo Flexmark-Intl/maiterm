@@ -31,11 +31,26 @@ const MAX_SPAN_LINES = 10;
 const MAX_SPAN_CHARS = 2048;
 
 /**
- * Shell commands that routinely take two adjacent path arguments (`cp /a/b c/d`).
- * Used to avoid merging two separate unquoted paths across a space.
+ * Shell commands that take multiple space-separated path arguments.
+ * Unquoted paths on lines starting with these commands are never merged across spaces.
  */
-const TWO_ARG_COMMANDS = new Set([
-  'cp', 'mv', 'ln', 'diff', 'rsync', 'scp', 'install', 'git',
+const MULTI_ARG_COMMANDS = new Set([
+  'cp', 'mv', 'ln', 'ls', 'rm', 'diff', 'rsync', 'scp', 'tar', 'install',
+  'git', 'cat', 'head', 'tail', 'less', 'open', 'find', 'chmod', 'chown',
+  'mkdir', 'rmdir', 'touch', 'grep', 'rg', 'fd', 'wc', 'stat', 'file',
+]);
+
+/** Common lowercase top-level project/system dirs that indicate a separate relative path arg */
+const COMMON_PROJECT_DIRS = new Set([
+  'src', 'lib', 'dist', 'build', 'out', 'test', 'tests', 'spec', 'docs',
+  'bin', 'pkg', 'packages', 'app', 'apps', 'cmd', 'internal', 'node_modules',
+  'target', 'vendor', 'public', 'assets', 'scripts', 'config', 'dest',
+]);
+
+/** Top-level POSIX root directories that indicate a new absolute path rather than a continuation */
+const COMMON_ROOT_DIRS = new Set([
+  'Users', 'home', 'tmp', 'var', 'etc', 'opt', 'usr', 'bin', 'sbin',
+  'Library', 'System', 'Applications', 'Volumes', 'private', 'proc', 'dev', 'mnt',
 ]);
 
 /** Common English words that indicate prose rather than a filename with spaces */
@@ -62,17 +77,26 @@ const STRUCTURAL_PREFIX_RE = /^(?:[●•◦▪▸▹*+>│├└─$%❯]|\d+[.
 /** Bullet / list prefix whose trailing column defines continuation indent */
 const LIST_INDENT_RE = /^([ ]*(?:[●•◦▪▸▹\-*+>]|\d+[.)])[ ]+)/;
 
+/** Optional shell prompt prefix stripped when checking whether a line is a shell command */
+const SHELL_PROMPT_PREFIX_RE = /^(?:[^\s]*[$%❯#]\s+)/;
+
 /** Leading wrapper punctuation stripped when classifying a token at line end */
 const LEADING_DELIM_RE = /^['"`(\[{]+/;
 
-/** Trailing punctuation stripped when checking whether a token is a filename/extension */
+/** Trailing punctuation stripped when classifying a token at line start */
 const TRAILING_DELIM_RE = /[`'".,;:\)\]}?!]+$/;
 
 /** Characters that terminate a path token at the end of a line */
 const LINE_END_TERMINATOR_RE = /[,;)\]}'"`?!:]$/;
 
-/** Characters that cannot appear in a file path */
-const DISALLOWED_PATH_CHARS_RE = /[\t|;&<>$`]/;
+/** Characters that cannot appear inside a delimited file path */
+const DISALLOWED_PATH_CHARS_RE = /[\t|;&<>$`=:?,!→←⇒•·]/;
+
+/** Characters that may appear immediately before a Pass 1 styled run (token boundary) */
+const LEFT_BOUNDARY_RE = /[\s'"({\[,:=]/;
+
+/** Characters that may appear immediately after a Pass 1 styled run (token boundary) */
+const RIGHT_BOUNDARY_RE = /[\s'"\)\]},;:?!]/;
 
 /**
  * Single pre-compiled regex combining all file path patterns.
@@ -81,49 +105,60 @@ const DISALLOWED_PATH_CHARS_RE = /[\t|;&<>$`]/;
  *
  * Allows backslash-escaped spaces (`\ `) inside paths, plus `+`, `@`, and `~`
  * (for SvelteKit `+page.svelte`, scoped `@pkg/name`, and iCloud `com~apple~CloudDocs`).
+ * Relative `dir/file` paths must start with `[\w@]` (never `-` or `+`), avoiding
+ * CLI flags like `-I/usr/include` and symbolic tokens like `+/-`.
  *
  * Note: ls -l output is NOT handled here. The `l` shell function emits
  * OSC 8 hyperlinks which xterm.js handles natively via linkHandler.
  */
-const PATH_SEG = '(?:\\\\ |[\\w.\\-+@~])';
-const PATH_BODY = `(?:\\\\ |[\\w.\\-+@~\\/])`;
+const WORD_CHAR = '[\\p{L}\\p{N}_]';
+const PATH_SEG = `(?:\\\\ |[\\p{L}\\p{N}_.\\-+@~])`;
+const PATH_BODY = `(?:\\\\ |[\\p{L}\\p{N}_.\\-+@~\\/])`;
 const COMBINED_PATTERN = new RegExp(
-  '(?:^|[\\s\'"({\\[,:])(' +
+  '(?:^|[\\s\'"({\\[,:=])(' +
     // Absolute or home paths: /foo/bar or ~/foo/bar
     `(?:~\\/|\\/)${PATH_BODY}+` +
     '|' +
-    // Relative paths: ./foo, ../foo, or dir/file patterns
-    `\\.\\.\\/${PATH_BODY}+|\\.\\/${PATH_BODY}+|${PATH_SEG}+\\/${PATH_BODY}+` +
+    // Relative paths: ./foo, ../foo, or dir/file patterns (leading word char or @)
+    `\\.\\.\\/${PATH_BODY}+|\\.\\/${PATH_BODY}+|[\\p{L}\\p{N}_@]${PATH_SEG}*\\/${PATH_BODY}+` +
     '|' +
     // Bare filenames with extension: package.json, CHANGELOG.md, +page.svelte
-    `[.\\w+]${PATH_SEG}*\\.\\w+` +
+    `[.\\p{L}\\p{N}_+]${PATH_SEG}*\\.${WORD_CHAR}+` +
     '|' +
     // Dotfiles without extension: .gitignore, .bashrc, .env
     '\\.[a-zA-Z][\\w.\\-]*' +
     '|' +
     // Known extensionless filenames
     '(?:Makefile|Dockerfile|Containerfile|Vagrantfile|Procfile|Gemfile|Rakefile|Brewfile|Justfile|Taskfile|LICENSE|LICENCE|COPYING|AUTHORS|CONTRIBUTORS|CHANGELOG|CHANGES|HISTORY|NEWS|README|INSTALL|TODO|HACKING|configure|gradlew)' +
-  ')(?=[\\s\'"\\)\\],:;]|$)',
-  'g',
+  ')(?=[\\s\'"\\)\\],:;?!]|$)',
+  'gu',
 );
 
-/** Continuation segment immediately following a single space in an unquoted absolute path */
-const SPACE_CONTINUATION_RE = /^ ([^\s\/'"()\[\]{},;:<>|&`\\-][^\s\/'"()\[\]{},;:<>|&`]*\/(?:\\ |[^\s'"()\[\]{},;:<>|&`])+)/;
-
-/** Quoted path spans (`"..."`, `'...'`, `` `...` ``) for paths containing spaces */
-const QUOTED_SPAN_RE = /"([^"\n]{3,}?)"|'([^'\n]{3,}?)'|`([^`\n]{3,}?)`/g;
+/**
+ * TitleCase directory continuation immediately following a single space in an unquoted
+ * unstyled absolute path (e.g. `Application Support/com.aiterm.app/...`,
+ * `Mobile Documents/iCloud Drive/...`). Excludes `?` and `!` so trailing sentence
+ * punctuation is never swallowed.
+ */
+const SPACE_CONTINUATION_RE = /^ ([A-Z][^\s\/'"()\[\]{},;:<>|&`?!\\-]*\/(?:\\ |[^\s'"()\[\]{},;:<>|&`?!])+)/;
 
 /** Trailing `:line`, `:line:col`, or `:line-line` suffix */
 const LINE_SUFFIX_RE = /:\d+(?:[:\-]\d+)*$/;
 
-function hasKnownExtension(path: string): boolean {
-  const clean = path.replace(TRAILING_DELIM_RE, '');
-  const dot = clean.lastIndexOf('.');
+/** Trailing sentence/list punctuation stripped from delimited spans */
+const TRAILING_PUNCT_RE = /[.,;:?!]+$/;
+
+function hasKnownExtensionStrict(path: string): boolean {
+  const dot = path.lastIndexOf('.');
   if (dot === -1) return false;
-  const slash = clean.lastIndexOf('/');
+  const slash = path.lastIndexOf('/');
   if (dot < slash) return false;
-  const ext = clean.slice(dot + 1).toLowerCase();
+  const ext = path.slice(dot + 1).toLowerCase();
   return FILE_EXTENSIONS.has(ext);
+}
+
+function hasKnownExtension(path: string): boolean {
+  return hasKnownExtensionStrict(path.replace(TRAILING_DELIM_RE, ''));
 }
 
 function isDotfile(path: string): boolean {
@@ -131,17 +166,20 @@ function isDotfile(path: string): boolean {
   return name.startsWith('.') && name.length > 1 && name !== '..';
 }
 
-function isKnownFilename(path: string): boolean {
-  const clean = path.replace(TRAILING_DELIM_RE, '');
-  const name = clean.includes('/') ? clean.split('/').pop()! : clean;
+function isKnownFilenameStrict(path: string): boolean {
+  const name = path.includes('/') ? path.split('/').pop()! : path;
   return KNOWN_FILENAMES.has(name);
+}
+
+function isKnownFilename(path: string): boolean {
+  return isKnownFilenameStrict(path.replace(TRAILING_DELIM_RE, ''));
 }
 
 function isLikelyFile(path: string): boolean {
   if (path.startsWith('//')) return false;
-  if (hasKnownExtension(path)) return true;
+  if (hasKnownExtensionStrict(path)) return true;
   if (isDotfile(path)) return true;
-  if (isKnownFilename(path)) return true;
+  if (isKnownFilenameStrict(path)) return true;
   if (path.includes('/')) return true;
   return false;
 }
@@ -159,25 +197,31 @@ function startsNewPathRoot(token: string): boolean {
   );
 }
 
+function isCommonAbsoluteRoot(token: string): boolean {
+  if (!token.startsWith('/')) return false;
+  const rest = token.slice(1);
+  const slash = rest.indexOf('/');
+  const first = slash === -1 ? rest : rest.slice(0, slash);
+  return COMMON_ROOT_DIRS.has(first);
+}
+
+function isTitleOrBrandSegment(seg: string): boolean {
+  return /^[A-Z]|^[a-z][A-Z]/.test(seg);
+}
+
 function isKnownSpacedDirBreak(tailToken: string, headToken: string): boolean {
   const tailSeg = tailToken.includes('/') ? tailToken.slice(tailToken.lastIndexOf('/') + 1) : tailToken;
   const headSeg = headToken.includes('/') ? headToken.slice(0, headToken.indexOf('/')) : headToken;
   return KNOWN_SPACED_DIR_PAIRS.some(([a, b]) => tailSeg === a && headSeg === b);
 }
 
-function isPrecededByTwoArgCommand(text: string, pathStartIdx: number): boolean {
-  const before = text.slice(0, pathStartIdx).trimEnd();
-  if (!before) return false;
-  // Walk back past CLI flags (e.g. `cp -r`, `ln -sf`, `diff -u`) to the command word
-  const tokens = before.split(/\s+/);
-  for (let i = tokens.length - 1; i >= 0; i--) {
-    const tok = tokens[i];
-    if (tok.startsWith('-')) continue;
-    // Strip leading prompt or command path (e.g. `/bin/cp`)
-    const base = tok.includes('/') ? tok.slice(tok.lastIndexOf('/') + 1) : tok;
-    return TWO_ARG_COMMANDS.has(base);
-  }
-  return false;
+function startsWithShellCommand(linePrefix: string): boolean {
+  const cleaned = linePrefix.trimStart().replace(SHELL_PROMPT_PREFIX_RE, '');
+  if (!cleaned) return false;
+  const sp = cleaned.indexOf(' ');
+  const first = sp === -1 ? cleaned : cleaned.slice(0, sp);
+  const base = first.includes('/') ? first.slice(first.lastIndexOf('/') + 1) : first;
+  return MULTI_ARG_COMMANDS.has(base);
 }
 
 function unescapePathSpaces(path: string): string {
@@ -193,6 +237,50 @@ function cellStyleKey(cell: IBufferCell): { key: string; isDefault: boolean } {
   return { key: `${fgMode}:${fg}|${bgMode}:${bg}`, isDefault };
 }
 
+function hasBalancedBrackets(s: string): boolean {
+  const stack: string[] = [];
+  const openToClose: Record<string, string> = { '(': ')', '[': ']', '{': '}' };
+  const closers = new Set([')', ']', '}']);
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (openToClose[ch]) {
+      stack.push(openToClose[ch]);
+    } else if (closers.has(ch)) {
+      if (stack.length === 0 || stack[stack.length - 1] !== ch) return false;
+      stack.pop();
+    }
+  }
+  return stack.length === 0;
+}
+
+/** True when the delimiter at `s` actually pairs with the closing delimiter at `e - 1` */
+function outerPairMatches(text: string, s: number, e: number): boolean {
+  if (e - s < 2) return false;
+  const open = text[s];
+  const close = text[e - 1];
+  if (open === '"' || open === "'" || open === '`') {
+    if (close !== open) return false;
+    // Must not contain another unescaped instance of the same quote inside
+    for (let i = s + 1; i < e - 1; i++) {
+      if (text[i] === '\\' && open === '"') {
+        i++;
+        continue;
+      }
+      if (text[i] === open) return false;
+    }
+    return true;
+  }
+  const bracketClose: Record<string, string> = { '(': ')', '[': ']', '{': '}' };
+  if (bracketClose[open] !== close) return false;
+  let depth = 0;
+  for (let i = s; i < e; i++) {
+    if (text[i] === open) depth++;
+    else if (text[i] === close) depth--;
+    if (depth === 0 && i < e - 1) return false;
+  }
+  return depth === 0;
+}
+
 interface RowInfo {
   row: number;
   raw: string;
@@ -201,6 +289,7 @@ interface RowInfo {
   contentMargin: number;
   trimmed: string;
   endCol: number;
+  firstCellWidth: number;
   cellCols: number[];
   cellWidths: number[];
   cellStyles: string[];
@@ -213,7 +302,7 @@ interface RowInfo {
   wholeLineStyled: boolean;
 }
 
-type JoinKind = 'none' | 'concat' | 'space';
+type JoinKind = 'none' | 'concat' | 'space' | 'multi-space';
 
 function readRow(buffer: IBuffer, row: number, nullCell: IBufferCell): RowInfo | null {
   const line: IBufferLine | undefined = buffer.getLine(row);
@@ -229,11 +318,13 @@ function readRow(buffer: IBuffer, row: number, nullCell: IBufferCell): RowInfo |
 
   let lastNonSpaceStrLen = 0;
   let endCol = 0;
+  let firstCellWidth = 1;
 
   for (let col = 0; col < line.length; col++) {
     const cell = line.getCell(col, nullCell);
     if (!cell) break;
     const width = cell.getWidth();
+    if (col === 0 && width > 0) firstCellWidth = width;
     if (width === 0) continue; // trailing spacer of a wide character
 
     const ch = cell.getChars() || ' ';
@@ -289,6 +380,7 @@ function readRow(buffer: IBuffer, row: number, nullCell: IBufferCell): RowInfo |
     contentMargin,
     trimmed,
     endCol,
+    firstCellWidth,
     cellCols,
     cellWidths,
     cellStyles,
@@ -325,7 +417,7 @@ function hasUnclosedQuotedPath(trimmed: string): boolean {
       continue;
     }
     if (openQuote === null) {
-      if ((ch === '"' || ch === "'" || ch === '`') && (i === 0 || /[\s({\[,:]/.test(trimmed[i - 1]))) {
+      if ((ch === '"' || ch === "'" || ch === '`') && (i === 0 || LEFT_BOUNDARY_RE.test(trimmed[i - 1]))) {
         openQuote = ch;
         openIdx = i;
       }
@@ -341,20 +433,36 @@ function hasUnclosedQuotedPath(trimmed: string): boolean {
 
 /**
  * Determine whether `next` is a wrapped continuation of `cur` and whether
- * the join needs an inserted space (`'space'`) or direct concatenation (`'concat'`).
+ * the join needs an inserted space (`'space'`), multiple spaces (`'multi-space'`),
+ * or direct concatenation (`'concat'`).
+ *
+ * `expectedMargin`, when supplied (e.g. from the top row of a block), overrides
+ * `cur.contentMargin` so a mid-block spilled-leading-space row does not shift
+ * the margin for subsequent wrapped lines.
  */
-function joinRelation(cur: RowInfo, next: RowInfo, cols: number): JoinKind {
+function joinRelation(
+  cur: RowInfo,
+  next: RowInfo,
+  cols: number,
+  expectedMargin?: number,
+): JoinKind {
   if (!cur.trimmed || !next.trimmed) return 'none';
 
   // Native xterm soft wrap (preserved when xterm itself wraps text)
   if (next.isWrapped) {
-    return cur.endCol < cols ? 'space' : 'concat';
+    if (cur.endCol >= cols) return 'concat';
+    // A wide character that didn't fit at `cols - 1` leaves a 1-cell blank spacer
+    // and starts at col 0 of `next` with width 2 — no space existed in the stream.
+    if (cur.endCol === cols - 1 && next.firstCellWidth === 2) return 'concat';
+    // Single trailing space vs multi-space padding (preserve multi-space so
+    // tabular/padded columns cannot be merged as a single-space path).
+    return cur.endCol === cols - 1 ? 'space' : 'multi-space';
   }
 
   // New list item, prompt, or box-drawing line is never a continuation
   if (STRUCTURAL_PREFIX_RE.test(next.trimmed)) return 'none';
 
-  const margin = cur.contentMargin;
+  const margin = expectedMargin ?? cur.contentMargin;
   const spilledLeadingSpace = next.indent === margin + 1 && cur.endCol >= cols - 1;
   if (next.indent !== margin && !spilledLeadingSpace) return 'none';
 
@@ -373,13 +481,24 @@ function joinRelation(cur: RowInfo, next: RowInfo, cols: number): JoinKind {
 
   const sameNonDefaultStyle = !cur.lastIsDefault && cur.lastStyle === next.firstStyle;
 
-  // --- Styled span continuation (e.g. Claude Code inline code, colored path) ---
-  // Allow when either row is only partially styled (inline code) OR `cur` is a
-  // single uninterrupted token (middle row of a 3+ line wrapped inline-code path).
-  if (sameNonDefaultStyle && (!cur.wholeLineStyled || !next.wholeLineStyled || !cur.trimmed.includes(' '))) {
+  // --- Inline styled span continuation (e.g. Claude Code inline code) ---
+  // Only applies when at least one of the two rows has a style transition (not two
+  // consecutive whole-line colored lines like colored `rg --files` / `fd` output).
+  if (sameNonDefaultStyle && (!cur.wholeLineStyled || !next.wholeLineStyled)) {
     if (spilledLeadingSpace) return 'space';
 
     if (cur.endCol >= cols - 2) {
+      const combined = cleanTail + cleanHead;
+      // Refuse joining a completed filename at cols-1/cols-2 to a new path on the next row
+      if (hasKnownExtension(cleanTail) || isKnownFilename(cleanTail)) {
+        const splitExt =
+          !cleanHead.includes('/') && !cleanHead.includes('.') && hasKnownExtension(combined);
+        const extCont =
+          splitExt ||
+          (headToken.startsWith('.') && !startsNewPathRoot(headToken)) ||
+          (cur.endCol === cols && headToken.startsWith('/') && !isCommonAbsoluteRoot(headToken));
+        return extCont ? 'concat' : 'none';
+      }
       if (cur.endCol < cols && isKnownSpacedDirBreak(cleanTail, headToken)) {
         return 'space';
       }
@@ -387,23 +506,19 @@ function joinRelation(cur: RowInfo, next: RowInfo, cols: number): JoinKind {
     }
 
     // Narrower-box mid-token hard wrap: an uninterrupted token with no spaces
-    // on `cur` (e.g. inside an 80/100-col TUI column in a wider terminal)
+    // on `cur` (e.g. middle row of an inline-code path wrapped at 100 cols in a 200-col terminal)
     if (!cur.trimmed.includes(' ') && cur.endCol >= 40) {
-      if (startsNewPathRoot(headToken) && (hasKnownExtension(cleanTail) || isKnownFilename(cleanTail))) {
+      if (
+        startsNewPathRoot(headToken) ||
+        hasKnownExtension(cleanTail) ||
+        isKnownFilename(cleanTail)
+      ) {
         return 'none';
       }
       return 'concat';
     }
 
-    // Explicit path separator or extension dot at the break
-    if (cleanTail.endsWith('/') || headToken.startsWith('/') || headToken.startsWith('.')) {
-      if (headToken.startsWith('/') && (hasKnownExtension(cleanTail) || isKnownFilename(cleanTail))) {
-        return 'none';
-      }
-      return 'concat';
-    }
-
-    // Word-wrapped at a space inside a styled path (e.g. `.../Application\nSupport/...`)
+    // Word-wrapped at a space inside an inline-styled path (e.g. `.../Application\nSupport/...`)
     if (
       !startsNewPathRoot(headToken) &&
       !hasKnownExtension(cleanTail) &&
@@ -443,17 +558,24 @@ function joinRelation(cur: RowInfo, next: RowInfo, cols: number): JoinKind {
 
     const combined = cleanTail + cleanHead;
 
-    // If `cleanTail` already ends with a known extension (e.g. `README.md` at col 80
-    // followed by `for details` on the next line), only join if `headToken` clearly
-    // continues the path (e.g. `App.ts` + `x`, `foo.d` + `.ts`, `foo.ts` + `/bar`).
+    // If `cleanTail` already ends with a known extension (e.g. `openFile.ts` or `README.md`
+    // near the right edge), only join if `headToken` clearly extends that filename/path
+    // (e.g. `App.ts` + `x`, `foo.d` + `.ts`, or exact full-width `foo.ts` + `/sub`).
     if (hasKnownExtension(cleanTail)) {
+      const splitExt =
+        !cleanHead.includes('/') && !cleanHead.includes('.') && hasKnownExtension(combined);
       const extContinuation =
-        headToken.startsWith('/') ||
-        headToken.startsWith('.') ||
-        headToken.includes('/') ||
-        hasKnownExtension(combined);
+        splitExt ||
+        (headToken.startsWith('.') && !startsNewPathRoot(headToken)) ||
+        (cur.endCol === cols && headToken.startsWith('/') && !isCommonAbsoluteRoot(headToken));
       if (!extContinuation) return 'none';
       return 'concat';
+    }
+
+    // A new absolute root like `/Users/...` on `next` when `cur` didn't even fill `cols`
+    // is a separate path line, not a continuation.
+    if (cur.endCol < cols && isCommonAbsoluteRoot(headToken)) {
+      return 'none';
     }
 
     const headPlausible =
@@ -484,7 +606,8 @@ function joinRelation(cur: RowInfo, next: RowInfo, cols: number): JoinKind {
     return 'space';
   }
 
-  // 2) Unquoted absolute/home path wrapped at a space (e.g. `/Users/.../Application\nSupport/...`)
+  // 2) Unquoted TitleCase/brand absolute/home path wrapped at a space
+  //    (e.g. `/Users/.../Library/Application\nSupport/com.aiterm.app/...`)
   if (
     isAbsoluteOrHomePath(cleanTail) &&
     !hasKnownExtension(cleanTail) &&
@@ -492,10 +615,12 @@ function joinRelation(cur: RowInfo, next: RowInfo, cols: number): JoinKind {
     !startsNewPathRoot(headToken) &&
     !headToken.startsWith('-') &&
     headToken.includes('/') &&
-    cur.endCol + 1 + headToken.length > cols
+    cur.endCol + 1 + headToken.length > cols &&
+    !startsWithShellCommand(cur.trimmed)
   ) {
-    const tailStart = cur.trimmed.length - tailToken.length;
-    if (!isPrecededByTwoArgCommand(cur.trimmed, tailStart)) {
+    const tailSeg = cleanTail.slice(cleanTail.lastIndexOf('/') + 1);
+    const headSeg = headToken.slice(0, headToken.indexOf('/'));
+    if (isTitleOrBrandSegment(tailSeg) && /^[A-Z]/.test(headSeg)) {
       return 'space';
     }
   }
@@ -522,20 +647,29 @@ function buildJoinedWindow(rows: RowInfo[], joins: JoinKind[]): JoinedWindow {
   const charIsDefault: boolean[] = [];
   const charWholeLineStyled: boolean[] = [];
 
-  for (let r = 0; r < rows.length; r++) {
-    const info = rows[r];
-    if (r > 0 && joins[r - 1] === 'space') {
-      // Synthetic space bridging a word-wrap break between rows
-      const prevStyle = charStyle.length > 0 ? charStyle[charStyle.length - 1] : '';
-      const prevDefault = charIsDefault.length > 0 ? charIsDefault[charIsDefault.length - 1] : true;
-      const prevWhole = charWholeLineStyled.length > 0 ? charWholeLineStyled[charWholeLineStyled.length - 1] : false;
-      parts.push(' ');
-      charRow.push(info.row);
+  function pushSyntheticSpaces(count: number, row: number): void {
+    const prevStyle = charStyle.length > 0 ? charStyle[charStyle.length - 1] : '';
+    const prevDefault = charIsDefault.length > 0 ? charIsDefault[charIsDefault.length - 1] : true;
+    const prevWhole = charWholeLineStyled.length > 0 ? charWholeLineStyled[charWholeLineStyled.length - 1] : false;
+    parts.push(' '.repeat(count));
+    for (let k = 0; k < count; k++) {
+      charRow.push(row);
       charCol.push(0);
       charWidth.push(1);
       charStyle.push(prevStyle);
       charIsDefault.push(prevDefault);
       charWholeLineStyled.push(prevWhole);
+    }
+  }
+
+  for (let r = 0; r < rows.length; r++) {
+    const info = rows[r];
+    if (r > 0) {
+      if (joins[r - 1] === 'space') {
+        pushSyntheticSpaces(1, info.row);
+      } else if (joins[r - 1] === 'multi-space') {
+        pushSyntheticSpaces(2, info.row);
+      }
     }
 
     const startOffset = r === 0 || info.isWrapped ? 0 : info.indent;
@@ -563,53 +697,72 @@ function buildJoinedWindow(rows: RowInfo[], joins: JoinKind[]): JoinedWindow {
 }
 
 /**
- * Validate whether a delimited (styled or quoted) span represents a single file path,
+ * Validate whether a delimited (inline-styled or quoted) span represents a single file path,
  * including paths with spaces like `/Users/me/Library/Application Support/foo/bar.png`.
+ *
+ * `quoted`: true for explicit quotes (`"..."`, `'...'`, `` `...` ``), which may safely hold
+ * relative spaced paths (`'docs/My Notes/plan.md'`). Inline-styled spans without quotes
+ * only allow spaces on absolute/home paths so inline commands like `` `./bin/vitest src/a.ts` ``
+ * or prose like `` `src/foo/bar imports baz.ts` `` are never merged into one link.
  */
-function isSingleDelimitedPath(candidate: string, allowSpacedBasename: boolean): boolean {
+function isSingleDelimitedPath(candidate: string, quoted: boolean): boolean {
   if (!candidate || candidate.length < 2) return false;
   if (/^[a-zA-Z][a-zA-Z0-9+.\-]*:\/\//.test(candidate)) return false;
   if (candidate.startsWith('//')) return false;
   if (DISALLOWED_PATH_CHARS_RE.test(candidate)) return false;
+  if (!hasBalancedBrackets(candidate)) return false;
 
   if (!candidate.includes(' ')) {
-    // Reject obvious non-paths like CLI flags (`--foo`) or bare words
+    // Reject obvious non-paths like CLI flags (`--foo`) or bare punctuation
     if (candidate.startsWith('-')) return false;
     return isLikelyFile(candidate);
   }
 
-  // Multi-word candidate (contains spaces):
+  // Never allow consecutive spaces (tabular columns / padded output)
+  if (candidate.includes('  ')) return false;
+
   // Reject shell commands, CLI flags, or multiple space-separated path roots
   if (/ (?:\/|~\/|\.\/|\.\.\/|-)/.test(candidate)) return false;
   if (candidate.startsWith('-')) return false;
+
+  // Unquoted inline-styled spans with spaces must be absolute or home paths
+  if (!quoted && !isAbsoluteOrHomePath(candidate)) return false;
 
   // First space-separated word must already look like a path (contains `/`)
   const firstSpace = candidate.indexOf(' ');
   const firstWord = candidate.slice(0, firstSpace);
   if (!firstWord.includes('/')) return false;
 
-  // No space-separated prefix before a space may already end in a known file extension
-  // (prevents merging `src/a.ts src/b.ts` or `foo.ts and bar.ts`)
+  // No space-separated word before the last may already be a complete filename (or file:line)
   const words = candidate.split(' ');
   for (let i = 0; i < words.length - 1; i++) {
-    if (hasKnownExtension(words[i]) || isKnownFilename(words[i])) return false;
+    const w = words[i].replace(LINE_SUFFIX_RE, '');
+    if (hasKnownExtensionStrict(w) || isKnownFilenameStrict(w)) return false;
+  }
+
+  // For unquoted styled spans, reject a space followed by a common lowercase project root
+  // (`src/a.ts`, `lib/b.ts`, etc.) which indicates a second path argument.
+  if (!quoted) {
+    for (let i = 1; i < words.length; i++) {
+      const w = words[i];
+      const slash = w.indexOf('/');
+      if (slash > 0 && COMMON_PROJECT_DIRS.has(w.slice(0, slash))) {
+        return false;
+      }
+    }
   }
 
   const lastSlash = candidate.lastIndexOf('/');
   const basename = lastSlash === -1 ? candidate : candidate.slice(lastSlash + 1);
   if (basename.includes(' ')) {
-    if (!allowSpacedBasename) return false;
-    // Only accept a spaced basename when it has a known extension and few words
     const baseWords = basename.split(' ');
-    if (baseWords.length > 3 || !hasKnownExtension(basename)) return false;
+    if (baseWords.length > 3 || !hasKnownExtensionStrict(basename)) return false;
     if (baseWords.some((w) => PROSE_STOP_WORDS.has(w.toLowerCase()))) return false;
   }
 
-  // Also reject prose stop-words appearing as standalone space-separated segments
-  // unless they are clearly part of a directory name (still reject obvious verbs/conjunctions)
   for (let i = 1; i < words.length; i++) {
     const seg = words[i];
-    if (!seg.includes('/') && !hasKnownExtension(seg) && PROSE_STOP_WORDS.has(seg.toLowerCase())) {
+    if (!seg.includes('/') && !hasKnownExtensionStrict(seg) && PROSE_STOP_WORDS.has(seg.toLowerCase())) {
       return false;
     }
   }
@@ -617,42 +770,65 @@ function isSingleDelimitedPath(candidate: string, allowSpacedBasename: boolean):
   return isLikelyFile(candidate);
 }
 
-/** Trim surrounding whitespace, matching wrapper punctuation, `:line`, and trailing dots */
+/** Trim surrounding whitespace, matching wrapper punctuation, trailing punctuation, and `:line[:col]` */
 function trimSpanBounds(text: string, rawStart: number, rawEnd: number): [number, number] | null {
   let s = rawStart;
   let e = rawEnd;
   while (s < e && text[s] === ' ') s++;
   while (e > s && text[e - 1] === ' ') e--;
 
-  // Strip balanced outer quotes/brackets (e.g. `"/path/foo"` or `(/path/foo)`)
-  const pairs: Record<string, string> = { '"': '"', "'": "'", '`': '`', '(': ')', '[': ']', '{': '}' };
-  while (e - s >= 2 && pairs[text[s]] === text[e - 1]) {
+  // Strip truly paired outer quotes/brackets (e.g. `"/path/foo"` or `(/path/foo)`,
+  // but NOT `(a/dir),(c/dir)` where the outer parens don't pair with each other)
+  while (outerPairMatches(text, s, e)) {
     s++;
     e--;
   }
 
-  // Strip trailing sentence punctuation (`.`, `,`, `;`, `:`) and `:line[:col]` suffixes
-  let slice = text.slice(s, e);
-  const suffixMatch = LINE_SUFFIX_RE.exec(slice);
-  if (suffixMatch) {
-    e -= suffixMatch[0].length;
-    slice = text.slice(s, e);
-  }
-  const trailingDots = /\.+$/.exec(slice);
-  if (trailingDots) {
-    e -= trailingDots[0].length;
+  // Strip trailing sentence/list punctuation (`.`, `,`, `;`, `:`, `?`, `!`) and
+  // `:line` / `:line:col` / `:line-line` suffixes until fixed point
+  while (e > s) {
+    const slice = text.slice(s, e);
+    const punct = TRAILING_PUNCT_RE.exec(slice);
+    if (punct) {
+      e -= punct[0].length;
+      continue;
+    }
+    const suffix = LINE_SUFFIX_RE.exec(slice);
+    if (suffix) {
+      e -= suffix[0].length;
+      continue;
+    }
+    break;
   }
 
   return e > s ? [s, e] : null;
 }
 
 function isInsideUrlToken(text: string, idx: number): boolean {
+  // Walk back to whitespace or outer quote/angle bracket (do NOT stop at `,`, `;`, `(`, `=`)
   let tokStart = idx;
-  while (tokStart > 0 && !/[\s'"()\[\]{},;<>`]/.test(text[tokStart - 1])) {
+  while (tokStart > 0 && !/[\s'"<>`]/.test(text[tokStart - 1])) {
     tokStart--;
   }
-  const prefix = text.slice(tokStart, idx + 2);
-  return /^[a-zA-Z][a-zA-Z0-9+.\-]*:\/\//.test(prefix);
+  const tokenPrefix = text.slice(tokStart, idx + 2);
+  // Match `scheme://` at token start or right after a wrapper/assignment (`url=https://`, `(https://`)
+  return /(?:^|[=(\[{])[a-zA-Z][a-zA-Z0-9+.\-]*:\/\//.test(tokenPrefix);
+}
+
+function isStyledRunAtTokenBoundaries(text: string, runStart: number, runEnd: number): boolean {
+  if (runStart > 0 && !LEFT_BOUNDARY_RE.test(text[runStart - 1])) {
+    return false;
+  }
+  if (runEnd < text.length) {
+    const after = text[runEnd];
+    if (after === '.') {
+      // Period at end of sentence is a boundary, but `.ts` continuation is mid-token
+      if (runEnd + 1 < text.length && /\w/.test(text[runEnd + 1])) return false;
+    } else if (!RIGHT_BOUNDARY_RE.test(after)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export interface DetectedFileLink {
@@ -675,7 +851,9 @@ export function detectFileLinks(
   const center = readRow(buffer, targetRow, nullCell);
   if (!center || !center.trimmed) return [];
 
-  // Walk upward to find the start of the wrapped group
+  // Walk upward to find the start of the wrapped group.
+  // If `cur` is at `prev.indent - 1`, peek one row higher (`prevPrev`) in case `prev`
+  // was a spilled-leading-space continuation of `prevPrev` (3+ line wrap with spilled space).
   const upRows: RowInfo[] = [];
   const upJoins: JoinKind[] = [];
   let cur = center;
@@ -684,7 +862,21 @@ export function detectFileLinks(
   for (let r = targetRow - 1; r >= 0 && upRows.length < MAX_SPAN_LINES && charBudget < MAX_SPAN_CHARS; r--) {
     const prev = readRow(buffer, r, nullCell);
     if (!prev) break;
-    const join = joinRelation(prev, cur, cols);
+
+    let marginOverride: number | undefined;
+    if (!cur.isWrapped && prev.indent === cur.indent + 1 && r > 0) {
+      const prevPrev = readRow(buffer, r - 1, nullCell);
+      if (
+        prevPrev &&
+        prevPrev.contentMargin === cur.indent &&
+        prevPrev.endCol >= cols - 1 &&
+        joinRelation(prevPrev, prev, cols) !== 'none'
+      ) {
+        marginOverride = prevPrev.contentMargin;
+      }
+    }
+
+    const join = joinRelation(prev, cur, cols, marginOverride);
     if (join === 'none') break;
     upRows.push(prev);
     upJoins.push(join);
@@ -693,6 +885,11 @@ export function detectFileLinks(
   }
   upRows.reverse();
   upJoins.reverse();
+
+  // The top row of the group establishes the true block margin (so a spilled-space row
+  // in the middle does not shift the expected margin for lines below it).
+  const topRow = upRows.length > 0 ? upRows[0] : center;
+  const blockMargin = topRow.contentMargin;
 
   // Walk downward to find the end of the wrapped group
   const downRows: RowInfo[] = [];
@@ -703,7 +900,7 @@ export function detectFileLinks(
   for (let r = targetRow + 1; r < buffer.length && downRows.length < MAX_SPAN_LINES && charBudget < MAX_SPAN_CHARS; r++) {
     const next = readRow(buffer, r, nullCell);
     if (!next) break;
-    const join = joinRelation(cur, next, cols);
+    const join = joinRelation(cur, next, cols, blockMargin);
     if (join === 'none') break;
     downRows.push(next);
     downJoins.push(join);
@@ -752,7 +949,7 @@ export function detectFileLinks(
     });
   }
 
-  // Pass 1: Uniform non-default styled runs (e.g. Claude Code inline code spans)
+  // Pass 1: Uniform non-default inline styled runs (e.g. Claude Code inline code spans)
   let runStart = 0;
   while (runStart < text.length) {
     if (win.charIsDefault[runStart]) {
@@ -765,35 +962,58 @@ export function detectFileLinks(
       runEnd++;
     }
 
-    const bounds = trimSpanBounds(text, runStart, runEnd);
-    if (bounds) {
-      const [s, e] = bounds;
-      const candidate = unescapePathSpaces(text.slice(s, e));
-      let everyRowWholeStyled = true;
-      for (let i = s; i < e; i++) {
-        if (!win.charWholeLineStyled[i]) {
-          everyRowWholeStyled = false;
-          break;
+    // Only accept runs sitting on token boundaries (never split multi-colored paths
+    // like `fd`/`vitest` dim-dir + filename or `rg --color` match highlights)
+    if (isStyledRunAtTokenBoundaries(text, runStart, runEnd)) {
+      const bounds = trimSpanBounds(text, runStart, runEnd);
+      if (bounds) {
+        const [s, e] = bounds;
+        let everyRowWholeStyled = true;
+        for (let i = s; i < e; i++) {
+          if (!win.charWholeLineStyled[i]) {
+            everyRowWholeStyled = false;
+            break;
+          }
         }
-      }
-      const allowSpacedBasename = !everyRowWholeStyled;
-      if (isSingleDelimitedPath(candidate, allowSpacedBasename)) {
-        emitLink(s, e);
+        // Only treat color as a path delimiter when at least one row has a style
+        // transition; whole-line colored logs/errors fall through to Pass 2 & Pass 3.
+        if (!everyRowWholeStyled) {
+          const candidate = unescapePathSpaces(text.slice(s, e));
+          if (isSingleDelimitedPath(candidate, false)) {
+            emitLink(s, e);
+          }
+        }
       }
     }
 
     runStart = runEnd;
   }
 
-  // Pass 2: Explicitly quoted paths containing spaces (`"/Users/.../Application Support/..."`)
-  QUOTED_SPAN_RE.lastIndex = 0;
-  let qMatch: RegExpExecArray | null;
-  while ((qMatch = QUOTED_SPAN_RE.exec(text)) !== null) {
-    const inner = qMatch[1] ?? qMatch[2] ?? qMatch[3];
-    if (!inner || !inner.includes(' ')) continue;
-    const innerStart = qMatch.index + 1;
-    const innerEnd = innerStart + inner.length;
-    if (isClaimed(innerStart, innerEnd)) continue;
+  // Pass 2: Explicitly quoted paths containing spaces (`"/Users/.../Application Support/..."`).
+  // Scanned manually (not via regex) so apostrophes in contractions (`Don't`, `I've`) never
+  // mispair with single-quoted paths and rejected outer quotes don't skip inner quoted paths.
+  for (let i = 0; i < text.length; i++) {
+    const q = text[i];
+    if (q !== '"' && q !== "'" && q !== '`') continue;
+    if (i > 0 && !LEFT_BOUNDARY_RE.test(text[i - 1])) continue;
+
+    let closeIdx = -1;
+    for (let j = i + 1; j < text.length; j++) {
+      if (text[j] === '\\' && q === '"') {
+        j++;
+        continue;
+      }
+      if (text[j] === q) {
+        closeIdx = j;
+        break;
+      }
+    }
+    if (closeIdx === -1 || closeIdx - i < 4) continue;
+
+    const innerStart = i + 1;
+    const innerEnd = closeIdx;
+    const inner = text.slice(innerStart, innerEnd);
+    if (!inner.includes(' ') || isClaimed(innerStart, innerEnd)) continue;
 
     const bounds = trimSpanBounds(text, innerStart, innerEnd);
     if (!bounds) continue;
@@ -801,10 +1021,12 @@ export function detectFileLinks(
     const candidate = unescapePathSpaces(text.slice(s, e));
     if (isSingleDelimitedPath(candidate, true)) {
       emitLink(s, e);
+      i = closeIdx; // advance past closing quote only when this quoted span was claimed
     }
   }
 
-  // Pass 3: Regex file path detection + unstyled space-in-path continuation
+  // Pass 3: Regex file path detection + unstyled TitleCase space-in-path continuation
+  const isCommandLine = startsWithShellCommand(text);
   COMBINED_PATTERN.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = COMBINED_PATTERN.exec(text)) !== null) {
@@ -812,7 +1034,7 @@ export function detectFileLinks(
     if (!rawPath) continue;
 
     const startIndex = match.index + match[0].indexOf(rawPath);
-    // Skip paths inside URLs (`https://...`, `http://localhost:3000/api/v1`, `file://...`)
+    // Skip paths inside URLs (`https://...`, `http://localhost:3000/api/v1`, `s3://...`, `file://...`)
     if (rawPath.startsWith('//') || isInsideUrlToken(text, startIndex)) {
       continue;
     }
@@ -820,18 +1042,18 @@ export function detectFileLinks(
     let endIndex = startIndex + rawPath.length;
     if (isClaimed(startIndex, endIndex)) continue;
 
-    // For unquoted absolute/home paths (e.g. `/Users/me/Library/Application Support/foo/bar.png`),
-    // extend across single-space directory segments when not preceded by a two-arg command.
-    if (
-      isAbsoluteOrHomePath(rawPath) &&
-      !isPrecededByTwoArgCommand(text, startIndex)
-    ) {
+    // For unquoted absolute/home paths on non-command lines (e.g. macOS
+    // `/Users/me/Library/Application Support/com.aiterm.app/foo.png`), extend across
+    // TitleCase single-space directory segments.
+    if (isAbsoluteOrHomePath(rawPath) && !isCommandLine) {
       let currentPath = rawPath;
       while (
-        !hasKnownExtension(currentPath) &&
-        !isKnownFilename(currentPath) &&
+        !hasKnownExtensionStrict(currentPath) &&
+        !isKnownFilenameStrict(currentPath) &&
         !currentPath.endsWith('.')
       ) {
+        const tailSeg = currentPath.slice(currentPath.lastIndexOf('/') + 1);
+        if (!isTitleOrBrandSegment(tailSeg)) break;
         const rest = text.slice(endIndex);
         const cont = SPACE_CONTINUATION_RE.exec(rest);
         if (!cont) break;
@@ -840,7 +1062,6 @@ export function detectFileLinks(
         endIndex = nextEnd;
         currentPath = text.slice(startIndex, endIndex);
       }
-      // Advance regex cursor past any consumed space-continuations
       if (COMBINED_PATTERN.lastIndex < endIndex) {
         COMBINED_PATTERN.lastIndex = endIndex;
       }
