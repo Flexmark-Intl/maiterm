@@ -41,7 +41,7 @@ export function escalationBlocker(now = new Date().toISOString()): TaskBlocker {
       'again, the agent asks you. The task’s notes say what the review found.',
     options: [
       { label: 'Ship it', detail: 'Mark it done.', recommended: true },
-      { label: 'Flag it for me to check', detail: 'Mark it done with Check it on the row.' },
+      { label: 'Flag it for me to check', detail: 'Mark it done, flagged on its row for you to check.' },
       { label: 'Drop it', detail: 'Decided against: it does not count as done.' },
     ],
     asked_at: now,
