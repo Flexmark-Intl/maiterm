@@ -167,29 +167,21 @@ export function placeTask(list: Task[], id: string, place: TaskPlace): Task[] {
   return moveTasks(list, [id], ws, head?.id ?? null, tab);
 }
 
-/** The tasks a tab's queue may still reach: those at or above its stop line, or null when the
- *  tab has no line (none drawn, or its task is no longer on the tab, which is no line). */
-function inRun(list: Task[], streams: Workstream[], tabId: string, stopAfter: string | null): Set<string> | null {
-  if (!stopAfter) return null;
-  const order = runOrder(list.filter((t) => t.tab_id === tabId), streams);
+/** The run a stop line covers, recorded when the human draws it (docs/tasks-run-order.md §6.6):
+ *  the ids at or above `stopAfter` in this tab's run order. */
+export function scopeAt(order: Task[], stopAfter: string): string[] {
   const cut = order.findIndex((t) => t.id === stopAfter);
-  return cut < 0 ? null : new Set(order.slice(0, cut + 1).map((t) => t.id));
+  return cut < 0 ? [] : order.slice(0, cut + 1).map((t) => t.id);
 }
 
-/** Would this change let a tab's queue run further than the human's stop line allowed: a task
- *  moved (or assigned, or a workstream reordered) from below the line to above it, or the line
- *  lost because its task left the tab? Taking work out of the run is fine; adding to it is the
- *  human's call, because the line is how they bound what the agent does unattended. */
-export function widensRun(
-  before: { list: Task[]; streams: Workstream[] },
-  after: { list: Task[]; streams: Workstream[] },
-  tabId: string,
-  stopAfter: string | null,
-): boolean {
-  const was = inRun(before.list, before.streams, tabId, stopAfter);
-  if (!was) return false;
-  const now = inRun(after.list, after.streams, tabId, stopAfter);
-  if (!now) return true;
-  for (const id of now) if (!was.has(id)) return true;
-  return false;
+/** The tasks this run may start, in run order. With a recorded scope, exactly those wherever
+ *  they now sit: nothing an agent adds or moves afterwards joins. A line from before scopes were
+ *  recorded bounds by position, and one whose task is gone is no line. */
+export function runScope(order: Task[], stopAfter: string | null, stopScope: string[]): Task[] {
+  if (stopAfter && stopScope.length) {
+    const ids = new Set(stopScope);
+    return order.filter((t) => ids.has(t.id));
+  }
+  const cut = stopAfter ? order.findIndex((t) => t.id === stopAfter) : -1;
+  return cut >= 0 ? order.slice(0, cut + 1) : order;
 }

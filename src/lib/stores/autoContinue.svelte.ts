@@ -20,7 +20,7 @@ import { workspacesStore } from './workspaces.svelte';
 import { overlordStore } from './overlord.svelte';
 import { dispatch } from './notificationDispatch';
 import { effectiveStatus } from '$lib/tasks/model';
-import { isRunnable, nextRunnable, runnableBeforeStop, runOrder } from '$lib/tasks/runOrder';
+import { isRunnable, nextRunnable, runnableBeforeStop, runOrder, runScope, scopeAt } from '$lib/tasks/runOrder';
 import { isStripHidden } from '$lib/workspace/hiddenTabs';
 import { needsCheck } from '$lib/tasks/reviewer';
 
@@ -81,11 +81,11 @@ function createAutoContinueStore() {
     const mine = all.filter((t) => t.tab_id === tabId);
     const parked = workspacesStore.parkedTaskIds;
     const order = runOrder(mine, tasksStore.workstreams(ws.id));
-    const { stopAfter } = workspacesStore.autoContinueOf(tabId);
-    // Everything at or above the line is in this run; nothing below it is.
-    const cut = stopAfter ? order.findIndex((t) => t.id === stopAfter) : -1;
-    const scope = cut >= 0 ? order.slice(0, cut + 1) : order;
-    return { all, mine, parked, order, scope, stopAfter: cut >= 0 ? stopAfter : null };
+    const { stopAfter, stopScope } = workspacesStore.autoContinueOf(tabId);
+    // The run is what the line covered when the human drew it (§6.6), in today's order.
+    const scope = runScope(order, stopAfter, stopScope);
+    const line = !!stopAfter && (stopScope.length > 0 || order.some((t) => t.id === stopAfter));
+    return { all, mine, parked, order, scope, line };
   }
 
   const isAgentReview = (t: Task) => t.status === 'review' && (t.reviewer ?? '') === 'agent';
@@ -168,7 +168,7 @@ function createAutoContinueStore() {
       reviewAsked.set(tabId, asked);
       askedVersion++;
       const forget = () => { for (const t of toReview) reviewAsked.get(tabId)?.delete(t.id); };
-      const ok = await overlordStore.tellTab(tabId, reviewNotice(name, toReview, !!nextRunnable(s.order, s.stopAfter, s.all, s.parked)), 'auto_continue_review', () => {
+      const ok = await overlordStore.tellTab(tabId, reviewNotice(name, toReview, !!nextRunnable(s.scope, null, s.all, s.parked)), 'auto_continue_review', () => {
         // Held, then dropped undelivered: these rows were never asked after all.
         forget();
         void stop(tabId, 'Stopped: the review request waited too long to be typed and was dropped.');
@@ -183,14 +183,14 @@ function createAutoContinueStore() {
       return;
     }
 
-    const next = nextRunnable(s.order, s.stopAfter, s.all, s.parked);
+    const next = nextRunnable(s.scope, null, s.all, s.parked);
     if (next) {
-      const left = runnableBeforeStop(s.order, s.stopAfter, s.all, s.parked) - 1;
+      const left = runnableBeforeStop(s.scope, null, s.all, s.parked) - 1;
       armed.set(tabId, false);
       reviewJustSent.delete(tabId);
       // Claimed before the await, like `armed`: the outcome callbacks can run before it resolves.
       pending.set(tabId, next.id);
-      const r = await overlordStore.queueTask(next.id, nextNotice(next, left, !!s.stopAfter), {
+      const r = await overlordStore.queueTask(next.id, nextNotice(next, left, s.line), {
         typed: () => {
           if (pending.get(tabId) === next.id) pending.delete(tabId);
           setReason(tabId, null);
@@ -224,7 +224,7 @@ function createAutoContinueStore() {
     const tail =
       (forYou ? ` ${forYou} for you to check.` : '') +
       (agentLeft ? ` ${agentLeft} still in the agent's review.` : '');
-    await stop(tabId, (s.stopAfter ? 'Stopped at your line.' : 'Queue finished.') + tail, true);
+    await stop(tabId, (s.line ? 'Stopped at your line.' : 'Queue finished.') + tail, true);
   }
 
   async function stop(tabId: string, why: string, finished = false): Promise<void> {
@@ -247,8 +247,8 @@ function createAutoContinueStore() {
     /** The panel's switch. Turning it on at an idle agent with nothing Active starts the
      *  first task now — no turn end is coming to do it. */
     async setOn(tabId: string, on: boolean, agentIdle: boolean) {
-      const { stopAfter } = workspacesStore.autoContinueOf(tabId);
-      await workspacesStore.setAutoContinue(tabId, on, stopAfter);
+      const { stopAfter, stopScope } = workspacesStore.autoContinueOf(tabId);
+      await workspacesStore.setAutoContinue(tabId, on, stopAfter, stopScope);
       setReason(tabId, null);
       reviewAsked.delete(tabId);
       reviewJustSent.delete(tabId);
@@ -258,9 +258,26 @@ function createAutoContinueStore() {
       }
     },
 
+    /** Draw (or remove) the stop line, recording the run it covers: the tasks at or above it
+     *  now (§6.6). Every way a line is drawn comes here: the panel, the phone, an agent's first
+     *  line. */
     async setStopAfter(tabId: string, taskId: string | null) {
       const { on } = workspacesStore.autoContinueOf(tabId);
-      await workspacesStore.setAutoContinue(tabId, on, taskId);
+      const place = taskId ? placeOf(tabId) : null;
+      const scope = taskId && place ? scopeAt(tabState(tabId, place.ws).order, taskId) : [];
+      await workspacesStore.setAutoContinue(tabId, on, taskId, scope);
+    },
+
+    /** The human rearranged this tab's list in the panel: the run under the line becomes what
+     *  is above it now. Agents' moves never call this, so nothing they move joins a run. */
+    async rescope(tabId: string) {
+      const { stopAfter } = workspacesStore.autoContinueOf(tabId);
+      const place = stopAfter ? placeOf(tabId) : null;
+      // A line whose task is gone keeps the run it recorded: re-recording would find nothing
+      // above it and quietly lift the line.
+      if (stopAfter && place && tabState(tabId, place.ws).order.some((t) => t.id === stopAfter)) {
+        await this.setStopAfter(tabId, stopAfter);
+      }
     },
 
     /** "Review now" on a workstream, with or without the switch on. */

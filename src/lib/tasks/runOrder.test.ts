@@ -8,7 +8,8 @@ import {
   nextRunnable,
   placeTask,
   runnableBeforeStop,
-  widensRun,
+  runScope,
+  scopeAt,
   runOrder,
   skipReason,
   workstreamFinished,
@@ -158,26 +159,28 @@ describe('placeTask', () => {
   });
 });
 
-describe('widensRun', () => {
+describe('scopeAt / runScope', () => {
   const streams = [stream('A'), stream('B')];
   const list = [task('a1', 'A'), task('a2', 'A'), task('b1', 'B'), task('b2', 'B')];
-  const at = (l: Task[], s = streams) => ({ list: l, streams: s });
+  const ids = (l: Task[]) => l.map((t) => t.id);
 
-  it('is false with no line, and when work only leaves the run', () => {
-    expect(widensRun(at(list), at(placeTask(list, 'b2', 'top')), T, null)).toBe(false);
-    expect(widensRun(at(list), at(list.filter((t) => t.id !== 'a1')), T, 'a2')).toBe(false);
-    expect(widensRun(at(list), at(placeTask(list, 'a1', 'bottom')), T, 'b1')).toBe(false);
+  it('records the tasks at or above the line', () => {
+    expect(scopeAt(runOrder(list, streams), 'a2')).toEqual(['a1', 'a2']);
+    expect(scopeAt(runOrder(list, streams), 'gone')).toEqual([]);
   });
 
-  it('catches a task moved from below the line to above it', () => {
-    expect(widensRun(at(list), at(placeTask(list, 'b1', 'top')), T, 'a2')).toBe(false);
-    expect(widensRun(at(list), at(placeTask(list, 'b1', { before: 'a1' })), T, 'a2')).toBe(true);
+  it('runs only the recorded tasks, wherever they moved, and nothing added since', () => {
+    const moved = placeTask([...list, task('new', 'A')], 'b1', { before: 'a1' });
+    const order = runOrder(moved, streams);
+    expect(ids(runScope(order, 'a2', ['a1', 'a2']))).toEqual(['a1', 'a2']);
+    // The line's task deleted: the recorded run still holds.
+    expect(ids(runScope(order.filter((t) => t.id !== 'a2'), 'a2', ['a1', 'a2']))).toEqual(['a1']);
   });
 
-  it('catches the line’s own task moving down, a workstream moving up, and the line lost', () => {
-    expect(widensRun(at(list), at(placeTask(list, 'a1', 'bottom')), T, 'a1')).toBe(true);
-    expect(widensRun(at(list), at(list, [stream('B'), stream('A')]), T, 'a2')).toBe(true);
-    const handedAway = list.map((t) => (t.id === 'a2' ? { ...t, tab_id: 'tab-b' } : t));
-    expect(widensRun(at(list), at(handedAway), T, 'a2')).toBe(true);
+  it('a line with no recorded scope bounds by position, and no line runs everything', () => {
+    const order = runOrder(list, streams);
+    expect(ids(runScope(order, 'b1', []))).toEqual(['a1', 'a2', 'b1']);
+    expect(ids(runScope(order, null, []))).toEqual(ids(order));
+    expect(ids(runScope(order, 'gone', []))).toEqual(ids(order));
   });
 });

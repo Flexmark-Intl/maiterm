@@ -65,6 +65,8 @@ export async function sendBack(id: string, text: string): Promise<CheckResult> {
   tasksStore.moveTasks(workspaceId, [id], wsId, head?.id ?? null, tabId);
   const firstStream = order.find((t) => t.workstream_id && streams.some((w) => w.id === t.workstream_id))?.workstream_id;
   if (wsId && firstStream && firstStream !== wsId) tasksStore.moveWorkstream(workspaceId, wsId, firstStream);
+  // The human sent it back first in line: it is in the run under their stop line (§6.6).
+  await autoContinueStore.rescope(tabId);
 
   const state = agentStateStore.getState(tabId);
   if (!state) return { ok: true, title: task.title, told: 'nobody', place };

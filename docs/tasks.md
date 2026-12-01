@@ -591,6 +591,13 @@ the identity guard and the Hive allowlists):
   stop line where there is none. Switching it off and moving or removing a line stay the
   human's: an agent that needs to stop ends its turn with its task Active (the queue pauses)
   or blocks the task with a question. Looks good / Needs changes stay the human's too.
+  Both are own-tab only, refused in Rust when the call names another tab
+  (`drives_own_queue`, `claude_code/server.rs`): switching a queue on is driving its agent.
+- **Reordering can't extend a run.** The stop line records the run it covers when it is
+  drawn (docs/tasks-run-order.md §6.6), so an agent moving, adding or deleting tasks
+  changes the order but not what the queue starts. Checking each kind of agent change
+  against the line was tried first and abandoned (2026-12-01): two review rounds each found
+  another path round it.
 
 **Per-task `workstream` and unknown-key warnings (2026-11-24).** Because the MCP layer is
 hand-rolled JSON-RPC with no runtime schema enforcement, an unknown key sent by an agent

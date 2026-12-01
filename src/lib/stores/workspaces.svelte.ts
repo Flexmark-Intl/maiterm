@@ -3083,17 +3083,20 @@ function createWorkspacesStore() {
     },
 
     /** Auto-continue switch + stop line (docs/tasks-run-order.md §6.3), stored as given — the
-     *  engine's own stop clears the line by passing null. Mirror first, then persist, like the
-     *  panel toggles beside it. */
-    async setAutoContinue(tabId: string, on: boolean, stopAfter: string | null) {
+     *  engine's own stop clears the line by passing null. `stopScope` is the run the line
+     *  covers (§6.6), kept only with a line. Mirror first, then persist, like the panel toggles
+     *  beside it. */
+    async setAutoContinue(tabId: string, on: boolean, stopAfter: string | null, stopScope: string[] = []) {
       const line = stopAfter || null;
+      const scope = line ? stopScope : [];
       for (const ws of workspaces) {
         for (const pane of ws.panes) {
           const tab = pane.tabs.find(t => t.id === tabId);
           if (tab) {
             tab.auto_continue = on;
             tab.stop_after = line;
-            await commands.setTabAutoContinue(tabId, on, line);
+            tab.stop_scope = scope;
+            await commands.setTabAutoContinue(tabId, on, line, scope);
             return;
           }
         }
@@ -3101,14 +3104,14 @@ function createWorkspacesStore() {
     },
 
     /** A tab's auto-continue setting; off with no line for an unknown tab. */
-    autoContinueOf(tabId: string): { on: boolean; stopAfter: string | null } {
+    autoContinueOf(tabId: string): { on: boolean; stopAfter: string | null; stopScope: string[] } {
       for (const ws of workspaces) {
         for (const pane of ws.panes) {
           const tab = pane.tabs.find(t => t.id === tabId);
-          if (tab) return { on: !!tab.auto_continue, stopAfter: tab.stop_after ?? null };
+          if (tab) return { on: !!tab.auto_continue, stopAfter: tab.stop_after ?? null, stopScope: tab.stop_scope ?? [] };
         }
       }
-      return { on: false, stopAfter: null };
+      return { on: false, stopAfter: null, stopScope: [] };
     },
 
     /** Effective composer open state: explicit per-tab value, else the default-open preference. */

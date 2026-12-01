@@ -219,6 +219,26 @@ but Set status. So:
   own Done is never flagged for their own check. An agent re-sending its list does not re-flag
   a Done row the human already cleared.
 
+### 6.6 The stop line records its run (Darryl, 2026-12-01)
+
+Once agents could reorder their own list (`updateTasks` `position`/`workstreams`), a line
+keyed only by the task it sits under stopped bounding anything: moving tasks across it,
+adding one above it or deleting its task all let the queue run further than the human
+drew. Guarding each kind of change was tried and kept leaking, so the line now carries its
+run.
+
+- `Tab.stop_scope: Vec<String>` (`serde(default)`, travels with `stop_after`, cleared with
+  it, moved on reload, empty on duplicate): the task ids at or above the line in run order
+  when it was drawn (`scopeAt`).
+- The queue starts only those, in today's order (`runScope`): nothing an agent adds or moves
+  joins the run, and a run whose line task was deleted still holds (the panel draws the line
+  under the last task of the run).
+- Every way of drawing a line records it (`autoContinueStore.setStopAfter`: the panel, the
+  phone, an agent's first line). The human's own moves in the panel (drag, Move to top,
+  Alt+arrows, Move to workstream, workstream order, Add a task) and Needs changes re-record
+  it (`rescope`): arranging the list is the human deciding what runs.
+- A line saved before this has no scope and bounds by position, as before.
+
 ## 7. Step 6: start the next task while reviewers run
 
 **Decided 2026-11-29: yes, after steps 1–5 work.** The review notice asks the agent to commit,

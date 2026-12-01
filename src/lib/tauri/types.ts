@@ -132,6 +132,8 @@ export interface Tab {
   /** The task id auto-continue stops after (the human's stop line); travels with
    *  `auto_continue`. */
   stop_after?: string | null;
+  /** The tasks the stop line covers, recorded when it was drawn (docs/tasks-run-order.md §6.6). */
+  stop_scope?: string[];
   /** Exempt from Overlord (docs/overlord.md §11): no rules, probes, proposals, cards or
    *  agent tools touch this tab. `Workspace.overlord_exempt` covers a whole workspace. */
   overlord_exempt?: boolean;

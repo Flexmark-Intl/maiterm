@@ -798,7 +798,7 @@ pub fn tool_list_response(gates: ToolGates) -> Value {
                         }
                     },
                     "auto_continue": { "type": "boolean", "enum": [true], "description": "true switches auto-continue on for YOUR tab: each time you end a turn with nothing Active, maiTerm hands you the next To-do in your list, down to the stop line. Only your human switches it off; to stop, end your turn with your task still Active (that pauses the queue) or block the task with a blocker saying why. Finish or move on the task you are on before ending the turn that switches it on." },
-                    "stop_after": { "type": "string", "description": "A task id on your own list: auto-continue stops after that task. Only when there is no stop line yet; your human's line is theirs to move or remove." },
+                    "stop_after": { "type": "string", "description": "A task id on your own list: auto-continue runs the tasks at or above it as they stand now, and stops. Tasks you add or move above it later are not in that run. Only when there is no stop line yet; your human's line is theirs to move or remove." },
                     "updates": {
                         "type": "array",
                         "items": {

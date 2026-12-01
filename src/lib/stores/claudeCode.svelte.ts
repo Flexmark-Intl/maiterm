@@ -34,7 +34,7 @@ import { isWindows } from '$lib/utils/platform';
 import { openBaselineDiff, openReadOnlyDiff } from '$lib/utils/openGitDiff';
 import { fileTreeStore } from '$lib/stores/fileTree.svelte';
 import { isServiceTab, isStripHidden } from '$lib/workspace/hiddenTabs';
-import { moveStream, placeTask, runOrder, widensRun, type TaskPlace } from '$lib/tasks/runOrder';
+import { placeTask, runOrder, type TaskPlace } from '$lib/tasks/runOrder';
 import { autoContinueStore } from '$lib/stores/autoContinue.svelte';
 import { HIVE_SUPERVISED_DETAIL } from '$lib/hive/model';
 import { proposeHive } from '$lib/hive/proposeHive';
@@ -2515,8 +2515,6 @@ function createClaudeCodeStore() {
         }
         let notice: { id: string; status: string; detail: string } | undefined;
         const prevStream = list[idx].workstream_id ?? null;
-        const prevTab = list[idx].tab_id ?? null;
-        const before = list.slice();
         const patch: Partial<Task> = { updated_at: new Date().toISOString() };
         if (assignTo !== undefined) patch.tab_id = assignTo;
         if (typeof u.status === 'string' && u.status) patch.status = coerceStatus(u.status);
@@ -2561,30 +2559,15 @@ function createClaudeCodeStore() {
           patch.awaiting_check = r.awaiting_check;
           if (r.status !== (patch.status ?? list[idx].status)) patch.status = r.status;
           if (r.blocker) patch.blocker = r.blocker;
-          // Told only once the update is applied: the stop-line check below can still refuse it.
           if (r.notice) notice = { id: u.id!, status: r.status, detail: r.notice };
         }
         list[idx] = { ...list[idx], ...patch };
         // A row moved to another workstream goes to its end, as the panel's Move to workstream
         // does, rather than keeping a vector slot somewhere in the middle of it.
-        // Read before the move: `idx` points at another row once the list is reordered.
-        const newTab = list[idx].tab_id ?? null;
         const how = place ?? ((list[idx].workstream_id ?? null) !== prevStream ? 'bottom' : undefined);
         if (how) {
           const next = placeTask(list, u.id!, how);
           if (next !== list) list.splice(0, list.length, ...next);
-        }
-        // The human's stop line bounds what the queue runs unattended. A move, hand-off or
-        // workstream change that would put more work above it (or take its task off the tab)
-        // is refused whole, on the tab the row left and the tab it joined.
-        const streamsNow = tasksStore.workstreams(loc.workspace.id);
-        const crossed = [...new Set([prevTab, newTab])].find((tab) =>
-          !!tab && widensRun({ list: before, streams: streamsNow }, { list, streams: streamsNow }, tab, workspacesStore.autoContinueOf(tab).stopAfter),
-        );
-        if (crossed) {
-          list.splice(0, list.length, ...before);
-          refused.push({ id: u.id!, reason: 'stop_line', detail: `That would let ${crossed === loc.tab.id ? 'your' : 'that tab’s'} queue run past the stop line its human drew, which only they move. Nothing in this update was applied.` });
-          continue;
         }
         if (notice) reviewNotices.push(notice);
         updated.push(u.id!);
@@ -2680,17 +2663,6 @@ function createClaudeCodeStore() {
         else if (!target) { no('bad_position', `No workstream "${pos}" to place it above.`); continue; }
         else if (target.id === w.id) { no('bad_position', 'A workstream cannot be placed above itself.'); continue; }
         else before = target.id;
-      }
-      if (before !== undefined) {
-        // Workstream order is every tab's run order: refused if it moves work above any tab's
-        // stop line.
-        const list = tasksStore.forWorkspace(workspaceId);
-        const after = moveStream(streams, w.id, before);
-        const tabs = new Set(list.map((t) => t.tab_id).filter((t): t is string => !!t));
-        if ([...tabs].some((tab) => widensRun({ list, streams }, { list, streams: after }, tab, workspacesStore.autoContinueOf(tab).stopAfter))) {
-          no('stop_line', 'That would put work above a stop line a human drew, so the queue would run past it. Only they move it.');
-          continue;
-        }
       }
       if (rename !== undefined && rename !== w.name) tasksStore.renameWorkstream(workspaceId, w.id, rename);
       if (before !== undefined) tasksStore.moveWorkstream(workspaceId, w.id, before);
