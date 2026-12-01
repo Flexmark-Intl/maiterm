@@ -2513,6 +2513,7 @@ function createClaudeCodeStore() {
           }
           place = pos === 'top' || pos === 'bottom' ? pos : { before: target!.id };
         }
+        let notice: { id: string; status: string; detail: string } | undefined;
         const prevStream = list[idx].workstream_id ?? null;
         const prevTab = list[idx].tab_id ?? null;
         const before = list.slice();
@@ -2560,7 +2561,8 @@ function createClaudeCodeStore() {
           patch.awaiting_check = r.awaiting_check;
           if (r.status !== (patch.status ?? list[idx].status)) patch.status = r.status;
           if (r.blocker) patch.blocker = r.blocker;
-          if (r.notice) reviewNotices.push({ id: u.id!, status: r.status, detail: r.notice });
+          // Told only once the update is applied: the stop-line check below can still refuse it.
+          if (r.notice) notice = { id: u.id!, status: r.status, detail: r.notice };
         }
         list[idx] = { ...list[idx], ...patch };
         // A row moved to another workstream goes to its end, as the panel's Move to workstream
@@ -2584,6 +2586,7 @@ function createClaudeCodeStore() {
           refused.push({ id: u.id!, reason: 'stop_line', detail: `That would let ${crossed === loc.tab.id ? 'your' : 'that tab’s'} queue run past the stop line its human drew, which only they move. Nothing in this update was applied.` });
           continue;
         }
+        if (notice) reviewNotices.push(notice);
         updated.push(u.id!);
         changed = true;
       }
