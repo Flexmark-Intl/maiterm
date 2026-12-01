@@ -81,6 +81,16 @@ html, body {
   user-select: none;
 }
 
+/* The app is unselectable by default (it is chrome: tabs, rows, handles). Text a human may
+   want to copy (anything an agent wrote, an address, a path) opts back in with this class, or
+   is rendered by a component that does (TaskText, TaskMarkdown, LinkedText). New UI that shows
+   such text must use one of them. */
+.selectable {
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: text;
+}
+
 button {
   font-family: inherit;
   -webkit-user-select: none;

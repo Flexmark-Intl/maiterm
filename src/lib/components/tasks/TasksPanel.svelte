@@ -29,6 +29,8 @@
   import ContextMenu, { type MenuItem } from '$lib/components/ContextMenu.svelte';
   import TaskAddModal from './TaskAddModal.svelte';
   import TaskText from './TaskText.svelte';
+  import LinkedText from '$lib/components/LinkedText.svelte';
+  import { linkParts } from '$lib/utils/linkify';
   import { waitingStore } from '$lib/stores/waiting.svelte';
   import { followUpsStore } from '$lib/stores/followUps.svelte';
   import { autoContinueStore } from '$lib/stores/autoContinue.svelte';
@@ -455,6 +457,8 @@
   /** Move rows to the top of their workstream, and that workstream to the top of this tab's
    *  order, so the queue takes them next. Loose rows always run last, so for them this is
    *  the top of the loose group. */
+  const urlsIn = (text: string) => [...new Set(linkParts(text).flatMap((p) => ('url' in p ? [p.url] : [])))];
+
   function moveToTop(ids: string[]) {
     // Each row stays in its OWN workstream: a selection spanning two jobs moves each part to
     // the top of its job, never files them all into the first row's.
@@ -1162,7 +1166,7 @@
         <!-- Only what is actually HOLDING IT UP, naming the holding tab when the prerequisite
              is parked with an archived one, so it is recoverable rather than mysterious. -->
         {#if unmetBlockers(t).length}
-          <div class="deps">
+          <div class="deps selectable">
             waiting on {unmetBlockers(t)
               .map((b) =>
                 b.state === 'parked'
@@ -1182,7 +1186,7 @@
         {#if t.blocker && t.status === 'blocked'}
           <button class="waiting-btn blocker-slot" data-kind={t.blocker.kind} onclick={() => waitingStore.open(tabId, t.id, t.id)}>
             <span class="wk">{BLOCKER_LABEL[t.blocker.kind]} · {fmtAge(t.blocker.asked_at)}</span>
-            <span class="wq"><TaskText text={t.blocker.question} of={t.id} /></span>
+            <span class="wq"><TaskText text={t.blocker.question} of={t.id} links={false} /></span>
           </button>
         {/if}
 
@@ -1205,7 +1209,7 @@
                 <button class="check-btn" onclick={() => (changesFor = null)}>Cancel</button>
               </span>
             {:else}
-              <span class="check-label">Done · the agent asked you to check it</span>
+              <span class="check-label selectable">Done · the agent asked you to check it</span>
               <span class="check-actions">
                 <button class="check-btn primary" onclick={() => looksGood(t)}>Looks good</button>
                 <button class="check-btn" onclick={() => openChanges(t)}>Needs changes…</button>
@@ -1222,13 +1226,28 @@
             oninput={() => detailFor && queueSave(() => saveDetail(detailFor!, detailValue))}
             onblur={commitDetail}
           ></textarea>
+          <!-- The text box can't hold a link, so the addresses in it are listed as links here. -->
+          {#if urlsIn(detailValue).length}
+            <ul class="detail-links">
+              {#each urlsIn(detailValue) as u (u)}<li><LinkedText text={u} /></li>{/each}
+            </ul>
+          {/if}
           <!-- What the row strip used to say with glyphs and tooltips (age, who added it), in
                words, where there is room for them. -->
-          <p class="meta">
+          <p class="meta selectable">
             Added {fmtAge(t.created_at)} ago{#if t.origin !== 'human'} by {t.origin === 'imported' ? "an import from the agent's own list" : t.origin}{/if}.
           </p>
         {:else if t.detail}
-          <button class="detail-preview" onclick={() => toggleDetail(t)}>{t.detail}</button>
+          <!-- Not a button: text in a button can't be selected, and a link can't sit in one. A click
+               that isn't the end of a text selection opens the full text. -->
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            class="detail-preview selectable"
+            role="button"
+            tabindex="0"
+            onclick={() => { if (!window.getSelection()?.toString()) toggleDetail(t); }}
+            onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleDetail(t); } }}
+          ><LinkedText text={t.detail} /></div>
         {/if}
 
         <!-- The log, below the spec: `detail` says what the task is, these say what happened
@@ -1244,7 +1263,7 @@
           </ol>
         {/if}
         {#if startedNote?.id === t.id}
-          <p class="started-note">{startedNote.text}</p>
+          <p class="started-note selectable">{startedNote.text}</p>
         {/if}
       </li>
     {/snippet}
@@ -2076,6 +2095,13 @@
     outline: none;
   }
 
+  .detail-links {
+    font-size: 11px;
+    list-style: none;
+    margin: 3px 0 0 34px;
+    padding: 0;
+  }
+  .detail-links li { margin: 1px 0; }
   .meta {
     color: var(--fg-dim);
     font-size: 10px;

@@ -268,8 +268,8 @@
           <label class="opt tick" class:on={ticked.includes(i)} class:off={sending || held}>
             <input type="checkbox" checked={ticked.includes(i)} disabled={sending || held} onclick={(e) => toggle(e, i)} />
             <span class="body">
-              <b><TaskText text={o.label} of={task.id} />{#if o.recommended}<em>recommended</em>{/if}</b>
-              {#if o.detail}<span><TaskText text={o.detail} of={task.id} /></span>{/if}
+              <b><TaskText text={o.label} of={task.id} links={false} />{#if o.recommended}<em>recommended</em>{/if}</b>
+              {#if o.detail}<span><TaskText text={o.detail} of={task.id} links={false} /></span>{/if}
             </span>
           </label>
         {/each}
@@ -278,8 +278,8 @@
       <div class="opts">
         {#each b.options as o, i (i)}
           <button class="opt" disabled={sending || held} onclick={(e) => { if (!secondClick(e)) answer(i); }}>
-            <b><TaskText text={o.label} of={task.id} />{#if o.recommended}<em>recommended</em>{/if}</b>
-            {#if o.detail}<span><TaskText text={o.detail} of={task.id} /></span>{/if}
+            <b><TaskText text={o.label} of={task.id} links={false} />{#if o.recommended}<em>recommended</em>{/if}</b>
+            {#if o.detail}<span><TaskText text={o.detail} of={task.id} links={false} /></span>{/if}
           </button>
         {/each}
       </div>

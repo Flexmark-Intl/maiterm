@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { installExternalLinks } from '$lib/utils/externalLinks';
   import '../app.css';
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
@@ -1605,8 +1606,11 @@
     window.addEventListener('keydown', handleKeydown, true);
     window.addEventListener('keydown', handleKeydownAlt, true);
     window.addEventListener('keyup', handleKeyupAlt, true);
+    // Web links anywhere open in the browser, never in this window.
+    const removeExternalLinks = installExternalLinks();
 
     return () => {
+      removeExternalLinks();
       window.removeEventListener('open-agent-bridge-picker', onOpenAgentBridgePicker);
       window.removeEventListener('open-mesh-cockpit', onOpenMeshCockpit);
       window.removeEventListener('open-comms-monitor', onOpenCommsMonitor);
