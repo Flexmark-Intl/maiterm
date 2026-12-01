@@ -4081,6 +4081,17 @@ fn is_baseline_diff(tool_name: &str, arguments: &Value) -> bool {
     tool_name == "showDiff" && matches!(arguments.get("ref").and_then(|v| v.as_str()), Some("@turn" | "@session"))
 }
 
+/// An `updateTasks` that switches on auto-continue or draws a stop line. Those drive the tab's
+/// agent from then on (the queue types each next task in), so they are the caller's own tab
+/// only, like an own-tab-only tool (docs/tasks.md §5). The rest of the call keeps updateTasks'
+/// ordinary tabId behaviour.
+fn drives_own_queue(tool_name: &str, arguments: &Value) -> bool {
+    tool_name == "updateTasks"
+        && arguments
+            .as_object()
+            .is_some_and(|o| o.contains_key("auto_continue") || o.contains_key("stop_after"))
+}
+
 /// Make an Overlord-gated call act as the connection's own tab, whatever `tabId` it passed.
 /// `own` is the connection's STATED binding (None when unbound or only inferred).
 ///
@@ -5091,6 +5102,22 @@ async fn process_message(
                         }),
                     );
                     return Some(serde_json::to_string(&resp).unwrap());
+                }
+
+                if drives_own_queue(&tool_name, &arguments) {
+                    if let Some(msg) = own_tab_refusal(
+                        "updateTasks with auto_continue or stop_after",
+                        arguments.get("tabId").and_then(|v| v.as_str()).filter(|s| !s.is_empty()),
+                        affinity.as_ref().map(|a| (a.tab_id.as_str(), a.stated)),
+                    ) {
+                        log::warn!("Refusing an updateTasks queue change for {}: it named a tab that isn't the caller's",
+                            &connection_id[..connection_id.len().min(11)]);
+                        let resp = JsonRpcResponse::success(
+                            id,
+                            serde_json::json!({ "content": [{ "type": "text", "text": msg }], "isError": true }),
+                        );
+                        return Some(serde_json::to_string(&resp).unwrap());
+                    }
                 }
 
                 // showDiff against a turn baseline serves the caller's OWN baselines only
@@ -8693,6 +8720,15 @@ mod tests {
             assert!(!is_baseline_diff("showDiff", &serde_json::json!({ "filePath": "/r/a.ts", "ref": r })), "{r}");
         }
         assert!(!is_baseline_diff("openDiff", &turn));
+    }
+
+    #[test]
+    fn switching_a_queue_on_is_only_for_the_callers_own_tab() {
+        use super::drives_own_queue;
+        assert!(drives_own_queue("updateTasks", &serde_json::json!({ "auto_continue": true, "tabId": "other" })));
+        assert!(drives_own_queue("updateTasks", &serde_json::json!({ "stop_after": "t1" })));
+        assert!(!drives_own_queue("updateTasks", &serde_json::json!({ "updates": [], "tabId": "other" })));
+        assert!(!drives_own_queue("createTasks", &serde_json::json!({ "auto_continue": true })));
     }
 
     #[test]

@@ -284,6 +284,19 @@
     detailValue = t.detail ?? '';
   }
 
+  /** The row a press landed in, set before the description box's blur. A press inside the open
+   *  row (a link under the box, a note being selected) saves without closing it: closing
+   *  unmounted the link between mousedown and click, so nothing opened. */
+  let pressIn: string | null = null;
+  function blurDetail() {
+    if (detailFor && pressIn === detailFor) {
+      if (saveTimer) clearTimeout(saveTimer);
+      saveDetail(detailFor, detailValue);
+      return;
+    }
+    commitDetail();
+  }
+
   function commitDetail() {
     const id = detailFor;
     if (!id) return;
@@ -988,6 +1001,8 @@
   }
 </script>
 
+<svelte:window onpointerdowncapture={() => (pressIn = null)} />
+
 <div
   class="tasks-panel"
   class:dragging-rows={drag?.active}
@@ -1086,6 +1101,7 @@
         tabindex="0"
         onkeydown={(e) => { if (e.target === e.currentTarget) rowKeydown(e, t, isUnclaimed); }}
         onclick={(e) => rowClick(e, t, isUnclaimed)}
+        onpointerdowncapture={() => (pressIn = t.id)}
         oncontextmenu={(e) => { e.preventDefault(); openMenuAt(e, null, taskMenu(t, isUnclaimed), t.id); }}
       >
         <div class="task-main">
@@ -1224,7 +1240,7 @@
             placeholder="Notes, acceptance criteria, links…"
             bind:value={detailValue}
             oninput={() => detailFor && queueSave(() => saveDetail(detailFor!, detailValue))}
-            onblur={commitDetail}
+            onblur={blurDetail}
           ></textarea>
           <!-- The text box can't hold a link, so the addresses in it are listed as links here. -->
           {#if urlsIn(detailValue).length}
@@ -1246,7 +1262,7 @@
             role="button"
             tabindex="0"
             onclick={() => { if (!window.getSelection()?.toString()) toggleDetail(t); }}
-            onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleDetail(t); } }}
+            onkeydown={(e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); toggleDetail(t); } }}
           ><LinkedText text={t.detail} /></div>
         {/if}
 

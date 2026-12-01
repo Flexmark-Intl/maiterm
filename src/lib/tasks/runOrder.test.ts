@@ -8,6 +8,7 @@ import {
   nextRunnable,
   placeTask,
   runnableBeforeStop,
+  widensRun,
   runOrder,
   skipReason,
   workstreamFinished,
@@ -154,5 +155,29 @@ describe('placeTask', () => {
   it('leaves a row on no tab where it is', () => {
     const list = [task('a1', 'A'), { ...task('loose', 'A'), tab_id: null }];
     expect(placeTask(list, 'loose', 'top')).toBe(list);
+  });
+});
+
+describe('widensRun', () => {
+  const streams = [stream('A'), stream('B')];
+  const list = [task('a1', 'A'), task('a2', 'A'), task('b1', 'B'), task('b2', 'B')];
+  const at = (l: Task[], s = streams) => ({ list: l, streams: s });
+
+  it('is false with no line, and when work only leaves the run', () => {
+    expect(widensRun(at(list), at(placeTask(list, 'b2', 'top')), T, null)).toBe(false);
+    expect(widensRun(at(list), at(list.filter((t) => t.id !== 'a1')), T, 'a2')).toBe(false);
+    expect(widensRun(at(list), at(placeTask(list, 'a1', 'bottom')), T, 'b1')).toBe(false);
+  });
+
+  it('catches a task moved from below the line to above it', () => {
+    expect(widensRun(at(list), at(placeTask(list, 'b1', 'top')), T, 'a2')).toBe(false);
+    expect(widensRun(at(list), at(placeTask(list, 'b1', { before: 'a1' })), T, 'a2')).toBe(true);
+  });
+
+  it('catches the line’s own task moving down, a workstream moving up, and the line lost', () => {
+    expect(widensRun(at(list), at(placeTask(list, 'a1', 'bottom')), T, 'a1')).toBe(true);
+    expect(widensRun(at(list), at(list, [stream('B'), stream('A')]), T, 'a2')).toBe(true);
+    const handedAway = list.map((t) => (t.id === 'a2' ? { ...t, tab_id: 'tab-b' } : t));
+    expect(widensRun(at(list), at(handedAway), T, 'a2')).toBe(true);
   });
 });
