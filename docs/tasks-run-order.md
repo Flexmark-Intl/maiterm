@@ -221,6 +221,16 @@ but Set status. So:
 
 ### 6.6 The stop line records its run (Darryl, 2026-12-01)
 
+> **Status (2026-12-01, unpushed): under reconsideration.** Review of the built version found
+> four cases where the drawn line and the recorded run disagree after the HUMAN's own moves
+> (moving the line's task with Alt+arrows/Move to top/drag; a run task moved down once the
+> line's task is deleted; Move to top moving a whole workstream lets an agent-placed task in;
+> Tab after keyboard focus). Two definitions of the run (a set, and a line under a task) keep
+> drifting. Darryl is choosing between: a plain positional line with ONE outcome check on
+> every agent task call (undo + refuse if more work lands above any tab's line), letting
+> agents cross the line, or patching these cases. Read the board task "Decide how the stop
+> line holds against agent changes" before changing this.
+
 Once agents could reorder their own list (`updateTasks` `position`/`workstreams`), a line
 keyed only by the task it sits under stopped bounding anything: moving tasks across it,
 adding one above it or deleting its task all let the queue run further than the human
