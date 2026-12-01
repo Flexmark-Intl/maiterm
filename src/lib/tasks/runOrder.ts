@@ -142,3 +142,27 @@ function findLastIndex<T>(xs: T[], pred: (x: T) => boolean): number {
   for (let i = xs.length - 1; i >= 0; i--) if (pred(xs[i])) return i;
   return -1;
 }
+
+/** Where an agent asked a task to go in its tab's run order (`updateTasks` `position`). */
+export type TaskPlace = 'top' | 'bottom' | { before: string };
+
+/** The agent's Move to top / bottom / drag: `top` is the head of the task's own workstream on
+ *  its tab, under the Active row (which keeps its place, as the panel's Move to top does);
+ *  `bottom` its end; `before` sits right above that task and joins its workstream, as a drop
+ *  on a row does. A row on no tab has no run order and stays put. */
+export function placeTask(list: Task[], id: string, place: TaskPlace): Task[] {
+  const row = list.find((t) => t.id === id);
+  if (!row?.tab_id) return list;
+  const tab = row.tab_id;
+  if (typeof place === 'object') {
+    const target = list.find((t) => t.id === place.before);
+    if (!target || target.id === id) return list;
+    return moveTasks(list, [id], target.workstream_id ?? null, target.id, tab);
+  }
+  const ws = row.workstream_id ?? null;
+  const head =
+    place === 'top'
+      ? list.find((t) => t.tab_id === tab && (t.workstream_id ?? null) === ws && t.id !== id && t.status !== 'active')
+      : undefined;
+  return moveTasks(list, [id], ws, head?.id ?? null, tab);
+}

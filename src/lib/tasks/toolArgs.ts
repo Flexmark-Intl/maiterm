@@ -74,7 +74,7 @@ export const CREATE_TASK_ITEM_KEYS = new Set([
   'workstream',
   'reviewer',
 ]);
-export const UPDATE_TASKS_KEYS = new Set(['tabId', 'updates']);
+export const UPDATE_TASKS_KEYS = new Set(['tabId', 'updates', 'workstreams', 'auto_continue', 'stop_after']);
 export const UPDATE_TASK_ITEM_KEYS = new Set([
   'id',
   'status',
@@ -88,7 +88,9 @@ export const UPDATE_TASK_ITEM_KEYS = new Set([
   'blocker',
   'assign_to',
   'reviewer',
+  'position',
 ]);
+export const WORKSTREAM_OP_KEYS = new Set(['name', 'rename_to', 'position']);
 export const DELETE_TASKS_KEYS = new Set(['tabId', 'ids', 'workstreams']);
 export const BLOCKER_KEYS = new Set(['kind', 'question', 'context', 'options', 'pick', 'command', 'run_in']);
 export const BLOCKER_OPTION_KEYS = new Set(['label', 'detail', 'recommended']);
@@ -208,8 +210,19 @@ const UPDATE_TASKS_TOP_HINTS = makeHintMap({
   assign_to: 'belongs inside each item of "updates"',
 });
 
+const WORKSTREAM_OP_HINTS = makeHintMap({
+  rename: 'did you mean "rename_to"?',
+  new_name: 'did you mean "rename_to"?',
+  to: 'did you mean "rename_to"?',
+  before: 'did you mean "position" (a workstream name to sit above)?',
+  order: 'did you mean "position"?',
+});
+
 const UPDATE_TASK_ITEM_HINTS = makeHintMap({
   task_id: 'did you mean "id"?',
+  order: 'did you mean "position"?',
+  move: 'did you mean "position"?',
+  before: 'did you mean "position" (a task id to sit above)?',
   notes: 'did you mean "note" (append to progress log) or "detail" (replace body)?',
   comment: 'did you mean "note"?',
   log: 'did you mean "note"?',
@@ -452,6 +465,11 @@ export function checkUpdateTasksArgs(
         warnings.push(`${prefix}: skipped (missing required "id")`);
       }
     }
+  }
+  if (Array.isArray(args.workstreams)) {
+    args.workstreams.forEach((op, i) => {
+      if (isPlainObject(op)) collectUnknownKeys(op, WORKSTREAM_OP_KEYS, WORKSTREAM_OP_HINTS, warnings, `workstreams[${i}]`);
+    });
   }
   return warnings;
 }

@@ -33,7 +33,9 @@ import { editorTitleAfter } from '$lib/utils/editorTitle';
 import { isWindows } from '$lib/utils/platform';
 import { openBaselineDiff, openReadOnlyDiff } from '$lib/utils/openGitDiff';
 import { fileTreeStore } from '$lib/stores/fileTree.svelte';
-import { isServiceTab } from '$lib/workspace/hiddenTabs';
+import { isServiceTab, isStripHidden } from '$lib/workspace/hiddenTabs';
+import { placeTask, runOrder, type TaskPlace } from '$lib/tasks/runOrder';
+import { autoContinueStore } from '$lib/stores/autoContinue.svelte';
 import { HIVE_SUPERVISED_DETAIL } from '$lib/hive/model';
 import { proposeHive } from '$lib/hive/proposeHive';
 import { error as logError, info as logInfo } from '@tauri-apps/plugin-log';
@@ -256,7 +258,7 @@ function createClaudeCodeStore() {
           result = handleCreateTasks(args as { tabId?: string; workstream?: string; tasks?: TaskToolInput[] });
           break;
         case 'updateTasks':
-          result = handleUpdateTasks(args as { tabId?: string; updates?: TaskToolUpdate[] });
+          result = await handleUpdateTasks(args as UpdateTasksArgs);
           break;
         case 'deleteTasks':
           result = handleDeleteTasks(args as { tabId?: string; ids?: string[]; workstreams?: string[] });
@@ -2006,6 +2008,8 @@ function createClaudeCodeStore() {
     /** Who judges it in Review: "human" | "agent". Moving into review without one stamps
      *  "agent" (docs/tasks-run-order.md §6.2, `settleReviewer`). */
     reviewer?: string;
+    /** Where it goes in its tab's run order: "top", "bottom", or a task id to sit right above. */
+    position?: string;
   }
 
   /** The shape agents see. Deliberately not the raw Task: `normalized_title` is an
@@ -2318,14 +2322,18 @@ function createClaudeCodeStore() {
     return new Set(ws.panes.flatMap((p) => p.tabs.filter((t) => !isServiceTab(t)).map((t) => t.id)));
   }
 
-  function handleUpdateTasks(args: { tabId?: string; updates?: TaskToolUpdate[] }) {
+  async function handleUpdateTasks(args: UpdateTasksArgs) {
     const loc = resolveActiveTab(args.tabId);
     if ('error' in loc) return loc;
     const rawUpdates = Array.isArray(args.updates) ? args.updates : [];
     const updates = rawUpdates.filter((u): u is TaskToolUpdate => Boolean(u && typeof u === 'object' && typeof u.id === 'string' && u.id.trim()));
     const warnings = checkUpdateTasksArgs(args, { reportSkipped: updates.length > 0 });
     const warnField = warnings.length ? { warnings } : {};
-    if (!updates.length) return { error: 'updates must be a non-empty array of { id, ... }.', ...warnField };
+    const streamOps = Array.isArray(args.workstreams) ? args.workstreams : [];
+    const wantsQueue = args.auto_continue !== undefined || args.stop_after !== undefined;
+    if (!updates.length && !streamOps.length && !wantsQueue) {
+      return { error: 'Nothing to do: send updates (an array of { id, ... }), workstreams, or auto_continue.', ...warnField };
+    }
     const updated: string[] = [];
     const missing: string[] = [];
     /** Updates that named a real row but asked for something we would not do. Reported
@@ -2477,6 +2485,35 @@ function createClaudeCodeStore() {
           }
           nextBlockedBy = edges.edges;
         }
+        // Where it goes in its tab's run order (the panel's Move to top and drag). Resolved
+        // before anything is touched, like the assignee, against the tab it ends on.
+        let place: TaskPlace | undefined;
+        if (u.position !== undefined) {
+          const finalTab = assignTo !== undefined ? assignTo : (list[idx].tab_id ?? null);
+          const pos = typeof u.position === 'string' ? u.position.trim() : '';
+          const target = pos && pos !== 'top' && pos !== 'bottom' ? list.find((t) => t.id === pos) : undefined;
+          const err = !pos
+            ? 'position must be "top", "bottom", or the id of a task to place this one directly above.'
+            : !finalTab
+              ? 'position orders a tab’s task list, and this task is on no tab: claim it with assign_to "me" in the same update.'
+              : pos === 'top' || pos === 'bottom'
+                ? null
+                : !target
+                  ? `No task ${pos} in this project. position takes "top", "bottom", or a task id from listTasks.`
+                  : target.id === u.id
+                    ? 'A task cannot be placed above itself.'
+                    : (target.tab_id ?? null) !== finalTab
+                      ? `"${target.title}" is on another tab’s list, so placing this task above it would not change this tab’s order. Name a task on the same tab.`
+                      : u.workstream !== undefined
+                        ? 'With a task id as position, the task joins that task’s workstream: omit workstream, or use "top"/"bottom" with workstream.'
+                        : null;
+          if (err) {
+            refused.push({ id: u.id!, reason: 'bad_position', detail: `${err} Nothing in this update was applied.` });
+            continue;
+          }
+          place = pos === 'top' || pos === 'bottom' ? pos : { before: target!.id };
+        }
+        const prevStream = list[idx].workstream_id ?? null;
         const patch: Partial<Task> = { updated_at: new Date().toISOString() };
         if (assignTo !== undefined) patch.tab_id = assignTo;
         if (typeof u.status === 'string' && u.status) patch.status = coerceStatus(u.status);
@@ -2524,11 +2561,20 @@ function createClaudeCodeStore() {
           if (r.notice) reviewNotices.push({ id: u.id!, status: r.status, detail: r.notice });
         }
         list[idx] = { ...list[idx], ...patch };
+        // A row moved to another workstream goes to its end, as the panel's Move to workstream
+        // does, rather than keeping a vector slot somewhere in the middle of it.
+        const how = place ?? ((list[idx].workstream_id ?? null) !== prevStream ? 'bottom' : undefined);
+        if (how) {
+          const next = placeTask(list, u.id!, how);
+          if (next !== list) list.splice(0, list.length, ...next);
+        }
         updated.push(u.id!);
         changed = true;
       }
       return changed ? list : null;
     });
+    const streamResult = applyWorkstreamOps(loc.workspace.id, streamOps);
+    const queue = wantsQueue ? await applyQueueArgs(loc.tab, loc.workspace.id, args) : undefined;
     // Announced AFTER the commit, and computed from it: for each row the call touched, the
     // owner it had on entry against the owner it has now. A refused update, an assignment
     // undone later in the same batch, and a batch that nets back to the original owner all
@@ -2561,7 +2607,98 @@ function createClaudeCodeStore() {
       ...(refused.length ? { refused } : {}),
       ...(handoffs.length ? { handoffs } : {}),
       ...(reviewNotices.length ? { review_moved: reviewNotices } : {}),
+      ...(streamResult.updated.length ? { workstreams_updated: streamResult.updated } : {}),
+      ...(streamResult.refused.length ? { workstreams_refused: streamResult.refused } : {}),
+      ...(queue ? { auto_continue: queue } : {}),
       ...warnField,
+    };
+  }
+
+  interface WorkstreamToolOp {
+    name?: string;
+    rename_to?: string;
+    position?: string;
+  }
+
+  interface UpdateTasksArgs {
+    tabId?: string;
+    updates?: TaskToolUpdate[];
+    workstreams?: WorkstreamToolOp[];
+    auto_continue?: unknown;
+    stop_after?: unknown;
+  }
+
+  /** `updateTasks` `workstreams`: the panel's Rename, Run this workstream next, Move up/down and
+   *  heading drag. Workstream order is workspace-wide, as it is in the panel. Each op is checked
+   *  whole before it changes anything. */
+  function applyWorkstreamOps(workspaceId: string, ops: unknown[]) {
+    const updated: string[] = [];
+    const refused: { workstream: string; reason: string; detail: string }[] = [];
+    for (const raw of ops) {
+      const op = (raw && typeof raw === 'object' ? raw : {}) as WorkstreamToolOp;
+      const name = typeof op.name === 'string' ? op.name.trim() : '';
+      const streams = tasksStore.workstreams(workspaceId);
+      const w = name ? findWorkstream(streams, name) : undefined;
+      const no = (reason: string, detail: string) => refused.push({ workstream: name || '(no name)', reason, detail });
+      if (!w) {
+        no('unknown_workstream', name ? `No workstream "${name}" in this project. listTasks shows their names; tasks with no workstream always run last and cannot be moved as a group.` : 'Each workstreams entry needs the name of a workstream.');
+        continue;
+      }
+      let rename: string | undefined;
+      if (op.rename_to !== undefined) {
+        rename = typeof op.rename_to === 'string' ? op.rename_to.trim() : '';
+        const clash = rename ? findWorkstream(streams, rename) : undefined;
+        if (!rename) { no('invalid_argument', 'rename_to must be a non-empty name.'); continue; }
+        if (clash && clash.id !== w.id) { no('name_taken', `There is already a workstream "${clash.name}". To merge them, move its tasks with updates[].workstream.`); continue; }
+      }
+      let before: string | null | undefined;
+      if (op.position !== undefined) {
+        const pos = typeof op.position === 'string' ? op.position.trim() : '';
+        const target = pos && pos !== 'first' && pos !== 'last' ? findWorkstream(streams, pos) : undefined;
+        if (!pos) { no('bad_position', 'position must be "first", "last", or the name of the workstream to place this one above.'); continue; }
+        if (pos === 'first') before = streams[0]?.id ?? null;
+        else if (pos === 'last') before = null;
+        else if (!target) { no('bad_position', `No workstream "${pos}" to place it above.`); continue; }
+        else if (target.id === w.id) { no('bad_position', 'A workstream cannot be placed above itself.'); continue; }
+        else before = target.id;
+      }
+      if (rename !== undefined && rename !== w.name) tasksStore.renameWorkstream(workspaceId, w.id, rename);
+      if (before !== undefined) tasksStore.moveWorkstream(workspaceId, w.id, before);
+      updated.push(rename ?? w.name);
+    }
+    return { updated, refused };
+  }
+
+  /** `updateTasks` `auto_continue` / `stop_after`, on the CALLER's own tab only. An agent may
+   *  switch the queue on and draw a stop line where there is none; switching it off and moving
+   *  or removing a line are the human's (docs/tasks-run-order.md §6.3). An agent that needs to
+   *  stop already can: a turn ending with a task still Active pauses the queue, and a blocker
+   *  says why. */
+  async function applyQueueArgs(tab: Tab, workspaceId: string, args: UpdateTasksArgs) {
+    const refuse = (detail: string) => ({ on: workspacesStore.autoContinueOf(tab.id).on, refused: detail });
+    if (isStripHidden(tab)) return refuse('Auto-continue does not run in a Hive or service tab.');
+    if (args.auto_continue !== undefined && args.auto_continue !== true) {
+      return refuse('Only your human switches auto-continue off. To stop the queue, end your turn with your task still Active (that pauses it), or block the task with a blocker saying why.');
+    }
+    const ac = workspacesStore.autoContinueOf(tab.id);
+    const order = runOrder(tasksStore.forWorkspace(workspaceId).filter((t) => t.tab_id === tab.id), tasksStore.workstreams(workspaceId));
+    const line = ac.stopAfter ? order.find((t) => t.id === ac.stopAfter) : undefined;
+    if (args.stop_after !== undefined) {
+      const id = typeof args.stop_after === 'string' ? args.stop_after.trim() : '';
+      const target = id ? order.find((t) => t.id === id) : undefined;
+      if (line && line.id !== id) return refuse(`Your human's stop line is under "${line.title}"; only they move or remove it.`);
+      if (!target) return refuse(id ? `No task ${id} on your own list to put the stop line under.` : 'stop_after takes a task id from your own list. Only your human removes a stop line.');
+      if (!line) await autoContinueStore.setStopAfter(tab.id, target.id);
+    }
+    if (args.auto_continue === true && !ac.on) await autoContinueStore.setOn(tab.id, true, false);
+    const now = workspacesStore.autoContinueOf(tab.id);
+    const stopTitle = now.stopAfter ? order.find((t) => t.id === now.stopAfter)?.title : undefined;
+    return {
+      on: now.on,
+      ...(stopTitle ? { stop_after: { id: now.stopAfter, title: stopTitle } } : {}),
+      detail: now.on
+        ? `On. Each time you end a turn with nothing Active, maiTerm hands you the next To-do in your list${stopTitle ? `, down to "${stopTitle}"` : ''}. Mark the task you are on done (or move it to review) before ending this turn, or the queue pauses on it.`
+        : 'Off: your human has not switched it on. stop_after was set for when it is.',
     };
   }
 

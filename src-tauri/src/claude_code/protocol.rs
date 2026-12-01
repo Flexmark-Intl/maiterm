@@ -779,11 +779,26 @@ pub fn tool_list_response(gates: ToolGates) -> Value {
         },
         {
             "name": "updateTasks",
-            "description": "Update tasks on this project — keep statuses current as you work, so your human and this window's board see real progress. Batch related updates into ONE call. Pass `workstream` to move a task into a different job, and `assign_to` to change who owns one — claim an unassigned task with \"me\", hand one to another tab by its id, or release yours with null. The three ways a task leaves the flow are NOT interchangeable: 'done' means you finished it, 'backlog' means you are deliberately deferring it, and 'dropped' means it should not have been on the list at all — you misread the work, it was superseded, or it was decided against. Use 'dropped' for those rather than closing them as done: a dropped task does not satisfy anything waiting on it, so nothing you were blocking gets falsely released. To take rows (or a whole workstream) off the board entirely, use deleteTasks. Moving a task to 'review' means you review it yourself with a fresh reviewer; for work only your human can judge, mark it 'done' with reviewer \"human\" (see reviewer).",
+            "description": "Update tasks on this project — keep statuses current as you work, so your human and this window's board see real progress. Batch related updates into ONE call. Pass `workstream` to move a task into a different job, and `assign_to` to change who owns one — claim an unassigned task with \"me\", hand one to another tab by its id, or release yours with null. The three ways a task leaves the flow are NOT interchangeable: 'done' means you finished it, 'backlog' means you are deliberately deferring it, and 'dropped' means it should not have been on the list at all — you misread the work, it was superseded, or it was decided against. Use 'dropped' for those rather than closing them as done: a dropped task does not satisfy anything waiting on it, so nothing you were blocking gets falsely released. To take rows (or a whole workstream) off the board entirely, use deleteTasks. Moving a task to 'review' means you review it yourself with a fresh reviewer; for work only your human can judge, mark it 'done' with reviewer \"human\" (see reviewer). Everything your human can do to the list from the task panel you can do here too: reorder tasks (`position`), rename and reorder workstreams (`workstreams`), and switch on auto-continue (`auto_continue`). Send any of `updates`, `workstreams` and `auto_continue` alone or together.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tabId": { "type": "string", "description": "Tab ID (auto-injected after initSession)" },
+                    "workstreams": {
+                        "type": "array",
+                        "description": "Rename or reorder workstreams. Workstream order is the run order for every tab in this project (tasks with no workstream always run last). Applied after `updates`, so a workstream an update just created can be placed in the same call.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string", "description": "The workstream, by its name as listTasks shows it" },
+                                "rename_to": { "type": "string", "description": "Its new name. Refused if another workstream already has it." },
+                                "position": { "type": "string", "description": "\"first\" (run it next), \"last\", or the name of another workstream to place this one directly above" }
+                            },
+                            "required": ["name"]
+                        }
+                    },
+                    "auto_continue": { "type": "boolean", "enum": [true], "description": "true switches auto-continue on for YOUR tab: each time you end a turn with nothing Active, maiTerm hands you the next To-do in your list, down to the stop line. Only your human switches it off; to stop, end your turn with your task still Active (that pauses the queue) or block the task with a blocker saying why. Finish or move on the task you are on before ending the turn that switches it on." },
+                    "stop_after": { "type": "string", "description": "A task id on your own list: auto-continue stops after that task. Only when there is no stop line yet; your human's line is theirs to move or remove." },
                     "updates": {
                         "type": "array",
                         "items": {
@@ -803,13 +818,14 @@ pub fn tool_list_response(gates: ToolGates) -> Value {
                                     "description": "Set why this task is blocked (moves it to blocked; don't also send another status), or null to clear it. It clears by itself when the task leaves blocked, including when the human answers it."
                                 },
                                 "reviewer": { "type": "string", "enum": ["human", "agent"], "description": "Who judges this task once it is finished. Moving a task to review without one defaults to \"agent\": you check your own work with a fresh reviewer that has not seen it (in Claude, a subagent), then record the result. Pass \"human\" with status done when only your human can judge it (a UI to look at, something on a real host): the task is done, flagged for them to check, and nothing waits on them; if they want changes it comes back to your list with their note. Review with \"human\" is recorded the same way. A decision you cannot continue without is a blocker, not a review. A task an agent review already sent back once is not reviewed again: your human is asked what to do with it." },
+                                "position": { "type": "string", "description": "Where it goes in its tab's task list, which is the order work runs in: \"top\" (next in its workstream, under the Active task), \"bottom\", or the id of a task on the same tab to sit directly above (it joins that task's workstream). To run it before everything else, also send its workstream with position \"first\" in `workstreams`. A task moved to another workstream without a position goes to that workstream's end." },
                                 "assign_to": { "description": "Who owns this task: a tab id from listWorkspaces, the literal \"me\" to claim it for yourself, or null to release it so any tab can pick it up. The tab must be in this project. Omit to leave the assignee alone — omitted and null mean different things. Handing a task to ANOTHER tab does NOT tell that tab: nothing types into a terminal on an agent's say-so. The reply's `handoffs` says who (if anyone) was told — `told: \"agent\"` means this window's Overlord will decide whether to drive it, `told: \"nobody\"` means the row is on the board and the target's panel but nobody has been notified, so mention it to your human if it needs starting now.", "type": ["string", "null"] }
                             },
                             "required": ["id"]
                         }
                     }
                 },
-                "required": ["updates"]
+                "required": []
             }
         },
         {

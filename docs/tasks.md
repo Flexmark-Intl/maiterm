@@ -556,17 +556,41 @@ createTasks({ workstream?: string,           // default workstream NAME; created
   → { created: string[], workstream?, already_tracked?: string[],
       tasks: [{ id, title, status, workstream? }], warnings?: string[] }
 
-updateTasks({ updates: [{ id, status?, title?, detail?, note?, workstream?,
-                          blocked_by?, block_on?, unblock_from?, blocker?,
-                          assign_to? }] })                 // tab id | "me" | null
+updateTasks({ updates?: [{ id, status?, title?, detail?, note?, workstream?,
+                           blocked_by?, block_on?, unblock_from?, blocker?, reviewer?,
+                           assign_to?,                     // tab id | "me" | null
+                           position? }],                   // "top" | "bottom" | task id to sit above
+              workstreams?: [{ name, rename_to?, position? }],  // "first" | "last" | name to sit above
+              auto_continue?: true, stop_after?: string })      // the CALLER's tab only
   → { updated: string[], missing?: string[], refused?: [{ id, reason, detail }],
-      handoffs?: [...], warnings?: string[] }
+      handoffs?: [...], review_moved?: [...], workstreams_updated?: string[],
+      workstreams_refused?: [{ workstream, reason, detail }],
+      auto_continue?: { on, stop_after?, detail } | { on, refused }, warnings?: string[] }
 
 deleteTasks({ ids?: string[], workstreams?: string[] })     // names; all-or-nothing
   → { deleted: [{ id, title }], workstreams_removed?, workstreams_kept?,
       refused?: [{ id, title, reason, detail }], missing?, unknown_workstreams?,
       warnings?: string[] }
 ```
+
+**Everything the panel does, an agent can do (2026-12-01).** An agent told to reorder its
+workstreams had no way to, so `updateTasks` grew the panel's remaining arrangement actions,
+in one tool rather than a new one (a new task tool needs registering in the timeout class,
+the identity guard and the Hive allowlists):
+
+- **`position`** on an update: `"top"` (the head of its workstream on its tab, under the
+  Active row, as Move to top), `"bottom"`, or a task id on the same tab to sit directly above
+  (joining that task's workstream, as a drop on a row). A task moved to another workstream
+  without one goes to that workstream's end, as Move to workstream does. Pure:
+  `placeTask` in `src/lib/tasks/runOrder.ts`.
+- **`workstreams`**: rename (refused onto a name another workstream has) and place first,
+  last, or above another. Workstream order is workspace-wide, as in the panel; the loose group
+  always runs last. Applied after `updates`, so a workstream an update creates can be placed
+  in the same call.
+- **`auto_continue: true`** switches the caller's own queue on, and **`stop_after`** draws a
+  stop line where there is none. Switching it off and moving or removing a line stay the
+  human's: an agent that needs to stop ends its turn with its task Active (the queue pauses)
+  or blocks the task with a question. Looks good / Needs changes stay the human's too.
 
 **Per-task `workstream` and unknown-key warnings (2026-11-24).** Because the MCP layer is
 hand-rolled JSON-RPC with no runtime schema enforcement, an unknown key sent by an agent

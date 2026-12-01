@@ -6,6 +6,7 @@ import {
   moveStream,
   moveTasks,
   nextRunnable,
+  placeTask,
   runnableBeforeStop,
   runOrder,
   skipReason,
@@ -127,5 +128,31 @@ describe('moveStream', () => {
     const s = [stream('A'), stream('B'), stream('C')];
     expect(moveStream(s, 'C', 'A').map((w) => w.id)).toEqual(['C', 'A', 'B']);
     expect(moveStream(s, 'A', null).map((w) => w.id)).toEqual(['B', 'C', 'A']);
+  });
+});
+
+describe('placeTask', () => {
+  const other = { ...task('other', 'A'), tab_id: 'tab-b' };
+
+  it('top goes under the Active row, at the head of its own workstream', () => {
+    const list = [other, task('a1', 'A', { status: 'active' }), task('a2', 'A'), task('b1', 'B'), task('a3', 'A')];
+    expect(placeTask(list, 'a3', 'top').map((t) => t.id)).toEqual(['other', 'a1', 'a3', 'a2', 'b1']);
+  });
+
+  it('bottom goes after the last row of its workstream on its tab', () => {
+    const list = [task('a1', 'A'), task('a2', 'A'), task('b1', 'B'), other];
+    expect(placeTask(list, 'a1', 'bottom').map((t) => t.id)).toEqual(['a2', 'a1', 'b1', 'other']);
+  });
+
+  it('before joins the target’s workstream, like a drop on that row', () => {
+    const list = [task('a1', 'A'), task('b1', 'B'), task('b2', 'B')];
+    const out = placeTask(list, 'a1', { before: 'b2' });
+    expect(out.map((t) => t.id)).toEqual(['b1', 'a1', 'b2']);
+    expect(out.find((t) => t.id === 'a1')?.workstream_id).toBe('B');
+  });
+
+  it('leaves a row on no tab where it is', () => {
+    const list = [task('a1', 'A'), { ...task('loose', 'A'), tab_id: null }];
+    expect(placeTask(list, 'loose', 'top')).toBe(list);
   });
 });

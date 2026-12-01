@@ -140,6 +140,9 @@ Overlapping the next task with running reviewers (§7): yes, after steps 1–5 w
 ### 6.2 MCP and priming
 
 - `updateTasks` accepts `reviewer`; `listTasks` returns it.
+- `updateTasks` also arranges the list as the panel does (2026-12-01, docs/tasks.md §5): a task's
+  `position`, `workstreams` rename/order, and `auto_continue: true` / `stop_after` on the caller's
+  own tab. Off, and moving or removing a stop line, are the human's.
 - Priming explains: list order is run order; moving to Review defaults to agent review; set
   `reviewer: "human"` when the work needs a person (a UI to look at, a decision, a real host).
 - Remember MCP runs against the INSTALLED build: live testing of agent behaviour needs a deploy.
