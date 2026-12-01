@@ -208,11 +208,12 @@ describe('seedDefaultOverlordRules — a flagged rule that is still ours', () =>
   it('moves a flagged copy of the prep step that never said how to change memory onto the current one', () => {
     for (const id of [ID, 'checkpoint_busy_agent']) {
       const current = DEFAULT_OVERLORD_RULES[id];
-      const seq = structuredClone(current.sequence);
+      const seq = structuredClone(current.sequence.slice(0, 2));
       seq[0].text = PREP_UNTIL_NOV_24.text;
       const old = rule({ ...structuredClone(current), default_id: id, workspaces: ['ws-1'], sequence: seq, user_modified: true });
       const row = seedDefaultOverlordRules([old], [])!.find((x) => x.default_id === id)!;
       expect(row.sequence[0].text).toContain('only with your Write or Edit tool');
+      expect(row.sequence[2]).toEqual({ kind: 'process', text: 'resume', timeout_seconds: 600, on_timeout: 'abort' });
       expect(row.workspaces).toEqual(['ws-1']);
       expect(row.user_modified).toBe(false);
     }
@@ -221,7 +222,7 @@ describe('seedDefaultOverlordRules — a flagged rule that is still ours', () =>
   it('migrates workspace-scoped checkpoint rules from the previous claude+codex template onto gemini too', () => {
     for (const id of [ID, 'checkpoint_busy_agent']) {
       const current = DEFAULT_OVERLORD_RULES[id];
-      const preGeminiSeq = structuredClone(current.sequence);
+      const preGeminiSeq = structuredClone(current.sequence.slice(0, 2));
       preGeminiSeq[0].text = PREP_UNTIL_NOV_24.text;
       preGeminiSeq[1].runtimes = ['claude', 'codex'];
       const scoped = rule({
@@ -234,8 +235,46 @@ describe('seedDefaultOverlordRules — a flagged rule that is still ours', () =>
       const seeded = seedDefaultOverlordRules([scoped], []);
       const row = seeded!.find((x) => x.default_id === id)!;
       expect(row.sequence[1].runtimes).toEqual(['claude', 'codex', 'gemini']);
+      expect(row.sequence[2]).toEqual({ kind: 'process', text: 'resume', timeout_seconds: 600, on_timeout: 'abort' });
       expect(row.workspaces).toEqual(['ws-1']);
       expect(row.user_modified).toBe(false);
+    }
+  });
+
+  it('adds the post-compact resume step to both defaults and migrates flagged 2-step copies onto it', () => {
+    for (const id of [ID, 'checkpoint_busy_agent']) {
+      const current = DEFAULT_OVERLORD_RULES[id];
+      expect(current.sequence).toHaveLength(3);
+      expect(current.sequence[2]).toEqual({
+        kind: 'process',
+        text: 'resume',
+        timeout_seconds: 600,
+        on_timeout: 'abort',
+      });
+
+      const prevTwoStep = rule({
+        ...structuredClone(current),
+        default_id: id,
+        workspaces: ['ws-1'],
+        enabled: false,
+        sequence: structuredClone(current.sequence.slice(0, 2)),
+        user_modified: true,
+      });
+      const migrated = seedDefaultOverlordRules([prevTwoStep], [])!.find((x) => x.default_id === id)!;
+      expect(migrated.sequence).toEqual(current.sequence);
+      expect(migrated.workspaces).toEqual(['ws-1']);
+      expect(migrated.enabled).toBe(false);
+      expect(migrated.user_modified).toBe(false);
+
+      // A rule already adjusted to match the new 3-step template clears user_modified too.
+      const alreadyAdjusted = rule({
+        ...structuredClone(current),
+        default_id: id,
+        user_modified: true,
+      });
+      const cleared = seedDefaultOverlordRules([alreadyAdjusted], [])!.find((x) => x.default_id === id)!;
+      expect(cleared.sequence).toEqual(current.sequence);
+      expect(cleared.user_modified).toBe(false);
     }
   });
 

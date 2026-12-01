@@ -846,11 +846,12 @@ firing `/compact` early truncates the work just asked for.
   cooldown: 1800,
   sequence: [
     { kind: 'process',
-      text: "Prepare for compaction: commit finished work (never half-finished work) and update any docs, memory and code comments that need it. Clean up your own tasks on the maiTerm board (listTasks, scope 'tab'): mark finished ones done, drop ones that are outdated or superseded, and fix any stale status or title. On the task you are in the middle of, add a note saying where you are and what comes next, so you can pick it up after compaction. Leave other tabs' tasks and anything waiting on your human alone.",
+      text: "Prepare for compaction: commit finished work (never half-finished work) and update any docs, memory and code comments that need it. Change memory files only with your Write or Edit tool, never a shell command: a shell write there waits for your human. Clean up your own tasks on the maiTerm board (listTasks, scope 'tab'): mark finished ones done, drop ones that are outdated or superseded, and fix any stale status or title. On the task you are in the middle of, add a note saying where you are and what comes next, so you can pick it up after compaction. Leave other tabs' tasks and anything waiting on your human alone.",
       await: { until: 'turn_end' }, timeout_seconds: 900, on_timeout: 'abort' },
-    { kind: 'slash', text: '/compact', runtimes: ['claude', 'codex'],
+    { kind: 'slash', text: '/compact', runtimes: ['claude', 'codex', 'gemini'],
       await: { until: 'context_below', pct: 30 }, timeout_seconds: 300,
       on_timeout: 'notify_human' },
+    { kind: 'process', text: 'resume', timeout_seconds: 600, on_timeout: 'abort' },
   ],
 }
 ```
