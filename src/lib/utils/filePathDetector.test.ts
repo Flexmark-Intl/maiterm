@@ -1478,4 +1478,146 @@ describe('detectFileLinks', () => {
     ]);
     expect(detectFileLinks(bufRedSpaced, 3, cols).map((l) => l.text)).toEqual(['folder/notes.md']);
   });
+
+  // --- Regression tests for Round 8 code review findings ---
+
+  it('guards inline-styled extensionless KNOWN_FILENAMES, sentence-ending dots, and delimited next-line paths (Round 8 #1-#3)', () => {
+    // Inline-styled extensionless KNOWN_FILENAMES followed by prose
+    const buf1 = makeBuffer(
+      [
+        { spans: [{ text: 'Updated ' }, { text: 'build/project/subdir/Makefile', fg: ACCENT }] },
+        { spans: [{ text: 'done.', fg: ACCENT }] },
+      ],
+      37,
+    );
+    expect(detectFileLinks(buf1, 1, 37).map((l) => l.text)).toEqual(['build/project/subdir/Makefile']);
+    expect(detectFileLinks(buf1, 2, 37)).toEqual([]);
+
+    const buf2 = makeBuffer(
+      [
+        { spans: [{ text: 'Updated ' }, { text: 'build/project/subdir/Makefile', fg: ACCENT }] },
+        { spans: [{ text: 'make build', fg: ACCENT }, { text: ' succeeded.' }] },
+      ],
+      37,
+    );
+    expect(detectFileLinks(buf2, 1, 37).map((l) => l.text)).toEqual(['build/project/subdir/Makefile']);
+
+    const buf3 = makeBuffer(
+      [
+        { spans: [{ text: 'You should read the project ' }, { text: 'README', fg: ACCENT }] },
+        { spans: [{ text: 'today', fg: ACCENT }, { text: ' before deploying' }] },
+      ],
+      34,
+    );
+    expect(detectFileLinks(buf3, 1, 34).map((l) => l.text)).toEqual(['README']);
+
+    // Narrow space-free inline span (>= 40 cols, < terminal cols) ending in Makefile + prose
+    const buf4 = makeBuffer(
+      [
+        { spans: [{ text: 'See ' }, { text: 'deeply/nested/project/component/subdir/Makefile', fg: ACCENT }] },
+        { spans: [{ text: 'done', fg: ACCENT }, { text: ' ok' }] },
+      ],
+      80,
+    );
+    expect(detectFileLinks(buf4, 1, 80).map((l) => l.text)).toEqual([
+      'deeply/nested/project/component/subdir/Makefile',
+    ]);
+
+    // Sentence-ending period on exact-cols extensionless KNOWN_FILENAMES must not glue prose
+    const s1 = 'Check build/project/subdir/Makefile.';
+    const bufDot1 = makeBuffer([s1, 'Next sentence here.'], s1.length);
+    expect(detectFileLinks(bufDot1, 1, s1.length).map((l) => l.text)).toEqual(['build/project/subdir/Makefile']);
+    expect(detectFileLinks(bufDot1, 2, s1.length)).toEqual([]);
+
+    const s2 = 'build/project/subdir/Makefile.';
+    const bufDot2 = makeBuffer([s2, 'done.'], s2.length);
+    expect(detectFileLinks(bufDot2, 1, s2.length).map((l) => l.text)).toEqual(['build/project/subdir/Makefile']);
+    expect(detectFileLinks(bufDot2, 2, s2.length)).toEqual([]);
+
+    // Genuine wrap right after dot before known extension still stitches (`README.` + `md`)
+    const rDot = 'Check docs/references/guide/README.';
+    const bufDot3 = makeBuffer([rDot, 'md for details'], rDot.length);
+    for (const lineNum of [1, 2]) {
+      expect(detectFileLinks(bufDot3, lineNum, rDot.length).map((l) => l.text)).toEqual([
+        'docs/references/guide/README.md',
+      ]);
+    }
+
+    // Parenthesized/bracketed paths after exact-cols KNOWN_FILENAMES or plausible extensions stay separate
+    const mk = 'build/project/subdir/Makefile';
+    const bufParenUnstyled = makeBuffer([mk, '(src/lib/app.ts)'], mk.length);
+    expect(detectFileLinks(bufParenUnstyled, 1, mk.length).map((l) => l.text)).toEqual([mk]);
+    expect(detectFileLinks(bufParenUnstyled, 2, mk.length).map((l) => l.text)).toEqual(['src/lib/app.ts']);
+
+    const bufParenStyled = makeBuffer(
+      [
+        { spans: [{ text: 'See ' }, { text: mk, fg: ACCENT }] },
+        { spans: [{ text: '(src/lib/app.ts)', fg: ACCENT }] },
+      ],
+      4 + mk.length,
+    );
+    expect(detectFileLinks(bufParenStyled, 1, 4 + mk.length).map((l) => l.text)).toEqual([mk]);
+    expect(detectFileLinks(bufParenStyled, 2, 4 + mk.length).map((l) => l.text)).toEqual(['src/lib/app.ts']);
+
+    const gql = 'api/v1/graphql/schema.graphql';
+    const bufGqlParen = makeBuffer([gql, '(src/lib/app.ts)'], gql.length);
+    expect(detectFileLinks(bufGqlParen, 1, gql.length).map((l) => l.text)).toEqual([gql]);
+    expect(detectFileLinks(bufGqlParen, 2, gql.length).map((l) => l.text)).toEqual(['src/lib/app.ts']);
+  });
+
+  it('propagates soft-wrapped style transitions backward across logical lines and preserves trailing space styles (Round 8 #4-#5)', () => {
+    // Leading uniformly-styled row transitioning to default on isWrapped continuation
+    const path1 = '/Users/dprusak/my files/shared folder/notes.md';
+    const bufLead = makeBuffer(
+      [
+        { spans: [{ text: path1, fg: ACCENT }], isWrapped: false },
+        { spans: [{ text: ' was saved successfully' }], isWrapped: true },
+      ],
+      path1.length,
+    );
+    expect(detectFileLinks(bufLead, 1, path1.length).map((l) => l.text)).toEqual([path1]);
+
+    // Two inline-styled spaced paths split across an isWrapped row with leading default space
+    const aPath = '/Users/dprusak/my files/a.md';
+    const bPath = '/Users/dprusak/my files/b.md';
+    const bufTwo = makeBuffer(
+      [
+        { spans: [{ text: aPath, fg: ACCENT }], isWrapped: false },
+        { spans: [{ text: ' ' }, { text: bPath, fg: ACCENT }], isWrapped: true },
+      ],
+      aPath.length,
+    );
+    expect(detectFileLinks(bufTwo, 1, aPath.length).map((l) => l.text)).toEqual([aPath]);
+    expect(detectFileLinks(bufTwo, 2, aPath.length).map((l) => l.text)).toEqual([bPath]);
+
+    // Trailing default space at cols - 1 closes ACCENT run cleanly before isWrapped default text
+    const bufTrail1 = makeBuffer(
+      [
+        {
+          spans: [
+            { text: 'Check this path: ' },
+            { text: '/Users/me/my files/notes.md', fg: ACCENT },
+            { text: ' ' },
+          ],
+          isWrapped: false,
+        },
+        { spans: [{ text: 'for details' }], isWrapped: true },
+      ],
+      45,
+    );
+    expect(detectFileLinks(bufTrail1, 1, 45).map((l) => l.text)).toEqual(['/Users/me/my files/notes.md']);
+
+    // Trailing default space at cols - 1 separates two ACCENT spaced paths across isWrapped boundary
+    const first = '/Users/me/my files/first.md';
+    const second = '/Users/me/my files/second.md';
+    const bufTrail2 = makeBuffer(
+      [
+        { spans: [{ text: first, fg: ACCENT }, { text: ' ' }], isWrapped: false },
+        { spans: [{ text: second, fg: ACCENT }], isWrapped: true },
+      ],
+      first.length + 1,
+    );
+    expect(detectFileLinks(bufTrail2, 1, first.length + 1).map((l) => l.text)).toEqual([first]);
+    expect(detectFileLinks(bufTrail2, 2, first.length + 1).map((l) => l.text)).toEqual([second]);
+  });
 });

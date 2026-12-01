@@ -356,13 +356,20 @@ interface RowInfo {
   lastStyle: string;
   firstIsDefault: boolean;
   lastIsDefault: boolean;
+  /** Style of trimmed trailing space cells within `cols` (for native `isWrapped` joins) */
+  hasTrailingCell: boolean;
+  trailingSpaceStyle: string;
+  trailingSpaceIsDefault: boolean;
+  endCellStyle: string;
+  endCellIsDefault: boolean;
+  trailingStyleDiffers: boolean;
   /** True when every non-space cell on the row shares the same non-default style */
   wholeLineStyled: boolean;
 }
 
 type JoinKind = 'none' | 'concat' | 'space' | 'multi-space';
 
-function readRow(buffer: IBuffer, row: number, nullCell: IBufferCell): RowInfo | null {
+function readRow(buffer: IBuffer, row: number, nullCell: IBufferCell, cols: number): RowInfo | null {
   const line: IBufferLine | undefined = buffer.getLine(row);
   if (!line) return null;
 
@@ -399,6 +406,24 @@ function readRow(buffer: IBuffer, row: number, nullCell: IBufferCell): RowInfo |
     if (ch !== ' ' && ch !== '\t' && ch !== '\0') {
       lastNonSpaceStrLen = cellCols.length;
       endCol = col + width;
+    }
+  }
+
+  let trailingEndIdx = cellStyles.length;
+  while (trailingEndIdx > lastNonSpaceStrLen && cellCols[trailingEndIdx - 1] >= cols) {
+    trailingEndIdx--;
+  }
+  const hasTrailingCell = trailingEndIdx > lastNonSpaceStrLen;
+  const trailingSpaceStyle = hasTrailingCell ? cellStyles[lastNonSpaceStrLen] : '';
+  const trailingSpaceIsDefault = hasTrailingCell ? cellIsDefault[lastNonSpaceStrLen] : true;
+  const endCellStyle = hasTrailingCell ? cellStyles[trailingEndIdx - 1] : '';
+  const endCellIsDefault = hasTrailingCell ? cellIsDefault[trailingEndIdx - 1] : true;
+  const lastStyleBeforeTrim = lastNonSpaceStrLen > 0 ? cellStyles[lastNonSpaceStrLen - 1] : '';
+  let trailingStyleDiffers = false;
+  for (let i = lastNonSpaceStrLen; i < trailingEndIdx; i++) {
+    if (cellStyles[i] !== lastStyleBeforeTrim) {
+      trailingStyleDiffers = true;
+      break;
     }
   }
 
@@ -454,6 +479,12 @@ function readRow(buffer: IBuffer, row: number, nullCell: IBufferCell): RowInfo |
     lastStyle,
     firstIsDefault,
     lastIsDefault,
+    hasTrailingCell,
+    trailingSpaceStyle,
+    trailingSpaceIsDefault,
+    endCellStyle,
+    endCellIsDefault,
+    trailingStyleDiffers,
     wholeLineStyled,
   };
 }
@@ -559,6 +590,7 @@ function joinRelation(
   const tailToken = getTailToken(cur.trimmed);
   const cleanTail = tailToken.replace(LEADING_DELIM_RE, '');
   const headToken = getHeadToken(next.trimmed);
+  const cleanHeadStart = headToken.replace(LEADING_DELIM_RE, '');
   const cleanHead = headToken.replace(TRAILING_DELIM_RE, '');
 
   // If the previous line ends with terminating punctuation, do not join
@@ -571,7 +603,7 @@ function joinRelation(
 
   const tailHasLineSuffix = LINE_SUFFIX_RE.test(cleanTail.replace(TRAILING_DELIM_RE, ''));
 
-  // Helper for deciding whether a wrapped line ending in a known filename/extension
+  // Helper for deciding whether a wrapped line ending in a known extension
   // genuinely continues onto `headToken` (e.g. `App.ts` + `x`, `App.ts` + `x:42:5`,
   // `foo.d` + `.ts`, `foo.ts` + `/sub`). Never extends a tail that already carries `:line`.
   function extendsCompletedTail(): boolean {
@@ -583,6 +615,28 @@ function joinRelation(
       splitExt ||
       (headToken.startsWith('.') && !startsNewPathRoot(headToken)) ||
       (headToken.startsWith('/') && !isCommonAbsoluteRoot(headToken))
+    );
+  }
+
+  // Helper for deciding whether a wrapped line ending in an extensionless KNOWN_FILENAMES
+  // word (`configure`, `README`, `Dockerfile`, `Makefile`, ...) genuinely continues mid-token
+  // (e.g. `configure` + `Store.ts`, `README` + `_DEV.md`, `Dockerfile` + `-prod`,
+  // `configure` + `Auth/index.ts`, `README.` + `md`) rather than starting prose or another path.
+  function extendsKnownFilenameTail(): boolean {
+    if (tailHasLineSuffix) return false;
+    if (LEADING_DELIM_RE.test(headToken)) return false;
+    if (isSeparatePathStart(headToken) || startsWithCommonProjectDir(headToken)) return false;
+    const headNoLine = cleanHead.replace(LINE_SUFFIX_RE, '');
+    if (cleanTail.endsWith('.')) {
+      return !headNoLine.includes('/') && !headNoLine.includes('.') && hasKnownExtension(cleanTail + headNoLine);
+    }
+    return (
+      (headToken.startsWith('.') && !startsNewPathRoot(headToken)) ||
+      (headToken.startsWith('/') && !isCommonAbsoluteRoot(headToken)) ||
+      headToken.startsWith('-') ||
+      headToken.startsWith('_') ||
+      headToken.includes('/') ||
+      hasKnownExtension(cleanTail + headNoLine)
     );
   }
 
@@ -604,16 +658,19 @@ function joinRelation(
     // opened inline-code span
     if (fullWidthWrap || (!cur.trimmed.includes(' ') && cur.endCol >= 40)) {
       if (tailHasLineSuffix) return 'none';
+      if (isSeparatePathStart(cleanHeadStart)) {
+        return 'none';
+      }
       if (hasKnownExtension(cleanTail)) {
         return extendsCompletedTail() ? 'concat' : 'none';
       }
-      if (
-        (hasPlausibleFileExtension(cleanTail) || isKnownFilename(cleanTail)) &&
-        startsWithCommonProjectDir(headToken)
-      ) {
-        return 'none';
+      if (isKnownFilename(cleanTail)) {
+        return extendsKnownFilenameTail() ? 'concat' : 'none';
       }
-      if (isSeparatePathStart(headToken)) {
+      if (
+        hasPlausibleFileExtension(cleanTail) &&
+        (LEADING_DELIM_RE.test(headToken) || startsWithCommonProjectDir(cleanHeadStart))
+      ) {
         return 'none';
       }
       return 'concat';
@@ -666,7 +723,7 @@ function joinRelation(
     const combined = cleanTail + cleanHead;
 
     // Never concat a new `~/`, `./`, `../`, or top-level `/Users/...` root onto a finished line
-    if (isSeparatePathStart(headToken)) {
+    if (isSeparatePathStart(cleanHeadStart)) {
       return 'none';
     }
 
@@ -676,11 +733,17 @@ function joinRelation(
       return extendsCompletedTail() ? 'concat' : 'none';
     }
 
-    // Refuse gluing a completed non-allowlisted filename (`schema.graphql`) or extensionless
-    // known filename (`Makefile`) at exact `cols` to a new relative project path (`src/...`).
+    // If `cleanTail` ends with an extensionless known filename (`configure`, `README`,
+    // `Dockerfile`, `Makefile`), only concat on genuine mid-token continuations.
+    if (isKnownFilename(cleanTail)) {
+      return extendsKnownFilenameTail() ? 'concat' : 'none';
+    }
+
+    // Refuse gluing a completed non-allowlisted filename (`schema.graphql`) at exact `cols`
+    // to a delimited token (`(src/lib/app.ts)`) or a new relative project path (`src/...`).
     if (
-      (hasPlausibleFileExtension(cleanTail) || isKnownFilename(cleanTail)) &&
-      startsWithCommonProjectDir(headToken)
+      hasPlausibleFileExtension(cleanTail) &&
+      (LEADING_DELIM_RE.test(headToken) || startsWithCommonProjectDir(cleanHeadStart))
     ) {
       return 'none';
     }
@@ -697,7 +760,7 @@ function joinRelation(
       headToken.includes('/') ||
       hasKnownExtension(combined) ||
       isKnownFilename(combined) ||
-      (!isKnownFilename(cleanTail) && !next.trimmed.includes(' '));
+      !next.trimmed.includes(' ');
 
     return headPlausible ? 'concat' : 'none';
   }
@@ -752,17 +815,22 @@ function buildJoinedWindow(rows: RowInfo[], joins: JoinKind[]): JoinedWindow {
   const charIsDefault: boolean[] = [];
   const charWholeLineStyled: boolean[] = [];
 
-  function pushSyntheticSpaces(count: number, row: number): void {
+  function pushSyntheticSpaces(
+    count: number,
+    row: number,
+    spaceStyles?: Array<{ style: string; isDefault: boolean }>,
+  ): void {
     const prevStyle = charStyle.length > 0 ? charStyle[charStyle.length - 1] : '';
     const prevDefault = charIsDefault.length > 0 ? charIsDefault[charIsDefault.length - 1] : true;
     const prevWhole = charWholeLineStyled.length > 0 ? charWholeLineStyled[charWholeLineStyled.length - 1] : false;
     parts.push(' '.repeat(count));
     for (let k = 0; k < count; k++) {
+      const override = spaceStyles?.[k];
       charRow.push(row);
       charCol.push(0);
       charWidth.push(1);
-      charStyle.push(prevStyle);
-      charIsDefault.push(prevDefault);
+      charStyle.push(override ? override.style : prevStyle);
+      charIsDefault.push(override ? override.isDefault : prevDefault);
       charWholeLineStyled.push(prevWhole);
     }
   }
@@ -770,10 +838,22 @@ function buildJoinedWindow(rows: RowInfo[], joins: JoinKind[]): JoinedWindow {
   for (let r = 0; r < rows.length; r++) {
     const info = rows[r];
     if (r > 0) {
+      const prevInfo = rows[r - 1];
       if (joins[r - 1] === 'space') {
-        pushSyntheticSpaces(1, info.row);
+        const spaceStyles =
+          info.isWrapped && prevInfo.hasTrailingCell
+            ? [{ style: prevInfo.trailingSpaceStyle, isDefault: prevInfo.trailingSpaceIsDefault }]
+            : undefined;
+        pushSyntheticSpaces(1, info.row, spaceStyles);
       } else if (joins[r - 1] === 'multi-space') {
-        pushSyntheticSpaces(2, info.row);
+        const spaceStyles =
+          info.isWrapped && prevInfo.hasTrailingCell
+            ? [
+                { style: prevInfo.trailingSpaceStyle, isDefault: prevInfo.trailingSpaceIsDefault },
+                { style: prevInfo.endCellStyle, isDefault: prevInfo.endCellIsDefault },
+              ]
+            : undefined;
+        pushSyntheticSpaces(2, info.row, spaceStyles);
       }
     }
 
@@ -998,7 +1078,7 @@ export function detectFileLinks(
 ): DetectedFileLink[] {
   const targetRow = bufferLineNumber - 1;
   const nullCell = buffer.getNullCell();
-  const center = readRow(buffer, targetRow, nullCell);
+  const center = readRow(buffer, targetRow, nullCell, cols);
   if (!center || !center.trimmed) return [];
 
   // Read the surrounding non-blank block up to MAX_SPAN_LINES / MAX_SPAN_CHARS above
@@ -1013,7 +1093,7 @@ export function detectFileLinks(
     r >= 0 && aboveRows.length < MAX_SPAN_LINES && aboveChars < MAX_SPAN_CHARS;
     r--
   ) {
-    const row = readRow(buffer, r, nullCell);
+    const row = readRow(buffer, r, nullCell, cols);
     if (!row || !row.trimmed) break;
     aboveRows.push(row);
     aboveChars += row.raw.length;
@@ -1035,13 +1115,30 @@ export function detectFileLinks(
       inOpenedInlineSpan,
     });
     if (join === 'none') return false;
-    // A native soft-wrapped row whose uniform non-default style differs from the preceding
-    // row's trailing style represents an inline style transition within the same logical line
-    // (not a whole-line colored log).
-    const effectiveNext =
-      next.isWrapped && next.wholeLineStyled && cur.lastStyle !== next.firstStyle
-        ? { ...next, wholeLineStyled: false }
-        : next;
+    // Across a native soft-wrapped logical line (`isWrapped: true`), any style transition
+    // — on either row, between rows, or on a trimmed trailing space — means the logical line
+    // is NOT a uniformly colored whole-line log; clear `wholeLineStyled` across the whole
+    // soft-wrapped logical line so both leading and trailing inline spans are recognized.
+    let effectiveNext = next;
+    if (next.isWrapped) {
+      let logStart = rows.length - 1;
+      while (logStart > 0 && rows[logStart].isWrapped) logStart--;
+      const hasTransition =
+        !cur.wholeLineStyled ||
+        !next.wholeLineStyled ||
+        cur.lastStyle !== next.firstStyle ||
+        (join !== 'concat' && cur.trailingStyleDiffers);
+      if (hasTransition) {
+        for (let k = logStart; k < rows.length; k++) {
+          if (rows[k].wholeLineStyled) {
+            rows[k] = { ...rows[k], wholeLineStyled: false };
+          }
+        }
+        if (next.wholeLineStyled) {
+          effectiveNext = { ...next, wholeLineStyled: false };
+        }
+      }
+    }
     rows.push(effectiveNext);
     joins.push(join);
     // Native soft wraps (`isWrapped: true`) always wrap to column 0, so any subsequent
@@ -1071,7 +1168,7 @@ export function detectFileLinks(
     r < buffer.length && downCount < MAX_SPAN_LINES && downChars < MAX_SPAN_CHARS;
     r++
   ) {
-    const next = readRow(buffer, r, nullCell);
+    const next = readRow(buffer, r, nullCell, cols);
     if (!next || !next.trimmed) break;
     if (!tryAppendRow(next)) break;
     downCount++;
