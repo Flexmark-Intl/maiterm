@@ -1344,7 +1344,6 @@ pub(crate) fn clone_workspace_with_id_mapping(
                 // two working the same rows would each take every task.
                 auto_continue: false,
                 stop_after: None,
-                stop_scope: Vec::new(),
                 // The copy's agent is a new one; its first review asks it what it committed.
                 last_review: None,
                 tab_type: tab.tab_type.clone(),

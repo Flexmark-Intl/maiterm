@@ -142,7 +142,8 @@ Overlapping the next task with running reviewers (§7): yes, after steps 1–5 w
 - `updateTasks` accepts `reviewer`; `listTasks` returns it.
 - `updateTasks` also arranges the list as the panel does (2026-12-01, docs/tasks.md §5): a task's
   `position`, `workstreams` rename/order, and `auto_continue: true` / `stop_after` on the caller's
-  own tab. Off, and moving or removing a stop line, are the human's.
+  own tab. Off, and moving or removing a stop line, are the human's. Agents may reorder work
+  across the line: it bounds by position only (docs/tasks.md §5, Darryl 2026-12-01).
 - Priming explains: list order is run order; moving to Review defaults to agent review; set
   `reviewer: "human"` when the work needs a person (a UI to look at, a decision, a real host).
 - Remember MCP runs against the INSTALLED build: live testing of agent behaviour needs a deploy.
@@ -218,41 +219,6 @@ but Set status. So:
   review, a human move never counts a review round or raises the decision card, and a human's
   own Done is never flagged for their own check. An agent re-sending its list does not re-flag
   a Done row the human already cleared.
-
-### 6.6 The stop line records its run (Darryl, 2026-12-01)
-
-> **Status (2026-12-01, unpushed): under reconsideration.** Review of the built version found
-> four cases where the drawn line and the recorded run disagree after the HUMAN's own moves
-> (moving the line's task with Alt+arrows/Move to top/drag; a run task moved down once the
-> line's task is deleted; Move to top moving a whole workstream lets an agent-placed task in;
-> Tab after keyboard focus). Two definitions of the run (a set, and a line under a task) keep
-> drifting. Darryl is choosing between: a plain positional line with ONE outcome check on
-> every agent task call (undo + refuse if more work lands above any tab's line), letting
-> agents cross the line, or patching these cases. Read the board task "Decide how the stop
-> line holds against agent changes" before changing this.
-
-Once agents could reorder their own list (`updateTasks` `position`/`workstreams`), a line
-keyed only by the task it sits under stopped bounding anything: moving tasks across it,
-adding one above it or deleting its task all let the queue run further than the human
-drew. Guarding each kind of change was tried and kept leaking, so the line now carries its
-run.
-
-- `Tab.stop_scope: Vec<String>` (`serde(default)`, travels with `stop_after`, cleared with
-  it, moved on reload, empty on duplicate): the task ids at or above the line in run order
-  when it was drawn (`scopeAt`).
-- The queue starts only those, in today's order (`runScope`): nothing an agent adds or moves
-  joins the run, and a run whose line task was deleted still holds (the panel draws the line
-  under the last task of the run).
-- Every way of drawing a line records it (`autoContinueStore.setStopAfter`: the panel, the
-  phone, an agent's first line).
-- The human's own placements change the run task by task (`humanPlaced` → `placeInScope`):
-  a task they move (drag, Move to top, Alt+arrows, Move to workstream, a workstream's order),
-  add, or send back with Needs changes joins the run if it lands above the drawn line and
-  leaves it if below. Only what they touched: re-recording everything above the line at
-  their next move let in whatever an agent had put there meanwhile (review, 2026-12-01).
-  The drawn line is under its task, or under the last task of the run once that is deleted
-  (`lineIndex`), and both the panel and `placeInScope` use that one place.
-- A line saved before this has no scope and bounds by position, as before.
 
 ## 7. Step 6: start the next task while reviewers run
 

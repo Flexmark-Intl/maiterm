@@ -1349,8 +1349,8 @@ export async function setTabMuted(workspaceId: string, paneId: string, tabId: st
 }
 
 /** Auto-continue switch + stop line for one tab, written together (docs/tasks-run-order.md §6.3). */
-export async function setTabAutoContinue(tabId: string, autoContinue: boolean, stopAfter: string | null, stopScope: string[] = []): Promise<void> {
-  return invoke('set_tab_auto_continue', { tabId, autoContinue, stopAfter, stopScope });
+export async function setTabAutoContinue(tabId: string, autoContinue: boolean, stopAfter: string | null): Promise<void> {
+  return invoke('set_tab_auto_continue', { tabId, autoContinue, stopAfter });
 }
 
 export async function setWorkspaceMuted(workspaceId: string, muted: boolean): Promise<void> {

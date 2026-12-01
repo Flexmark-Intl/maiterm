@@ -1327,7 +1327,6 @@ pub fn set_tab_auto_continue(
     tab_id: String,
     auto_continue: bool,
     stop_after: Option<String>,
-    stop_scope: Option<Vec<String>>,
 ) -> Result<(), String> {
     let label = window.label().to_string();
     let mut app_data = state.app_data.write();
@@ -1342,8 +1341,6 @@ pub fn set_tab_auto_continue(
         .ok_or("Tab not found")?;
     tab.auto_continue = auto_continue;
     tab.stop_after = stop_after.filter(|s| !s.is_empty());
-    // No line, no scope: a scope left behind would bound the next run with an old list.
-    tab.stop_scope = if tab.stop_after.is_some() { stop_scope.unwrap_or_default() } else { Vec::new() };
     let data_clone = app_data.clone();
     drop(app_data);
     save_state(&data_clone)
@@ -2831,7 +2828,6 @@ fn release_moved_claims(orig: &mut crate::state::Tab) {
     // Two tabs auto-continuing one queue would each be handed the next task.
     orig.auto_continue = false;
     orig.stop_after = None;
-    orig.stop_scope.clear();
 }
 
 fn carry_tab_record(src: crate::state::Tab, replacement: &crate::state::Tab) -> crate::state::Tab {
@@ -4196,7 +4192,6 @@ mod reload_carry_tests {
             // stops (docs/tasks-run-order.md §6.1).
             auto_continue: true,
             stop_after: Some("task-archived".to_string()),
-            stop_scope: vec!["task-archived".to_string()],
             // The replacement resumes the same session, so its next review starts where
             // this one's last ended.
             last_review: Some(crate::state::workspace::ReviewMark {
@@ -4358,8 +4353,6 @@ mod reload_carry_tests {
         assert!(orig.comms_bindings.is_empty() && orig.comms_monitor.is_none());
         assert!(out.auto_continue && out.stop_after.as_deref() == Some("task-archived"));
         assert!(!orig.auto_continue && orig.stop_after.is_none(), "one tab works the queue");
-        assert_eq!(out.stop_scope, vec!["task-archived".to_string()], "the scope travels with the line");
-        assert!(orig.stop_scope.is_empty());
     }
 
     #[test]

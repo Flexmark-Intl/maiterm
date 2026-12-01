@@ -19,7 +19,7 @@
   import { BLOCKER_LABEL, effectiveStatus, explainBlocked, hasUnmetDeps, isDropped, isInFlight, isParked, laneName, resolveBlockers, type ParkedLookup } from '$lib/tasks/model';
   import { needsCheck, settleHumanStatus } from '$lib/tasks/reviewer';
   import { looksGood as checkLooksGood, sendBack as checkSendBack } from '$lib/stores/taskCheck';
-  import { isRunnable, lineIndex, moveTasks, runOrder, runScope, skipReason, streamOrder } from '$lib/tasks/runOrder';
+  import { isRunnable, moveTasks, runOrder, skipReason, streamOrder } from '$lib/tasks/runOrder';
   import { isStripHidden } from '$lib/workspace/hiddenTabs';
   import { fmtAge } from '$lib/overlord/format';
   import type { Task, TaskStatus } from '$lib/tauri/types';
@@ -118,7 +118,7 @@
   const runNumber = $derived.by(() => {
     const m = new Map<string, number>();
     let n = 0;
-    for (const t of order) if (!activeIds.has(t.id) && !notInRun(t) && isRunnable(t, all, parkedIds)) m.set(t.id, ++n);
+    for (const t of order) if (!activeIds.has(t.id) && isRunnable(t, all, parkedIds)) m.set(t.id, ++n);
     return m;
   });
 
@@ -155,8 +155,7 @@
    *  check row, a hidden Done row), the nearest row above it that is. Same place in the run: the
    *  rows in between are finished. The stored line is left as the human drew it. */
   const lineAt = $derived.by(() => {
-    // Under its task, or under the last task of its recorded run once that task is deleted.
-    const i = lineIndex(order, ac.stopAfter, ac.stopScope);
+    const i = ac.stopAfter ? order.findIndex((t) => t.id === ac.stopAfter) : -1;
     for (let j = i; j >= 0; j--) {
       const t = order[j];
       if (!needsCheck(t) && visible([t]).length) return t.id;
@@ -167,11 +166,6 @@
    *  drawn under its task whether or not the switch is on: it is a plan the human made. */
   const ac = $derived(workspacesStore.autoContinueOf(tabId));
   const acReason = $derived(autoContinueStore.reasonFor(tabId));
-  /** A task above the stop line that its recorded run does not cover: an agent moved or added
-   *  it there after the human drew the line (§6.6). The queue skips it; the row says why. */
-  const runIds = $derived(new Set(runScope(order, ac.stopAfter, ac.stopScope).map((t) => t.id)));
-  const lineIdx = $derived(lineAt ? order.findIndex((t) => t.id === lineAt) : -1);
-  const notInRun = (t: Task) => ac.stopScope.length > 0 && !runIds.has(t.id) && order.indexOf(t) <= lineIdx;
   const agentIdle = () => {
     const s = agentStateStore.getState(tabId);
     return !!s && s.state === 'idle';
@@ -347,8 +341,6 @@
       workstream_id: addingTo.workstreamId,
     });
     const merged = existing.has(row.id);
-    // Added by the human: it joins the run if it landed above their stop line.
-    void autoContinueStore.humanPlaced(tabId, [row.id]);
     if (merged) {
       // The lane is the human's instruction and applies either way. The description only
       // fills a gap — overwriting one the row already carries would lose whatever it said.
@@ -499,19 +491,6 @@
    *  the top of the loose group. */
   const urlsIn = (text: string) => [...new Set(linkParts(text).flatMap((p) => ('url' in p ? [p.url] : [])))];
 
-  /** A move the human makes here puts the moved tasks in or out of the run under their stop
-   *  line by where they land (docs/tasks-run-order.md §6.6). Only the tasks moved: what an agent
-   *  moved meanwhile stays out. Agents' moves don't go through here. */
-  function humanMoveTasks(...a: Parameters<typeof tasksStore.moveTasks>) {
-    tasksStore.moveTasks(...a);
-    void autoContinueStore.humanPlaced(tabId, a[1]);
-  }
-  function humanMoveWorkstream(...a: Parameters<typeof tasksStore.moveWorkstream>) {
-    tasksStore.moveWorkstream(...a);
-    // The whole workstream moved: each of this tab's rows in it is placed.
-    void autoContinueStore.humanPlaced(tabId, mine.filter((t) => t.workstream_id === a[1]).map((t) => t.id));
-  }
-
   function moveToTop(ids: string[]) {
     // Each row stays in its OWN workstream: a selection spanning two jobs moves each part to
     // the top of its job, never files them all into the first row's.
@@ -524,11 +503,11 @@
     }
     for (const [ws, part] of byWs) {
       const head = order.find((t) => wsOf(t) === ws && !ids.includes(t.id) && !activeIds.has(t.id));
-      humanMoveTasks(workspaceId, part, ws, head?.id ?? null, tabId);
+      tasksStore.moveTasks(workspaceId, part, ws, head?.id ?? null, tabId);
     }
     // One job: it also goes first, so the queue really takes these next.
     const [only] = byWs.size === 1 ? [...byWs.keys()] : [null];
-    if (only && shownStreams[0] && shownStreams[0] !== only) humanMoveWorkstream(workspaceId, only, shownStreams[0]);
+    if (only && shownStreams[0] && shownStreams[0] !== only) tasksStore.moveWorkstream(workspaceId, only, shownStreams[0]);
   }
 
   function stepWorkstream(wsId: string, dir: -1 | 1) {
@@ -537,7 +516,7 @@
     if (i < 0 || j < 0 || j >= shownStreams.length) return;
     // Before the neighbour going up; before the one after the neighbour going down.
     const before = dir < 0 ? shownStreams[j] : (streams[streams.findIndex((w) => w.id === shownStreams[j]) + 1]?.id ?? null);
-    humanMoveWorkstream(workspaceId, wsId, before);
+    tasksStore.moveWorkstream(workspaceId, wsId, before);
   }
 
   // ── New and renamed workstreams ────────────────────────────────────────────────────────
@@ -570,7 +549,7 @@
     if (!p || !v) return;
     const w = tasksStore.ensureWorkstream(workspaceId, v);
     if (!w) return;
-    if (p.ids.length) humanMoveTasks(workspaceId, p.ids, w.id, null, tabId);
+    if (p.ids.length) tasksStore.moveTasks(workspaceId, p.ids, w.id, null, tabId);
     else emptyHeadings = [...emptyHeadings, { key: `new-${++emptySeq}`, name: w.name }];
   }
 
@@ -589,7 +568,7 @@
       // Naming the loose group turns its rows into a real workstream in one step.
       const w = tasksStore.ensureWorkstream(workspaceId, v);
       const loose = order.filter((t) => wsOf(t) === null && !activeIds.has(t.id)).map((t) => t.id);
-      if (w && loose.length) humanMoveTasks(workspaceId, loose, w.id, null, tabId);
+      if (w && loose.length) tasksStore.moveTasks(workspaceId, loose, w.id, null, tabId);
     } else if (workstreamName(key) !== v) {
       tasksStore.renameWorkstream(workspaceId, key, v);
     }
@@ -722,8 +701,8 @@
         submenu: [
           { label: 'New workstream…', action: () => newWorkstream(ids()) },
           ...(otherStreams.length || wsOf(t) ? [{ label: '', action: () => {}, separator: true }] : []),
-          ...otherStreams.map((w) => ({ label: w.name, action: () => humanMoveTasks(workspaceId, ids(), w.id, null, tabId) })),
-          ...(wsOf(t) ? [{ label: 'No workstream', action: () => humanMoveTasks(workspaceId, ids(), null, null, tabId) }] : []),
+          ...otherStreams.map((w) => ({ label: w.name, action: () => tasksStore.moveTasks(workspaceId, ids(), w.id, null, tabId) })),
+          ...(wsOf(t) ? [{ label: 'No workstream', action: () => tasksStore.moveTasks(workspaceId, ids(), null, null, tabId) }] : []),
         ],
       });
       const each = (fn: (row: Task) => void) => () =>
@@ -781,7 +760,7 @@
       const i = shownStreams.indexOf(g.wsId);
       items.push(
         { label: '', action: () => {}, separator: true },
-        { label: 'Run this workstream next', action: () => shownStreams[0] && humanMoveWorkstream(workspaceId, g.wsId!, shownStreams[0]), disabled: i === 0 },
+        { label: 'Run this workstream next', action: () => shownStreams[0] && tasksStore.moveWorkstream(workspaceId, g.wsId!, shownStreams[0]), disabled: i === 0 },
         { label: 'Move up', action: () => stepWorkstream(g.wsId!, -1), disabled: i <= 0 },
         { label: 'Move down', action: () => stepWorkstream(g.wsId!, 1), disabled: i < 0 || i >= shownStreams.length - 1 },
       );
@@ -831,8 +810,8 @@
       e.preventDefault();
       const sibs = order.filter((x) => wsOf(x) === wsOf(t) && !activeIds.has(x.id));
       const i = sibs.findIndex((x) => x.id === t.id);
-      if (e.key === 'ArrowUp' && i > 0) humanMoveTasks(workspaceId, [t.id], wsOf(t), sibs[i - 1].id, tabId);
-      if (e.key === 'ArrowDown' && i >= 0 && i < sibs.length - 1) humanMoveTasks(workspaceId, [t.id], wsOf(t), sibs[i + 2]?.id ?? null, tabId);
+      if (e.key === 'ArrowUp' && i > 0) tasksStore.moveTasks(workspaceId, [t.id], wsOf(t), sibs[i - 1].id, tabId);
+      if (e.key === 'ArrowDown' && i >= 0 && i < sibs.length - 1) tasksStore.moveTasks(workspaceId, [t.id], wsOf(t), sibs[i + 2]?.id ?? null, tabId);
       requestAnimationFrame(() => panelEl?.querySelector<HTMLElement>(`[data-row-id="${t.id}"]`)?.focus());
     }
   }
@@ -989,7 +968,7 @@
           // before hidden (done/parked) rows of the same job — still the visible order.
           if (t.after && !rows[i + 1]) before = null;
         }
-        humanMoveTasks(workspaceId, d.ids, g.wsId, before, tabId);
+        tasksStore.moveTasks(workspaceId, d.ids, g.wsId, before, tabId);
       }
       selected = [];
     } else if (d.kind === 'stop' && t.kind === 'row') {
@@ -1003,7 +982,7 @@
       if (t.group === '') before = null;
       else if (t.after) before = streams[streams.findIndex((w) => w.id === t.group) + 1]?.id ?? null;
       else before = t.group;
-      if (before !== d.wsId) humanMoveWorkstream(workspaceId, d.wsId, before);
+      if (before !== d.wsId) tasksStore.moveWorkstream(workspaceId, d.wsId, before);
     }
   }
 
@@ -1126,7 +1105,7 @@
 
     {#snippet taskRow(t: Task, isUnclaimed: boolean, wsLabel: string | null = null, inNow = false)}
       <!-- `inNow`: the row the agent is running, shown where it sits in its workstream. -->
-      {@const why = isUnclaimed || inNow ? null : notInRun(t) && isRunnable(t, all, parkedIds) ? 'Not in this run: it came above your stop line after you drew it' : skipReason(t, all, parkedIds)}
+      {@const why = isUnclaimed || inNow ? null : skipReason(t, all, parkedIds)}
       {@const chip = inNow ? null : chipOf(t)}
       {@const n = runNumber.get(t.id)}
       <!-- Focusable so the keyboard can reach the row menu (Shift+F10) and move it (Alt+↑/↓). -->
@@ -1279,6 +1258,7 @@
 
         {#if detailFor === t.id}
           <textarea
+            onfocus={() => (pressIn = null)}
             class="detail"
             placeholder="Notes, acceptance criteria, links…"
             bind:value={detailValue}

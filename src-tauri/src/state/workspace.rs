@@ -387,12 +387,6 @@ pub struct Tab {
     /// `auto_continue`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_after: Option<String>,
-    /// The tasks the human's stop line covers: the ids at or above it in this tab's run order
-    /// when the line was drawn (docs/tasks-run-order.md §6.6). Auto-continue starts only these,
-    /// so nothing an agent adds or moves later joins the run until the line is drawn again.
-    /// Empty with no line. Travels with `stop_after`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub stop_scope: Vec<String>,
     /// The commit this tab's agent last had reviewed, recorded by `getReviewBrief`
     /// (claude_code/review_brief.rs, docs/overlord.md §9.5) so the next review covers every
     /// commit since it — the Overlord's review rule fires at most twice an hour, and an agent
@@ -2762,7 +2756,6 @@ impl Tab {
             follow_ups: Vec::new(),
             auto_continue: false,
             stop_after: None,
-            stop_scope: Vec::new(),
             last_review: None,
         }
     }
@@ -2819,7 +2812,6 @@ impl Tab {
             follow_ups: Vec::new(),
             auto_continue: false,
             stop_after: None,
-            stop_scope: Vec::new(),
             last_review: None,
         }
     }
@@ -2876,7 +2868,6 @@ impl Tab {
             follow_ups: Vec::new(),
             auto_continue: false,
             stop_after: None,
-            stop_scope: Vec::new(),
             last_review: None,
         }
     }
