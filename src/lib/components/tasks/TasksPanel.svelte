@@ -148,6 +148,20 @@
   });
   /** Done rows the agent asked the human to check, in their own section under the flow. */
   const toCheck = $derived(order.filter(needsCheck));
+  /** Rows the stop line can sit under: those the flow shows. A check row is out of the flow. */
+  const lineSlots = (): string[] =>
+    order.filter((x) => !activeIds.has(x.id) && !needsCheck(x) && visible([x]).length).map((x) => x.id);
+  /** The row the stop line is DRAWN under: its own task, or, when that row is not in the flow (a
+   *  check row, a hidden Done row), the nearest row above it that is. Same place in the run: the
+   *  rows in between are finished. The stored line is left as the human drew it. */
+  const lineAt = $derived.by(() => {
+    const i = ac.stopAfter ? order.findIndex((t) => t.id === ac.stopAfter) : -1;
+    for (let j = i; j >= 0; j--) {
+      const t = order[j];
+      if (!needsCheck(t) && visible([t]).length) return t.id;
+    }
+    return null;
+  });
   /** This tab's auto-continue switch and stop line (docs/tasks-run-order.md §6). The line is
    *  drawn under its task whether or not the switch is on: it is a plan the human made. */
   const ac = $derived(workspacesStore.autoContinueOf(tabId));
@@ -667,9 +681,10 @@
           disabled: many || depBlocked || finished,
         },
         { label: 'Move to top', action: () => moveToTop(ids()), disabled: finished },
-        ac.stopAfter === t.id
+        ac.stopAfter === t.id || lineAt === t.id
           ? { label: 'Remove the stop line', action: () => void autoContinueStore.setStopAfter(tabId, null) }
-          : { label: 'Stop after this', action: () => void autoContinueStore.setStopAfter(tabId, t.id), disabled: many },
+          // Not on a check row: it is out of the flow, so a line under it would be drawn nowhere.
+          : { label: 'Stop after this', action: () => void autoContinueStore.setStopAfter(tabId, t.id), disabled: many || needsCheck(t) },
       );
     }
     items.push({ label: '', action: () => {}, separator: true });
@@ -958,7 +973,7 @@
       selected = [];
     } else if (d.kind === 'stop' && t.kind === 'row') {
       // Under the row it was dropped on, or above it — under the row before it in the order.
-      const ids = order.filter((x) => !activeIds.has(x.id) && visible([x]).length).map((x) => x.id);
+      const ids = lineSlots();
       const i = ids.indexOf(t.id);
       const under = t.after ? t.id : (ids[i - 1] ?? null);
       if (under) void autoContinueStore.setStopAfter(tabId, under);
@@ -1243,6 +1258,7 @@
 
         {#if detailFor === t.id}
           <textarea
+            onfocus={() => (pressIn = null)}
             class="detail"
             placeholder="Notes, acceptance criteria, links…"
             bind:value={detailValue}
@@ -1351,13 +1367,13 @@
         <ul class="task-list">
           {#each group.list as t (t.id)}
             {@render taskRow(t, !!group.unclaimed, null, activeIds.has(t.id))}
-            {#if !group.unclaimed && ac.stopAfter === t.id && activeIds.has(t.id)}
+            {#if !group.unclaimed && lineAt === t.id && activeIds.has(t.id)}
               <!-- The line's task is the one running: it is the last one. Not draggable from
                    here; the row menu removes it. -->
               <li class="stop-line static">
                 <span>Stops after this task</span>
               </li>
-            {:else if !group.unclaimed && ac.stopAfter === t.id}
+            {:else if !group.unclaimed && lineAt === t.id}
               <!-- The stop line: auto-continue runs the task above it and nothing below.
                    Drag it to move it; Alt+↑/↓ moves it from the keyboard. -->
               <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
@@ -1370,7 +1386,7 @@
                 onkeydown={(e) => {
                   if (!e.altKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
                   e.preventDefault();
-                  const ids = order.filter((x) => !activeIds.has(x.id) && visible([x]).length).map((x) => x.id);
+                  const ids = lineSlots();
                   const i = ids.indexOf(t.id);
                   const j = e.key === 'ArrowUp' ? i - 1 : i + 1;
                   if (i >= 0 && j >= 0 && j < ids.length) {
