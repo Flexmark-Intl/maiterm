@@ -690,15 +690,23 @@
         disabled: !agentReviews,
       },
       { label: 'Send workstream to tab', action: () => {}, submenu: sendItems(ids) },
-      {
-        label: 'Park all',
-        action: () =>
-          ids().forEach((id) => {
-            const r = all.find((x) => x.id === id);
-            if (r && r.status === 'todo' && !hasUnmetDeps(r, all, parkedIds)) tasksStore.update(workspaceId, id, { status: 'backlog' });
-          }),
-      },
     );
+    // Offer what the workstream's rows can actually take: a parked workstream gets Unpark all, an
+    // active one Park all, a mixed one both. Each skips a dependency-blocked row, as the row menu does.
+    // Re-read at click time: the menu can stay open while an agent moves a row.
+    const rows = () => g.list.map((r) => all.find((x) => x.id === r.id)).filter((r): r is Task => !!r);
+    const parkable = () => rows().filter((r) => r.status === 'todo' && !hasUnmetDeps(r, all, parkedIds));
+    const unparkable = () => rows().filter((r) => isParked(r.status) && !hasUnmetDeps(r, all, parkedIds));
+    const canUnpark = unparkable().length > 0;
+    const canPark = parkable().length > 0;
+    if (canUnpark)
+      items.push({ label: 'Unpark all', action: () => unparkable().forEach((r) => tasksStore.update(workspaceId, r.id, { status: 'todo' })) });
+    if (canPark || !canUnpark)
+      items.push({
+        label: 'Park all',
+        action: () => parkable().forEach((r) => tasksStore.update(workspaceId, r.id, { status: 'backlog' })),
+        disabled: !canPark,
+      });
     return items;
   }
 
