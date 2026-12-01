@@ -103,9 +103,10 @@
   const wsOf = (t: Task): string | null =>
     t.workstream_id && streamIds.has(t.workstream_id) ? t.workstream_id : null;
 
-  /** Tasks this tab's agent is actively working on right now, lifted into a dedicated section
-   *  at the top of the panel. Uses `effectiveStatus` so a stored-`active` task held back by an
-   *  unmet prerequisite stays in its workstream group reading Blocked instead. */
+  /** Tasks this tab's agent is working on right now. They stay IN their workstream, marked
+   *  where they are, so the panel reads as one flow (a separate Now section above everything
+   *  split the running task from its job, 2026-12-01). Uses `effectiveStatus` so a
+   *  stored-`active` task held back by an unmet prerequisite reads Blocked instead. */
   const activeTasks = $derived(mine.filter((t) => effectiveStatus(t, all, parkedIds) === 'active'));
   const activeIds = $derived(new Set(activeTasks.map((t) => t.id)));
 
@@ -135,7 +136,9 @@
   const groups = $derived.by<Group[]>(() => {
     const out: Group[] = [];
     for (const key of streamOrder(streams)) {
-      const list = visible(order.filter((t) => wsOf(t) === key && !activeIds.has(t.id)));
+      // Done rows waiting for the human's check are not in the flow: nothing waits on them, and
+      // a finished job left between the running task and the next one hid where the work is.
+      const list = visible(order.filter((t) => wsOf(t) === key && !needsCheck(t)));
       if (list.length) out.push({ key: key ?? '', wsId: key, name: workstreamName(key), list });
     }
     if (showUnclaimed && unclaimed.length) {
@@ -143,6 +146,8 @@
     }
     return out;
   });
+  /** Done rows the agent asked the human to check, in their own section under the flow. */
+  const toCheck = $derived(order.filter(needsCheck));
   /** This tab's auto-continue switch and stop line (docs/tasks-run-order.md §6). The line is
    *  drawn under its task whether or not the switch is on: it is a plan the human made. */
   const ac = $derived(workspacesStore.autoContinueOf(tabId));
@@ -437,7 +442,7 @@
    *  `order`: that keeps every status, so a shift-range would sweep up collapsed Done/Parked/
    *  Dropped rows and the Now rows between its ends, and a bulk "Dropped" would retract
    *  finished work nobody could see. */
-  const selectableIds = $derived(groups.filter((g) => !g.unclaimed).flatMap((g) => g.list.map((t) => t.id)));
+  const selectableIds = $derived(groups.filter((g) => !g.unclaimed).flatMap((g) => g.list.filter((t) => !activeIds.has(t.id)).map((t) => t.id)));
   /** The selection in run order, minus anything no longer on screen (finished, collapsed,
    *  gone Active, sent away). */
   const selectedInOrder = $derived(selectableIds.filter((id) => selectedSet.has(id)));
@@ -1072,7 +1077,7 @@
       </div>
     {/if}
 
-    {#if activeTasks.length === 0 && groups.length === 0 && approvals.length === 0 && !pendingWs && emptyHeadings.length === 0}
+    {#if activeTasks.length === 0 && groups.length === 0 && toCheck.length === 0 && approvals.length === 0 && !pendingWs && emptyHeadings.length === 0}
       <p class="empty">
         {#if mine.length}
           Nothing in flight on this tab — the counts below hold the rest.
@@ -1084,6 +1089,7 @@
     {/if}
 
     {#snippet taskRow(t: Task, isUnclaimed: boolean, wsLabel: string | null = null, inNow = false)}
+      <!-- `inNow`: the row the agent is running, shown where it sits in its workstream. -->
       {@const why = isUnclaimed || inNow ? null : skipReason(t, all, parkedIds)}
       {@const chip = inNow ? null : chipOf(t)}
       {@const n = runNumber.get(t.id)}
@@ -1095,9 +1101,10 @@
         class:parked={isParked(t.status)}
         class:dropped={isDropped(t.status)}
         class:sel={liveSelected.has(t.id)}
+        class:running={inNow}
         class:menu-open={menu?.forId === t.id}
         class:drag-src={drag?.active && drag.ids.includes(t.id)}
-        data-row-id={inNow ? undefined : t.id}
+        data-row-id={t.id}
         tabindex="0"
         onkeydown={(e) => { if (e.target === e.currentTarget) rowKeydown(e, t, isUnclaimed); }}
         onclick={(e) => rowClick(e, t, isUnclaimed)}
@@ -1284,26 +1291,6 @@
       </li>
     {/snippet}
 
-    {#if activeTasks.length > 0}
-      <section class="active-now" aria-label="Active tasks">
-        <h4 class="group active-heading">
-          <span class="group-name">Now</span>
-        </h4>
-        <ul class="task-list">
-          {#each activeTasks as t (t.id)}
-            {@render taskRow(t, false, workstreamName(t.workstream_id), true)}
-            {#if ac.stopAfter === t.id}
-              <!-- The line's task is the one running: it is the last one. Not draggable from
-                   here; the row menu removes it. -->
-              <li class="stop-line static">
-                <span>Stops after this task</span>
-              </li>
-            {/if}
-          {/each}
-        </ul>
-      </section>
-    {/if}
-
     {#each groups as group (group.key)}
       <section class="ws-group" data-group-key={group.key} class:drag-src={drag?.active && drag.kind === 'ws' && drag.wsId === group.wsId && !!group.wsId}>
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -1363,8 +1350,14 @@
         </h4>
         <ul class="task-list">
           {#each group.list as t (t.id)}
-            {@render taskRow(t, !!group.unclaimed)}
-            {#if !group.unclaimed && ac.stopAfter === t.id}
+            {@render taskRow(t, !!group.unclaimed, null, activeIds.has(t.id))}
+            {#if !group.unclaimed && ac.stopAfter === t.id && activeIds.has(t.id)}
+              <!-- The line's task is the one running: it is the last one. Not draggable from
+                   here; the row menu removes it. -->
+              <li class="stop-line static">
+                <span>Stops after this task</span>
+              </li>
+            {:else if !group.unclaimed && ac.stopAfter === t.id}
               <!-- The stop line: auto-continue runs the task above it and nothing below.
                    Drag it to move it; Alt+↑/↓ moves it from the keyboard. -->
               <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
@@ -1413,6 +1406,21 @@
         <p class="ws-empty">Drag tasks here, or use Move to workstream on a task.</p>
       </section>
     {/each}
+
+    {#if toCheck.length}
+      <!-- Out of the flow: finished work nothing waits on, for the human's look. -->
+      <section class="to-check" aria-label="For you to check">
+        <h4 class="group">
+          <span class="group-name">For you to check</span>
+          <span class="group-count">{toCheck.length}</span>
+        </h4>
+        <ul class="task-list">
+          {#each toCheck as t (t.id)}
+            {@render taskRow(t, false, workstreamName(wsOf(t)))}
+          {/each}
+        </ul>
+      </section>
+    {/if}
 
     {#if pendingWs}
       <section class="ws-group pending">
@@ -1713,12 +1721,15 @@
 
   .group-loose { font-style: italic; opacity: 0.7; text-transform: none; letter-spacing: 0; }
 
-  .active-now {
+  .task.running {
     background: color-mix(in srgb, var(--accent) 7%, transparent);
-    border-bottom: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
-    border-left: 2px solid var(--accent);
-    margin: 4px 0 6px;
-    padding: 2px 0 4px;
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+
+  .to-check {
+    border-top: 1px solid var(--bg-light);
+    margin-top: 8px;
+    padding-top: 2px;
   }
 
   .active-spinner {
@@ -1885,12 +1896,6 @@
     font-variant-numeric: tabular-nums;
     letter-spacing: 0;
     padding: 1px 6px;
-  }
-
-  .group.active-heading {
-    align-items: center;
-    color: var(--accent);
-    margin: 6px 10px 4px;
   }
 
   /* Without this the last row's hairline sat directly above the next group's heading. */
