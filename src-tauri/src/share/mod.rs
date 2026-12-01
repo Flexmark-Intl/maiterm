@@ -1400,6 +1400,14 @@ pub fn build_workspace(file: &ShareFile, opts: &ImportOptions) -> ImportResult {
                     }),
                     ..x.clone()
                 })
+                .map(|mut task| {
+                    // A file from a build before "Check it" (docs/tasks-run-order.md §6.5) can
+                    // carry Review: you rows, which the one-time load migration never sees. A
+                    // share never carries a Hive, so nothing would land a worker's report here
+                    // either: both become Done awaiting the human's check.
+                    task.migrate_review_for_human();
+                    task
+                })
                 .collect();
         }
     }
@@ -1462,6 +1470,24 @@ mod tests {
         let json = serde_json::to_string(&export_file(&ws, &[], &opts)).unwrap();
         assert!(!json.contains("pinned-root-xyz"));
         assert!(!json.contains("file_tree_pin"));
+    }
+
+    /// docs/tasks-run-order.md §6.5: a file from a build before "Check it" brings its
+    /// Review: you rows in as Done awaiting the human's check, not stuck in Review.
+    #[test]
+    fn an_imported_review_for_the_human_becomes_a_check() {
+        let mut ws = sample_ws();
+        let mut t: Task = serde_json::from_value(serde_json::json!({
+            "id": "t1", "title": "old", "status": "review", "origin": "agent", "reviewer": "human",
+            "created_at": "2026-11-01T00:00:00Z", "updated_at": "2026-11-01T00:00:00Z",
+        }))
+        .unwrap();
+        t.tab_id = None;
+        ws.tasks = vec![t];
+        let opts = ExportOptions { include_tasks: true, ..Default::default() };
+        let file = export_file(&ws, &[], &opts);
+        let got = build_workspace(&file, &ImportOptions { include_tasks: true, ..Default::default() }).workspace;
+        assert_eq!((got.tasks[0].status.as_str(), got.tasks[0].awaiting_check), ("done", true));
     }
 
     #[test]

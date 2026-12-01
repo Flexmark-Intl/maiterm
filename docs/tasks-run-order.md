@@ -197,7 +197,8 @@ but Set status. So:
   once, on load, outside Hives (a Hive worker's report is `review` with no reviewer until the
   queen lands it, and must stay unmet for its dependents). Rust never changes a lane at the
   save gate, where the frontend's copy would not hear of it; it only drops the flag from a row
-  that is not Done (`settle_check`).
+  that is not Done (`settle_check`). A share file from an older build gets the same conversion on import
+  (`share/mod.rs`): its rows never pass through the load migration.
 - **The row**: a green strip under it, "Done · the agent asked you to check it", with **Looks
   good** (the flag comes off) and **Needs changes…** (a note box; Send back puts the task back
   in To-do with "Needs changes: …" as the human's note, first in the tab's run order, and tells
