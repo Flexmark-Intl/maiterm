@@ -758,13 +758,155 @@ describe('detectFileLinks', () => {
         'https://cdn.example.com/image/upload/w_800,h_600/photo.png',
         'https://example.com/docs/(a/guide.md)',
         's3://my-bucket/a,b/data.csv',
+        'url:https://example.com:8080/api/v1',
+        'link:https://cdn.example.com/w_800,h_600/photo.png',
       ],
       cols,
     );
 
-    expect(detectFileLinks(buf, 1, cols)).toEqual([]);
-    expect(detectFileLinks(buf, 2, cols)).toEqual([]);
-    expect(detectFileLinks(buf, 3, cols)).toEqual([]);
-    expect(detectFileLinks(buf, 4, cols)).toEqual([]);
+    for (let i = 1; i <= 6; i++) {
+      expect(detectFileLinks(buf, i, cols)).toEqual([]);
+    }
+  });
+
+  // --- Regression tests for Round 2 code review findings ---
+
+  it('does NOT mis-pair closing quotes preceded by punctuation in Pass 2 (Round 2 #1)', () => {
+    const cols = 140;
+    const buf = makeBuffer(
+      [
+        'echo "label:" /Users/me/a.ts "docs/My Notes/plan.md"',
+        'echo "label:" src/a src/b.ts "done"',
+        "printf 'prefix: ' src/a src/b.ts 'end'",
+      ],
+      cols,
+    );
+
+    expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual([
+      'docs/My Notes/plan.md',
+      '/Users/me/a.ts',
+    ]);
+    expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(['src/a', 'src/b.ts']);
+    expect(detectFileLinks(buf, 3, cols).map((l) => l.text)).toEqual(['src/a', 'src/b.ts']);
+  });
+
+  it('unwraps outer wrappers combined with trailing punctuation or inner spaces (Round 2 #2)', () => {
+    const cols = 140;
+    const buf = makeBuffer(
+      [
+        { spans: [{ text: 'See ' }, { text: '(src/app.ts).', fg: ACCENT }] },
+        { spans: [{ text: 'See ' }, { text: '"src/app.ts",', fg: ACCENT }] },
+        { spans: [{ text: 'See ' }, { text: "'src/app.ts'.", fg: ACCENT }] },
+        { spans: [{ text: 'See ' }, { text: '[src/app.ts]:', fg: ACCENT }] },
+        { spans: [{ text: 'See ' }, { text: '( /Users/me/a.ts )', fg: ACCENT }] },
+        `Error: '"/Users/me/My Folder/a.png",'`,
+      ],
+      cols,
+    );
+
+    expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual(['src/app.ts']);
+    expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(['src/app.ts']);
+    expect(detectFileLinks(buf, 3, cols).map((l) => l.text)).toEqual(['src/app.ts']);
+    expect(detectFileLinks(buf, 4, cols).map((l) => l.text)).toEqual(['src/app.ts']);
+    expect(detectFileLinks(buf, 5, cols).map((l) => l.text)).toEqual(['/Users/me/a.ts']);
+    expect(detectFileLinks(buf, 6, cols).map((l) => l.text)).toEqual(['/Users/me/My Folder/a.png']);
+  });
+
+  it('stitches 3-line and 4-line narrow-column inline-code paths with no trailing prose (Round 2 #3)', () => {
+    const cols = 200;
+    const line1Prefix = '  The screenshot is at ';
+    const line1Path = '/Users/dprusak/Library/Application';
+    const line2Path =
+      'Support/com.aiterm.app/accounts/claude/41a5f5f2-89a3-4288-b6d4-7924497e8c0c/projects/-Users-dprusak-DATA-IDE-maiServer/595f16bd-4271-4478-88c';
+    const line3Path = 'd-df225849efbd/tool-results/mcp-maiterm-blob-1796160929080-hzntgr.png';
+
+    // 3-line: Row 2 has NO trailing default-styled prose (so Row 1 & Row 2 are both wholeLineStyled)
+    const buf3 = makeBuffer(
+      [
+        { spans: [{ text: line1Prefix }, { text: line1Path, fg: ACCENT }] },
+        { spans: [{ text: '  ' }, { text: line2Path, fg: ACCENT }] },
+        { spans: [{ text: '  ' }, { text: line3Path, fg: ACCENT }] },
+      ],
+      cols,
+    );
+    for (const lineNum of [1, 2, 3]) {
+      const links = detectFileLinks(buf3, lineNum, cols);
+      expect(links).toHaveLength(1);
+      expect(links[0].text).toBe(FULL_SCREENSHOT_PATH);
+    }
+
+    // 4-line: two consecutive space-free middle rows (both wholeLineStyled) inside 200-col terminal
+    const seg2 = 'Support/com.aiterm.app/accounts/claude/41a5f5f2-89a3-4288-b6d4-7924497e8c0c';
+    const seg3 = '/projects/-Users-dprusak-DATA-IDE-maiServer/595f16bd-4271-4478-88c';
+    const seg4 = 'd-df225849efbd/tool-results/mcp-maiterm-blob-1796160929080-hzntgr.png';
+    const buf4 = makeBuffer(
+      [
+        { spans: [{ text: line1Prefix }, { text: line1Path, fg: ACCENT }] },
+        { spans: [{ text: '  ' }, { text: seg2, fg: ACCENT }] },
+        { spans: [{ text: '  ' }, { text: seg3, fg: ACCENT }] },
+        { spans: [{ text: '  ' }, { text: seg4, fg: ACCENT }] },
+      ],
+      cols,
+    );
+    for (const lineNum of [1, 2, 3, 4]) {
+      const links = detectFileLinks(buf4, lineNum, cols);
+      expect(links).toHaveLength(1);
+      expect(links[0].text).toBe(FULL_SCREENSHOT_PATH);
+    }
+  });
+
+  it('recognizes multi-word prompts, sudo, and chained commands in Pass 3 (Round 2 #4)', () => {
+    const cols = 140;
+    const buf = makeBuffer(
+      [
+        'dprusak@MacBook-Pro maiTerm % cp /Users/me/Foo Bar/baz.ts',
+        'sudo cp /Users/me/Foo Bar/baz.ts',
+        'echo ok && cp /Users/me/Foo Bar/baz.ts',
+      ],
+      cols,
+    );
+
+    expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual(['/Users/me/Foo', 'Bar/baz.ts']);
+    expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(['/Users/me/Foo', 'Bar/baz.ts']);
+    expect(detectFileLinks(buf, 3, cols).map((l) => l.text)).toEqual(['/Users/me/Foo', 'Bar/baz.ts']);
+  });
+
+  it('does NOT concat near-edge lines ending short of cols (Round 2 #5)', () => {
+    // server.js at col 40 of 42 + "on the dev branch." must NOT become server.json
+    const row0 = 'Updated /Users/me/DATA/IDE/app/server.js';
+    const bufA = makeBuffer([row0, 'on the dev branch.'], row0.length + 2);
+    expect(detectFileLinks(bufA, 1, row0.length + 2).map((l) => l.text)).toEqual([
+      '/Users/me/DATA/IDE/app/server.js',
+    ]);
+
+    // Non-allowlisted extension (.graphql) at cols-2 + next relative path
+    const g1 = 'src/lib/components/terminal/api/schema.graphql';
+    const g2 = 'src/lib/components/terminal/api/models.graphql';
+    const bufB = makeBuffer([g1, g2], g1.length + 2);
+    expect(detectFileLinks(bufB, 1, g1.length + 2).map((l) => l.text)).toEqual([g1]);
+    expect(detectFileLinks(bufB, 2, g1.length + 2).map((l) => l.text)).toEqual([g2]);
+
+    // Extensionless directory at cols-2 + ./bar.ts, ~/bar.ts, ../bar.ts, and/or
+    const dir = '/Users/me/DATA/IDE/maiTerm/docs';
+    for (const nextLine of ['./bar.ts', '~/bar.ts', '../bar.ts', 'and/or see README']) {
+      const bufC = makeBuffer([dir, nextLine], dir.length + 2);
+      expect(detectFileLinks(bufC, 1, dir.length + 2).map((l) => l.text)).toEqual([dir]);
+    }
+  });
+
+  it('does NOT merge /bin/node index.js styled commands into one path (Pre-existing #1)', () => {
+    const cols = 120;
+    const buf = makeBuffer(
+      [
+        { spans: [{ text: 'Run ' }, { text: '/opt/homebrew/bin/node index.js', fg: ACCENT }] },
+        { spans: [{ text: 'Run ' }, { text: '/bin/sh build.sh', fg: ACCENT }] },
+        { spans: [{ text: 'Run ' }, { text: '/Users/me/venv/bin/python app.py', fg: ACCENT }] },
+      ],
+      cols,
+    );
+
+    expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual(['/opt/homebrew/bin/node', 'index.js']);
+    expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(['/bin/sh', 'build.sh']);
+    expect(detectFileLinks(buf, 3, cols).map((l) => l.text)).toEqual(['/Users/me/venv/bin/python', 'app.py']);
   });
 });
