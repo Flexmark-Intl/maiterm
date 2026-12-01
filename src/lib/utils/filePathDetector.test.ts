@@ -1620,4 +1620,135 @@ describe('detectFileLinks', () => {
     expect(detectFileLinks(bufTrail2, 1, first.length + 1).map((l) => l.text)).toEqual([first]);
     expect(detectFileLinks(bufTrail2, 2, first.length + 1).map((l) => l.text)).toEqual([second]);
   });
+
+  // --- Regression tests for Round 9 code review findings ---
+
+  it('excludes wide-char wrap spacers at cols - 1 from trailing style transitions and preserves middle/interior space transitions (Round 9 #1, Nit, Pre-existing)', () => {
+    // Whole-line RED soft-wrapped log ending with RED space + DEFAULT wide-char wrap spacer at cols - 1
+    const bufRedWide = makeBuffer(
+      [
+        { spans: [{ text: '/Users/me/dir/foo error.log ', fg: RED }], isWrapped: false },
+        { spans: [{ text: '中文详情', fg: RED }], isWrapped: true },
+      ],
+      29,
+    );
+    expect(detectFileLinks(bufRedWide, 1, 29).map((l) => l.text)).toEqual([
+      '/Users/me/dir/foo',
+      'error.log',
+    ]);
+
+    // Inline-styled spaced path with 1 real space before wide-char wrap spacer at cols - 1
+    const bufWideSpaced = makeBuffer(
+      [
+        { spans: [{ text: 'See ' }, { text: '/Users/me/my files/dir ', fg: ACCENT }], isWrapped: false },
+        { spans: [{ text: '中文/notes.md', fg: ACCENT }], isWrapped: true },
+      ],
+      28,
+    );
+    for (const lineNum of [1, 2]) {
+      expect(detectFileLinks(bufWideSpaced, lineNum, 28).map((l) => l.text)).toEqual([
+        '/Users/me/my files/dir 中文/notes.md',
+      ]);
+    }
+
+    // Middle differing trailing-space style ([ACCENT, DEFAULT, ACCENT]) preserves both spaced paths
+    const bufMidTrail = makeBuffer(
+      [
+        {
+          spans: [
+            { text: '/Users/me/my files/a.md', fg: ACCENT },
+            { text: ' ', fg: ACCENT },
+            { text: ' ' },
+            { text: ' ', fg: ACCENT },
+          ],
+          isWrapped: false,
+        },
+        { spans: [{ text: '/Users/me/my files/b.md', fg: ACCENT }], isWrapped: true },
+      ],
+      26,
+    );
+    expect(detectFileLinks(bufMidTrail, 1, 26).map((l) => l.text)).toEqual(['/Users/me/my files/a.md']);
+    expect(detectFileLinks(bufMidTrail, 2, 26).map((l) => l.text)).toEqual(['/Users/me/my files/b.md']);
+
+    // Interior default-styled space separating two ACCENT spaced paths on the same row
+    const bufInterior = makeBuffer(
+      [
+        {
+          spans: [
+            { text: '/Users/me/my files/first.md', fg: ACCENT },
+            { text: ' ' },
+            { text: '/Users/me/my files/second.md', fg: ACCENT },
+          ],
+          isWrapped: false,
+        },
+      ],
+      80,
+    );
+    expect(detectFileLinks(bufInterior, 1, 80).map((l) => l.text)).toEqual([
+      '/Users/me/my files/first.md',
+      '/Users/me/my files/second.md',
+    ]);
+  });
+
+  it('guards trailing sentence-ending dots across all completed-tail families (Round 9 #2)', () => {
+    // KNOWN_FILENAMES + `.` followed by capitalized word whose lowercase is in FILE_EXTENSIONS (`Go`)
+    const mkDot = 'Check build/project/subdir/Makefile.';
+    const bufMkGo = makeBuffer([mkDot, 'Go to the next step.'], mkDot.length);
+    expect(detectFileLinks(bufMkGo, 1, mkDot.length).map((l) => l.text)).toEqual([
+      'build/project/subdir/Makefile',
+    ]);
+    expect(detectFileLinks(bufMkGo, 2, mkDot.length)).toEqual([]);
+
+    // Inline-styled `(Makefile).` + `Go next`
+    const bufParenDot = makeBuffer(
+      [
+        { spans: [{ text: 'Check ' }, { text: '(build/project/subdir/Makefile).', fg: ACCENT }] },
+        { spans: [{ text: 'Go next', fg: ACCENT }] },
+      ],
+      38,
+    );
+    expect(detectFileLinks(bufParenDot, 1, 38).map((l) => l.text)).toEqual([
+      'build/project/subdir/Makefile',
+    ]);
+    expect(detectFileLinks(bufParenDot, 2, 38)).toEqual([]);
+
+    // Known extension + `.` followed by `Go` or `.env`
+    const tsDot = 'Check src/app.ts.';
+    const bufTsGo = makeBuffer([tsDot, 'Go to the next step.'], tsDot.length);
+    expect(detectFileLinks(bufTsGo, 1, tsDot.length).map((l) => l.text)).toEqual(['src/app.ts']);
+    expect(detectFileLinks(bufTsGo, 2, tsDot.length)).toEqual([]);
+
+    const bufTsEnv = makeBuffer([tsDot, '.env is loaded'], tsDot.length);
+    expect(detectFileLinks(bufTsEnv, 1, tsDot.length).map((l) => l.text)).toEqual(['src/app.ts']);
+    expect(detectFileLinks(bufTsEnv, 2, tsDot.length).map((l) => l.text)).toEqual(['.env']);
+
+    // Non-allowlisted plausible extension + `.` followed by sentence prose (unstyled & inline-styled)
+    const gqlDot = 'Check api/v1/graphql/schema.graphql.';
+    const bufGql = makeBuffer([gqlDot, 'Next sentence here.'], gqlDot.length);
+    expect(detectFileLinks(bufGql, 1, gqlDot.length).map((l) => l.text)).toEqual([
+      'api/v1/graphql/schema.graphql',
+    ]);
+    expect(detectFileLinks(bufGql, 2, gqlDot.length)).toEqual([]);
+
+    const bufGqlStyled = makeBuffer(
+      [
+        { spans: [{ text: 'Check ' }, { text: 'api/v1/graphql/schema.graphql.', fg: ACCENT }] },
+        { spans: [{ text: 'Next sentence here.', fg: ACCENT }] },
+      ],
+      gqlDot.length,
+    );
+    expect(detectFileLinks(bufGqlStyled, 1, gqlDot.length).map((l) => l.text)).toEqual([
+      'api/v1/graphql/schema.graphql',
+    ]);
+    expect(detectFileLinks(bufGqlStyled, 2, gqlDot.length)).toEqual([]);
+
+    // Genuine wrap right after dot before lowercase known extension still stitches (`vite.config.` + `ts`)
+    const cfgDot = 'Check src/lib/vite.config.';
+    const bufCfg = makeBuffer([cfgDot, 'ts for details'], cfgDot.length);
+    for (const lineNum of [1, 2]) {
+      expect(detectFileLinks(bufCfg, lineNum, cfgDot.length).map((l) => l.text)).toEqual([
+        'src/lib/vite.config.ts',
+      ]);
+    }
+  });
 });
