@@ -1267,5 +1267,95 @@ describe('detectFileLinks', () => {
     const bufB = makeBuffer([g1, g2], g1.length);
     expect(detectFileLinks(bufB, 1, g1.length).map((l) => l.text)).toEqual(['src/lib/components/terminal/api/schema.graphql']);
     expect(detectFileLinks(bufB, 2, g1.length).map((l) => l.text)).toEqual(['src/lib/components/terminal/api/models.graphql']);
+
+    // Non-allowlisted outside COMMON_PROJECT_DIRS (`api/`, `Features/`) and unstyled `Makefile:10`
+    const a1 = 'api/schema.graphql:10';
+    const a2 = 'api/models.graphql:20';
+    const bufC = makeBuffer([a1, a2], a1.length);
+    expect(detectFileLinks(bufC, 1, a1.length).map((l) => l.text)).toEqual(['api/schema.graphql']);
+    expect(detectFileLinks(bufC, 2, a1.length).map((l) => l.text)).toEqual(['api/models.graphql']);
+
+    const m1 = 'src/lib/components/terminal/Makefile:10';
+    const m2 = 'src/lib/components/terminal/bar.ts:20';
+    const bufD = makeBuffer([m1, m2], m1.length);
+    expect(detectFileLinks(bufD, 1, m1.length).map((l) => l.text)).toEqual(['src/lib/components/terminal/Makefile']);
+    expect(detectFileLinks(bufD, 2, m1.length).map((l) => l.text)).toEqual(['src/lib/components/terminal/bar.ts']);
+  });
+
+  // --- Regression tests for Round 6 code review findings ---
+
+  it('keeps separate above/below budgets in long soft-wrapped blocks and wide terminals (Round 6 #1)', () => {
+    // 12 soft-wrapped rows (cols = 50) with a 2-line path across rows 10 and 11
+    const colsA = 50;
+    const fillerA = 'x'.repeat(colsA);
+    const row10 = `${'x'.repeat(30)} /app/src/components`;
+    const row11 = '/Button.svelte end';
+    const bufA = makeBuffer(
+      [
+        { spans: [{ text: fillerA }], isWrapped: false },
+        ...Array.from({ length: 9 }, () => ({ spans: [{ text: fillerA }], isWrapped: true })),
+        { spans: [{ text: row10 }], isWrapped: true },
+        { spans: [{ text: row11 }], isWrapped: true },
+      ],
+      colsA,
+    );
+    for (const lineNum of [11, 12]) {
+      expect(detectFileLinks(bufA, lineNum, colsA).map((l) => l.text)).toEqual([
+        '/app/src/components/Button.svelte',
+      ]);
+    }
+
+    // Wide terminal (cols = 220): 11 soft-wrapped rows exceeding 2048 chars, path across rows 9 & 10
+    const colsB = 220;
+    const fillerB = 'y'.repeat(colsB);
+    const wideRow9 = `${'y'.repeat(200)} /app/src/components`;
+    const wideRow10 = '/Button.svelte done';
+    const bufB = makeBuffer(
+      [
+        { spans: [{ text: fillerB }], isWrapped: false },
+        ...Array.from({ length: 8 }, () => ({ spans: [{ text: fillerB }], isWrapped: true })),
+        { spans: [{ text: wideRow9 }], isWrapped: true },
+        { spans: [{ text: wideRow10 }], isWrapped: true },
+      ],
+      colsB,
+    );
+    for (const lineNum of [10, 11]) {
+      expect(detectFileLinks(bufB, lineNum, colsB).map((l) => l.text)).toEqual([
+        '/app/src/components/Button.svelte',
+      ]);
+    }
+  });
+
+  it('resets blockMargin to 0 on isWrapped rows even with spilled leading spaces or list prefixes (Round 6 #2)', () => {
+    const cols = 45;
+    // Spilled leading space on soft-wrapped row
+    const bufA = makeBuffer(
+      [
+        { spans: [{ text: 'Saved the captured screenshot file right here' }], isWrapped: false },
+        { spans: [{ text: ' at ' }, { text: '/Users/dprusak/Library/Mobile', fg: ACCENT }], isWrapped: true },
+        { spans: [{ text: 'Documents/iCloud/notes.md', fg: ACCENT }], isWrapped: false },
+      ],
+      cols,
+    );
+    for (const lineNum of [2, 3]) {
+      expect(detectFileLinks(bufA, lineNum, cols).map((l) => l.text)).toEqual([
+        '/Users/dprusak/Library/Mobile Documents/iCloud/notes.md',
+      ]);
+    }
+
+    // List-like `- ` at col 0 of a soft-wrapped row
+    const bufB = makeBuffer(
+      [
+        { spans: [{ text: '- Saved the captured screenshot file right he' }], isWrapped: false },
+        { spans: [{ text: '- ' }, { text: '/Users/dprusak/Library/Mobile', fg: ACCENT }], isWrapped: true },
+        { spans: [{ text: 'Documents/iCloud/notes.md', fg: ACCENT }], isWrapped: false },
+      ],
+      cols,
+    );
+    for (const lineNum of [2, 3]) {
+      expect(detectFileLinks(bufB, lineNum, cols).map((l) => l.text)).toEqual([
+        '/Users/dprusak/Library/Mobile Documents/iCloud/notes.md',
+      ]);
+    }
   });
 });

@@ -169,8 +169,9 @@ function hasKnownExtension(path: string): boolean {
 /**
  * True when `path` ends with a plausible file extension outside `FILE_EXTENSIONS`
  * (e.g. `.swift`, `.graphql`, `.proto`, `.zip`), excluding known directory suffixes
- * such as `.app`, `.dev`, `.noindex`, `.d`. Used only at space-join boundaries (where
- * mid-extension wraps cannot occur) and when `next` starts with a known project root dir.
+ * such as `.app`, `.dev`, `.noindex`, `.d`. Used at space-join / delimited-span
+ * boundaries (where mid-extension wraps cannot occur) and at exact-`cols` wraps
+ * when `next` starts with a known project root dir.
  */
 function hasPlausibleFileExtension(path: string): boolean {
   const clean = stripTrailingForCheck(path);
@@ -412,8 +413,10 @@ function readRow(buffer: IBuffer, row: number, nullCell: IBufferCell): RowInfo |
   const trimmed = raw.slice(indent);
   const firstContentCellWidth = indent < cellWidths.length ? cellWidths[indent] : 1;
 
-  const listMatch = LIST_INDENT_RE.exec(raw);
-  const contentMargin = listMatch ? listMatch[1].length : indent;
+  // Native soft-wrapped rows always wrap to column 0; any leading space or list-like
+  // prefix at col 0 is stream content rather than a paragraph/block indent.
+  const listMatch = line.isWrapped ? null : LIST_INDENT_RE.exec(raw);
+  const contentMargin = line.isWrapped ? 0 : listMatch ? listMatch[1].length : indent;
 
   const firstStyle = indent < cellStyles.length ? cellStyles[indent] : '';
   const lastStyle = raw.length > 0 ? cellStyles[raw.length - 1] : '';
@@ -563,11 +566,13 @@ function joinRelation(
     sameNonDefaultStyle &&
     (!cur.wholeLineStyled || !next.wholeLineStyled || !!ctx.inOpenedInlineSpan);
 
+  const tailHasLineSuffix = LINE_SUFFIX_RE.test(cleanTail.replace(TRAILING_DELIM_RE, ''));
+
   // Helper for deciding whether a wrapped line ending in a known filename/extension
   // genuinely continues onto `headToken` (e.g. `App.ts` + `x`, `App.ts` + `x:42:5`,
   // `foo.d` + `.ts`, `foo.ts` + `/sub`). Never extends a tail that already carries `:line`.
   function extendsCompletedTail(): boolean {
-    if (LINE_SUFFIX_RE.test(cleanTail.replace(TRAILING_DELIM_RE, ''))) return false;
+    if (tailHasLineSuffix) return false;
     const headNoLine = cleanHead.replace(LINE_SUFFIX_RE, '');
     const splitExt =
       !headNoLine.includes('/') && !headNoLine.includes('.') && hasKnownExtension(cleanTail + headNoLine);
@@ -581,7 +586,12 @@ function joinRelation(
   // --- Inline styled span continuation (e.g. Claude Code inline code) ---
   if (inlineSpanActive) {
     if (spilledLeadingSpace) {
-      if (hasKnownExtension(cleanTail) || hasPlausibleFileExtension(cleanTail) || isKnownFilename(cleanTail)) {
+      if (
+        tailHasLineSuffix ||
+        hasKnownExtension(cleanTail) ||
+        hasPlausibleFileExtension(cleanTail) ||
+        isKnownFilename(cleanTail)
+      ) {
         return 'none';
       }
       return 'space';
@@ -592,6 +602,7 @@ function joinRelation(
     // Exact full-width wrap OR narrower-column space-free wrap (>= 40 cols) inside an
     // opened inline-code span
     if (fullWidthWrap || (!cur.trimmed.includes(' ') && cur.endCol >= 40)) {
+      if (tailHasLineSuffix) return 'none';
       if (tailCompleted) {
         return extendsCompletedTail() ? 'concat' : 'none';
       }
@@ -607,6 +618,7 @@ function joinRelation(
     // Word-wrapped at a space inside an inline-styled path (e.g. `.../Application\nSupport/...`)
     if (
       !startsNewPathRoot(headToken) &&
+      !tailHasLineSuffix &&
       !tailCompleted &&
       !hasPlausibleFileExtension(cleanTail) &&
       (startsNewPathRoot(cleanTail) || cleanTail.includes('/')) &&
@@ -625,6 +637,7 @@ function joinRelation(
   if (spilledLeadingSpace) {
     if (
       !startsNewPathRoot(headToken) &&
+      !tailHasLineSuffix &&
       !hasKnownExtension(cleanTail) &&
       !hasPlausibleFileExtension(cleanTail) &&
       !isKnownFilename(cleanTail) &&
@@ -637,6 +650,8 @@ function joinRelation(
   }
 
   if (fullWidthWrap) {
+    if (tailHasLineSuffix) return 'none';
+
     const tailPlausible =
       startsNewPathRoot(cleanTail) ||
       cleanTail.includes('/') ||
@@ -650,9 +665,9 @@ function joinRelation(
       return 'none';
     }
 
-    // If `cleanTail` already ends with a known extension (e.g. `openFile.ts` or `README.md`),
-    // only concat when `headToken` clearly extends that filename/path.
-    if (hasKnownExtension(cleanTail)) {
+    // If `cleanTail` already ends with a known extension or filename (e.g. `openFile.ts`,
+    // `README.md`, `Makefile`), only concat when `headToken` clearly extends it.
+    if (hasKnownExtension(cleanTail) || isKnownFilename(cleanTail)) {
       return extendsCompletedTail() ? 'concat' : 'none';
     }
 
@@ -978,16 +993,22 @@ export function detectFileLinks(
   const center = readRow(buffer, targetRow, nullCell);
   if (!center || !center.trimmed) return [];
 
-  // Read the surrounding non-blank block up to MAX_SPAN_LINES above `targetRow`,
-  // then partition strictly forward (top -> bottom) into joined groups.
+  // Read the surrounding non-blank block up to MAX_SPAN_LINES / MAX_SPAN_CHARS above
+  // `targetRow`, then partition strictly forward (top -> bottom) into joined groups.
   // A single forward pass guarantees exact upward/downward symmetry regardless of
-  // which line in a multi-line path is hovered (including consecutive spilled-space
-  // rows and inline spans opened below a native soft-wrapped indented/bulleted row).
+  // which line in a multi-line path is hovered, while separate above/below budgets
+  // ensure long soft-wrapped blocks never starve lookahead below `targetRow`.
   const aboveRows: RowInfo[] = [];
-  for (let r = targetRow - 1; r >= 0 && targetRow - r <= MAX_SPAN_LINES; r--) {
+  let aboveChars = center.raw.length;
+  for (
+    let r = targetRow - 1;
+    r >= 0 && aboveRows.length < MAX_SPAN_LINES && aboveChars < MAX_SPAN_CHARS;
+    r--
+  ) {
     const row = readRow(buffer, r, nullCell);
     if (!row || !row.trimmed) break;
     aboveRows.push(row);
+    aboveChars += row.raw.length;
   }
   aboveRows.reverse();
 
@@ -996,7 +1017,6 @@ export function detectFileLinks(
   let joins: JoinKind[] = [];
   let blockMargin = initialRows[0].contentMargin;
   let inlineSpanStyle = activeInlineSpanStyleOf(rows);
-  let groupChars = initialRows[0].raw.length;
 
   function tryAppendRow(next: RowInfo): boolean {
     const cur = rows[rows.length - 1];
@@ -1009,11 +1029,10 @@ export function detectFileLinks(
     if (join === 'none') return false;
     rows.push(next);
     joins.push(join);
-    groupChars += next.raw.length;
-    // After a native soft wrap (`isWrapped: true`), subsequent non-wrapped lines
-    // align to that wrapped row's margin (typically 0) rather than an earlier bullet/indent.
+    // Native soft wraps (`isWrapped: true`) always wrap to column 0, so any subsequent
+    // non-wrapped continuation aligns to column 0 rather than an earlier bullet/indent.
     if (next.isWrapped) {
-      blockMargin = next.contentMargin;
+      blockMargin = 0;
     }
     inlineSpanStyle = activeInlineSpanStyleOf(rows);
     return true;
@@ -1021,24 +1040,27 @@ export function detectFileLinks(
 
   for (let i = 1; i < initialRows.length; i++) {
     const next = initialRows[i];
-    if (rows.length > MAX_SPAN_LINES || groupChars >= MAX_SPAN_CHARS || !tryAppendRow(next)) {
+    if (!tryAppendRow(next)) {
       rows = [next];
       joins = [];
       blockMargin = next.contentMargin;
       inlineSpanStyle = activeInlineSpanStyleOf(rows);
-      groupChars = next.raw.length;
     }
   }
 
-  // Continue extending the group containing `center` downward until the first non-join
+  // Continue extending the group containing `center` downward with its own line/char budget
+  let downCount = 0;
+  let downChars = center.raw.length;
   for (
     let r = targetRow + 1;
-    r < buffer.length && rows.length <= MAX_SPAN_LINES && groupChars < MAX_SPAN_CHARS;
+    r < buffer.length && downCount < MAX_SPAN_LINES && downChars < MAX_SPAN_CHARS;
     r++
   ) {
     const next = readRow(buffer, r, nullCell);
     if (!next || !next.trimmed) break;
     if (!tryAppendRow(next)) break;
+    downCount++;
+    downChars += next.raw.length;
   }
 
   const win = buildJoinedWindow(rows, joins);
