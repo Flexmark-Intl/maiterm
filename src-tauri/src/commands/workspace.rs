@@ -1945,6 +1945,7 @@ pub fn set_preferences(app: tauri::AppHandle, state: State<'_, Arc<AppState>>, m
             app_data.preferences.restore_session_default_migrated;
         preferences.scrollback_limit_default_migrated =
             app_data.preferences.scrollback_limit_default_migrated;
+        preferences.review_for_human_migrated = app_data.preferences.review_for_human_migrated;
         // maiLink paired devices are backend-owned: the listener's /pair and
         // /push-register handlers mutate them at runtime. The client payload omits the
         // list, so a wholesale replace here would wipe every paired phone on any

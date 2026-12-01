@@ -1,6 +1,6 @@
 /** Who judges a finished task (docs/tasks-run-order.md §6.1, §6.5).
  *
- *  Review is only ever the agent's: `reviewer` `'agent'` means the agent checks its own work
+ *  Review is the agent's: `reviewer` `'agent'` means the agent checks its own work
  *  with reviewers that haven't seen it, and the queue moves on meanwhile. Work that needs the
  *  human's look is NOT held in Review: it is Done with `awaiting_check` ("Check it"), so
  *  whatever depends on it goes ahead, and the row carries Looks good / Needs changes. Something

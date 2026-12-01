@@ -449,19 +449,24 @@ pub fn migrate_app_data(data: &mut AppData) {
     }
 
     // "Review: you" became "Check it" (docs/tasks-run-order.md §6.5): a Review row waiting for
-    // the human is Done and awaiting their check. Idempotent, so it needs no done-flag. Not in a
-    // Hive, whose reviewer-less Review rows are workers' reports waiting to be landed.
-    for win in data.windows.iter_mut() {
-        for ws in win.workspaces.iter_mut().filter(|ws| ws.hive.is_none()) {
-            for t in ws.tasks.iter_mut() {
-                t.migrate_review_for_human();
-            }
-            for tab in ws.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()).chain(ws.archived_tabs.iter_mut()) {
-                for t in tab.archived_tasks.iter_mut() {
+    // the human is Done and awaiting their check. Once per profile, and not in a Hive, whose
+    // reviewer-less Review rows are workers' reports waiting to be landed (a later Hive delete
+    // leaves them in an ordinary workspace, which is why this must not run every load).
+    if !data.preferences.review_for_human_migrated {
+        data.preferences.review_for_human_migrated = true;
+        for win in data.windows.iter_mut() {
+            for ws in win.workspaces.iter_mut().filter(|ws| ws.hive.is_none()) {
+                for t in ws.tasks.iter_mut() {
                     t.migrate_review_for_human();
+                }
+                for tab in ws.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()).chain(ws.archived_tabs.iter_mut()) {
+                    for t in tab.archived_tasks.iter_mut() {
+                        t.migrate_review_for_human();
+                    }
                 }
             }
         }
+        log::info!("Migration: review for the human became Done awaiting a check");
     }
 
     // Shrink grown ssh commands in the saved state itself (active, suspended, never-opened,
@@ -1164,6 +1169,35 @@ mod migration_tests {
         data.preferences.scrollback_limit = 10000;
         migrate_app_data(&mut data);
         assert_eq!(data.preferences.scrollback_limit, 10000);
+    }
+
+    /// docs/tasks-run-order.md §6.5: review for the human becomes a flagged Done row ONCE. A
+    /// later Review row with no reviewer (a deleted Hive's unlanded report) is left alone.
+    #[test]
+    fn review_for_the_human_becomes_a_check_once_per_profile() {
+        use crate::state::workspace::{Task, WindowData};
+        let row = |id: &str| -> Task {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "title": id, "status": "review", "origin": "agent",
+                "created_at": "2026-11-01T00:00:00Z", "updated_at": "2026-11-01T00:00:00Z",
+            }))
+            .unwrap()
+        };
+        let mut ws = Workspace::new("w".to_string());
+        ws.tasks = vec![row("old")];
+        let mut win = WindowData::new("main".to_string());
+        win.workspaces = vec![ws];
+        let mut data = AppData { windows: vec![win], ..AppData::default() };
+        data.preferences.review_for_human_migrated = false;
+
+        migrate_app_data(&mut data);
+        let t = &data.windows[0].workspaces[0].tasks[0];
+        assert_eq!((t.status.as_str(), t.awaiting_check), ("done", true));
+        assert!(data.preferences.review_for_human_migrated);
+
+        data.windows[0].workspaces[0].tasks.push(row("later"));
+        migrate_app_data(&mut data);
+        assert_eq!(data.windows[0].workspaces[0].tasks[1].status, "review", "not on a later launch");
     }
 
     #[test]

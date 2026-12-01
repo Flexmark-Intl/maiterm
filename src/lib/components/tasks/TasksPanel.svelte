@@ -369,7 +369,11 @@
     }
     say(
       `“${r.title}” is back in To-do with your note, ` +
-        (r.place === 'first_loose' ? 'first among the tasks in no workstream (those run last). ' : 'first in the queue. ') +
+        (r.place === 'first_loose'
+          ? 'first among the tasks in no workstream (those run last). '
+          : r.place === 'first'
+            ? 'first in the queue. '
+            : 'on no tab. ') +
         (r.told === 'delivered'
           ? 'The agent was told.'
           : r.told === 'held'

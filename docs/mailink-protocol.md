@@ -5,8 +5,8 @@
 > built collaboratively with the maiLink agent). Date: 2026-06-30.
 >
 > **v0.35 changelog** (2026-11-30). **"Check it" replaces review for the human** (maiTerm
-> docs/tasks-run-order.md §6.5, §13.6.1 here). A task in `review` is now only ever the agent's
-> (`reviewer: "agent"`). Work the agent wants the human to look at is `status: "done"` with the
+> docs/tasks-run-order.md §6.5, §13.6.1 here). A task in `review` is now the agent's
+> (`reviewer: "agent"`), or in a Hive a worker's report waiting to be landed (`reviewer: ""`). Work the agent wants the human to look at is `status: "done"` with the
 > new `MaitermTask.awaitingCheck: true`: it counts as done everywhere (what depends on it runs,
 > the queue moves on), and the human answers it with the new `POST /tasks/{id}/check`
 > `{ ok: true }` (Looks good: the flag comes off) or `{ ok: false, note }` (Needs changes: back
@@ -1389,8 +1389,9 @@ interface MaitermTask {
     askedAt: string;                // ISO; the stale guard for /answer — send it back verbatim
     askedBy: 'human' | 'agent' | 'overlord';
   } | null;
-  // 0.32. Who reviews the task once it is in `review`. Since 0.35 a row in `review` is always
-  // 'agent' (the agent runs a review pass with a fresh reviewer; auto-continue asks for it);
+  // 0.32. Who reviews the task once it is in `review`. Since 0.35 a row in `review` is
+  // 'agent' (the agent runs a review pass with a fresh reviewer; auto-continue asks for it), or
+  // '' for a Hive worker's report waiting for the queen to land it;
   // '' or 'human' can still appear on rows in other lanes and mean nothing there. Always present
   // on a 0.32 desktop; treat absent as ''.
   reviewer: '' | 'human' | 'agent';

@@ -804,10 +804,10 @@ pub struct Task {
     /// here; it is derived from `blocked_by`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocker: Option<TaskBlocker>,
-    /// Who judges this task once it is in Review (docs/tasks-run-order.md §6.1). Only `"agent"`
-    /// stays in Review (the agent checks its own work with fresh reviewers). A task that needs
-    /// the human's look is Done with `awaiting_check` instead (§6.5): `settle_check` turns a
-    /// Review row with any other reviewer into that. A String, never an enum: an older build
+    /// Who judges this task once it is in Review (docs/tasks-run-order.md §6.1): `"agent"` (the
+    /// agent checks its own work with fresh reviewers). A task that needs the human's look is
+    /// Done with `awaiting_check` instead (§6.5). Empty in Review is a Hive worker's report
+    /// waiting for the queen to land it. A String, never an enum: an older build
     /// meeting an unknown variant would load empty state.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reviewer: String,
@@ -971,7 +971,8 @@ impl Task {
         self.settle_check();
     }
 
-    /// The one-time move off "Review: you" (docs/tasks-run-order.md §6.5), run on load only: a
+    /// The one-time move off "Review: you" (docs/tasks-run-order.md §6.5, run once per profile
+    /// under `Preferences::review_for_human_migrated`): a
     /// row in Review that waited for the human — `reviewer` "human", or empty on a row from
     /// before review kinds — becomes Done and awaiting the human's check. NOT for a Hive
     /// workspace, whose `review` with no reviewer means "reported, waiting for the queen to land
@@ -2040,6 +2041,12 @@ pub struct Preferences {
     /// on Relaunch off stays off across launches.
     #[serde(default)]
     pub restore_session_default_migrated: bool,
+    /// One-time marker for the move off "Review: you" (docs/tasks-run-order.md §6.5,
+    /// `Task::migrate_review_for_human`). ONE time, not every load: a Hive worker's report is
+    /// Review with no reviewer, and a deleted Hive leaves its rows behind in an ordinary
+    /// workspace, where an every-load pass would turn unlanded work into Done.
+    #[serde(default)]
+    pub review_for_human_migrated: bool,
     /// Legacy field kept for migration deserialization only.
     #[serde(default, skip_serializing)]
     #[allow(dead_code)]
@@ -2555,6 +2562,7 @@ impl Default for Preferences {
             restore_session: true,
             session_restore_mode: default_session_restore_mode(),
             restore_session_default_migrated: true,
+            review_for_human_migrated: true,
             notify_on_completion: false,
             notification_mode: default_notification_mode(),
             notify_min_duration: default_notify_min_duration(),
@@ -2994,7 +3002,7 @@ mod run_order_schema_tests {
             "created_at": "2026-11-01T00:00:00Z", "updated_at": "2026-11-01T00:00:00Z",
         }))
         .expect("an old task loads");
-        assert_eq!(task.reviewer, "", "an old Review row loads with no reviewer (settle_check makes it a check)");
+        assert_eq!(task.reviewer, "", "an old Review row loads with no reviewer (the one-time migration makes it a check)");
         assert_eq!(task.review_rounds, 0);
 
         let mut tab = serde_json::to_value(Tab::new("t".to_string())).unwrap();
