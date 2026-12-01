@@ -1,5 +1,36 @@
 # Changelog
 
+## v3.21.0
+
+Any program can now tell maiTerm what it's doing, a project's stack can live in its repo, and work you want to look at no longer holds up the tasks after it.
+
+### Program status (OSC 7501)
+
+- **Programs that speak the OSC 7501 status protocol show their state on the tab**: working, done, failed, or waiting on you for a permission, a question or a sign-in. The same state rolls up into the sidebar's workspace dots.
+- **A program waiting on you is listed in the Loom's Decisions**, with a Dismiss button. When it's in a tab you can't see, it raises a notification, and so does one that finishes or fails.
+- Agent tabs keep using their own agent's status as before.
+
+### Stack
+
+- **Save to repo.** Stack → Save to repo… (in the workspace's right-click menu, or the stack panel's header) writes the stack to a `maiterm.yml` you can commit. Folders are written relative to the repo. Environment values are left blank unless you tick each one to include.
+- **Import from a repo.** maiTerm reads `maiterm.yml`, and Solo's `solo.yml`, ahead of `package.json`, Procfile and the rest when it suggests services. A local workspace with no services, inside a repo that has one of these files, offers to import it from the sidebar.
+
+### Tasks
+
+- **"Check it" replaces Review: you.** Work the agent wants you to look at is now marked done and flagged for your check, so it no longer holds up the tasks waiting on it. The row has **Looks good** and **Needs changes**. Needs changes takes a note and sends the task back to To-do, ahead of the agent's other tasks, and its agent is told. Tasks that were in Review: you are converted when you update.
+- **Agents can arrange their own list:** reorder tasks, rename and reorder workstreams, and switch on Auto-continue. Switching it off and moving your stop line stay yours.
+- **Unpark all.** A parked workstream's menu now offers Unpark all, so it comes back in one step.
+
+### Hive and phone
+
+- **A Hive proposed by an agent is created under that agent's workspace in the sidebar**, with the repeated workspace name dropped from its own ("XYZ BUILD" under "XYZ" becomes "BUILD").
+- **On your phone**, with a maiLink app that supports it: each Hive's progress estimate, and Looks good / Needs changes on tasks flagged for you to check.
+
+### Fixes
+
+- **Codex:** forking a Codex agent from the agent bridge works, and reloading the fork resumes it rather than forking again. Pressing Esc during a Codex turn no longer sends a "Finished" alert to your phone, and messages waiting for that agent are delivered straight away.
+- **`l` keeps your `ls` colours on macOS** while still making each file name a clickable link.
+
 ## v3.20.0
 
 The Tasks panel is now the order your agent works in. Arrange it, then switch on Auto-continue, and the agent takes the next task each time it finishes one, down to a stop line you place.
