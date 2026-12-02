@@ -31,7 +31,7 @@
   let textareaEl = $state<HTMLTextAreaElement | null>(null);
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   // svelte-ignore state_referenced_locally
-  const tabSync = new NoteSyncController(notes ?? '');
+  const tabSync = new NoteSyncController(normalizeTabNoteContent(notes ?? ''));
   // svelte-ignore state_referenced_locally
   let lastSyncedTabMode: 'source' | 'render' = (notesMode ?? 'source') as 'source' | 'render';
   let tabConflict = $state<string | null>(null);
@@ -112,7 +112,7 @@
   // Never schedules a write-back: clean buffers adopt external updates live; dirty buffers
   // cancel auto-save and surface a conflict banner instead of overwriting either side.
   $effect(() => {
-    const propValue = notes ?? '';
+    const propValue = normalizeTabNoteContent(notes ?? '');
     const res = tabSync.receiveFromStore(propValue, normalizeTabNoteContent(untrack(() => value)));
     if (res.cancelPendingSave && saveTimer) {
       clearTimeout(saveTimer);
@@ -210,7 +210,7 @@
       .setTabNotes(workspaceId, paneId, tabId, normalized || null)
       .then(() => tick())
       .then(
-        () => tabSync.settleSave(token, notes ?? ''),
+        () => tabSync.settleSave(token, normalizeTabNoteContent(notes ?? '')),
         () => tabSync.failSave(token)
       );
   }
@@ -242,7 +242,7 @@
   function acceptExternalConflict() {
     if (scope === 'tab') {
       clearSaveTimer();
-      const { content, mustPersist } = tabSync.acceptExternal(notes ?? '');
+      const { content, mustPersist } = tabSync.acceptExternal(normalizeTabNoteContent(notes ?? ''));
       value = content;
       tabConflict = null;
       if (mustPersist) {
@@ -579,7 +579,7 @@
       .setTabNotes(workspaceId, paneId, tabId, null)
       .then(() => tick())
       .then(
-        () => tabSync.settleSave(token, notes ?? ''),
+        () => tabSync.settleSave(token, normalizeTabNoteContent(notes ?? '')),
         () => tabSync.failSave(token)
       );
     confirmingTabClear = false;
@@ -604,7 +604,7 @@
     try {
       await workspacesStore.setTabNotes(workspaceId, paneId, tabId, null);
       await tick();
-      tabSync.settleSave(token, notes ?? '');
+      tabSync.settleSave(token, normalizeTabNoteContent(notes ?? ''));
     } catch {
       tabSync.failSave(token);
       return;
