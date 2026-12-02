@@ -322,7 +322,7 @@
         {
           id: 'cc_reject_env_api_key',
           label: 'Never offer my shell\'s API key',
-          hint: 'If your shell exports ANTHROPIC_API_KEY, Claude Code asks whether to use it, most often when your login has expired, and saying yes bills the key instead of your account. This answers No for you: it adds the key\'s last 20 characters to customApiKeyResponses.rejected in ~/.claude.json and in each maiTerm account, the record Claude Code keeps of that answer. Claude then uses your login, or asks you to /login. The variable itself is left alone, so code you run still sees it. A key you already said yes to is left as it is. Checked again at every launch, so a new key is caught too. Switching this off removes only the entries maiTerm added. On by default — maiTerm applies it once; switch it off and it stays off.',
+          hint: 'If your shell exports ANTHROPIC_API_KEY, Claude Code asks whether to use it, most often when your login has expired, and saying yes bills the key instead of your account. This answers No for you: it adds the key\'s last 20 characters to customApiKeyResponses.rejected in ~/.claude.json and in each maiTerm account, the record Claude Code keeps of that answer. Claude then uses your login, or asks you to /login. The variable itself is left alone, so code you run still sees it. A key you already said yes to is left as it is. Checked again at every launch, so a new key is caught too. Switching this off takes your current key back out of those lists, so Claude asks about it again. On by default — maiTerm applies it once; switch it off and it stays off.',
         },
         {
           id: 'cc_allow_memory_writes',
