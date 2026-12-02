@@ -2303,6 +2303,15 @@ describe('detectFileLinks', () => {
       ['Check src/app.dev.config.local.', 'client/App.tsx was updated.', ['src/app.dev.config.local'], ['client/App.tsx']],
       ['Check src/app.dev.config.local.', 'app/routes/page.tsx was updated.', ['src/app.dev.config.local'], ['app/routes/page.tsx']],
       ['Check src/org.auth.config.local.', 'client/App.tsx was updated.', ['src/org.auth.config.local'], ['client/App.tsx']],
+      // Round 22: 4+ segment interior FILE_ONLY_QUALIFIERS with non-multi-dot leaf stay other-ext (no Branch 1 glue)
+      ['Check src/app.auth.config.beta.', 'client/App.tsx was updated.', ['src/app.auth.config.beta'], ['client/App.tsx']],
+      ['Check src/app.auth.config.beta.', 'app/routes/page.tsx was updated.', ['src/app.auth.config.beta'], ['app/routes/page.tsx']],
+      ['Check src/app.auth.config.production.', 'client/App.tsx was updated.', ['src/app.auth.config.production'], ['client/App.tsx']],
+      ['Check src/org.auth.test.canary.', 'client/App.tsx was updated.', ['src/org.auth.test.canary'], ['client/App.tsx']],
+      // Round 22 Pre-existing: Multi-dot dotfiles with >8-char or hyphenated leaf stay separate in Branch 3
+      ['Check /Users/me/app/.settings.properties.', 'json is preferred.', ['/Users/me/app/.settings.properties'], []],
+      ['Check /Users/me/proj/.env.production.', 'md files are skipped.', ['/Users/me/proj/.env.production'], []],
+      ['Check /Users/me/proj/.env.foo-bar.', 'json is preferred.', ['/Users/me/proj/.env.foo-bar'], []],
     ];
     for (const [line1, line2, exp1, exp2] of sepCases) {
       const cols = line1.length;

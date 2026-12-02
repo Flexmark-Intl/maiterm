@@ -683,7 +683,6 @@ function joinRelation(
     const tailHasKnownExt = hasKnownExtensionStrict(tailWithoutDot);
     const tailIsKnownFile = isKnownFilenameStrict(tailWithoutDot);
     const tailIsDot = isDotfile(tailWithoutDot);
-    const tailHasPlausibleExt = hasPlausibleFileExtension(tailWithoutDot);
 
     const tailFirstDot = tailBase.indexOf('.');
     const tailFirstSeg = tailFirstDot > 0 ? tailBase.slice(0, tailFirstDot) : '';
@@ -704,7 +703,7 @@ function joinRelation(
       /^\d+$/.test(tailSecondSeg) ||
       STEM_CODE_QUALIFIERS.has(tailDotSeg) ||
       /^v\d+$/.test(tailDotSeg) ||
-      (tailLastIsMultiDot && tailRestSegs.some((seg) => FILE_ONLY_QUALIFIERS.has(seg)));
+      tailRestSegs.some((seg) => FILE_ONLY_QUALIFIERS.has(seg));
 
     // Mutually exclusive classification of `tailBase` so rules never collide across overlapping flags.
     type TailKind =
@@ -732,7 +731,7 @@ function joinRelation(
     else if (isNumericVersion) tailKind = 'numeric-version';
     else if (isReverseDns) tailKind = 'reverse-dns';
     else if (tailLastIsMultiDot) tailKind = 'multi-dot';
-    else if (tailHasPlausibleExt || tailBase.includes('.')) tailKind = 'other-ext';
+    else if (tailBase.includes('.')) tailKind = 'other-ext';
     else tailKind = 'plain';
 
     // 1) Dotted directory continuation (`com.aiterm.` + `app/...` / `dev/...`,
@@ -748,7 +747,7 @@ function joinRelation(
       if (tailKind === 'numeric-version') {
         return /^\d+\//.test(headToken);
       }
-      if (tailKind === 'plain' && !tailBase.includes('.') && isDirDotContinuation) {
+      if (tailKind === 'plain' && isDirDotContinuation) {
         return (
           !COMMON_PROJECT_DIRS.has(headFirstSeg) ||
           /^[A-Z]/.test(tailBase) ||
@@ -800,7 +799,7 @@ function joinRelation(
       }
       if (tailKind === 'dotfile') {
         return (
-          (!tailHasPlausibleExt || tailLastIsMultiDot) &&
+          (tailLastDot === 0 || tailLastIsMultiDot || isNumericVersion) &&
           !COMMAND_LIKE_EXTS.has(headNoLine) &&
           hasKnownExtensionStrict(cleanTail + headNoLine)
         );
