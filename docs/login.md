@@ -106,6 +106,12 @@ profile outranks our injected token.** This machine currently reports
 `apiKeySource: ANTHROPIC_API_KEY` alongside `authMethod: claude.ai`, so this is not
 hypothetical. Any status UI must show the *resolved* source, never a green "logged in".
 
+Interactive Claude Code (2.1.334) only *uses* that key once its last 20 characters are in
+`.claude.json`'s `customApiKeyResponses.approved`, and asks "use this key?" while they are in
+neither list. Deshittify's default-on `cc_reject_env_api_key` pre-answers No (the suffix into
+`rejected` in every `.claude.json` maiTerm covers), so an expired login sends the user to
+`/login` instead of offering to bill the key. The variable stays in the environment.
+
 ### 2.3 What `claude auth status --json` gives us
 
 `loggedIn`, `authMethod`, `apiProvider`, `analyticsDisabled`, `projectsDirectory`,
