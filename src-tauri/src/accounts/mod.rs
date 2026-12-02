@@ -1086,21 +1086,24 @@ fn is_syncable_trust_path(key: &str, excluded_prefixes: &[PathBuf]) -> bool {
     if key.is_empty() {
         return false;
     }
-    let path = Path::new(key);
-    if !path.is_absolute() || has_hive_or_internal_components(path) {
+    let raw = Path::new(key);
+    if !raw.is_absolute() || has_hive_or_internal_components(raw) {
         return false;
     }
-    if matches_excluded_prefix(path, excluded_prefixes) {
+    // Strip trailing `/` and `/.` segments so POSIX `lstat` (`symlink_metadata`) never
+    // dereferences a dangling symlink or skips it via `Path::parent()`.
+    let normalized: PathBuf = raw.components().collect();
+    if matches_excluded_prefix(&normalized, excluded_prefixes) {
         return false;
     }
     // Never propagate a path traversing a dangling symlink: `canon_existing` cannot resolve
     // a broken target, so a symlink to a retired Hive/internal folder would otherwise slip past.
-    if has_dangling_symlink_ancestor(path) {
+    if has_dangling_symlink_ancestor(&normalized) {
         return false;
     }
     // Canonicalize the longest existing ancestor so live symlinks pointing into Hive or app-data
     // directories are still caught even after a leaf subfolder below them was deleted.
-    let canon = crate::filetree::paths::canon_existing(path);
+    let canon = crate::filetree::paths::canon_existing(&normalized);
     if has_hive_or_internal_components(&canon)
         || matches_excluded_prefix(&canon, excluded_prefixes)
     {
@@ -2998,11 +3001,15 @@ mod tests {
         }
         #[cfg(unix)]
         {
-            for p in [&sneaky_link, &sneaky_deleted_child, &dangling_link, &dangling_child] {
-                projects.insert(
-                    p.to_string_lossy().into_owned(),
-                    serde_json::json!({"hasTrustDialogAccepted": true}),
-                );
+            for p in [
+                sneaky_link.to_string_lossy().into_owned(),
+                sneaky_deleted_child.to_string_lossy().into_owned(),
+                dangling_link.to_string_lossy().into_owned(),
+                format!("{}/", dangling_link.display()),
+                format!("{}/.", dangling_link.display()),
+                dangling_child.to_string_lossy().into_owned(),
+            ] {
+                projects.insert(p, serde_json::json!({"hasTrustDialogAccepted": true}));
             }
         }
 
