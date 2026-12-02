@@ -245,6 +245,20 @@ pub fn login_verdict(stdout: &[u8], account: Option<&str>) -> Option<String> {
 fn login_check(prefs: &crate::state::Preferences) -> Option<String> {
     let cli = crate::accounts::resolve_cli(crate::accounts::Runtime::Claude.profile())?;
     let root = launch::launch_config_root(prefs);
+    // When the active managed account opts in to its 1-year setup-token for local tabs,
+    // `pty::manager::spawn_pty` injects `CLAUDE_CODE_OAUTH_TOKEN` (and plan hint) into the tab's
+    // shell and `launch::unset_vars` preserves it. Mirror that here so the Create sheet doesn't
+    // falsely warn about an expired interactive `/login` when the tab will use the 1-year token.
+    let local_token = crate::accounts::local_token_account(prefs).and_then(|acct| {
+        match crate::accounts::vault::read_cached(&acct.id) {
+            Ok(Some(secret)) if secret.looks_like_setup_token() => Some((
+                secret,
+                crate::accounts::remote::valid_subscription_plan(acct.plan.as_deref())
+                    .map(str::to_string),
+            )),
+            _ => None,
+        }
+    });
     let status = |form: &str| {
         let mut cmd = crate::util::proc::command(&cli);
         cmd.args(["auth", "status", form]);
@@ -253,6 +267,15 @@ fn login_check(prefs: &crate::state::Preferences) -> Option<String> {
                 Some(v) => cmd.env(k, v),
                 None => cmd.env_remove(k),
             };
+        }
+        if let Some((ref secret, ref plan)) = local_token {
+            cmd.env(crate::accounts::OAUTH_TOKEN_ENV, secret.expose());
+            if let Some(p) = plan {
+                cmd.env(crate::accounts::SUBSCRIPTION_TYPE_ENV, p);
+            }
+        } else {
+            cmd.env_remove(crate::accounts::OAUTH_TOKEN_ENV);
+            cmd.env_remove(crate::accounts::SUBSCRIPTION_TYPE_ENV);
         }
         // Exit 1 is the ordinary logged-out answer, with its JSON on stdout.
         crate::util::proc::output_timeout(&mut cmd, Duration::from_secs(10)).ok()

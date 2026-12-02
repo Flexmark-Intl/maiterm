@@ -321,6 +321,10 @@ export interface ManagedAccount {
   plan?: string;
   /** Unix seconds. */
   created_at: number;
+  /** Last time an interactive browser sign-in completed for this account's root (unix seconds).
+   *  Set on initial add and on "Sign in again". Claude interactive logins have a ~30-day absolute
+   *  ceiling, so this drives an honest age hint without parsing Claude's Keychain blob. */
+  last_signed_in_at?: number;
   /** Last time this root was confirmed to still resolve to THIS identity (§6.1) — a missing
    *  token falls through to whatever login exists on the host, so `loggedIn` is never
    *  treated as confirmation. */
@@ -338,6 +342,11 @@ export interface ManagedAccount {
   remote_seen_hosts?: string[];
   /** Unix seconds. Expiry is DERIVED from this + 1 year, never parsed from a credential. */
   token_minted_at?: number;
+  /** Opt-in: also inject this account's 1-year `setup-token` into LOCAL tabs spawned under this
+   *  account, alongside `CLAUDE_CONFIG_DIR`. Avoids Claude's ~30-day interactive `/login` expiry
+   *  when switching accounts, with §8's scope trade-off (no Remote Control or claude.ai web
+   *  connectors locally; local MCP servers and hooks work normally). Off by default. */
+  use_token_locally?: boolean;
 }
 
 /** One service in a workspace's stack (docs/stack.md §3). Mirrors the Rust `Service`.

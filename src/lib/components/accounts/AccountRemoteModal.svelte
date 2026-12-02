@@ -264,11 +264,11 @@
     tabindex="-1"
   >
     <header class="head">
-      <h3>Use {target.label} on remote hosts</h3>
+      <h3>Mint a 1-year token for {target.label}</h3>
       <p class="lead">
-        Mints a long-lived token for this account. maiTerm keeps it in your OS keychain and hands
-        it to SSH tabs on the hosts you choose, so a remote agent runs as {target.label} instead
-        of whatever that host is signed in to.
+        Mints a long-lived token for this account. maiTerm keeps it in your OS keychain for SSH
+        hosts you choose — and if you turn on “Use for local tabs”, local tabs can use it too so
+        switching accounts won't hit Claude's ~30-day browser login limit.
       </p>
     </header>
 
@@ -384,13 +384,12 @@
             </li>
             <li class="fact">
               <details>
-                <summary>No Remote Control or claude.ai connectors on those hosts</summary>
+                <summary>No Remote Control or claude.ai connectors where this token is used</summary>
                 <p>
-                  It is a narrower credential than a sign-in. Model requests and your local MCP
-                  servers work normally — maiTerm's own bridge included — but
+                  It is a narrower credential than a browser sign-in. Model requests, hooks, and
+                  your local MCP servers work normally — maiTerm's own bridge included — but
                   <em>Remote Control sessions</em> and <em>claude.ai connectors</em> are unavailable,
-                  and <code>--bare</code> sessions ignore it. If you need those on a host, sign that
-                  host in itself instead.
+                  and <code>--bare</code> sessions ignore it.
                 </p>
               </details>
             </li>
@@ -434,7 +433,10 @@
               </details>
             </li>
           </ul>
-          <p class="aside">Your local tabs are unaffected — they keep full sign-ins.</p>
+          <p class="aside">
+            Local tabs stay on the browser login unless you explicitly turn on “Use for local tabs”
+            on the account card.
+          </p>
         </section>
 
         <!-- Same trap as adding a second account, and worse here: the mint takes whichever

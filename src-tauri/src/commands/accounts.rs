@@ -53,6 +53,92 @@ pub struct AccountIdentity {
     pub org_id: Option<String>,
     pub org_name: Option<String>,
     pub plan: Option<String>,
+    /// True when `claude auth status --text` reports `Login: Expired...` even though
+    /// `auth status --json` still reports `loggedIn: true` (Claude Code 2.1.310+).
+    pub login_expired: bool,
+    /// The trimmed value of the `Login:` status line from `claude auth status --text` when it
+    /// reports an expired or expiring login (e.g. `"Expired — log in again"`, `"Expires in 2 days"`).
+    pub login_status: Option<String>,
+}
+
+/// Event emitted whenever `AppState::account_auth_failures` changes, carrying the current map
+/// (`Record<account_id, AccountAuthFailure>`). Never carries credential material.
+pub const ACCOUNT_AUTH_FAILURES_EVENT: &str = "account-auth-failures-changed";
+
+pub(crate) fn record_account_auth_failure(
+    app: &tauri::AppHandle,
+    state: &crate::state::AppState,
+    failure: crate::state::app_state::AccountAuthFailure,
+) {
+    let snapshot = {
+        let mut map = state.account_auth_failures.write();
+        map.insert(failure.account_id.clone(), failure);
+        map.clone()
+    };
+    let _ = app.emit(ACCOUNT_AUTH_FAILURES_EVENT, &snapshot);
+}
+
+pub(crate) fn clear_account_auth_failure(
+    app: &tauri::AppHandle,
+    state: &crate::state::AppState,
+    account_id: &str,
+    only_via_local_token: Option<bool>,
+) {
+    let snapshot = {
+        let mut map = state.account_auth_failures.write();
+        let should_remove = map
+            .get(account_id)
+            .is_some_and(|f| only_via_local_token.is_none_or(|want| f.via_local_token == want));
+        if !should_remove {
+            return;
+        }
+        map.remove(account_id);
+        map.clone()
+    };
+    let _ = app.emit(ACCOUNT_AUTH_FAILURES_EVENT, &snapshot);
+}
+
+pub(crate) fn sanitize_auth_failure_message(raw: Option<&str>) -> Option<String> {
+    let s = raw?;
+    let collapsed: String = s
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let redacted = redact_secrets(&collapsed);
+    let bounded: String = redacted.chars().take(160).collect();
+    (!bounded.is_empty()).then_some(bounded)
+}
+
+/// Parse `claude auth status --text` for an expired or soon-expiring interactive login.
+///
+/// `claude auth status --json` still reports `loggedIn: true` after a subscription login's
+/// refresh token dies or hits Anthropic's ~30-day ceiling; only `--text` prints the `Login:` row
+/// (`Login: Expired — log in again` or `Login: Expires in 2 days`). Lines like
+/// `Login method: Claude Max account` or `Organization: Expired Ltd` must NOT match.
+fn parse_auth_status_text(stdout: &[u8]) -> (bool, Option<String>) {
+    let text = String::from_utf8_lossy(stdout);
+    for line in text.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("Login:") else {
+            continue;
+        };
+        let cleaned: String = rest
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(160)
+            .collect();
+        let lower = cleaned.to_ascii_lowercase();
+        if lower.starts_with("expired") {
+            return (true, Some(cleaned));
+        }
+        if lower.starts_with("expires") {
+            return (false, Some(cleaned));
+        }
+    }
+    (false, None)
 }
 
 fn runtime_from_slug(slug: &str) -> Result<Runtime, String> {
@@ -129,14 +215,39 @@ pub async fn read_account_identity(
         )
     })?;
 
-    let out = tauri::async_runtime::spawn_blocking(move || {
-        let mut cmd = Command::new(&cli);
-        cmd.args(["auth", "status", "--json"]);
-        cmd.env(&config_env, &root);
-        for var in &scrub {
-            cmd.env_remove(var);
-        }
-        cmd.output()
+    let (out, text_out) = tauri::async_runtime::spawn_blocking(move || {
+        let run_status = |flag: &str| {
+            let mut cmd = Command::new(&cli);
+            cmd.args(["auth", "status", flag]);
+            cmd.env(&config_env, &root);
+            for var in &scrub {
+                cmd.env_remove(var);
+            }
+            crate::util::proc::output_timeout(&mut cmd, std::time::Duration::from_secs(10))
+        };
+        let json_out = run_status("--json")?;
+        // Only run `--text` when `--json` says this root's own `claude.ai` login answered:
+        // `--json` still reports `loggedIn: true` when an interactive login has expired, and only
+        // `--text` prints `Login: Expired — log in again` (or the 3-day `Login: Expires ...` row).
+        let should_check_text = serde_json::from_slice::<serde_json::Value>(&json_out.stdout)
+            .ok()
+            .is_some_and(|v| {
+                v.get("loggedIn").and_then(|x| x.as_bool()) == Some(true)
+                    && v.get("authMethod").and_then(|x| x.as_str()) == Some("claude.ai")
+                    && v.get("email").and_then(|x| x.as_str()).is_some()
+            });
+        let text_out = if should_check_text {
+            match run_status("--text") {
+                Ok(o) => Some(o),
+                Err(e) => {
+                    log::warn!("accounts: `claude auth status --text` failed: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Ok::<_, crate::util::proc::RunError>((json_out, text_out))
     })
     .await
     .map_err(|e| format!("identity task failed: {e}"))?
@@ -178,6 +289,10 @@ pub async fn read_account_identity(
             .or_else(|| auth_method.clone())
             .filter(|m| m != "none")
     };
+    let (login_expired, login_status) = text_out
+        .as_ref()
+        .map(|o| parse_auth_status_text(&o.stdout))
+        .unwrap_or((false, None));
 
     Ok(AccountIdentity {
         is_account_login,
@@ -190,6 +305,8 @@ pub async fn read_account_identity(
         org_id: s("orgId"),
         org_name: s("orgName"),
         plan: s("subscriptionType"),
+        login_expired,
+        login_status,
     })
 }
 
@@ -798,6 +915,7 @@ pub async fn reauth_account_login(
     account_id: String,
     timeout_secs: Option<u64>,
     open_with: Option<String>,
+    force: Option<bool>,
 ) -> Result<AccountIdentity, String> {
     let rt = runtime_from_slug(&runtime)?;
     if rt != Runtime::Claude {
@@ -821,10 +939,11 @@ pub async fn reauth_account_login(
     let matches =
         |i: &AccountIdentity| i.is_account_login && i.email == email && i.org_id == org_id;
 
-    // Already signed in as itself: nothing to do, and running a login anyway could only make it
-    // worse — a wrong account answering would then be signed out of a root that worked.
+    // Already signed in as itself AND not expired (and caller did not force a fresh login after
+    // an observed runtime 401 or aging session): nothing to do, and running a login anyway could
+    // only make it worse — a wrong account answering would then be signed out of a root that worked.
     let current = read_account_identity(runtime.clone(), account_id.clone()).await?;
-    if matches(&current) {
+    if matches(&current) && !current.login_expired && !force.unwrap_or(false) {
         return Ok(current);
     }
 
@@ -860,8 +979,14 @@ pub async fn reauth_account_login(
                 return Err(e);
             }
         };
-    if matches(&identity) {
+    if matches(&identity) && !identity.login_expired {
+        clear_account_auth_failure(&app, &state, &account_id, None);
         return Ok(identity);
+    }
+    if matches(&identity) && identity.login_expired {
+        return Err(format!(
+            "Sign-in completed, but {label} still reports an expired login. Try signing in again in a private window."
+        ));
     }
 
     // Same email, different org: the address is a member of several, and the sign-in page picked
@@ -1865,6 +1990,8 @@ fn verify_token_identity(profile: &accounts::RuntimeProfile, token: &accounts::v
         org_id: None,
         org_name: None,
         plan: None,
+        login_expired: false,
+        login_status: None,
     })
 }
 
@@ -1901,6 +2028,36 @@ mod probe_tests {
         assert!(!probe_authenticated(true, bad), "a rejected credential can exit 0");
         assert!(!probe_authenticated(false, b"Failed to authenticate. API Error: 401"));
         assert!(probe_authenticated(true, b"plain text from an old runtime"));
+    }
+
+    #[test]
+    fn parse_auth_status_text_detects_expired_and_expiring_without_false_positives() {
+        use super::{parse_auth_status_text, sanitize_auth_failure_message};
+
+        let expired = "Login: Expired \u{2014} log in again\nOrganization: Acme\nEmail: a@b\n".as_bytes();
+        assert_eq!(
+            parse_auth_status_text(expired),
+            (true, Some("Expired \u{2014} log in again".to_string()))
+        );
+
+        let soon = b"Login method: Claude Max account\nLogin: Expires in 2 days\nEmail: a@b\n";
+        assert_eq!(
+            parse_auth_status_text(soon),
+            (false, Some("Expires in 2 days".to_string()))
+        );
+
+        let healthy = b"Login method: Claude Max account\nOrganization: Expired Things Ltd\nEmail: a@b\n";
+        assert_eq!(parse_auth_status_text(healthy), (false, None));
+
+        assert_eq!(parse_auth_status_text(b""), (false, None));
+
+        // Redacts any secret token that might appear in a runtime failure message.
+        let msg = sanitize_auth_failure_message(Some(
+            "Login failed for sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789\nPlease run /login",
+        ))
+        .unwrap();
+        assert!(!msg.contains("abcdefghijklmnopqrstuvwxyz"));
+        assert!(msg.contains("Please run /login"));
     }
 }
 
@@ -2062,11 +2219,119 @@ pub async fn has_account_token(account_id: String) -> Result<bool, String> {
 /// stops maiTerm handing the token out; a host that already has it keeps working until the token
 /// expires. Callers must say so rather than implying the credential is dead.
 #[tauri::command]
-pub async fn forget_account_token(account_id: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || accounts::vault::delete(&account_id))
+pub async fn forget_account_token(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, std::sync::Arc<crate::state::AppState>>,
+    account_id: String,
+) -> Result<(), String> {
+    let id = account_id.clone();
+    tauri::async_runtime::spawn_blocking(move || accounts::vault::delete(&id))
         .await
         .map_err(|e| format!("vault task failed: {e}"))?
-        .map_err(|e| format!("could not remove the token: {e}"))
+        .map_err(|e| format!("could not remove the token: {e}"))?;
+    clear_account_auth_failure(&app, &state, &account_id, Some(true));
+    Ok(())
+}
+
+/// Result of verifying an account's 1-year `setup-token` for local use. Never carries secret bytes.
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalTokenCheck {
+    /// `"valid"` | `"expired"` | `"missing"` | `"unrecorded"` | `"invalid"` | `"error"`
+    pub status: &'static str,
+    pub detail: Option<String>,
+}
+
+/// Check that an account's 1-year `setup-token` is recorded, unexpired, present in the OS
+/// keychain, and (when `live_probe` is true) authenticates with Anthropic via a throwaway probe
+/// root (`verify_token_identity`, leaving no session transcript in `~/.claude/projects`).
+#[tauri::command]
+pub async fn verify_account_local_token(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, std::sync::Arc<crate::state::AppState>>,
+    runtime: String,
+    account_id: String,
+    live_probe: Option<bool>,
+) -> Result<LocalTokenCheck, String> {
+    let rt = runtime_from_slug(&runtime)?;
+    if rt != Runtime::Claude {
+        return Err(format!("{} tokens are not implemented yet", rt.profile().label));
+    }
+    let minted_at = {
+        let prefs = &state.app_data.read().preferences;
+        let account = prefs
+            .managed_accounts
+            .iter()
+            .find(|a| a.id == account_id && a.runtime == runtime)
+            .ok_or_else(|| "that account no longer exists".to_string())?;
+        account.token_minted_at
+    };
+    let Some(minted) = minted_at else {
+        return Ok(LocalTokenCheck {
+            status: "unrecorded",
+            detail: Some("No 1-year token mint is recorded for this account.".into()),
+        });
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if accounts::is_token_expired(minted, now) {
+        return Ok(LocalTokenCheck {
+            status: "expired",
+            detail: Some("This 1-year token has expired — remove it and mint a new one.".into()),
+        });
+    }
+    let vault_id = account_id.clone();
+    let token = match tauri::async_runtime::spawn_blocking(move || accounts::vault::read(&vault_id))
+        .await
+        .map_err(|e| format!("vault task failed: {e}"))?
+    {
+        Ok(Some(secret)) if secret.looks_like_setup_token() => secret,
+        Ok(Some(_)) => {
+            return Ok(LocalTokenCheck {
+                status: "invalid",
+                detail: Some("The stored token in the OS keychain is malformed — remove it and mint again.".into()),
+            });
+        }
+        Ok(None) => {
+            return Ok(LocalTokenCheck {
+                status: "missing",
+                detail: Some("This account's token is no longer in the OS keychain — mint it again.".into()),
+            });
+        }
+        Err(e) => {
+            return Ok(LocalTokenCheck {
+                status: "error",
+                detail: Some(format!("Could not read the OS keychain ({e}).")),
+            });
+        }
+    };
+    if !live_probe.unwrap_or(false) {
+        return Ok(LocalTokenCheck { status: "valid", detail: None });
+    }
+    let check = tauri::async_runtime::spawn_blocking(move || {
+        verify_token_identity(rt.profile(), &token)
+    })
+    .await
+    .map_err(|e| format!("token check task failed: {e}"))?;
+    match check {
+        Ok(_) => {
+            clear_account_auth_failure(&app, &state, &account_id, Some(true));
+            Ok(LocalTokenCheck { status: "valid", detail: None })
+        }
+        Err(why) => Ok(LocalTokenCheck {
+            status: "invalid",
+            detail: Some(why),
+        }),
+    }
+}
+
+/// Snapshot of in-memory local `StopFailure(authentication_failed)` records per managed account.
+#[tauri::command]
+pub fn get_account_auth_failures(
+    state: tauri::State<'_, std::sync::Arc<crate::state::AppState>>,
+) -> std::collections::HashMap<String, crate::state::app_state::AccountAuthFailure> {
+    state.account_auth_failures.read().clone()
 }
 
 /// What a caller should do about this tab's remote identity. **No field ever carries the
@@ -2610,8 +2875,14 @@ async fn run_ssh(ssh_args: &str, script: &str, stdin_data: Option<&str>) -> Resu
 /// The directory delete unlinks symlinks without following them — the root points at the user's
 /// real transcripts and project state, which are not ours to delete.
 #[tauri::command]
-pub async fn discard_account_root(runtime: String, account_id: String) -> Result<(), String> {
+pub async fn discard_account_root(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, std::sync::Arc<crate::state::AppState>>,
+    runtime: String,
+    account_id: String,
+) -> Result<(), String> {
     let rt = runtime_from_slug(&runtime)?;
+    clear_account_auth_failure(&app, &state, &account_id, None);
 
     // Drop any remote token with the account, in the same shared path as the sign-out and for
     // the same reason: every caller of this promises the user the account is gone, and a vault

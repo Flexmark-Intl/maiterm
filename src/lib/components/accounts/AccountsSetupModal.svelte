@@ -35,6 +35,11 @@
     mode: 'setup' | 'add' | 'reauth';
     /** `reauth` only: the account being signed back in. */
     account?: ManagedAccount;
+    /** `reauth` only: optional human-readable reason (e.g. expired login or aging session). */
+    reauthReason?: string | null;
+    /** `reauth` only: force a fresh browser login even if `auth status --json` still reports
+     *  the account as logged in (e.g. after a live `authentication_failed` hook or aging session). */
+    forceReauth?: boolean;
     /** `reauth` only: called once Rust has confirmed the sign-in came back as `account`. */
     onreauthed?: (account: ManagedAccount, identity: AccountIdentity) => Promise<void>;
     /** Labels of the accounts already held, for the §5.1 warning. Empty in `setup`. */
@@ -45,7 +50,17 @@
     oncancel: () => void;
   }
 
-  let { runtimes, mode, account, onreauthed, existing = [], oncomplete, oncancel }: Props = $props();
+  let {
+    runtimes,
+    mode,
+    account,
+    reauthReason = null,
+    forceReauth = false,
+    onreauthed,
+    existing = [],
+    oncomplete,
+    oncancel,
+  }: Props = $props();
 
   let phase = $state<'explain' | 'signing-in' | 'saving'>('explain');
   let error = $state<string | null>(null);
@@ -176,7 +191,10 @@
       // keyed by it.
       pendingId = account.id;
       try {
-        const identity = await commands.reauthAccountLogin(account.runtime, account.id, { openWith });
+        const identity = await commands.reauthAccountLogin(account.runtime, account.id, {
+          openWith,
+          force: forceReauth,
+        });
         await focusThisWindow();
         phase = 'saving';
         await onreauthed?.(account, identity);
@@ -260,8 +278,8 @@
       <div class="title">{heading}</div>
       <div class="subtitle">
         {#if mode === 'reauth' && account}
-          {account.label} is signed out. Sign it back in here — it keeps its place, its SSH token
-          and its hosts.
+          {reauthReason ?? `${account.label} is signed out.`} Sign it back in here — it keeps its
+          place, its 1-year token, and its SSH hosts.
         {:else if mode === 'setup'}
           maiTerm holds your agent logins, switches between them per tab, and keeps track of
           when they expire.

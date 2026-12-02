@@ -66,7 +66,7 @@ fn read_file_paths_macos() -> Vec<String> {
 }
 
 #[tauri::command]
-pub fn spawn_terminal(
+pub async fn spawn_terminal(
     app_handle: AppHandle,
     state: State<'_, Arc<AppState>>,
     pty_id: String,
@@ -75,7 +75,14 @@ pub fn spawn_terminal(
     rows: u16,
     cwd: Option<String>,
 ) -> Result<(), String> {
-    pty::spawn_pty(&app_handle, &*state, &pty_id, &tab_id, cols, rows, cwd)
+    // Run off the main thread: spawning a PTY and (when opted in) reading the OS keychain for
+    // an account's 1-year token must never block the UI event loop.
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        pty::spawn_pty(&app_handle, &app_state, &pty_id, &tab_id, cols, rows, cwd)
+    })
+    .await
+    .map_err(|e| format!("spawn terminal task failed: {e}"))?
 }
 
 #[tauri::command]

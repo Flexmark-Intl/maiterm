@@ -2769,7 +2769,31 @@ export interface AccountIdentity {
   org_id: string | null;
   org_name: string | null;
   plan: string | null;
+  /** True when `claude auth status --text` reports `Login: Expired...` even though
+   *  `auth status --json` still reports `loggedIn: true`. */
+  login_expired: boolean;
+  /** Raw `Login:` status line value from `claude auth status --text` when expired or expiring
+   *  soon (e.g. `"Expired — log in again"`, `"Expires in 2 days"`), else `null`. */
+  login_status: string | null;
 }
+
+/** Result of verifying an account's 1-year `setup-token` for local use. Never carries secret bytes. */
+export interface LocalTokenCheck {
+  status: 'valid' | 'expired' | 'missing' | 'unrecorded' | 'invalid' | 'error';
+  detail: string | null;
+}
+
+/** Most recent observed local `StopFailure(authentication_failed)` for one managed account. */
+export interface AccountAuthFailure {
+  account_id: string;
+  at: number;
+  tab_id: string;
+  via_local_token: boolean;
+  message: string | null;
+}
+
+/** Emitted whenever the in-memory `account_auth_failures` map changes. */
+export const ACCOUNT_AUTH_FAILURES_EVENT = 'account-auth-failures-changed';
 
 /** Variables to set AND to remove when spawning under an account. The removals are not
  *  optional: a leftover `CLAUDE_SECURESTORAGE_CONFIG_DIR` collapses every account onto one
@@ -2843,14 +2867,33 @@ export async function beginAccountLogin(
 export async function reauthAccountLogin(
   runtime: string,
   accountId: string,
-  opts?: { timeoutSecs?: number; openWith?: string },
+  opts?: { timeoutSecs?: number; openWith?: string; force?: boolean },
 ): Promise<AccountIdentity> {
   return invoke('reauth_account_login', {
     runtime,
     accountId,
     timeoutSecs: opts?.timeoutSecs ?? null,
     openWith: opts?.openWith ?? null,
+    force: opts?.force ?? null,
   });
+}
+
+/** Check an account's 1-year `setup-token` (expiry, keychain presence, and optional live probe). */
+export async function verifyAccountLocalToken(
+  runtime: string,
+  accountId: string,
+  opts?: { liveProbe?: boolean },
+): Promise<LocalTokenCheck> {
+  return invoke('verify_account_local_token', {
+    runtime,
+    accountId,
+    liveProbe: opts?.liveProbe ?? null,
+  });
+}
+
+/** Snapshot of in-memory local `StopFailure(authentication_failed)` records per managed account. */
+export async function getAccountAuthFailures(): Promise<Record<string, AccountAuthFailure>> {
+  return invoke('get_account_auth_failures', {});
 }
 
 /** Emitted once per sign-in, as soon as the runtime prints its authorization URL.

@@ -35,7 +35,24 @@ pub mod tab_record;
 /// A `setup-token` is valid for one year (login.md §2.4). Expiry is read from maiTerm's own mint
 /// record, never from the credential (§7). The pane's countdown uses the same figure.
 pub const TOKEN_LIFETIME_SECS: u64 = 365 * 24 * 60 * 60;
+/// Env variable through which Claude Code consumes a minted 1-year `setup-token` (§2.4 / §6).
+pub const OAUTH_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+/// Client-side plan hint (`max`/`pro`/`team`/`enterprise`) paired with `OAUTH_TOKEN_ENV` so a
+/// `user:inference`-only token resolves the account's real default model (§8.1).
+pub const SUBSCRIPTION_TYPE_ENV: &str = "CLAUDE_CODE_SUBSCRIPTION_TYPE";
 pub mod vault;
+
+/// Whether a token minted at `minted_at` (unix seconds) is past its 1-year lifetime at `now`.
+pub fn is_token_expired(minted_at: u64, now: u64) -> bool {
+    now > minted_at.saturating_add(TOKEN_LIFETIME_SECS)
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -909,8 +926,41 @@ fn merge_json(
     Err(format!("{} kept changing while being merged", dest.display()))
 }
 
+/// Active Claude account that has opted in to using its 1-year `setup-token` for local tabs,
+/// provided the feature is enabled, the token mint is recorded, and it is not expired (§7 / §8).
+/// Pure metadata check — never touches the OS keychain.
+pub fn local_token_account<'a>(
+    prefs: &'a crate::state::Preferences,
+) -> Option<&'a crate::state::ManagedAccount> {
+    local_token_account_at(prefs, now_unix_secs())
+}
+
+pub(crate) fn local_token_account_at<'a>(
+    prefs: &'a crate::state::Preferences,
+    now: u64,
+) -> Option<&'a crate::state::ManagedAccount> {
+    if !prefs.accounts_setup_complete || !prefs.accounts_enabled || !CLAUDE.supported {
+        return None;
+    }
+    let active_id = prefs.active_account_ids.get(Runtime::Claude.slug())?;
+    let account = prefs
+        .managed_accounts
+        .iter()
+        .find(|a| &a.id == active_id && a.runtime == Runtime::Claude.slug())?;
+    if !account.use_token_locally {
+        return None;
+    }
+    let minted_at = account.token_minted_at?;
+    if is_token_expired(minted_at, now) {
+        return None;
+    }
+    account_root(Runtime::Claude, &account.id)?;
+    Some(account)
+}
+
 /// The env changes a newly spawned tab needs for every runtime the user has an active account
-/// for: variables to set, and variables to remove.
+/// for: variables to set, and variables to remove. **Never carries credential material** — safe
+/// for metadata callers like `hive::launch::unset_vars`.
 ///
 /// Returns nothing at all unless setup is complete **and** the feature is enabled — a
 /// configured-but-disabled state must inject nothing (§10), and that rule lives here rather
@@ -920,15 +970,211 @@ fn merge_json(
 /// rather than honoured: a dangling pointer must not silently hand a tab a config root that
 /// nothing owns.
 pub fn spawn_env_for(prefs: &crate::state::Preferences) -> (Vec<(String, String)>, Vec<String>) {
+    spawn_env_for_at(prefs, now_unix_secs())
+}
+
+fn spawn_env_for_at(
+    prefs: &crate::state::Preferences,
+    now: u64,
+) -> (Vec<(String, String)>, Vec<String>) {
     let mut set = Vec::new();
     let mut unset = Vec::new();
+    let local_token = local_token_account_at(prefs, now).is_some();
     for (runtime, account_id) in active_accounts(prefs) {
-        if let Some((s, u)) = spawn_env(runtime, &account_id) {
+        if let Some((s, mut u)) = spawn_env(runtime, &account_id) {
+            if runtime == Runtime::Claude {
+                if local_token {
+                    // `spawn_env_for_pty` injects `OAUTH_TOKEN_ENV` (and plan hint) directly into
+                    // the PTY; keeping them out of `unset` also keeps Hive's launch line from
+                    // stripping the PTY's token before invoking `claude`.
+                    u.retain(|k| k != OAUTH_TOKEN_ENV && k != SUBSCRIPTION_TYPE_ENV);
+                } else if !u.iter().any(|k| k == SUBSCRIPTION_TYPE_ENV) {
+                    // Scrub any plan hint inherited from a parent token-authed shell so an
+                    // interactive-login tab never carries a stale client-side plan override.
+                    u.push(SUBSCRIPTION_TYPE_ENV.to_string());
+                }
+            }
             set.extend(s);
             unset.extend(u);
         }
     }
     (set, unset)
+}
+
+/// PTY-only spawn environment, including the opt-in local 1-year token read from the OS keychain.
+///
+/// **Never derives `Serialize`, and `Debug` redacts `CLAUDE_CODE_OAUTH_TOKEN`.** Only
+/// `pty::manager::spawn_pty` consumes this; it never crosses IPC or touches `aiterm-state.json`.
+pub struct LocalSpawnEnv {
+    pub set: Vec<(String, String)>,
+    pub unset: Vec<String>,
+    /// True when `CLAUDE_CODE_OAUTH_TOKEN` was actually injected from the vault for this spawn.
+    pub used_local_token: bool,
+    /// Non-secret operational warning when `use_token_locally` was enabled but fell back to the
+    /// account root's interactive `/login` credential (expired, unrecorded, missing, or unreadable).
+    pub local_token_warning: Option<String>,
+}
+
+impl std::fmt::Debug for LocalSpawnEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_set: Vec<(&str, &str)> = self
+            .set
+            .iter()
+            .map(|(k, v)| {
+                if k == OAUTH_TOKEN_ENV {
+                    (k.as_str(), "<redacted>")
+                } else {
+                    (k.as_str(), v.as_str())
+                }
+            })
+            .collect();
+        f.debug_struct("LocalSpawnEnv")
+            .field("set", &redacted_set)
+            .field("unset", &self.unset)
+            .field("used_local_token", &self.used_local_token)
+            .field("local_token_warning", &self.local_token_warning)
+            .finish()
+    }
+}
+
+/// Build the full PTY spawn environment for managed accounts, reading the opt-in local 1-year
+/// token from the cached OS keychain when enabled on the active Claude account.
+pub fn spawn_env_for_pty(prefs: &crate::state::Preferences) -> LocalSpawnEnv {
+    spawn_env_for_pty_with(prefs, now_unix_secs(), vault::read_cached)
+}
+
+fn ensure_unset(unset: &mut Vec<String>, var: &str) {
+    if !unset.iter().any(|k| k == var) {
+        unset.push(var.to_string());
+    }
+}
+
+pub(crate) fn spawn_env_for_pty_with(
+    prefs: &crate::state::Preferences,
+    now: u64,
+    read_token: impl Fn(&str) -> Result<Option<vault::Secret>, vault::VaultError>,
+) -> LocalSpawnEnv {
+    let (mut set, mut unset) = spawn_env_for_at(prefs, now);
+    if !prefs.accounts_setup_complete || !prefs.accounts_enabled || !CLAUDE.supported {
+        return LocalSpawnEnv {
+            set,
+            unset,
+            used_local_token: false,
+            local_token_warning: None,
+        };
+    }
+    let Some(active_id) = prefs.active_account_ids.get(Runtime::Claude.slug()) else {
+        return LocalSpawnEnv {
+            set,
+            unset,
+            used_local_token: false,
+            local_token_warning: None,
+        };
+    };
+    let Some(account) = prefs
+        .managed_accounts
+        .iter()
+        .find(|a| &a.id == active_id && a.runtime == Runtime::Claude.slug())
+    else {
+        return LocalSpawnEnv {
+            set,
+            unset,
+            used_local_token: false,
+            local_token_warning: None,
+        };
+    };
+    if !account.use_token_locally || account_root(Runtime::Claude, &account.id).is_none() {
+        return LocalSpawnEnv {
+            set,
+            unset,
+            used_local_token: false,
+            local_token_warning: None,
+        };
+    }
+
+    let Some(minted_at) = account.token_minted_at else {
+        ensure_unset(&mut unset, OAUTH_TOKEN_ENV);
+        ensure_unset(&mut unset, SUBSCRIPTION_TYPE_ENV);
+        return LocalSpawnEnv {
+            set,
+            unset,
+            used_local_token: false,
+            local_token_warning: Some(format!(
+                "local 1-year token is enabled for {} but no token mint is recorded — falling back to browser login",
+                account.label
+            )),
+        };
+    };
+    if is_token_expired(minted_at, now) {
+        ensure_unset(&mut unset, OAUTH_TOKEN_ENV);
+        ensure_unset(&mut unset, SUBSCRIPTION_TYPE_ENV);
+        return LocalSpawnEnv {
+            set,
+            unset,
+            used_local_token: false,
+            local_token_warning: Some(format!(
+                "1-year token for {} has expired — refusing to inject it; falling back to browser login",
+                account.label
+            )),
+        };
+    }
+
+    match read_token(&account.id) {
+        Ok(Some(secret)) if secret.looks_like_setup_token() => {
+            unset.retain(|k| k != OAUTH_TOKEN_ENV && k != SUBSCRIPTION_TYPE_ENV);
+            set.push((OAUTH_TOKEN_ENV.to_string(), secret.expose().to_string()));
+            if let Some(plan) = remote::valid_subscription_plan(account.plan.as_deref()) {
+                set.push((SUBSCRIPTION_TYPE_ENV.to_string(), plan.to_string()));
+            } else {
+                ensure_unset(&mut unset, SUBSCRIPTION_TYPE_ENV);
+            }
+            LocalSpawnEnv {
+                set,
+                unset,
+                used_local_token: true,
+                local_token_warning: None,
+            }
+        }
+        Ok(Some(_)) => {
+            ensure_unset(&mut unset, OAUTH_TOKEN_ENV);
+            ensure_unset(&mut unset, SUBSCRIPTION_TYPE_ENV);
+            LocalSpawnEnv {
+                set,
+                unset,
+                used_local_token: false,
+                local_token_warning: Some(format!(
+                    "stored 1-year token for {} is malformed — falling back to browser login",
+                    account.label
+                )),
+            }
+        }
+        Ok(None) => {
+            ensure_unset(&mut unset, OAUTH_TOKEN_ENV);
+            ensure_unset(&mut unset, SUBSCRIPTION_TYPE_ENV);
+            LocalSpawnEnv {
+                set,
+                unset,
+                used_local_token: false,
+                local_token_warning: Some(format!(
+                    "1-year token for {} is missing from the OS keychain — falling back to browser login",
+                    account.label
+                )),
+            }
+        }
+        Err(e) => {
+            ensure_unset(&mut unset, OAUTH_TOKEN_ENV);
+            ensure_unset(&mut unset, SUBSCRIPTION_TYPE_ENV);
+            LocalSpawnEnv {
+                set,
+                unset,
+                used_local_token: false,
+                local_token_warning: Some(format!(
+                    "could not read 1-year token for {} from OS keychain ({e}) — falling back to browser login",
+                    account.label
+                )),
+            }
+        }
+    }
 }
 
 /// What a maiTerm tab's shell carries to say it is one (`pty/manager.rs` sets both).
@@ -951,13 +1197,25 @@ pub fn inherited_account_env(get: impl Fn(&str) -> Option<String>, os_data: Opti
         let app = accounts.filter(|d| d.file_name().is_some_and(|n| n == "accounts")).and_then(Path::parent);
         app.and_then(Path::parent).zip(os_data).is_some_and(|(parent, data)| parent == data)
     };
-    ALL_RUNTIMES
+    let mut out: Vec<&'static str> = ALL_RUNTIMES
         .iter()
         .map(|rt| (*rt, rt.profile()))
         .filter(|(_, p)| p.supported && !p.config_env.is_empty())
         .filter(|(rt, p)| get(p.config_env).is_some_and(|v| from_maiterm || managed_root(*rt, &v)))
         .map(|(_, p)| p.config_env)
-        .collect()
+        .collect();
+    // A nested maiTerm (e.g. `tauri:dev`) started inside a prod tab that had opt-in local token
+    // injection inherits `CLAUDE_CODE_OAUTH_TOKEN` and `CLAUDE_CODE_SUBSCRIPTION_TYPE`. Scrub
+    // those too when launched from a maiTerm tab so plain tabs in the child instance don't
+    // silently bill the parent tab's managed account.
+    if from_maiterm && CLAUDE.supported {
+        for var in [OAUTH_TOKEN_ENV, SUBSCRIPTION_TYPE_ENV] {
+            if get(var).is_some() && !out.contains(&var) {
+                out.push(var);
+            }
+        }
+    }
+    out
 }
 
 /// Removes `inherited_account_env` from this process's environment, so no child (a tab, a Hive
@@ -1645,11 +1903,13 @@ mod tests {
                 org_name: None,
                 plan: None,
                 created_at: 0,
+                last_signed_in_at: None,
                 last_verified_at: None,
                 remote_hosts: vec![],
                 token_minted_at: None,
                 remote_all_hosts: false,
                 remote_seen_hosts: vec![],
+                use_token_locally: false,
             });
             p.active_account_ids.insert("claude".into(), id.to_string());
         }
@@ -1684,11 +1944,13 @@ mod tests {
                 org_name: None,
                 plan: None,
                 created_at: 0,
+                last_signed_in_at: None,
                 last_verified_at: None,
                 remote_hosts: hosts.iter().map(|h| h.to_string()).collect(),
                 token_minted_at: tok.then_some(1),
                 remote_all_hosts: *all,
                 remote_seen_hosts: vec![],
+                use_token_locally: false,
             });
         }
         if let Some(a) = active {
@@ -2072,5 +2334,107 @@ mod tests {
             found.iter().any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))),
             "expected cmd.exe on Windows PATH, got {found:?}"
         );
+    }
+
+    #[test]
+    fn local_token_injects_token_and_whitelisted_plan_alongside_config_dir() {
+        if !CLAUDE.supported {
+            return;
+        }
+        let mut p = prefs_with(Some("a1"), true, true);
+        p.managed_accounts[0].plan = Some("max".into());
+        p.managed_accounts[0].token_minted_at = Some(1_000);
+        p.managed_accounts[0].use_token_locally = true;
+
+        let secret = vault::Secret::new("sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789");
+        let env = spawn_env_for_pty_with(&p, 1_500, |_| Ok(Some(secret.clone())));
+        assert!(env.used_local_token);
+        assert!(env.local_token_warning.is_none());
+        assert!(env.set.iter().any(|(k, _)| k == "CLAUDE_CONFIG_DIR"));
+        assert!(env.set.iter().any(|(k, v)| k == OAUTH_TOKEN_ENV && v == secret.expose()));
+        assert!(env.set.iter().any(|(k, v)| k == SUBSCRIPTION_TYPE_ENV && v == "max"));
+        assert!(!env.unset.iter().any(|k| k == OAUTH_TOKEN_ENV));
+        assert!(!env.unset.iter().any(|k| k == SUBSCRIPTION_TYPE_ENV));
+        // Higher-precedence shadowing vars are still scrubbed.
+        assert!(env.unset.iter().any(|k| k == "ANTHROPIC_API_KEY"));
+        assert!(env.unset.iter().any(|k| k == "CLAUDE_SECURESTORAGE_CONFIG_DIR"));
+
+        // Debug must redact the token.
+        let dbg = format!("{env:?}");
+        assert!(!dbg.contains("abcdefghijklmnopqrstuvwxyz"));
+        assert!(dbg.contains("<redacted>"));
+
+        // Unrecognized plan is dropped and SUBSCRIPTION_TYPE_ENV is scrubbed.
+        p.managed_accounts[0].plan = Some("bogus".into());
+        let env2 = spawn_env_for_pty_with(&p, 1_500, |_| Ok(Some(secret.clone())));
+        assert!(env2.used_local_token);
+        assert!(!env2.set.iter().any(|(k, _)| k == SUBSCRIPTION_TYPE_ENV));
+        assert!(env2.unset.iter().any(|k| k == SUBSCRIPTION_TYPE_ENV));
+    }
+
+    #[test]
+    fn local_token_refuses_expired_missing_or_unrecorded_and_scrubs_vars() {
+        if !CLAUDE.supported {
+            return;
+        }
+        let mut p = prefs_with(Some("a1"), true, true);
+        p.managed_accounts[0].use_token_locally = true;
+        let secret = vault::Secret::new("sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789");
+
+        // Unrecorded mint metadata -> refused, scrubbed.
+        let unrecorded = spawn_env_for_pty_with(&p, 1_500, |_| Ok(Some(secret.clone())));
+        assert!(!unrecorded.used_local_token);
+        assert!(unrecorded.local_token_warning.is_some());
+        assert!(unrecorded.unset.iter().any(|k| k == OAUTH_TOKEN_ENV));
+        assert!(unrecorded.unset.iter().any(|k| k == SUBSCRIPTION_TYPE_ENV));
+
+        // Expired token -> refused without even trusting it, scrubbed.
+        p.managed_accounts[0].token_minted_at = Some(1_000);
+        let expired = spawn_env_for_pty_with(&p, 1_000 + TOKEN_LIFETIME_SECS + 1, |_| {
+            panic!("expired token must be refused before reading vault");
+        });
+        assert!(!expired.used_local_token);
+        assert!(expired.local_token_warning.as_deref().is_some_and(|w| w.contains("expired")));
+        assert!(expired.unset.iter().any(|k| k == OAUTH_TOKEN_ENV));
+        assert!(expired.unset.iter().any(|k| k == SUBSCRIPTION_TYPE_ENV));
+
+        // Missing from keychain -> graceful fallback, scrubbed.
+        let missing = spawn_env_for_pty_with(&p, 1_500, |_| Ok(None));
+        assert!(!missing.used_local_token);
+        assert!(missing.local_token_warning.as_deref().is_some_and(|w| w.contains("missing")));
+        assert!(missing.unset.iter().any(|k| k == OAUTH_TOKEN_ENV));
+        assert!(missing.unset.iter().any(|k| k == SUBSCRIPTION_TYPE_ENV));
+
+        // Metadata-only spawn_env_for leaves OAUTH_TOKEN_ENV out of unset when eligible
+        // (so Hive launch doesn't strip the PTY's injected token) and never sets the secret.
+        let (meta_set, meta_unset) = spawn_env_for_at(&p, 1_500);
+        assert!(!meta_set.iter().any(|(k, _)| k == OAUTH_TOKEN_ENV));
+        assert!(!meta_unset.iter().any(|k| k == OAUTH_TOKEN_ENV));
+    }
+
+    #[test]
+    fn inherited_account_env_scrubs_token_and_plan_only_when_launched_from_maiterm() {
+        if !CLAUDE.supported {
+            return;
+        }
+        let from_tab = |k: &str| match k {
+            "MAITERM_TAB_ID" => Some("tab-1".into()),
+            "CLAUDE_CONFIG_DIR" => Some("/tmp/root".into()),
+            "CLAUDE_CODE_OAUTH_TOKEN" => Some("sk-ant-oat01-example".into()),
+            "CLAUDE_CODE_SUBSCRIPTION_TYPE" => Some("max".into()),
+            _ => None,
+        };
+        let scrubbed = inherited_account_env(from_tab, None);
+        assert!(scrubbed.contains(&"CLAUDE_CONFIG_DIR"));
+        assert!(scrubbed.contains(&OAUTH_TOKEN_ENV));
+        assert!(scrubbed.contains(&SUBSCRIPTION_TYPE_ENV));
+
+        // A user's own shell outside maiTerm keeps their own exported token untouched.
+        let own_shell = |k: &str| match k {
+            "CLAUDE_CODE_OAUTH_TOKEN" => Some("sk-ant-oat01-user-own".into()),
+            "CLAUDE_CODE_SUBSCRIPTION_TYPE" => Some("max".into()),
+            _ => None,
+        };
+        assert!(inherited_account_env(own_shell, None).is_empty());
     }
 }

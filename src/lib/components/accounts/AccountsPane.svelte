@@ -8,16 +8,22 @@
    *  The duplicate guard (§5.1) lives here rather than in Rust because this is the side that
    *  knows the existing account list. It is not a nicety: the browser reuses its session, so
    *  "add a second account" commonly returns the first, reporting success. */
+  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { error as logError } from '@tauri-apps/plugin-log';
   import Button from '$lib/components/ui/Button.svelte';
   import StatusDot from '$lib/components/ui/StatusDot.svelte';
   import Tooltip from '$lib/components/Tooltip.svelte';
   import AccountsSetupModal from './AccountsSetupModal.svelte';
-  import AccountSwitchModal from './AccountSwitchModal.svelte';
+  import AccountSwitchModal, { type SwitchAuthWarning } from './AccountSwitchModal.svelte';
   import AccountRemoteModal from './AccountRemoteModal.svelte';
   import { preferencesStore } from '$lib/stores/preferences.svelte';
   import * as commands from '$lib/tauri/commands';
-  import type { AccountRuntimeInfo, AccountIdentity, NewAccount } from '$lib/tauri/commands';
+  import type {
+    AccountAuthFailure,
+    AccountRuntimeInfo,
+    AccountIdentity,
+    NewAccount,
+  } from '$lib/tauri/commands';
   import type { ManagedAccount } from '$lib/tauri/types';
 
   let runtimes = $state<AccountRuntimeInfo[]>([]);
@@ -45,12 +51,24 @@
   /** The post-change modal, when a change has just been made that only affects NEW tabs.
    *  Switching accounts and toggling the feature are the same situation and get the same
    *  dialog — the reload offer is the whole point, and it applied to both from the start. */
-  let announce = $state<{ title: string; subtitle: string; destination: string } | null>(null);
+  let announce = $state<{
+    title: string;
+    subtitle: string;
+    destination: string;
+    accountId?: string;
+    authWarning?: SwitchAuthWarning | null;
+  } | null>(null);
   /** Last identity read per account id, for the resolved-source row. */
   let identities = $state<Record<string, AccountIdentity>>({});
+  /** In-memory local `StopFailure(authentication_failed)` observations per account id. */
+  let authFailures = $state<Record<string, AccountAuthFailure>>({});
   /** The account being signed back in, if any. */
-  let reauthing = $state<ManagedAccount | null>(null);
-  /** The account whose remote-token dialog is open, if any (§6). */
+  let reauthing = $state<{
+    account: ManagedAccount;
+    reason: string | null;
+    force: boolean;
+  } | null>(null);
+  /** The account whose 1-year token dialog is open, if any (§6). */
   let minting = $state<ManagedAccount | null>(null);
   /** Whether the VAULT holds a token per account id — not whether state says so.
    *
@@ -73,6 +91,56 @@
       }
     }
     hasToken = seen;
+  }
+
+  $effect(() => {
+    let unlisten: UnlistenFn | null = null;
+    let dead = false;
+    void (async () => {
+      try {
+        authFailures = await commands.getAccountAuthFailures();
+      } catch (e) {
+        logError(`[accounts] loading auth failures failed: ${e}`);
+      }
+      try {
+        const fn = await listen<Record<string, AccountAuthFailure>>(
+          commands.ACCOUNT_AUTH_FAILURES_EVENT,
+          e => {
+            authFailures = e.payload ?? {};
+          },
+        );
+        if (dead) void fn();
+        else unlisten = fn;
+      } catch (e) {
+        logError(`[accounts] listening for auth failures failed: ${e}`);
+      }
+    })();
+    return () => {
+      dead = true;
+      void unlisten?.();
+    };
+  });
+
+  /** Interactive Claude `/login` sessions hit an absolute ~30-day ceiling even when idle. Warn
+   *  once a browser login is 25+ days old unless local tabs are using the 1-year token instead. */
+  const LOGIN_AGE_WARN_DAYS = 25;
+
+  function loginAgeDays(account: ManagedAccount): number {
+    const since = account.last_signed_in_at ?? account.created_at;
+    if (!since) return 0;
+    return Math.max(0, Math.floor((Math.floor(Date.now() / 1000) - since) / 86400));
+  }
+
+  function hasValidRecordedToken(account: ManagedAccount, tokenPresent: boolean): boolean {
+    return (
+      tokenPresent &&
+      !!account.token_minted_at &&
+      tokenExpiry(account.token_minted_at).label !== 'Token expired'
+    );
+  }
+
+  function usingValidLocalToken(account: ManagedAccount, tokenPresent: boolean): boolean {
+    return !!account.use_token_locally && hasValidRecordedToken(account, tokenPresent);
   }
 
   $effect(() => {
@@ -198,6 +266,7 @@
       return;
     }
 
+    const now = Math.floor(Date.now() / 1000);
     const row: ManagedAccount = {
       id: account_id,
       runtime,
@@ -206,8 +275,9 @@
       org_id: identity.org_id ?? undefined,
       org_name: identity.org_name ?? undefined,
       plan: identity.plan ?? undefined,
-      created_at: Math.floor(Date.now() / 1000),
-      last_verified_at: Math.floor(Date.now() / 1000),
+      created_at: now,
+      last_signed_in_at: now,
+      last_verified_at: now,
     };
     identities = { ...identities, [account_id]: identity };
     // One write, not four. A half-applied sequence could persist the account row while setup
@@ -239,6 +309,31 @@
       const identity = await commands.readAccountIdentity(account.runtime, account.id);
       identities = { ...identities, [account.id]: identity };
 
+      // When local tabs are opted in to the 1-year setup-token, verify THAT credential live
+      // against Anthropic (on a throwaway probe root — zero transcripts left behind) so Verify
+      // stays honest about what local tabs actually authenticate with.
+      if (account.use_token_locally) {
+        const tok = await commands.verifyAccountLocalToken(account.runtime, account.id, {
+          liveProbe: true,
+        });
+        if (tok.status !== 'valid') {
+          error =
+            tok.detail ??
+            `${account.label}'s 1-year local token is not valid (${tok.status}). Remove it and mint again.`;
+          return;
+        }
+        const now = Math.floor(Date.now() / 1000);
+        await preferencesStore.setAccountsState({
+          accounts: accounts.map(a => (a.id === account.id ? { ...a, last_verified_at: now } : a)),
+        });
+        const browserNote =
+          !identity.is_account_login || identity.login_expired
+            ? ' (Browser login is expired/signed out, which does not affect local tabs while the 1-year token is enabled.)'
+            : '';
+        notice = `${account.label}'s 1-year local token verified live${account.plan ? ` (${account.plan})` : ''}.${browserNote}`;
+        return;
+      }
+
       // Branch on is_account_login, never on logged_in: precedence is a fall-through, so some
       // other rung answering reports logged_in with no email at all.
       if (!identity.is_account_login) {
@@ -246,7 +341,14 @@
           ? `${account.label} is signed in, but as ` +
             `${identity.shadowed_by ?? 'something else'} rather than this account. ` +
             `Remove it and add it again.`
-          : `${account.label} is signed out. Use “Sign in again” — it keeps its SSH token and hosts.`;
+          : `${account.label} is signed out. Use “Sign in again” — it keeps its 1-year token and SSH hosts.`;
+        return;
+      }
+      if (identity.login_expired) {
+        error =
+          `${account.label}'s interactive login has expired` +
+          (identity.login_status ? ` (${identity.login_status})` : '') +
+          `. Use “Sign in again”, or enable the 1-year token for local tabs.`;
         return;
       }
       if (identity.email !== (account.email ?? null)) {
@@ -260,7 +362,9 @@
       await preferencesStore.setAccountsState({
         accounts: accounts.map(a => (a.id === account.id ? { ...a, last_verified_at: now } : a)),
       });
-      notice = `${account.label} is still signed in${identity.plan ? ` on ${identity.plan}` : ''}.`;
+      notice =
+        `${account.label} is still signed in${identity.plan ? ` on ${identity.plan}` : ''}` +
+        (identity.login_status ? ` — ${identity.login_status}.` : '.');
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     } finally {
@@ -268,22 +372,64 @@
     }
   }
 
-  /** Whether a fresh sign-in into the account's own root would fix what Verify found.
+  /** Whether a fresh browser sign-in into the account's own root should be offered.
    *  Not when something else is shadowing it: that answers above the login whatever the login
    *  is, so signing in again would change nothing the user can see. */
-  function canSignInAgain(identity: AccountIdentity | undefined): boolean {
-    return !!identity && !identity.is_account_login && !identity.shadowed_by;
+  function canSignInAgain(
+    account: ManagedAccount,
+    identity: AccountIdentity | undefined,
+    tokenPresent: boolean,
+  ): boolean {
+    if (identity?.shadowed_by) return false;
+    if (identity && !identity.is_account_login) return true;
+    if (identity?.login_expired || identity?.login_status) return true;
+    const failure = authFailures[account.id];
+    if (failure && !failure.via_local_token) return true;
+    if (!usingValidLocalToken(account, tokenPresent) && loginAgeDays(account) >= LOGIN_AGE_WARN_DAYS) {
+      return true;
+    }
+    return false;
   }
 
-  /** Rust has already checked the identity is this account's; record it as verified. */
+  function openReauth(account: ManagedAccount) {
+    const identity = identities[account.id];
+    const failure = authFailures[account.id];
+    const ageDays = loginAgeDays(account);
+    let reason: string | null = null;
+    if (identity?.login_expired) {
+      reason = `${account.label}'s interactive login has expired.`;
+    } else if (failure && !failure.via_local_token) {
+      reason = `A local tab reported that ${account.label}'s login expired.`;
+    } else if (identity && !identity.is_account_login) {
+      reason = `${account.label} is signed out.`;
+    } else if (identity?.login_status) {
+      reason = `${account.label}'s interactive login is expiring (${identity.login_status}).`;
+    } else if (ageDays >= LOGIN_AGE_WARN_DAYS) {
+      reason = `${account.label}'s browser login is ${ageDays} days old (Claude interactive logins expire after ~30 days).`;
+    }
+    const force = !!(
+      identity?.login_expired ||
+      identity?.login_status ||
+      (failure && !failure.via_local_token) ||
+      ageDays >= LOGIN_AGE_WARN_DAYS
+    );
+    reauthing = { account, reason, force };
+  }
+
+  /** Rust has already checked the identity is this account's; record it as verified and signed in. */
   async function reauthed(account: ManagedAccount, identity: AccountIdentity) {
     about(account);
     identities = { ...identities, [account.id]: identity };
+    const now = Math.floor(Date.now() / 1000);
     try {
       await patchAccount(account.id, {
-        last_verified_at: Math.floor(Date.now() / 1000),
+        last_signed_in_at: now,
+        last_verified_at: now,
         plan: identity.plan ?? account.plan,
       });
+      if (announce?.accountId === account.id) {
+        announce = { ...announce, authWarning: null };
+      }
       notice =
         `${account.label} is signed in again. New tabs use it; reload a running tab if its ` +
         `agent still reports being signed out.`;
@@ -292,7 +438,8 @@
     }
   }
 
-  /** Switch which account new tabs run as.
+  /** Switch which account new tabs run as, with a fast pre-flight local auth check so switching
+   *  to an account whose ~30-day interactive login expired warns BEFORE the user reloads tabs.
    *
    *  **Says out loud that open tabs do not move**, because "Active" reads as a claim about the
    *  whole app and every other switch in Preferences takes effect immediately. This one cannot:
@@ -305,28 +452,127 @@
     error = null;
     try {
       await preferencesStore.setActiveAccount(account.runtime, account.id);
+      let tokenPresent = hasToken[account.id] ?? !!account.token_minted_at;
+      try {
+        tokenPresent = await commands.hasAccountToken(account.id);
+        hasToken = { ...hasToken, [account.id]: tokenPresent };
+      } catch (e) {
+        logError(`[accounts] pre-flight token presence check failed for ${account.id}: ${e}`);
+      }
+      const validToken = hasValidRecordedToken(account, tokenPresent);
+      let authWarning: SwitchAuthWarning | null = null;
+      const failure = authFailures[account.id];
+
+      if (account.use_token_locally) {
+        try {
+          const tok = await commands.verifyAccountLocalToken(account.runtime, account.id, {
+            liveProbe: false,
+          });
+          if (tok.status !== 'valid') {
+            authWarning = {
+              tone: 'error',
+              headline: `${account.label}'s 1-year local token is ${tok.status}`,
+              detail:
+                `${tok.detail ?? 'Local tabs cannot use the 1-year token and will fall back to the browser login.'}`,
+              canSignInAgain: true,
+              canMintToken: true,
+            };
+          } else if (failure?.via_local_token) {
+            authWarning = {
+              tone: 'error',
+              headline: `A local tab failed authentication with ${account.label}'s 1-year token`,
+              detail:
+                `${failure.message ?? 'Claude returned authentication_failed.'} The token may have been revoked on claude.ai — verify or mint a new one.`,
+              canMintToken: true,
+            };
+          }
+        } catch (e) {
+          logError(`[accounts] pre-flight local token check failed for ${account.id}: ${e}`);
+        }
+      } else {
+        let identity: AccountIdentity | undefined = identities[account.id];
+        try {
+          identity = await commands.readAccountIdentity(account.runtime, account.id);
+          identities = { ...identities, [account.id]: identity };
+        } catch (e) {
+          logError(`[accounts] pre-flight identity check failed for ${account.id}: ${e}`);
+        }
+        const ageDays = loginAgeDays(account);
+        if (identity && !identity.is_account_login && !identity.shadowed_by) {
+          authWarning = {
+            tone: 'error',
+            headline: `${account.label}'s local login is signed out`,
+            detail:
+              'Local tabs opened or reloaded under this account will prompt for /login. Fix it here before reloading.',
+            canEnableLocalToken: validToken,
+            canSignInAgain: true,
+            canMintToken: !validToken,
+          };
+        } else if (identity?.login_expired) {
+          authWarning = {
+            tone: 'error',
+            headline: `${account.label}'s local browser login has expired`,
+            detail:
+              `${identity.login_status ? `${identity.login_status}. ` : ''}` +
+              'Local tabs opened or reloaded under this account will prompt for /login. Fix it here before reloading.',
+            canEnableLocalToken: validToken,
+            canSignInAgain: true,
+            canMintToken: !validToken,
+          };
+        } else if (failure && !failure.via_local_token) {
+          authWarning = {
+            tone: 'error',
+            headline: `A local tab reported an expired login for ${account.label}`,
+            detail:
+              `${failure.message ?? 'Claude returned authentication_failed.'} Sign in again or switch local tabs to the 1-year token before reloading.`,
+            canEnableLocalToken: validToken,
+            canSignInAgain: true,
+            canMintToken: !validToken,
+          };
+        } else if (identity?.login_status) {
+          authWarning = {
+            tone: 'warn',
+            headline: `${account.label}'s local login is expiring soon (${identity.login_status})`,
+            detail:
+              'Sign in again now or switch local tabs to the 1-year token to avoid /login interruptions.',
+            canEnableLocalToken: validToken,
+            canSignInAgain: true,
+            canMintToken: !validToken,
+          };
+        } else if (ageDays >= LOGIN_AGE_WARN_DAYS) {
+          authWarning = {
+            tone: 'warn',
+            headline: `${account.label}'s browser login is ${ageDays} days old`,
+            detail:
+              'Claude interactive logins expire after ~30 days (even while idle). Consider signing in again or enabling the 1-year token for local tabs.',
+            canEnableLocalToken: validToken,
+            canSignInAgain: true,
+            canMintToken: !validToken,
+          };
+        }
+      }
+
       // Remote follows the active account, so say so — otherwise "now using X" reads as a
       // local-only claim and the SSH tabs quietly changing identity on their next spawn is a
       // surprise. Only mentioned when this account can actually reach a host: promising a
       // remote switch that cannot happen is worse than saying nothing.
-      // **Keyed on `token_minted_at`, because that is what `remote_account_for_host` keys
-      // on** — not on `hasToken`, which is vault truth. The two genuinely diverge: a mint whose
-      // metadata write failed leaves a token in the keychain that Rust will refuse to
-      // propagate, and promising a remote switch that cannot happen is the thing this message
-      // exists to avoid. The strip still shows that orphan (so it can be removed); it just must
-      // not be counted as working.
       const reachesRemotes =
         !!account.token_minted_at &&
         (account.remote_all_hosts || (account.remote_hosts ?? []).length > 0);
-      // A modal, not a notice: this is the one control here that does not take effect
-      // immediately, and the follow-up question — "so how do I move the tabs I have open?" —
-      // needs an answer, not a statement. A line under the table was too quiet for both.
+      const localViaToken = !!account.use_token_locally && validToken && !authWarning;
+      const subtitle = localViaToken
+        ? reachesRemotes
+          ? 'Tabs you open from now on run as this account using its 1-year token — locally and on covered SSH hosts.'
+          : 'Tabs you open from now on run as this account locally using its 1-year token.'
+        : reachesRemotes
+          ? 'Tabs you open from now on run as this account — including SSH tabs to the hosts it covers.'
+          : 'Tabs you open from now on run as this account.';
       announce = {
         title: `Now using ${account.label}`,
-        subtitle: reachesRemotes
-          ? 'Tabs you open from now on run as this account — including SSH tabs to the hosts it covers.'
-          : 'Tabs you open from now on run as this account.',
+        subtitle,
         destination: account.label,
+        accountId: account.id,
+        authWarning,
       };
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -375,13 +621,10 @@
       : 'Active, but management is off — new tabs use your normal login';
   }
 
-  /** The one-line answer to "what does this account do on SSH hosts", for the section's header.
-   *
-   *  `live` is only claimed when Rust would actually propagate: the account is active, the
-   *  feature is on, and the token is RECORDED — `remote_account_for_host` keys on
-   *  `token_minted_at`, not on vault presence, so an orphan token reads as a warning, not as
-   *  coverage. */
-  function remoteSummary(
+  /** The one-line answer to "where does this account's 1-year token apply", for the section's
+   *  header. `live` is only claimed when Rust will actually inject it: active, enabled, recorded,
+   *  and unexpired. */
+  function tokenSummary(
     account: ManagedAccount,
     tokenPresent: boolean,
     isActive: boolean,
@@ -391,14 +634,75 @@
     if (tokenExpiry(account.token_minted_at).label === 'Token expired') {
       return { text: 'Token expired', tone: 'warn' };
     }
+    const local = !!account.use_token_locally;
     const n = (account.remote_hosts ?? []).length;
-    const text = account.remote_all_hosts
-      ? 'Every host'
+    const remotePart = account.remote_all_hosts
+      ? 'every SSH host'
       : n
-        ? `${n} host${n === 1 ? '' : 's'}`
-        : 'No hosts yet';
-    const covers = account.remote_all_hosts || n > 0;
+        ? `${n} SSH host${n === 1 ? '' : 's'}`
+        : null;
+    const text =
+      local && remotePart
+        ? `Local + ${remotePart}`
+        : local
+          ? 'Local tabs'
+          : account.remote_all_hosts
+            ? 'Every SSH host'
+            : n
+              ? `${n} SSH host${n === 1 ? '' : 's'}`
+              : 'Not enabled';
+    const covers = local || account.remote_all_hosts || n > 0;
     return { text, tone: covers && isActive && enabled ? 'live' : 'idle' };
+  }
+
+  /** Opt in or out of injecting the 1-year token into LOCAL tabs spawned under this account. */
+  async function setUseTokenLocally(
+    account: ManagedAccount,
+    value: boolean,
+    opts?: { fromSwitchModal?: boolean },
+  ) {
+    about(account);
+    busy = true;
+    error = null;
+    try {
+      await patchAccount(account.id, { use_token_locally: value });
+      const isActive = activeIdFor(account.runtime) === account.id;
+      if (opts?.fromSwitchModal) {
+        if (announce?.accountId === account.id) {
+          const reachesRemotes =
+            !!account.token_minted_at &&
+            (account.remote_all_hosts || (account.remote_hosts ?? []).length > 0);
+          announce = {
+            ...announce,
+            authWarning: null,
+            subtitle: reachesRemotes
+              ? 'Tabs you open from now on run as this account using its 1-year token — locally and on covered SSH hosts.'
+              : 'Tabs you open from now on run as this account locally using its 1-year token.',
+          };
+        }
+        return;
+      }
+      if (isActive && enabled) {
+        announce = {
+          title: value
+            ? `Local tabs will use ${account.label}'s 1-year token`
+            : `Local tabs will use ${account.label}'s browser login`,
+          subtitle: value
+            ? 'Local tabs opened from now on authenticate with this 1-year token instead of the ~30-day browser login.'
+            : 'Local tabs opened from now on authenticate with the browser login stored in this account root.',
+          destination: account.label,
+          accountId: account.id,
+        };
+      } else {
+        notice = value
+          ? `Local tabs will use ${account.label}'s 1-year token whenever it is the active account.`
+          : `Local tabs will use the browser login for ${account.label}.`;
+      }
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      busy = false;
+    }
   }
 
   /** "3 minutes ago", for the last successful Verify. */
@@ -546,20 +850,20 @@
       // retry works. (`removeAccount` persists first for the opposite reason — there a rolled
       // back save would restore a row whose config root is already gone.)
       await commands.forgetAccountToken(account.id);
-      // The catch-all goes too. Clearing only the host list left `remote_all_hosts` armed, so
-      // a later re-mint silently resumed propagating to EVERY host without the user asking for
-      // it again — the one setting where a surprise "on" is other people's money.
+      // Clear both the remote catch-all and the local-token opt-in so a later re-mint never
+      // silently resumes injecting a standing credential without the user opting back in.
       await patchAccount(account.id, {
         token_minted_at: undefined,
         remote_hosts: [],
         remote_all_hosts: false,
         remote_seen_hosts: [],
+        use_token_locally: false,
       });
       hasToken = { ...hasToken, [account.id]: false };
       notice =
-        `Removed the remote token for ${account.label}. Hosts that already have it keep ` +
-        `working until it expires` +
-        (seenHosts.length ? ` (hosts this token reached: ${seenHosts.join(', ')})` : '') +
+        `Removed the 1-year token for ${account.label}. Sessions or hosts that already received it ` +
+        `keep working until it expires` +
+        (seenHosts.length ? ` (SSH hosts this token reached: ${seenHosts.join(', ')})` : '') +
         `. To cut it off, delete it on claude.ai under Settings → ` +
         `Claude Code → Authorization tokens` +
         (mintedAt ? ` — the entry connected ${mintedOn(mintedAt)}.` : '.');
@@ -723,12 +1027,16 @@
         <ul class="cards">
           {#each group.rows as account (account.id)}
             {@const identity = identities[account.id]}
+            {@const failure = authFailures[account.id]}
             {@const isActive = activeIdFor(group.slug) === account.id}
             <!-- Keyed on what the VAULT holds, not on `token_minted_at`. A token can exist with
                  no metadata — a refused save, a window closed mid-mint — and keying on metadata
                  hid the only control that removes it. -->
             {@const tokenPresent = hasToken[account.id] ?? !!account.token_minted_at}
-            {@const summary = remoteSummary(account, tokenPresent, isActive)}
+            {@const validToken = hasValidRecordedToken(account, tokenPresent)}
+            {@const localTokenLive = usingValidLocalToken(account, tokenPresent)}
+            {@const ageDays = loginAgeDays(account)}
+            {@const summary = tokenSummary(account, tokenPresent, isActive)}
             <li class="card" class:active={isActive} class:live={isActive && enabled}>
               <div class="card-head">
                 <div class="who">
@@ -745,25 +1053,48 @@
                     {#if account.plan}<span class="pill">{account.plan}</span>{/if}
                     {#if isActive}<span class="pill active-pill">Active</span>{/if}
                   </div>
-                  {#if account.org_name || account.last_verified_at}
+                  {#if account.org_name || account.last_verified_at || account.last_signed_in_at}
                     <div class="meta-line">
                       {#if account.org_name}<span>{account.org_name}</span>{/if}
+                      {#if account.last_signed_in_at}
+                        <span>Signed in {agoLabel(account.last_signed_in_at)}</span>
+                      {/if}
                       {#if account.last_verified_at}
                         <span>Verified {agoLabel(account.last_verified_at)}</span>
                       {/if}
                     </div>
                   {/if}
-                  {#if identity && !identity.is_account_login}
+                  {#if failure}
+                    <div class="meta-line warn">
+                      {#if failure.via_local_token}
+                        Local tab auth failed using the 1-year token ({agoLabel(failure.at)}) — verify or re-mint the token
+                      {:else}
+                        Local tab reported an expired login ({agoLabel(failure.at)}) — sign in again or enable the 1-year token locally
+                      {/if}
+                    </div>
+                  {:else if identity && !identity.is_account_login && !localTokenLive}
                     <div class="meta-line warn">
                       {#if !identity.logged_in}
                         <!-- Nothing is answering. A different problem from being shadowed,
                              with a different fix, so it must not borrow that wording. -->
-                        Signed out — sign in again to use this account
+                        Signed out — sign in again to use this account locally
                       {:else if identity.shadowed_by}
                         Resolving as {identity.shadowed_by}, not this account
                       {:else}
                         Signed in, but not as this account
                       {/if}
+                    </div>
+                  {:else if identity?.login_expired && !localTokenLive}
+                    <div class="meta-line warn">
+                      {identity.login_status ?? 'Interactive login expired'} — sign in again or enable the 1-year token locally
+                    </div>
+                  {:else if identity?.login_status && !localTokenLive}
+                    <div class="meta-line warn">
+                      Browser login: {identity.login_status}
+                    </div>
+                  {:else if !localTokenLive && ageDays >= LOGIN_AGE_WARN_DAYS}
+                    <div class="meta-line warn">
+                      Browser login is {ageDays} days old — Claude interactive logins expire after ~30 days
                     </div>
                   {/if}
                 </div>
@@ -775,14 +1106,16 @@
                       </Button>
                     </Tooltip>
                   {/if}
-                  {#if canSignInAgain(identity)}
-                    <Tooltip text="Sign this account back in, keeping its SSH token and hosts">
-                      <Button variant="secondary" disabled={busy} onclick={() => (reauthing = account)}>
+                  {#if canSignInAgain(account, identity, tokenPresent)}
+                    <Tooltip text="Sign this account back in, keeping its 1-year token and SSH hosts">
+                      <Button variant="secondary" disabled={busy} onclick={() => openReauth(account)}>
                         Sign in again
                       </Button>
                     </Tooltip>
                   {/if}
-                  <Tooltip text="Check which identity this account currently resolves to">
+                  <Tooltip text={account.use_token_locally
+                    ? 'Verify this account’s 1-year local token live and check its config root'
+                    : 'Check which identity this account currently resolves to'}>
                     <Button variant="ghost" disabled={busy} onclick={() => verify(account)}>Verify</Button>
                   </Tooltip>
                   <Button variant="ghost" disabled={busy} onclick={() => removeAccount(account)}>
@@ -791,26 +1124,28 @@
                 </div>
               </div>
 
-              <!-- §6. Inset inside the card rather than more buttons beside Use and Verify:
-                   this is the one part of the feature where maiTerm holds a real credential.
-                   Dimmed on an account that is not active, because only the ACTIVE account is
-                   ever propagated (`remote_account_for_host`) — these settings are real but
-                   dormant, and nothing else on the page says so. -->
+              <!-- §6 + opt-in local 1-year token. Inset inside the card rather than more buttons
+                   beside Use and Verify: this is the one part of the feature where maiTerm holds
+                   a real credential. Dimmed on an account that is not active, because only the
+                   ACTIVE account is ever injected — these settings are real but dormant. -->
               <div class="remote" class:dormant={!isActive}>
                 <div class="remote-head">
-                  <span class="remote-title">SSH hosts</span>
+                  <span class="remote-title">1-year token</span>
                   <span class="remote-state {summary.tone}">{summary.text}</span>
                 </div>
 
                 {#if !tokenPresent}
                   <div class="remote-row">
-                    <p class="remote-hint">SSH tabs use whatever login each host already has.</p>
+                    <p class="remote-hint">
+                      Optional 1-year token for SSH hosts and (if enabled) local tabs — avoids
+                      Claude's ~30-day browser login limit when switching accounts.
+                    </p>
                     <Button variant="secondary" disabled={busy} onclick={() => (minting = account)}>
                       Set up…
                     </Button>
                   </div>
                 {:else}
-                  {#if !isActive && (account.remote_all_hosts || (account.remote_hosts ?? []).length)}
+                  {#if !isActive && (account.use_token_locally || account.remote_all_hosts || (account.remote_hosts ?? []).length)}
                     <p class="remote-hint">Applies only while this is the active account.</p>
                   {/if}
 
@@ -821,8 +1156,8 @@
                         {exp.label} · minted {mintedOn(account.token_minted_at)}
                       </span>
                     {:else}
-                      <!-- Vault holds a token, state does not. Rust keys propagation on the
-                           metadata, so this token is inert — say that, or the hosts below read
+                      <!-- Vault holds a token, state does not. Rust keys injection on the
+                           metadata, so this token is inert — say that, or the controls below read
                            as working. -->
                       <span class="token-line warn">
                         Token present but never recorded — not in use. Remove it and mint again.
@@ -833,7 +1168,35 @@
                     </Button>
                   </div>
 
-                  <!-- The catch-all. A switch rather than a checkbox, per app standard. -->
+                  <!-- Opt-in local token injection: avoids ~30-day interactive /login expiry.
+                       Discloses §8's scope trade-off right at the point of action. -->
+                  <div class="remote-row">
+                    <span class="switch-label" id={`local-token-${account.id}`}>
+                      Use for local tabs
+                    </span>
+                    <button
+                      class="toggle small"
+                      class:active={account.use_token_locally}
+                      disabled={busy || (!account.use_token_locally && !validToken)}
+                      aria-pressed={!!account.use_token_locally}
+                      aria-labelledby={`local-token-${account.id}`}
+                      onclick={() => setUseTokenLocally(account, !account.use_token_locally)}
+                    >
+                      <span class="toggle-knob"></span>
+                    </button>
+                  </div>
+                  <p class="remote-hint">
+                    {#if account.use_token_locally && !validToken}
+                      Token is expired or unrecorded — local tabs will fall back to the browser
+                      login until you remove and re-mint it.
+                    {:else}
+                      Avoids ~30-day local /login expiry when switching accounts. Local MCP servers
+                      and hooks work normally; Remote Control and claude.ai connectors are
+                      unavailable locally.
+                    {/if}
+                  </p>
+
+                  <!-- The SSH catch-all. A switch rather than a checkbox, per app standard. -->
                   <div class="remote-row">
                     <span class="switch-label" id={`all-hosts-${account.id}`}>
                       Use on every SSH host
@@ -976,9 +1339,12 @@
 
     <h4>What it costs</h4>
     <p>
-      Nothing, on this machine. Your hooks, skills, commands, permissions and MCP servers are
-      shared into every account, so a managed tab behaves exactly like an unmanaged one and signs
-      in the same way.
+      Nothing by default on this machine: your hooks, skills, commands, permissions and MCP
+      servers are shared into every account, so a managed tab behaves like an unmanaged one.
+      Interactive browser logins do expire after ~30 days (Anthropic's session limit). If you turn
+      on <em>Use for local tabs</em> with a 1-year token, local tabs avoid that ~30-day expiry at
+      the cost of Claude's Remote Control and claude.ai web connectors (local MCP servers and hooks
+      keep working).
     </p>
 
     <h4>Where credentials live</h4>
@@ -987,21 +1353,30 @@
       <code>aiterm-state.json</code>, and never reachable by an agent over MCP.
     </p>
 
-    <h4>SSH hosts</h4>
+    <h4>1-year token (SSH hosts &amp; optional local tabs)</h4>
     <p>
       An SSH tab runs as the active account only where you have switched that on — per host, or
-      everything. It needs a token of its own, which is minted separately and does not expire for
-      a year; the dialog that mints it explains what that costs. Hosts you have not enabled keep
+      everything. It uses a 1-year token minted separately and stored in your OS keychain; you can
+      optionally turn the same token on for local tabs too. Hosts you have not enabled keep
       whatever login they already have.
     </p>
   </details>
 </div>
 
 {#if announce}
+  {@const announceAccount = announce.accountId
+    ? accounts.find(a => a.id === announce?.accountId) ?? null
+    : null}
   <AccountSwitchModal
     title={announce.title}
     subtitle={announce.subtitle}
     destination={announce.destination}
+    authWarning={announce.authWarning ?? null}
+    onEnableLocalToken={announceAccount
+      ? () => setUseTokenLocally(announceAccount, true, { fromSwitchModal: true })
+      : undefined}
+    onSignInAgain={announceAccount ? () => openReauth(announceAccount) : undefined}
+    onMintToken={announceAccount ? () => (minting = announceAccount) : undefined}
     onclose={() => (announce = null)}
   />
 {/if}
@@ -1021,12 +1396,26 @@
       // that owns the promise, so a failure would have nowhere to report.
       try {
         await patchAccount(acct.id, { token_minted_at: mint.minted_at, remote_seen_hosts: [] });
+        if (announce?.accountId === acct.id && announce.authWarning) {
+          if (acct.use_token_locally) {
+            announce = { ...announce, authWarning: null };
+          } else {
+            announce = {
+              ...announce,
+              authWarning: {
+                ...announce.authWarning,
+                canEnableLocalToken: true,
+                canMintToken: false,
+              },
+            };
+          }
+        }
         notice =
-          `Remote token ready for ${acct.label}` +
+          `1-year token ready for ${acct.label}` +
           (mint.identity.email && mint.identity.email !== acct.email
             ? ` — note it resolved as ${mint.identity.email}`
             : '') +
-          `. Turn on “Use on every SSH host”, or add hosts one at a time.`;
+          `. Turn on “Use for local tabs”, “Use on every SSH host”, or add hosts one at a time.`;
       } catch (e) {
         // The token IS in the keychain — Rust stores before it returns — so this failure means
         // a live credential with no metadata. Say that, and rely on the strip keying off the
@@ -1046,7 +1435,9 @@
   <AccountsSetupModal
     {runtimes}
     mode="reauth"
-    account={reauthing}
+    account={reauthing.account}
+    reauthReason={reauthing.reason}
+    forceReauth={reauthing.force}
     onreauthed={async (acct, identity) => {
       // `acct` comes from the dialog, not from `reauthing`, for the reason given at the mint
       // dialog below; and it is recorded before closing, as there.

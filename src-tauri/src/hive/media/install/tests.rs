@@ -95,11 +95,13 @@ fn managed_claude_on() -> crate::state::Preferences {
         org_name: None,
         plan: None,
         created_at: 0,
+        last_signed_in_at: None,
         last_verified_at: None,
         remote_hosts: vec![],
         token_minted_at: None,
         remote_all_hosts: false,
         remote_seen_hosts: vec![],
+        use_token_locally: false,
     });
     p.active_account_ids.insert("claude".into(), "acct-1".into());
     p

@@ -190,6 +190,9 @@ pub enum Place {
 pub struct TabAccount {
     /// runtime slug → the account injected at spawn. Empty = the tab spawned unmanaged.
     pub local: BTreeMap<String, AccountRef>,
+    /// True when this tab's local shell received the opt-in 1-year `CLAUDE_CODE_OAUTH_TOKEN`
+    /// alongside `CLAUDE_CONFIG_DIR`. Used to distinguish token vs `/login` auth failures.
+    pub local_token: bool,
     /// Set once an SSH session in this tab has been through the handoff. A respawn clears it —
     /// the new shell is local until it connects again.
     pub remote: Option<RemoteRecord>,
@@ -203,6 +206,7 @@ pub fn for_spawn(prefs: &crate::state::Preferences) -> TabAccount {
             .into_iter()
             .map(|(rt, id)| (rt.slug().to_string(), account_ref(prefs, &id)))
             .collect(),
+        local_token: false,
         remote: None,
     }
 }
@@ -370,7 +374,7 @@ mod tests {
     }
 
     fn local(id: &str) -> TabAccount {
-        TabAccount { local: [("claude".to_string(), aref(id))].into(), remote: None }
+        TabAccount { local: [("claude".to_string(), aref(id))].into(), local_token: false, remote: None }
     }
 
     /// This handoff's handle — what `rec` stamps and `typed` names.

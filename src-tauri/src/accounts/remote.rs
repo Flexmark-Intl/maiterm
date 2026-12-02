@@ -97,6 +97,13 @@ pub fn stage_script(tab_id: &str) -> Option<String> {
 /// `organization_type` onto (`claude_max` → `max`, and so on).
 const KNOWN_PLANS: [&str; 4] = ["max", "pro", "team", "enterprise"];
 
+/// Return the trimmed plan slug if it is one of the four plan values Claude Code understands
+/// (`CLAUDE_CODE_SUBSCRIPTION_TYPE`), else `None`. Shared by remote handoff staging and opt-in
+/// local token injection (§8.1).
+pub(crate) fn valid_subscription_plan(plan: Option<&str>) -> Option<&str> {
+    plan.map(str::trim).filter(|p| KNOWN_PLANS.contains(p))
+}
+
 /// What goes into the handoff file: a shell snippet, not the bare token.
 ///
 /// The file is *sourced* rather than read, and that indirection is what keeps the fragment below
@@ -126,7 +133,7 @@ pub fn stage_contents(token: &str, plan: Option<&str>) -> String {
         "export CLAUDE_CODE_OAUTH_TOKEN='{}'\n",
         token.replace('\'', r"'\''")
     );
-    if let Some(plan) = plan.map(str::trim).filter(|p| KNOWN_PLANS.contains(p)) {
+    if let Some(plan) = valid_subscription_plan(plan) {
         out.push_str(&format!("export CLAUDE_CODE_SUBSCRIPTION_TYPE='{plan}'\n"));
     }
     out

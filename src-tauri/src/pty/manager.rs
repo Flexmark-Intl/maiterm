@@ -447,11 +447,17 @@ pub fn spawn_pty(
     // a cross-platform question and must be answered in this section, not in one of the two
     // shell-detection arms.
     {
-        let (set, unset, record) = {
+        // Clone preferences and drop the `app_data` read lock BEFORE `spawn_env_for_pty` touches
+        // the OS keychain (when the active account opts in to using its 1-year token locally).
+        let (prefs_snapshot, mut record) = {
             let data = state.app_data.read();
-            let (set, unset) = crate::accounts::spawn_env_for(&data.preferences);
-            (set, unset, crate::accounts::tab_record::for_spawn(&data.preferences))
+            (data.preferences.clone(), crate::accounts::tab_record::for_spawn(&data.preferences))
         };
+        let env = crate::accounts::spawn_env_for_pty(&prefs_snapshot);
+        record.local_token = env.used_local_token;
+        if let Some(warn) = env.local_token_warning {
+            log::warn!("accounts: tab {tab_id}: {warn}");
+        }
         // Recorded HERE, from the same resolution, because this is the only place that knows
         // what the shell was actually handed — maiLink §14 serves it rather than guessing from
         // the active account, which a tab stops following the moment someone switches.
@@ -473,10 +479,10 @@ pub fn spawn_pty(
                 },
             );
         }
-        for (k, v) in set {
+        for (k, v) in env.set {
             cmd.env(k, v);
         }
-        for k in unset {
+        for k in env.unset {
             cmd.env_remove(k);
         }
     }

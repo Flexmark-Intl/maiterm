@@ -1086,6 +1086,8 @@ pub fn run() {
             commands::accounts::mint_account_token,
             commands::accounts::forget_account_token,
             commands::accounts::has_account_token,
+            commands::accounts::verify_account_local_token,
+            commands::accounts::get_account_auth_failures,
             commands::accounts::submit_account_code,
             commands::accounts::reset_account_code,
             commands::accounts::prepare_remote_account_token,

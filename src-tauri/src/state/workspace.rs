@@ -1881,6 +1881,11 @@ pub struct ManagedAccount {
     /// Unix seconds.
     #[serde(default)]
     pub created_at: u64,
+    /// Last time an interactive browser sign-in completed for this account's root (unix seconds).
+    /// Set on initial add and on "Sign in again". Claude interactive logins have a ~30-day
+    /// absolute ceiling, so this drives an honest age hint without parsing Claude's Keychain blob.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_signed_in_at: Option<u64>,
     /// Last time this root was confirmed to still resolve to THIS identity (§6.1). Absence of
     /// a token falls through the precedence list to whatever login exists on the host, so
     /// identity is verified positively and `loggedIn` is never treated as confirmation.
@@ -1928,6 +1933,14 @@ pub struct ManagedAccount {
     /// (`minted_at` + 1 year), never parsed out of a credential blob (§7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_minted_at: Option<u64>,
+    /// Opt-in: also inject this account's 1-year `setup-token` (`CLAUDE_CODE_OAUTH_TOKEN` +
+    /// whitelisted `CLAUDE_CODE_SUBSCRIPTION_TYPE`) into LOCAL tabs spawned under this account,
+    /// alongside `CLAUDE_CONFIG_DIR`. Avoids Claude's ~30-day interactive `/login` expiry when
+    /// switching between accounts, with the documented §8 scope trade-off (no Remote Control or
+    /// claude.ai web connectors locally; local MCP servers and hooks work normally). Off by
+    /// default; cleared whenever the token is removed.
+    #[serde(default)]
+    pub use_token_locally: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]

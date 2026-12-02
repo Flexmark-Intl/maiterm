@@ -23,7 +23,20 @@
 //!    split the data directory uses. Without it a `tauri:dev` run and the installed app fight
 //!    over one keychain item, and clearing setup in one silently revokes the other.
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+use parking_lot::Mutex;
+
 use crate::state::persistence::app_data_slug;
+
+/// Process-local cache of vault tokens, keyed by `account_id`.
+///
+/// Only `read_cached` (the PTY spawn path for opt-in local tokens) reads from here. Holding the
+/// mutex across a cold miss serializes concurrent startup tab spawns so restoring 20 tabs hits
+/// the OS keychain ONCE instead of racing 20 simultaneous keychain reads / ACL prompts.
+/// `store`, `delete`, and uncached `read` keep this map in step. Never serialized or logged.
+static CACHE: LazyLock<Mutex<HashMap<String, Secret>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// A token in memory. Exists so the value cannot be printed by accident.
 ///
@@ -172,13 +185,43 @@ pub fn store(account_id: &str, token: &Secret) -> Result<(), VaultError> {
     }
     entry(account_id)?
         .set_password(token.expose())
-        .map_err(map_err("store"))
+        .map_err(map_err("store"))?;
+    CACHE.lock().insert(account_id.to_string(), token.clone());
+    Ok(())
 }
 
-/// Read an account's token back. `Ok(None)` means "none stored", which is ordinary.
+/// Read an account's token back directly from the OS keychain. `Ok(None)` means "none stored",
+/// which is ordinary. Refreshes (or evicts) the process-local cache so changes made externally
+/// in Keychain Access are reflected immediately.
 pub fn read(account_id: &str) -> Result<Option<Secret>, VaultError> {
     match entry(account_id)?.get_password() {
-        Ok(v) => Ok(Some(Secret::new(v))),
+        Ok(v) => {
+            let secret = Secret::new(v);
+            CACHE.lock().insert(account_id.to_string(), secret.clone());
+            Ok(Some(secret))
+        }
+        Err(keyring::Error::NoEntry) => {
+            CACHE.lock().remove(account_id);
+            Ok(None)
+        }
+        Err(e) => Err(map_err("read")(e)),
+    }
+}
+
+/// Read an account's token using the process-local cache first, serializing cold misses so bulk
+/// tab spawns (app restart / workspace reload) hit the OS keychain once per account instead of
+/// launching N concurrent keychain lookups.
+pub fn read_cached(account_id: &str) -> Result<Option<Secret>, VaultError> {
+    let mut cache = CACHE.lock();
+    if let Some(secret) = cache.get(account_id) {
+        return Ok(Some(secret.clone()));
+    }
+    match entry(account_id)?.get_password() {
+        Ok(v) => {
+            let secret = Secret::new(v);
+            cache.insert(account_id.to_string(), secret.clone());
+            Ok(Some(secret))
+        }
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(e) => Err(map_err("read")(e)),
     }
@@ -195,7 +238,10 @@ pub fn read(account_id: &str) -> Result<Option<Secret>, VaultError> {
 /// removal can be retried without a spurious error.
 pub fn delete(account_id: &str) -> Result<(), VaultError> {
     match entry(account_id)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Ok(()) | Err(keyring::Error::NoEntry) => {
+            CACHE.lock().remove(account_id);
+            Ok(())
+        }
         Err(e) => Err(map_err("delete")(e)),
     }
 }

@@ -1,3 +1,14 @@
+<script module lang="ts">
+  export interface SwitchAuthWarning {
+    tone: 'error' | 'warn';
+    headline: string;
+    detail: string;
+    canEnableLocalToken?: boolean;
+    canSignInAgain?: boolean;
+    canMintToken?: boolean;
+  }
+</script>
+
 <script lang="ts">
   /** Shown after switching the active account (docs/login.md §10).
    *
@@ -28,10 +39,40 @@
     subtitle: string;
     /** What new tabs will use, named so the "nothing is running" case can be specific. */
     destination: string;
+    /** Pre-flight local auth warning when switching to an account whose local login is expired,
+     *  signed out, failed recently, or approaching Claude's ~30-day limit. */
+    authWarning?: SwitchAuthWarning | null;
+    onEnableLocalToken?: () => void | Promise<void>;
+    onSignInAgain?: () => void;
+    onMintToken?: () => void;
     onclose: () => void;
   }
 
-  let { title, subtitle, destination, onclose }: Props = $props();
+  let {
+    title,
+    subtitle,
+    destination,
+    authWarning = null,
+    onEnableLocalToken,
+    onSignInAgain,
+    onMintToken,
+    onclose,
+  }: Props = $props();
+
+  let fixingAuth = $state(false);
+
+  async function enableLocalToken() {
+    if (!onEnableLocalToken || fixingAuth) return;
+    fixingAuth = true;
+    error = null;
+    try {
+      await onEnableLocalToken();
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      fixingAuth = false;
+    }
+  }
 
   let windows = $state<AccountReloadWindow[]>([]);
   let loading = $state(true);
@@ -190,6 +231,43 @@
     </div>
 
     <div class="body">
+      {#if authWarning}
+        <section class="auth-alert" class:is-error={authWarning.tone === 'error'} role="alert">
+          <div class="auth-alert-head">{authWarning.headline}</div>
+          <p class="auth-alert-detail">{authWarning.detail}</p>
+          {#if authWarning.canEnableLocalToken || authWarning.canSignInAgain || authWarning.canMintToken}
+            <div class="auth-alert-actions">
+              {#if authWarning.canEnableLocalToken && onEnableLocalToken}
+                <Button variant="primary" disabled={fixingAuth || pending} onclick={enableLocalToken}>
+                  {fixingAuth ? 'Enabling…' : 'Use 1-year token for local tabs'}
+                </Button>
+              {/if}
+              {#if authWarning.canSignInAgain && onSignInAgain}
+                <Button
+                  variant={authWarning.canEnableLocalToken ? 'secondary' : 'primary'}
+                  disabled={fixingAuth || pending}
+                  onclick={onSignInAgain}
+                >
+                  Sign in again…
+                </Button>
+              {/if}
+              {#if authWarning.canMintToken && onMintToken}
+                <Button variant="secondary" disabled={fixingAuth || pending} onclick={onMintToken}>
+                  Mint 1-year token…
+                </Button>
+              {/if}
+            </div>
+            {#if authWarning.canEnableLocalToken}
+              <p class="auth-alert-note">
+                Using the 1-year token locally avoids Claude's ~30-day browser login expiry. Local
+                MCP servers and hooks work normally; Remote Control and claude.ai connectors are
+                unavailable locally.
+              </p>
+            {/if}
+          {/if}
+        </section>
+      {/if}
+
       <section>
         <p>
           <strong>Tabs already running keep the account they started with.</strong> An account is
@@ -444,6 +522,51 @@
     border-radius: 4px;
     color: #e06c75;
     padding: 8px;
+  }
+
+  .auth-alert {
+    background: rgba(224, 175, 104, 0.12);
+    border: 1px solid rgba(224, 175, 104, 0.4);
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+  }
+
+  .auth-alert.is-error {
+    background: rgba(220, 80, 80, 0.12);
+    border-color: rgba(220, 80, 80, 0.45);
+  }
+
+  .auth-alert-head {
+    color: var(--yellow);
+    font-size: 0.85rem;
+    font-weight: 600;
+  }
+
+  .auth-alert.is-error .auth-alert-head {
+    color: #e06c75;
+  }
+
+  .auth-alert-detail {
+    color: var(--fg);
+    font-size: 0.8rem;
+    line-height: 1.45;
+    margin: 0;
+  }
+
+  .auth-alert-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .auth-alert-note {
+    color: var(--fg-dim);
+    font-size: 0.72rem;
+    line-height: 1.4;
+    margin: 0;
   }
 
   .footer {

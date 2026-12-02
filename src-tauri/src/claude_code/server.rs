@@ -7098,6 +7098,83 @@ async fn hooks_handler(
                 Some(kind) => log::info!("Claude hook: StopFailure ({kind}) for session {} (tab {:?})", &session_id[..session_id.len().min(8)], tab_id),
                 None => log::debug!("Claude hook: Stop for session {} (tab {:?})", &session_id[..session_id.len().min(8)], tab_id),
             }
+            if runtime == crate::state::AgentRuntime::Claude {
+                if let Some(ref tid) = tab_id {
+                    if failed.as_deref() == Some("authentication_failed") {
+                        let local_acct = srv.state.tab_accounts.read().get(tid).and_then(|r| {
+                            r.local.get("claude").map(|a| (a.id.clone(), r.local_token))
+                        });
+                        if let Some((account_id, via_local_token)) = local_acct {
+                            let message = crate::commands::accounts::sanitize_auth_failure_message(
+                                event.get("last_assistant_message").and_then(|v| v.as_str()),
+                            );
+                            let app = srv.state.clone();
+                            let handle = srv.app_handle.clone();
+                            let tid_owned = tid.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let app_for_probe = app.clone();
+                                let tid_for_probe = tid_owned.clone();
+                                let is_remote = tokio::task::spawn_blocking(move || {
+                                    crate::mailink::accounts::tab_runs_remote(&app_for_probe, &tid_for_probe)
+                                })
+                                .await
+                                .unwrap_or(false);
+                                if !is_remote {
+                                    let at = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_secs())
+                                        .unwrap_or(0);
+                                    crate::commands::accounts::record_account_auth_failure(
+                                        &handle,
+                                        &app,
+                                        crate::state::app_state::AccountAuthFailure {
+                                            account_id,
+                                            at,
+                                            tab_id: tid_owned,
+                                            via_local_token,
+                                            message,
+                                        },
+                                    );
+                                }
+                            });
+                        }
+                    } else if failed.is_none() && !srv.state.account_auth_failures.read().is_empty() {
+                        let local_acct = srv.state.tab_accounts.read().get(tid).and_then(|r| {
+                            r.local.get("claude").map(|a| (a.id.clone(), r.local_token))
+                        });
+                        if let Some((account_id, via_local_token)) = local_acct {
+                            let has_matching_failure = srv
+                                .state
+                                .account_auth_failures
+                                .read()
+                                .get(&account_id)
+                                .is_some_and(|f| f.via_local_token == via_local_token);
+                            if has_matching_failure {
+                                let app = srv.state.clone();
+                                let handle = srv.app_handle.clone();
+                                let tid_owned = tid.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    let app_for_probe = app.clone();
+                                    let tid_for_probe = tid_owned.clone();
+                                    let is_remote = tokio::task::spawn_blocking(move || {
+                                        crate::mailink::accounts::tab_runs_remote(&app_for_probe, &tid_for_probe)
+                                    })
+                                    .await
+                                    .unwrap_or(true);
+                                    if !is_remote {
+                                        crate::commands::accounts::clear_account_auth_failure(
+                                            &handle,
+                                            &app,
+                                            &account_id,
+                                            Some(via_local_token),
+                                        );
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             emit_dual(&srv.app_handle, "agent-hook-stop", "claude-hook-stop", serde_json::json!({
                 "runtime": runtime_key,
                 "session_id": session_id,

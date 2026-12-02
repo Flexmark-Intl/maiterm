@@ -250,6 +250,21 @@ pub struct StackRuntimeRow {
     pub pid: Option<u32>,
 }
 
+/// Observed runtime authentication failure (`StopFailure` with `error == "authentication_failed"`)
+/// on a local Claude tab running under a managed account. In memory only: cleared when the
+/// account is re-authenticated, verified live, or completes a normal local turn.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AccountAuthFailure {
+    pub account_id: String,
+    /// Unix seconds when the failure was last observed.
+    pub at: u64,
+    pub tab_id: String,
+    /// True if the failing tab spawned with the opt-in 1-year local token rather than `/login`.
+    pub via_local_token: bool,
+    /// Short redacted detail from the runtime, if any.
+    pub message: Option<String>,
+}
+
 pub struct AppState {
     pub scrollback_db: ScrollbackDb,
     /// Stack service status mirror, keyed by copy key (`stack::copy_key`). See `StackRuntimeRow`.
@@ -343,6 +358,9 @@ pub struct AppState {
     /// `pty::spawn_pty` and by the §6 handoff; never inferred from the active account. In memory
     /// only: a record describes a live shell and every respawn writes a fresh one.
     pub tab_accounts: RwLock<HashMap<String, crate::accounts::tab_record::TabAccount>>,
+    /// Most recent observed local `StopFailure(authentication_failed)` per managed account id.
+    /// In memory only; surfaced in Preferences → Accounts and during account switching.
+    pub account_auth_failures: RwLock<HashMap<String, AccountAuthFailure>>,
     /// When this process started. maiLink §14.5 treats observations inside a window after it as
     /// session-restore baseline rather than transitions.
     pub started_at: Instant,
@@ -397,6 +415,7 @@ impl AppState {
             overlord_snapshots: RwLock::new(HashMap::new()),
             mailink_pending_rings: parking_lot::Mutex::new(Vec::new()),
             tab_accounts: RwLock::new(HashMap::new()),
+            account_auth_failures: RwLock::new(HashMap::new()),
             started_at: Instant::now(),
         }
     }

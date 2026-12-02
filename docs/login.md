@@ -761,9 +761,22 @@ expiry, so parsing is the only way to get it — and it would break without warn
   `not_applied` chat (`docs/mailink-protocol.md` §14).
 - **Remote liveness**: `claude auth status --json` over SSH per host, cached, cheap. Gives
   `loggedIn` and the resolved `apiKeySource` — which catches the §2.2 shadowing case.
-- **Local**: we do not have expiry and will not fake it. Claude Code's own 3-day warning
-  and `/status` row cover the machine the user is sitting at. Show "managed by Claude Code"
-  for the local slot rather than inventing a number.
+- **Local** (updated 2026-12-02): we still never parse Claude Code's credential blob, but
+  three honest signals catch the silent ~30-day interactive `/login` expiry on idle secondary
+  accounts (where nobody is sitting in a tab to see Claude Code's 3-day startup warning):
+  1. `read_account_identity` follows `claude auth status --json` with `claude auth status --text`
+     whenever `authMethod == "claude.ai"`. `--json` still returns `loggedIn: true` after a
+     subscription login expires; `--text` prints `Login: Expired — log in again` (or `Login:
+     Expires in N days`), surfaced as `login_expired` and `login_status`.
+  2. Live local `StopFailure` hooks with `error == "authentication_failed"` are recorded in
+     memory per managed account (`AppState::account_auth_failures`, cleared on re-auth, live
+     verification, or a normal local `Stop` turn).
+  3. `ManagedAccount.last_signed_in_at` (set on add and re-auth) drives a 25-day age hint
+     against Anthropic's ~30-day absolute interactive session limit (a background refresh-token
+     routine cannot extend past that ceiling, and touching Claude's Keychain violates §5).
+  Switching accounts in `AccountsPane` runs a fast pre-flight check and surfaces any expired,
+  signed-out, recently-failed, or aging local login inside `AccountSwitchModal` with one-click
+  remedies (**Use 1-year token for local tabs** / **Sign in again…**) *before* reloading tabs.
 
 ## 8. What this intentionally breaks
 
@@ -819,8 +832,36 @@ One null decides both the default model and the picker's ordering, through the s
 > no honest value for it. It only matters for the Team 5x and enterprise-usage-based branches;
 > Max, Pro and plain Enterprise resolve correctly without it.
 
-Note the asymmetry: §5 local identities are full `/login` credentials and lose nothing.
-Only §6 remote propagation is scoped down.
+By default, §5 local identities are full `/login` credentials and lose nothing; only §6 remote
+propagation is scoped down.
+
+### 8.2 Opt-in 1-year `setup-token` for local tabs (`use_token_locally`, 2026-12-02)
+
+Because interactive `/login` sessions expire after ~30 days even when an account sits idle (and
+Anthropic enforces an absolute session cap that token refresh cannot extend), switching back to a
+secondary account and restarting maiTerm leaves remote SSH tabs working (1-year `setup-token`)
+while every restored local tab fails with `/login`.
+
+An account with a recorded, unexpired 1-year token may opt in to **`use_token_locally`** on its
+card (off by default; cleared whenever the token is removed). When enabled:
+
+- `pty::manager::spawn_pty` calls the Rust-only `accounts::spawn_env_for_pty` (never exposed over
+  IPC; `account_spawn_env` and `spawn_env_for` stay secret-free) and injects
+  `CLAUDE_CODE_OAUTH_TOKEN` plus the whitelisted `CLAUDE_CODE_SUBSCRIPTION_TYPE` (§8.1) directly
+  into the PTY child environment **alongside `CLAUDE_CONFIG_DIR`** (keeping symlinked hooks,
+  `projects`, `ide`, skills/plugins, and merged `.claude.json` MCP servers intact).
+- Expired, unrecorded, missing, or unreadable vault tokens are refused and scrubbed, falling back
+  to the root's interactive `/login` with a warning log.
+- `accounts::vault::read_cached` serializes cold misses in process memory (kept in step by
+  `store`, `read`, and `delete`) and `spawn_terminal` runs in `spawn_blocking`, so restoring many
+  local tabs at startup queries the OS keychain once and never blocks the UI thread.
+- `accounts::inherited_account_env` scrubs `CLAUDE_CODE_OAUTH_TOKEN` and
+  `CLAUDE_CODE_SUBSCRIPTION_TYPE` when a child maiTerm is launched from inside a maiTerm tab.
+- Hive `unset_vars_for` preserves `CLAUDE_CODE_OAUTH_TOKEN` / `CLAUDE_CODE_SUBSCRIPTION_TYPE`
+  when `local_token_account` is active (so Hive tabs inherit the PTY token without writing it to
+  argv), and `hive::create::login_check` mirrors the same token env.
+- The §8 scope trade-off (no Remote Control or claude.ai web connectors locally; local MCP
+  servers and hooks work normally) is stated right beneath the **Use for local tabs** switch.
 
 ## 9. Security posture
 
@@ -993,18 +1034,22 @@ behaves exactly like not-set-up.
 > because it signed in. Best effort: a sign-out failure still removes the root, since leaving
 > that behind as well would be strictly worse.
 
-**Sign in again** (2026-10-28) recovers a signed-out account in place: `reauth_account_login`
-runs the same `auth login` into the account's EXISTING root, so its id — and with it the active
-pointer, the §6 token and its hosts — survives. Before this the only fix was Remove + add,
-which threw all of that away. The pane offers it only when Verify reads the root as not this
-account's own login and nothing is shadowing it. **Rust checks the identity that comes back
-against the account's recorded email + org, read from state, never from the caller**: the
+**Sign in again** (2026-10-28, updated 2026-12-02) recovers a signed-out, expired, or aging
+account in place: `reauth_account_login` runs the same `auth login` into the account's EXISTING
+root, so its id — and with it the active pointer, the §6 token and its hosts — survives. Before
+this the only fix was Remove + add, which threw all of that away. The pane offers it whenever the
+root is signed out, `auth status --text` reports `Login: Expired` / `Expires ...`, a local tab
+recently hit `StopFailure(authentication_failed)`, or the browser login is 25+ days old (while
+not covered by a valid local 1-year token), and never when another credential is shadowing it.
+`reauth_account_login` never short-circuits an expired login (and accepts `force: true` when
+invoked after a runtime auth failure or aging session). **Rust checks the identity that comes
+back against the account's recorded email + org, read from state, never from the caller**: the
 browser reuses its session (§5.1), and a different account left in the root would run every new
-tab under this one's name as someone else. A mismatch is signed straight back out (the root
-was already signed out, so that is the state it started in) and reported. No failure removes
-the root, unlike `begin_account_login`. It passes `auth login --email <recorded email>` (§5.3),
-which pre-fills the sign-in page — a hint only; a browser session for another account still
-answers, so the identity check stays the guard.
+tab under this one's name as someone else. A mismatch is signed straight back out (the root was
+already signed out, so that is the state it started in) and reported. No failure removes the
+root, unlike `begin_account_login`. It passes `auth login --email <recorded email>` (§5.3), which
+pre-fills the sign-in page — a hint only; a browser session for another account still answers, so
+the identity check stays the guard.
 
 > **Removing an account does not stop the sessions already running under it, and they bring the
 > root back.** A runtime process holds `CLAUDE_CONFIG_DIR` for its whole life. After
