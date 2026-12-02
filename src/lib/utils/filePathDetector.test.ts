@@ -2203,4 +2203,58 @@ describe('detectFileLinks', () => {
       }
     }
   });
+
+  // --- Regression tests for Round 19 code review findings ---
+
+  it('prioritizes numeric-version over reverse-dns, checks all rest segments for code/version qualifiers, and guards dir-dot dotfiles (Round 19)', () => {
+    const stitchCases: Array<[string, string, string]> = [
+      // #1: Trailing numeric versions under reverse-DNS TLDs stay numeric-version across all 3 branches
+      ['See /opt/org.apache.2.4.', '1/bin/httpd', '/opt/org.apache.2.4.1/bin/httpd'],
+      ['See /opt/com.example.1.2.', '3/bin/app', '/opt/com.example.1.2.3/bin/app'],
+      ['See releases/com.example.1.2.', '3.json', 'releases/com.example.1.2.3.json'],
+      ['See dist/io.socket.4.7.', 'min.js for prod', 'dist/io.socket.4.7.min.js'],
+      ['See releases/com.example.1.2.', 'json for details', 'releases/com.example.1.2.json'],
+      // #2: 3+ segment EXTRA_REVERSE_DNS_TLDS / DOMAIN_OR_STEM_TLDS files with code/version qualifier after 2nd segment
+      ['Check src/app.dev.config.', 'ts for details', 'src/app.dev.config.ts'],
+      ['Check src/app.auth.test.', 'ts for details', 'src/app.auth.test.ts'],
+      ['Check src/app.api.v2.', 'graphql for schema', 'src/app.api.v2.graphql'],
+      ['Check src/app.dev.config.', 'local.ts for details', 'src/app.dev.config.local.ts'],
+      ['Check src/org.auth.test.', 'ts for details', 'src/org.auth.test.ts'],
+      ['Check src/net.http.spec.', 'ts for details', 'src/net.http.spec.ts'],
+      // #3: Dotfiles ending in multi-dot dir suffixes (`.dev`, `.d`) still stitch
+      ['Check /Users/me/proj/.env.dev.', 'json was updated.', '/Users/me/proj/.env.dev.json'],
+    ];
+    for (const [line1, line2, expected] of stitchCases) {
+      const cols = line1.length;
+      const buf = makeBuffer([line1, line2], cols);
+      for (const lineNum of [1, 2]) {
+        expect(detectFileLinks(buf, lineNum, cols).map((l) => l.text)).toEqual([expected]);
+      }
+    }
+
+    const sepCases: Array<[string, string, string[], string[]]> = [
+      // #1: Middle-numeric reverse-DNS under DOMAIN_OR_STEM_TLDS still stays reverse-DNS
+      ['Check /Users/me/dir/org.example.2.dev.', 'go build', ['/Users/me/dir/org.example.2.dev'], []],
+      ['Check /Users/me/dir/org.example.2.application.', 'go build', ['/Users/me/dir/org.example.2.application'], []],
+      // #1: Numeric versions under reverse-DNS TLDs still block non-version continuations
+      ['Check /Users/me/dir/com.example.2.', 'client/App.tsx was updated.', ['/Users/me/dir/com.example.2'], ['client/App.tsx']],
+      // #2: 3+ segment code/version files must not glue in Branch 1
+      ['Check src/app.dev.config.', 'client/App.tsx was updated.', ['src/app.dev.config'], ['client/App.tsx']],
+      ['Check src/app.local.config.', 'client/App.tsx was updated.', ['src/app.local.config'], ['client/App.tsx']],
+      ['Check src/app.auth.test.', 'client/App.tsx was updated.', ['src/app.auth.test'], ['client/App.tsx']],
+      ['Check src/app.api.v2.', 'client/App.tsx was updated.', ['src/app.api.v2'], ['client/App.tsx']],
+      ['Check src/org.auth.test.', 'client/App.tsx was updated.', ['src/org.auth.test'], ['client/App.tsx']],
+      ['Check src/net.http.spec.', 'client/App.tsx was updated.', ['src/net.http.spec'], ['client/App.tsx']],
+      // #3: Hidden dotfiles ending in non-multi-dot DIR_DOT_SUFFIXES stay dir-dot in Branch 3
+      ['Check /Users/me/proj/.wt.noindex.', 'md files are skipped.', ['/Users/me/proj/.wt.noindex'], []],
+      ['Check /Users/me/proj/.foo.git.', 'json files are skipped.', ['/Users/me/proj/.foo.git'], []],
+      ['Check /Users/me/proj/.MyApp.app.', 'json files are skipped.', ['/Users/me/proj/.MyApp.app'], []],
+    ];
+    for (const [line1, line2, exp1, exp2] of sepCases) {
+      const cols = line1.length;
+      const buf = makeBuffer([line1, line2], cols);
+      expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual(exp1);
+      expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(exp2);
+    }
+  });
 });
