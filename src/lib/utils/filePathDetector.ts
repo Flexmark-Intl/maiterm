@@ -65,7 +65,9 @@ const DIR_DOT_SUFFIXES = new Set([
 ]);
 
 /** Reverse-DNS TLD prefixes that unambiguously begin dotted directory names (case-sensitive) */
-const STRICT_REVERSE_DNS_TLDS = new Set(['com', 'org', 'net', 'edu', 'gov']);
+const STRICT_REVERSE_DNS_TLDS = new Set(['com', 'edu', 'gov']);
+/** Reverse-DNS TLD prefixes that also occur as module stems (`org.svelte.ts`, `net.test.ts`) */
+const DOMAIN_OR_STEM_TLDS = new Set(['org', 'net']);
 /** Reverse-DNS TLD prefixes that also occur as filename stems (`app.php`, `dev.tf`), requiring 2+ dots */
 const EXTRA_REVERSE_DNS_TLDS = new Set(['io', 'dev', 'app', 'co', 'me', 'ai']);
 
@@ -667,13 +669,34 @@ function joinRelation(
 
     const tailFirstDot = tailBase.indexOf('.');
     const tailFirstSeg = tailFirstDot > 0 ? tailBase.slice(0, tailFirstDot) : '';
-    const isStrictReverseDns = tailFirstDot > 0 && STRICT_REVERSE_DNS_TLDS.has(tailFirstSeg);
+    const tailHasKnownExt = hasKnownExtensionStrict(tailWithoutDot);
+    const tailIsKnownFile = isKnownFilenameStrict(tailWithoutDot);
+    const tailIsDot = isDotfile(tailWithoutDot);
+    const tailHasPlausibleExt = hasPlausibleFileExtension(tailWithoutDot);
+
+    const isNumericVersion = /\.\d+$/.test(tailBase);
+    const hasNumericSeg = tailFirstDot > 0 && /\.\d+(?:\.|$)/.test(tailBase);
+    const tailSecondDot = tailFirstDot > 0 ? tailBase.indexOf('.', tailFirstDot + 1) : -1;
+    const tailSecondSeg =
+      tailFirstDot > 0
+        ? (tailSecondDot === -1
+            ? tailBase.slice(tailFirstDot + 1)
+            : tailBase.slice(tailFirstDot + 1, tailSecondDot)
+          ).toLowerCase()
+        : '';
+    const isStrictReverseDns =
+      !tailHasKnownExt &&
+      !hasNumericSeg &&
+      tailFirstDot > 0 &&
+      (STRICT_REVERSE_DNS_TLDS.has(tailFirstSeg) ||
+        (DOMAIN_OR_STEM_TLDS.has(tailFirstSeg) && !MULTI_DOT_SEGMENTS.has(tailSecondSeg)));
     const isReverseDns =
       isStrictReverseDns ||
-      (tailFirstDot > 0 &&
-        tailBase.indexOf('.', tailFirstDot + 1) !== -1 &&
+      (!tailHasKnownExt &&
+        !hasNumericSeg &&
+        tailFirstDot > 0 &&
+        tailSecondDot !== -1 &&
         EXTRA_REVERSE_DNS_TLDS.has(tailFirstSeg));
-    const isNumericVersion = /\.\d+$/.test(tailBase);
     const tailLastDot = tailBase.lastIndexOf('.');
     const tailDotSeg = tailLastDot > 0 ? tailBase.slice(tailLastDot + 1).toLowerCase() : '';
     const hasMultiDotQualifier =
@@ -683,11 +706,6 @@ function joinRelation(
     const tailEndsWithDirDot = tailLastDot > 0 && DIR_DOT_SUFFIXES.has(tailDotSeg);
     const tailHasDirDotSuffix =
       tailEndsWithDirDot && (!MULTI_DOT_SEGMENTS.has(tailDotSeg) || isStrictReverseDns);
-
-    const tailHasKnownExt = hasKnownExtensionStrict(tailWithoutDot);
-    const tailIsKnownFile = isKnownFilenameStrict(tailWithoutDot);
-    const tailIsDot = isDotfile(tailWithoutDot);
-    const tailHasPlausibleExt = hasPlausibleFileExtension(tailWithoutDot);
 
     // 1) Dotted directory continuation (`com.aiterm.` + `app/...` / `dev/...`,
     //    `com.apple.` + `Safari/cache.json`, `v20.18.` + `1/bin/node`, `MyApp.` + `app/Contents/...`)
@@ -755,6 +773,9 @@ function joinRelation(
     //    `Button.` + `svelte`, `schema.v2.` + `graphql`)
     if (/^[a-z][a-z0-9]*$/.test(headNoLine)) {
       if (tailHasDirDotSuffix || (isReverseDns && !hasMultiDotQualifier && !isNumericVersion)) {
+        return false;
+      }
+      if (isNumericVersion && COMMAND_LIKE_EXTS.has(headNoLine)) {
         return false;
       }
       if (tailHasKnownExt) {

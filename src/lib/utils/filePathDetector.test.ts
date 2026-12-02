@@ -2111,4 +2111,43 @@ describe('detectFileLinks', () => {
       expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(exp2);
     }
   });
+
+  // --- Regression tests for Round 17 code review findings ---
+
+  it('preserves org/net multi-dot source files, excludes numeric versions from reverse-DNS, and blocks command extensions after numeric versions (Round 17)', () => {
+    const stitchCases: Array<[string, string, string]> = [
+      // #1: Module stems `org`/`net` with multi-dot qualifiers
+      ['Check src/lib/net.test.', 'ts for details', 'src/lib/net.test.ts'],
+      ['Check src/lib/org.svelte.', 'ts for details', 'src/lib/org.svelte.ts'],
+      ['Check src/lib/org.svelte.', 'test.ts for details', 'src/lib/org.svelte.test.ts'],
+      ['Check src/lib/net.config.', 'local.ts for details', 'src/lib/net.config.local.ts'],
+      ['Check src/lib/net.config.local.', 'ts for details', 'src/lib/net.config.local.ts'],
+      ['Check src/lib/net.module.css.', 'd.ts for details', 'src/lib/net.module.css.d.ts'],
+      // Pre-existing #1a: Numeric version with `EXTRA_REVERSE_DNS_TLDS` stem + multi-dot suffix
+      ['See dist/app.1.2.', 'min.js for prod', 'dist/app.1.2.min.js'],
+    ];
+    for (const [line1, line2, expected] of stitchCases) {
+      const cols = line1.length;
+      const buf = makeBuffer([line1, line2], cols);
+      for (const lineNum of [1, 2]) {
+        expect(detectFileLinks(buf, lineNum, cols).map((l) => l.text)).toEqual([expected]);
+      }
+    }
+
+    const sepCases: Array<[string, string, string[], string[]]> = [
+      // Pre-existing #1b: Numeric version starting with `app.` must not trigger reverse-DNS Branch 1
+      ['Check releases/app.1.2.', 'client/App.tsx was updated.', ['releases/app.1.2'], ['client/App.tsx']],
+      ['Check releases/app.1.2.', 'app/routes/page.tsx was updated.', ['releases/app.1.2'], ['app/routes/page.tsx']],
+      // Pre-existing #2: Numeric version ending a sentence must not glue onto COMMAND_LIKE_EXTS
+      ['Check /Users/me/dir/com.example.2.', 'go build', ['/Users/me/dir/com.example.2'], []],
+      ['Check /Users/me/.nvm/versions/node/v20.18.1.', 'bash scripts/run.sh', ['/Users/me/.nvm/versions/node/v20.18.1'], ['scripts/run.sh']],
+      ['See releases/app.1.2.', 'log output shows errors.', ['releases/app.1.2'], []],
+    ];
+    for (const [line1, line2, exp1, exp2] of sepCases) {
+      const cols = line1.length;
+      const buf = makeBuffer([line1, line2], cols);
+      expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual(exp1);
+      expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(exp2);
+    }
+  });
 });
