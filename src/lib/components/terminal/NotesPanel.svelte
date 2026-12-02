@@ -1,10 +1,11 @@
 <script lang="ts">
   import { workspacesStore } from '$lib/stores/workspaces.svelte';
   import { preferencesStore } from '$lib/stores/preferences.svelte';
-  import { tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import { Marked, Renderer, type Tokens } from 'marked';
   import { open as shellOpen } from '@tauri-apps/plugin-shell';
   import { scanTables, displayCellText, encodeCellText, type TableSpan } from '$lib/utils/markdownTable';
+  import { NoteSyncController, normalizeTabNoteContent } from '$lib/utils/notesSync';
   import Icon from '$lib/components/Icon.svelte';
   import IconButton from '$lib/components/ui/IconButton.svelte';
   import type { WorkspaceNote } from '$lib/tauri/types';
@@ -29,14 +30,26 @@
   let mode = $state<'source' | 'render'>((notesMode ?? 'source') as 'source' | 'render');
   let textareaEl = $state<HTMLTextAreaElement | null>(null);
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
+  // svelte-ignore state_referenced_locally
+  const tabSync = new NoteSyncController(notes ?? '');
+  // svelte-ignore state_referenced_locally
+  let lastSyncedTabMode: 'source' | 'render' = (notesMode ?? 'source') as 'source' | 'render';
+  let tabConflict = $state<string | null>(null);
 
   // Workspace notes state
   let editingNoteId = $state<string | null>(null);
   let wsValue = $state('');
   let wsMode = $state<'source' | 'render'>('source');
   let wsSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  const wsSync = new NoteSyncController('');
+  let lastSyncedWsMode: 'source' | 'render' = 'source';
+  let wsConflict = $state<string | null>(null);
   let deletingNoteId = $state<string | null>(null);
   let confirmingTabClear = $state(false);
+
+  const editingNote = $derived(
+    editingNoteId ? workspaceNotes.find(n => n.id === editingNoteId) ?? null : null
+  );
 
   const textareaStyle = $derived(
     `font-family: '${preferencesStore.fontFamily}', monospace; font-size: ${preferencesStore.fontSize}px; white-space: ${preferencesStore.notesWordWrap ? 'pre-wrap' : 'pre'}; overflow-x: ${preferencesStore.notesWordWrap ? 'hidden' : 'auto'};`
@@ -86,22 +99,69 @@
     return md.parse(src) as string;
   });
 
-  // Sync external changes to notes mode (e.g. from MCP tools)
+  // Sync external changes to tab notes mode (e.g. from MCP tools)
   $effect(() => {
     const propMode = (notesMode ?? 'source') as 'source' | 'render';
-    if (propMode !== untrack(() => mode)) {
+    if (propMode !== lastSyncedTabMode) {
+      lastSyncedTabMode = propMode;
       mode = propMode;
     }
   });
 
-  // Sync external changes to tab notes (e.g. from MCP tools) to local state.
-  // Read `value` inside untrack() so this effect only re-runs when the `notes`
-  // prop changes, not when the user types (which would reset their input).
+  // Sync external changes to tab notes (e.g. from MCP tools) into local state.
+  // Never schedules a write-back: clean buffers adopt external updates live; dirty buffers
+  // cancel auto-save and surface a conflict banner instead of overwriting either side.
   $effect(() => {
     const propValue = notes ?? '';
-    if (propValue !== untrack(() => value)) {
-      value = propValue;
+    const res = tabSync.receiveFromStore(propValue, normalizeTabNoteContent(untrack(() => value)));
+    if (res.cancelPendingSave && saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
     }
+    if (res.applyContent) {
+      if (editingCell && untrack(() => scope) === 'tab') {
+        cancelCellEdit();
+      }
+      value = res.content;
+    }
+    tabConflict = res.conflict;
+  });
+
+  // Sync external changes to the currently open workspace note (e.g. MCP `writeWorkspaceNote`)
+  // even while the user is temporarily viewing the Tab scope, so stale local text can never
+  // overwrite an agent's updates when returning or closing.
+  $effect(() => {
+    const noteId = editingNoteId;
+    const note = editingNote;
+    if (!noteId) return;
+    if (!note) {
+      if (wsSaveTimer) {
+        clearTimeout(wsSaveTimer);
+        wsSaveTimer = null;
+      }
+      wsSync.reset('');
+      wsConflict = null;
+      editingNoteId = null;
+      wsView = 'list';
+      return;
+    }
+    const nextMode = (note.mode ?? 'source') as 'source' | 'render';
+    if (nextMode !== lastSyncedWsMode) {
+      lastSyncedWsMode = nextMode;
+      wsMode = nextMode;
+    }
+    const res = wsSync.receiveFromStore(note.content, untrack(() => wsValue));
+    if (res.cancelPendingSave && wsSaveTimer) {
+      clearTimeout(wsSaveTimer);
+      wsSaveTimer = null;
+    }
+    if (res.applyContent) {
+      if (editingCell && untrack(() => scope) === 'workspace') {
+        cancelCellEdit();
+      }
+      wsValue = res.content;
+    }
+    wsConflict = res.conflict;
   });
 
   // Focus at end of content when entering source mode
@@ -112,52 +172,115 @@
     }
   });
 
-  function save() {
-    const content = untrack(() => value);
-    const n = content.trim() ? content : null;
-    workspacesStore.setTabNotes(workspaceId, paneId, tabId, n);
+  function clearSaveTimer() {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
   }
 
-  // Debounced auto-save for tab notes: 1s after last keystroke
-  $effect(() => {
-    if (scope !== 'tab') return;
-    void value;
-    if (saveTimer) clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => save(), 1000);
-    return () => {
-      if (saveTimer) clearTimeout(saveTimer);
-    };
-  });
+  function clearWsSaveTimer() {
+    if (wsSaveTimer) {
+      clearTimeout(wsSaveTimer);
+      wsSaveTimer = null;
+    }
+  }
 
-  // Debounced auto-save for workspace notes
-  $effect(() => {
-    if (scope !== 'workspace' || !editingNoteId) return;
-    void wsValue;
-    if (wsSaveTimer) clearTimeout(wsSaveTimer);
-    wsSaveTimer = setTimeout(() => saveWorkspaceNote(), 1000);
-    return () => {
-      if (wsSaveTimer) clearTimeout(wsSaveTimer);
-    };
-  });
+  function onTabInput() {
+    tabSync.markLocalEdit(normalizeTabNoteContent(value));
+    clearSaveTimer();
+    if (tabSync.shouldFlush()) {
+      saveTimer = setTimeout(() => flushTabSave(), 1000);
+    }
+  }
 
-  function saveWorkspaceNote() {
+  function onWsInput() {
+    wsSync.markLocalEdit(wsValue);
+    clearWsSaveTimer();
+    if (wsSync.shouldFlush()) {
+      wsSaveTimer = setTimeout(() => flushWsSave(), 1000);
+    }
+  }
+
+  function flushTabSave(force = false) {
+    clearSaveTimer();
+    if (!force && !tabSync.shouldFlush()) return;
+    const content = untrack(() => value);
+    const normalized = normalizeTabNoteContent(content);
+    const token = tabSync.beginSave(normalized);
+    void workspacesStore
+      .setTabNotes(workspaceId, paneId, tabId, normalized || null)
+      .then(() => tick())
+      .then(
+        () => tabSync.settleSave(token),
+        () => tabSync.failSave(token, normalizeTabNoteContent(value))
+      );
+  }
+
+  function flushWsSave(force = false) {
+    clearWsSaveTimer();
     const noteId = untrack(() => editingNoteId);
+    if (!noteId) return;
+    if (!force && !wsSync.shouldFlush()) return;
     const content = untrack(() => wsValue);
     const m = untrack(() => wsMode);
-    if (!noteId) return;
-    workspacesStore.updateWorkspaceNote(workspaceId, noteId, content, m);
+    lastSyncedWsMode = m;
+    const token = wsSync.beginSave(content);
+    void workspacesStore
+      .updateWorkspaceNote(workspaceId, noteId, content, m)
+      .then(() => tick())
+      .then(
+        () => {
+          if (editingNoteId === noteId) wsSync.settleSave(token);
+        },
+        () => {
+          if (editingNoteId === noteId) wsSync.failSave(token, wsValue);
+        }
+      );
   }
+
+  function acceptExternalConflict() {
+    if (scope === 'tab') {
+      clearSaveTimer();
+      value = tabSync.acceptExternal();
+      tabConflict = null;
+    } else {
+      clearWsSaveTimer();
+      wsValue = wsSync.acceptExternal();
+      wsConflict = null;
+    }
+  }
+
+  function keepLocalConflict() {
+    if (scope === 'tab') {
+      tabSync.keepLocal();
+      tabConflict = null;
+      flushTabSave(true);
+    } else {
+      wsSync.keepLocal();
+      wsConflict = null;
+      flushWsSave(true);
+    }
+  }
+
+  onDestroy(() => {
+    flushTabSave();
+    flushWsSave();
+    clearSaveTimer();
+    clearWsSaveTimer();
+  });
 
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
       if (scope === 'tab') {
-        if (saveTimer) clearTimeout(saveTimer);
-        save();
+        flushTabSave();
       } else if (editingNoteId) {
-        if (wsSaveTimer) clearTimeout(wsSaveTimer);
-        saveWorkspaceNote();
+        flushWsSave();
+        editingNoteId = null;
+        wsSync.reset('');
+        wsConflict = null;
         wsView = 'list';
         return;
       }
@@ -170,8 +293,10 @@
       const end = target.selectionEnd;
       if (scope === 'tab') {
         value = value.substring(0, start) + '  ' + value.substring(end);
+        onTabInput();
       } else {
         wsValue = wsValue.substring(0, start) + '  ' + wsValue.substring(end);
+        onWsInput();
       }
       requestAnimationFrame(() => {
         target.selectionStart = target.selectionEnd = start + 2;
@@ -182,11 +307,34 @@
   function toggleMode() {
     if (scope === 'tab') {
       mode = mode === 'source' ? 'render' : 'source';
+      lastSyncedTabMode = mode;
       workspacesStore.setTabNotesMode(workspaceId, paneId, tabId, mode);
     } else {
       wsMode = wsMode === 'source' ? 'render' : 'source';
-      if (editingNoteId) {
-        workspacesStore.updateWorkspaceNote(workspaceId, editingNoteId, wsValue, wsMode);
+      lastSyncedWsMode = wsMode;
+      if (!editingNoteId) return;
+      if (wsConflict !== null) {
+        // Don't overwrite a conflicting external update just to toggle preview mode.
+        return;
+      }
+      if (wsSync.shouldFlush()) {
+        flushWsSave();
+      } else {
+        // Note content is clean — persist only the mode change alongside the latest synced content.
+        const latest = editingNote?.content ?? wsValue;
+        const noteId = editingNoteId;
+        const token = wsSync.beginSave(latest);
+        void workspacesStore
+          .updateWorkspaceNote(workspaceId, noteId, latest, wsMode)
+          .then(() => tick())
+          .then(
+            () => {
+              if (editingNoteId === noteId) wsSync.settleSave(token);
+            },
+            () => {
+              if (editingNoteId === noteId) wsSync.failSave(token, wsValue);
+            }
+          );
       }
     }
   }
@@ -243,10 +391,12 @@
       const idx = parseInt(checkbox.dataset.index, 10);
       if (scope === 'tab') {
         value = handleCheckboxToggle(value, idx);
-        save();
+        tabSync.markLocalEdit(normalizeTabNoteContent(value));
+        flushTabSave();
       } else {
         wsValue = handleCheckboxToggle(wsValue, idx);
-        saveWorkspaceNote();
+        wsSync.markLocalEdit(wsValue);
+        flushWsSave();
       }
       return;
     }
@@ -276,10 +426,12 @@
   function commitSrc(next: string) {
     if (scope === 'tab') {
       value = next;
-      save();
+      tabSync.markLocalEdit(normalizeTabNoteContent(value));
+      flushTabSave();
     } else {
       wsValue = next;
-      saveWorkspaceNote();
+      wsSync.markLocalEdit(wsValue);
+      flushWsSave();
     }
   }
 
@@ -409,40 +561,68 @@
   }
 
   function clearTabNotes() {
-    if (saveTimer) clearTimeout(saveTimer);
+    clearSaveTimer();
     value = '';
-    workspacesStore.setTabNotes(workspaceId, paneId, tabId, null);
+    tabSync.keepLocal();
+    tabConflict = null;
+    const token = tabSync.beginSave('');
+    void workspacesStore
+      .setTabNotes(workspaceId, paneId, tabId, null)
+      .then(() => tick())
+      .then(
+        () => tabSync.settleSave(token),
+        () => tabSync.failSave(token, normalizeTabNoteContent(value))
+      );
     confirmingTabClear = false;
     if (mode === 'render') {
       mode = 'source';
+      lastSyncedTabMode = 'source';
       workspacesStore.setTabNotesMode(workspaceId, paneId, tabId, 'source');
     }
   }
 
   async function moveTabNoteToWorkspace() {
     if (!value.trim()) return;
-    if (saveTimer) clearTimeout(saveTimer);
-    save();
-    await workspacesStore.addWorkspaceNote(workspaceId, value, mode !== 'source' ? mode : null);
+    clearSaveTimer();
+    const contentToMove = value;
+    const modeToMove = mode !== 'source' ? mode : null;
+    await workspacesStore.addWorkspaceNote(workspaceId, contentToMove, modeToMove);
     value = '';
-    workspacesStore.setTabNotes(workspaceId, paneId, tabId, null);
+    tabSync.keepLocal();
+    tabConflict = null;
+    const token = tabSync.beginSave('');
+    await workspacesStore.setTabNotes(workspaceId, paneId, tabId, null);
+    await tick();
+    tabSync.settleSave(token);
     if (mode === 'render') {
       mode = 'source';
+      lastSyncedTabMode = 'source';
       workspacesStore.setTabNotesMode(workspaceId, paneId, tabId, 'source');
     }
   }
 
   // Workspace note helpers
   async function openNote(note: WorkspaceNote) {
+    flushWsSave();
+    clearWsSaveTimer();
+    const m = (note.mode ?? 'source') as 'source' | 'render';
+    wsSync.reset(note.content);
+    lastSyncedWsMode = m;
+    wsConflict = null;
     editingNoteId = note.id;
     wsValue = note.content;
-    wsMode = (note.mode ?? 'source') as 'source' | 'render';
+    wsMode = m;
     wsView = 'editor';
   }
 
   async function createNewNote() {
+    flushWsSave();
+    clearWsSaveTimer();
     const note = await workspacesStore.addWorkspaceNote(workspaceId, '', null);
     if (note) {
+      wsSync.reset('');
+      lastSyncedWsMode = 'source';
+      wsConflict = null;
       editingNoteId = note.id;
       wsValue = '';
       wsMode = 'source';
@@ -451,11 +631,15 @@
   }
 
   async function confirmDeleteNote(noteId: string) {
+    if (editingNoteId === noteId) {
+      clearWsSaveTimer();
+      wsSync.reset('');
+      wsConflict = null;
+      editingNoteId = null;
+      wsView = 'list';
+    }
     await workspacesStore.deleteWorkspaceNote(workspaceId, noteId);
     deletingNoteId = null;
-    if (editingNoteId === noteId) {
-      editingNoteId = null;
-    }
   }
 
   function noteTitle(content: string): string {
@@ -487,17 +671,6 @@
   // Workspace sub-view: 'list' or 'editor'
   let wsView = $state<'list' | 'editor'>('list');
 
-  // When switching to workspace scope, default to list view
-  $effect(() => {
-    if (scope === 'workspace') {
-      // If editing a note that was deleted, go back to list
-      if (editingNoteId && !workspaceNotes.find(n => n.id === editingNoteId)) {
-        editingNoteId = null;
-        wsView = 'list';
-      }
-    }
-  });
-
   // Sort workspace notes by most recent first
   const sortedWorkspaceNotes = $derived.by(() => {
     return [...workspaceNotes].sort((a, b) =>
@@ -523,13 +696,19 @@
       <button
         class="scope-btn"
         class:active={scope === 'tab'}
-        onclick={() => preferencesStore.setNotesScope('tab')}
+        onclick={() => {
+          flushWsSave();
+          preferencesStore.setNotesScope('tab');
+        }}
         title="Tab notes"
       >Tab</button>
       <button
         class="scope-btn"
         class:active={scope === 'workspace'}
-        onclick={() => preferencesStore.setNotesScope('workspace')}
+        onclick={() => {
+          flushTabSave();
+          preferencesStore.setNotesScope('workspace');
+        }}
         title="Workspace notes"
       >Workspace</button>
     </div>
@@ -538,8 +717,10 @@
         <IconButton
           tooltip="All workspace notes"
           onclick={() => {
-            if (wsSaveTimer) clearTimeout(wsSaveTimer);
-            if (editingNoteId) saveWorkspaceNote();
+            flushWsSave();
+            editingNoteId = null;
+            wsSync.reset('');
+            wsConflict = null;
             wsView = 'list';
           }}
         >
@@ -588,15 +769,23 @@
         tooltip="Close notes"
         style="font-size: 1.077rem"
         onclick={() => {
-          if (saveTimer) clearTimeout(saveTimer);
-          if (wsSaveTimer) clearTimeout(wsSaveTimer);
-          if (scope === 'tab') save();
-          else if (editingNoteId) saveWorkspaceNote();
+          flushTabSave();
+          flushWsSave();
           onclose();
         }}
       >&times;</IconButton>
     </div>
   </div>
+
+  {#if (scope === 'tab' && tabConflict !== null) || (showWsEditor && wsConflict !== null)}
+    <div class="notes-conflict-banner" role="status">
+      <span class="conflict-text">Updated externally while you were editing.</span>
+      <div class="conflict-actions">
+        <button class="conflict-btn primary" onclick={acceptExternalConflict}>Load latest</button>
+        <button class="conflict-btn" onclick={keepLocalConflict}>Keep mine</button>
+      </div>
+    </div>
+  {/if}
 
   {#if scope === 'tab'}
     {#if mode === 'source'}
@@ -604,6 +793,7 @@
         class="notes-textarea"
         bind:value={value}
         bind:this={textareaEl}
+        oninput={onTabInput}
         onkeydown={handleKeydown}
         placeholder="Jot down commands, notes, connection details..."
         spellcheck="false"
@@ -649,6 +839,7 @@
       <textarea
         class="notes-textarea"
         bind:value={wsValue}
+        oninput={onWsInput}
         onkeydown={handleKeydown}
         placeholder="Write workspace notes..."
         spellcheck="false"
@@ -1006,6 +1197,47 @@
   .confirm-no {
     background: var(--bg-light);
     color: var(--fg);
+  }
+
+  .notes-conflict-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+    background: color-mix(in srgb, var(--accent) 14%, var(--bg-medium));
+    border-bottom: 1px solid var(--bg-light);
+    font-size: 0.846rem;
+    color: var(--fg);
+    flex-shrink: 0;
+    flex-wrap: wrap;
+  }
+
+  .conflict-text {
+    flex: 1;
+    min-width: 140px;
+  }
+
+  .conflict-actions {
+    display: flex;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .conflict-btn {
+    font-size: 0.769rem;
+    padding: 2px 8px;
+    border-radius: 3px;
+    border: none;
+    cursor: pointer;
+    background: var(--bg-light);
+    color: var(--fg);
+  }
+
+  .conflict-btn.primary {
+    background: var(--accent);
+    color: var(--bg-dark);
+    font-weight: 600;
   }
 
 </style>
