@@ -1076,6 +1076,12 @@ fn matches_excluded_prefix(path: &Path, excluded_prefixes: &[PathBuf]) -> bool {
         .any(|prefix| path.starts_with(prefix) || crate::relocate::strip_root(path, prefix).is_some())
 }
 
+fn has_dangling_symlink_ancestor(path: &Path) -> bool {
+    path.ancestors().any(|a| {
+        fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink()) && !a.exists()
+    })
+}
+
 fn is_syncable_trust_path(key: &str, excluded_prefixes: &[PathBuf]) -> bool {
     if key.is_empty() {
         return false;
@@ -1087,8 +1093,13 @@ fn is_syncable_trust_path(key: &str, excluded_prefixes: &[PathBuf]) -> bool {
     if matches_excluded_prefix(path, excluded_prefixes) {
         return false;
     }
-    // Canonicalize the longest existing ancestor so symlinks pointing into Hive or app-data
-    // directories are still caught even after the leaf subfolder was deleted.
+    // Never propagate a path traversing a dangling symlink: `canon_existing` cannot resolve
+    // a broken target, so a symlink to a retired Hive/internal folder would otherwise slip past.
+    if has_dangling_symlink_ancestor(path) {
+        return false;
+    }
+    // Canonicalize the longest existing ancestor so live symlinks pointing into Hive or app-data
+    // directories are still caught even after a leaf subfolder below them was deleted.
     let canon = crate::filetree::paths::canon_existing(path);
     if has_hive_or_internal_components(&canon)
         || matches_excluded_prefix(&canon, excluded_prefixes)
@@ -2951,11 +2962,19 @@ mod tests {
         let nonexistent_excluded = base.join("not-created-yet");
 
         #[cfg(unix)]
-        let (sneaky_link, sneaky_deleted_child) = {
+        let (sneaky_link, sneaky_deleted_child, dangling_link, dangling_child) = {
             let link = base.join("innocent-looking-link");
             std::os::unix::fs::symlink(&excluded_sub, &link).unwrap();
             let deleted_child = link.join("deleted-coordinator").join("home");
-            (link, deleted_child)
+
+            // Symlink whose target inside the excluded Hive dir was subsequently deleted.
+            let retired = excluded_dir.join("hive").join("retired-hive");
+            fs::create_dir_all(&retired).unwrap();
+            let dangling = base.join("dangling-hive-link");
+            std::os::unix::fs::symlink(&retired, &dangling).unwrap();
+            fs::remove_dir_all(&retired).unwrap();
+            let d_child = dangling.join("home");
+            (link, deleted_child, dangling, d_child)
         };
 
         let a = base.join("a.claude.json");
@@ -2979,14 +2998,12 @@ mod tests {
         }
         #[cfg(unix)]
         {
-            projects.insert(
-                sneaky_link.to_string_lossy().into_owned(),
-                serde_json::json!({"hasTrustDialogAccepted": true}),
-            );
-            projects.insert(
-                sneaky_deleted_child.to_string_lossy().into_owned(),
-                serde_json::json!({"hasTrustDialogAccepted": true}),
-            );
+            for p in [&sneaky_link, &sneaky_deleted_child, &dangling_link, &dangling_child] {
+                projects.insert(
+                    p.to_string_lossy().into_owned(),
+                    serde_json::json!({"hasTrustDialogAccepted": true}),
+                );
+            }
         }
 
         fs::write(&a, serde_json::json!({"projects": projects}).to_string()).unwrap();

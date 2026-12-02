@@ -520,16 +520,10 @@ pub fn run() {
                         }
                     }
                 }
-                let has_claude_accounts = data
-                    .preferences
-                    .managed_accounts
-                    .iter()
-                    .any(|a| a.runtime == accounts::Runtime::Claude.slug());
-                drop(data);
-                if has_claude_accounts || accounts::user_claude_root().is_some() {
-                    accounts::sync_claude_project_trust_for_home();
-                }
             }
+            // Non-destructive and fast no-op when fewer than 2 Claude roots exist on disk, so
+            // run even on a fresh/unloaded state (e.g. custom `CLAUDE_CONFIG_DIR` or existing roots).
+            accounts::sync_claude_project_trust_for_home();
 
             // Window title is set dynamically from the frontend (workspace name)
 
