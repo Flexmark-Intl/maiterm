@@ -2150,4 +2150,57 @@ describe('detectFileLinks', () => {
       expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(exp2);
     }
   });
+
+  // --- Regression tests for Round 18 code review findings ---
+
+  it('uses mutually exclusive tail classification for numeric-containing reverse-DNS, org.example.*, org.v2.*, and EXTRA_REVERSE_DNS multi-dot files (Round 18)', () => {
+    const sepCases: Array<[string, string, string[], string[]]> = [
+      // #1a: Middle numeric segment in reverse-DNS (`com.example.2.dev.`, `com.example.2.application.`)
+      ['Check /Users/me/dir/com.example.2.dev.', 'go build', ['/Users/me/dir/com.example.2.dev'], []],
+      ['Check /Users/me/dir/com.example.2.dev.', 'check the logs.', ['/Users/me/dir/com.example.2.dev'], []],
+      ['Check /Users/me/dir/com.example.2.dev.', 'config.json was updated.', ['/Users/me/dir/com.example.2.dev'], ['config.json']],
+      ['Check /Users/me/dir/com.example.2.application.', 'go build', ['/Users/me/dir/com.example.2.application'], []],
+      // #1b: Trailing numeric version must not glue non-artifact filenames (`server.ts`, `config.json`)
+      ['Check /Users/me/dir/com.example.2.', 'server.ts handles routing.', ['/Users/me/dir/com.example.2'], ['server.ts']],
+      ['Check /Users/me/dir/com.example.2.', 'config.json was updated.', ['/Users/me/dir/com.example.2'], ['config.json']],
+      ['Check releases/app.1.2.', 'server.ts handles routing.', ['releases/app.1.2'], ['server.ts']],
+      ['Check releases/app.1.2.', 'config.json was updated.', ['releases/app.1.2'], ['config.json']],
+      ['Check /Users/me/.nvm/versions/node/v20.18.1.', 'config.json was updated.', ['/Users/me/.nvm/versions/node/v20.18.1'], ['config.json']],
+      // #2a: `org.example.*` stays reverse-DNS (blocks `server.ts`, `go`, `check`, `config.json`)
+      ['Check /Users/me/dir/org.example.', 'server.ts handles routing.', ['/Users/me/dir/org.example'], ['server.ts']],
+      ['Check /Users/me/dir/org.example.', 'go build', ['/Users/me/dir/org.example'], []],
+      ['Check /Users/me/dir/org.example.', 'check the logs.', ['/Users/me/dir/org.example'], []],
+      ['Check /Users/me/dir/org.example.prod.', 'config.json was updated.', ['/Users/me/dir/org.example.prod'], ['config.json']],
+      ['Check /Users/me/dir/org.example.dev.', 'go build', ['/Users/me/dir/org.example.dev'], []],
+      ['Check /Users/me/dir/org.example.application.', 'go build', ['/Users/me/dir/org.example.application'], []],
+      // #2b: `org.v2.` must not trigger reverse-DNS Branch 1
+      ['Check src/lib/org.v2.', 'client/App.tsx was updated.', ['src/lib/org.v2'], ['client/App.tsx']],
+      // Pre-existing: `EXTRA_REVERSE_DNS_TLDS` multi-dot source files must not glue in Branch 1
+      ['Check src/app.v1.config.', 'client/App.tsx was updated.', ['src/app.v1.config'], ['client/App.tsx']],
+      ['Check src/app.v1.config.', 'app/routes/page.tsx was updated.', ['src/app.v1.config'], ['app/routes/page.tsx']],
+      ['Check src/lib/app.config.local.', 'client/App.tsx was updated.', ['src/lib/app.config.local'], ['client/App.tsx']],
+    ];
+    for (const [line1, line2, exp1, exp2] of sepCases) {
+      const cols = line1.length;
+      const buf = makeBuffer([line1, line2], cols);
+      expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual(exp1);
+      expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(exp2);
+    }
+
+    const stitchCases: Array<[string, string, string]> = [
+      // #2a: `org.example.` + `app.log`
+      ['See /Users/me/Library/Logs/org.example.', 'app.log', '/Users/me/Library/Logs/org.example.app.log'],
+      // #2b: `org.v2.` / `net.v2.` / `org.v2.test.`
+      ['Check src/lib/org.v2.', 'ts for details', 'src/lib/org.v2.ts'],
+      ['Check src/lib/net.v2.', 'graphql for schema', 'src/lib/net.v2.graphql'],
+      ['Check src/lib/org.v2.test.', 'ts for details', 'src/lib/org.v2.test.ts'],
+    ];
+    for (const [line1, line2, expected] of stitchCases) {
+      const cols = line1.length;
+      const buf = makeBuffer([line1, line2], cols);
+      for (const lineNum of [1, 2]) {
+        expect(detectFileLinks(buf, lineNum, cols).map((l) => l.text)).toEqual([expected]);
+      }
+    }
+  });
 });

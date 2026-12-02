@@ -71,6 +71,16 @@ const DOMAIN_OR_STEM_TLDS = new Set(['org', 'net']);
 /** Reverse-DNS TLD prefixes that also occur as filename stems (`app.php`, `dev.tf`), requiring 2+ dots */
 const EXTRA_REVERSE_DNS_TLDS = new Set(['io', 'dev', 'app', 'co', 'me', 'ai']);
 
+/** Unambiguous code qualifiers after `org.`/`net.`/`app.`/`dev.` stems (distinguishes `net.test.` from `org.example.`) */
+const STEM_CODE_QUALIFIERS = new Set([
+  'config', 'module', 'test', 'spec', 'e2e', 'stories', 'story', 'min', 'types', 'type',
+  'd', 'svelte', 'css', 'cjs', 'mjs', 'esm', 'umd', 'iife', 'rc', 'gen', 'generated',
+  'mock', 'stub', 'bench', 'snapshot', 'snap', 'bundle', 'server', 'client',
+]);
+
+/** Distribution artifact qualifiers allowed directly after a numeric version (`dist/app.1.2.min.js`) */
+const VERSION_ARTIFACT_SEGMENTS = new Set(['min', 'esm', 'cjs', 'mjs', 'umd', 'iife', 'bundle', 'd']);
+
 /** Extensions that commonly follow extensionless KNOWN_FILENAMES (`README.md`, `LICENSE.txt`, `Gemfile.lock`) */
 const KNOWN_FILE_EXTS = new Set(['md', 'mdx', 'txt', 'lock']);
 
@@ -667,15 +677,13 @@ function joinRelation(
     // `tailBase`; without a `/...` continuation handled above, never glue onto line 2.
     if (!tailBase) return false;
 
-    const tailFirstDot = tailBase.indexOf('.');
-    const tailFirstSeg = tailFirstDot > 0 ? tailBase.slice(0, tailFirstDot) : '';
     const tailHasKnownExt = hasKnownExtensionStrict(tailWithoutDot);
     const tailIsKnownFile = isKnownFilenameStrict(tailWithoutDot);
     const tailIsDot = isDotfile(tailWithoutDot);
     const tailHasPlausibleExt = hasPlausibleFileExtension(tailWithoutDot);
 
-    const isNumericVersion = /\.\d+$/.test(tailBase);
-    const hasNumericSeg = tailFirstDot > 0 && /\.\d+(?:\.|$)/.test(tailBase);
+    const tailFirstDot = tailBase.indexOf('.');
+    const tailFirstSeg = tailFirstDot > 0 ? tailBase.slice(0, tailFirstDot) : '';
     const tailSecondDot = tailFirstDot > 0 ? tailBase.indexOf('.', tailFirstDot + 1) : -1;
     const tailSecondSeg =
       tailFirstDot > 0
@@ -684,123 +692,135 @@ function joinRelation(
             : tailBase.slice(tailFirstDot + 1, tailSecondDot)
           ).toLowerCase()
         : '';
-    const isStrictReverseDns =
-      !tailHasKnownExt &&
-      !hasNumericSeg &&
-      tailFirstDot > 0 &&
-      (STRICT_REVERSE_DNS_TLDS.has(tailFirstSeg) ||
-        (DOMAIN_OR_STEM_TLDS.has(tailFirstSeg) && !MULTI_DOT_SEGMENTS.has(tailSecondSeg)));
-    const isReverseDns =
-      isStrictReverseDns ||
-      (!tailHasKnownExt &&
-        !hasNumericSeg &&
-        tailFirstDot > 0 &&
-        tailSecondDot !== -1 &&
-        EXTRA_REVERSE_DNS_TLDS.has(tailFirstSeg));
+    const secondIsCodeOrVersion =
+      STEM_CODE_QUALIFIERS.has(tailSecondSeg) ||
+      /^v\d+$/.test(tailSecondSeg) ||
+      /^\d+$/.test(tailSecondSeg);
     const tailLastDot = tailBase.lastIndexOf('.');
     const tailDotSeg = tailLastDot > 0 ? tailBase.slice(tailLastDot + 1).toLowerCase() : '';
-    const hasMultiDotQualifier =
-      !isStrictReverseDns &&
-      tailLastDot > 0 &&
-      (MULTI_DOT_SEGMENTS.has(tailDotSeg) || /^v\d+$/.test(tailDotSeg));
+    const isNumericVersion = /\.\d+$/.test(tailBase);
     const tailEndsWithDirDot = tailLastDot > 0 && DIR_DOT_SUFFIXES.has(tailDotSeg);
-    const tailHasDirDotSuffix =
-      tailEndsWithDirDot && (!MULTI_DOT_SEGMENTS.has(tailDotSeg) || isStrictReverseDns);
+    const tailLastIsMultiDot =
+      tailLastDot > 0 && (MULTI_DOT_SEGMENTS.has(tailDotSeg) || /^v\d+$/.test(tailDotSeg));
+
+    // Mutually exclusive classification of `tailBase` so rules never collide across overlapping flags.
+    type TailKind =
+      | 'known-ext'
+      | 'known-file'
+      | 'dotfile'
+      | 'reverse-dns'
+      | 'numeric-version'
+      | 'dir-dot'
+      | 'multi-dot'
+      | 'other-ext'
+      | 'plain';
+    const isReverseDns =
+      tailFirstDot > 0 &&
+      (STRICT_REVERSE_DNS_TLDS.has(tailFirstSeg) ||
+        (!secondIsCodeOrVersion &&
+          (DOMAIN_OR_STEM_TLDS.has(tailFirstSeg) ||
+            (tailSecondDot !== -1 && EXTRA_REVERSE_DNS_TLDS.has(tailFirstSeg)))));
+
+    let tailKind: TailKind;
+    if (tailHasKnownExt) tailKind = 'known-ext';
+    else if (tailIsKnownFile) tailKind = 'known-file';
+    else if (tailIsDot) tailKind = 'dotfile';
+    else if (isReverseDns) tailKind = 'reverse-dns';
+    else if (isNumericVersion) tailKind = 'numeric-version';
+    else if (tailEndsWithDirDot && !MULTI_DOT_SEGMENTS.has(tailDotSeg)) tailKind = 'dir-dot';
+    else if (tailLastIsMultiDot) tailKind = 'multi-dot';
+    else if (tailHasPlausibleExt) tailKind = 'other-ext';
+    else tailKind = 'plain';
 
     // 1) Dotted directory continuation (`com.aiterm.` + `app/...` / `dev/...`,
     //    `com.apple.` + `Safari/cache.json`, `v20.18.` + `1/bin/node`, `MyApp.` + `app/Contents/...`)
     if (headToken.includes('/')) {
-      if (tailHasKnownExt || tailIsKnownFile || tailIsDot || tailEndsWithDirDot) return false;
       const headSlash = headToken.indexOf('/');
       const headFirstSeg = headSlash > 0 ? headToken.slice(0, headSlash) : '';
       if (!headFirstSeg || headFirstSeg.includes(':')) return false;
       const isDirDotContinuation = DIR_DOT_SUFFIXES.has(headFirstSeg);
-      if (isReverseDns && (isDirDotContinuation || !startsWithCommonProjectDir(headToken))) {
-        return true;
+      if (tailKind === 'reverse-dns') {
+        return (
+          !tailEndsWithDirDot &&
+          !isNumericVersion &&
+          (isDirDotContinuation || !startsWithCommonProjectDir(headToken))
+        );
       }
-      if (isNumericVersion && /^\d+\//.test(headToken)) {
-        return true;
+      if (tailKind === 'numeric-version') {
+        return /^\d+\//.test(headToken);
       }
-      if (!tailBase.includes('.') && isDirDotContinuation) {
-        if (
+      if (tailKind === 'plain' && !tailBase.includes('.') && isDirDotContinuation) {
+        return (
           !COMMON_PROJECT_DIRS.has(headFirstSeg) ||
           /^[A-Z]/.test(tailBase) ||
           headToken.startsWith('app/Contents/')
-        ) {
-          return true;
-        }
+        );
       }
       return false;
     }
 
     // 2) Multi-dot filename continuation (`vite.config.` + `local.ts`, `Button.module.` + `css.d.ts`,
     //    `workspaces.svelte.` + `test.ts`, `Button.module.css.` + `d.ts`, `Button.` + `module.css`,
-    //    `com.aiterm.` + `dev.log` / `app.log`, `releases/app-1.2.` + `3.json`)
-    if (
-      !tailIsKnownFile &&
-      !tailIsDot &&
-      !tailHasDirDotSuffix &&
-      headNoLine.includes('.') &&
-      hasKnownExtension(cleanTail + headNoLine)
-    ) {
-      if (isNumericVersion && /^\d+\./.test(headNoLine)) {
-        return true;
-      }
+    //    `com.aiterm.` + `dev.log` / `app.log`, `releases/app-1.2.` + `3.json`, `dist/app.1.2.` + `min.js`)
+    if (headNoLine.includes('.') && hasKnownExtension(cleanTail + headNoLine)) {
       const headFirstDotSeg = headNoLine.slice(0, headNoLine.indexOf('.')).toLowerCase();
-      const isTwoSegReverseDnsLog =
-        isReverseDns &&
-        tailFirstDot === tailLastDot &&
-        (DIR_DOT_SUFFIXES.has(headFirstDotSeg) || MULTI_DOT_SEGMENTS.has(headFirstDotSeg)) &&
-        /\.(?:log|txt|conf|cfg|ini|xml)$/i.test(headNoLine);
-      if (isReverseDns && !hasMultiDotQualifier) {
-        return isTwoSegReverseDnsLog;
-      }
       const headStartsMultiDot =
         MULTI_DOT_SEGMENTS.has(headFirstDotSeg) || /^v\d+$/.test(headFirstDotSeg);
-      if (!headStartsMultiDot) return false;
-      if (tailHasKnownExt) {
+      if (tailKind === 'known-ext') {
         return (
-          hasMultiDotQualifier &&
+          tailLastIsMultiDot &&
           (headFirstDotSeg === 'test' || headFirstDotSeg === 'spec' || headFirstDotSeg === 'd') &&
           /\.(?:ts|js|mts|cts)$/i.test(headNoLine)
         );
       }
-      return !tailHasPlausibleExt || hasMultiDotQualifier;
+      if (tailKind === 'reverse-dns') {
+        return (
+          tailFirstDot === tailLastDot &&
+          (DIR_DOT_SUFFIXES.has(headFirstDotSeg) || MULTI_DOT_SEGMENTS.has(headFirstDotSeg)) &&
+          /\.(?:log|txt|conf|cfg|ini|xml)$/i.test(headNoLine)
+        );
+      }
+      if (tailKind === 'numeric-version') {
+        return /^\d+\./.test(headNoLine) || VERSION_ARTIFACT_SEGMENTS.has(headFirstDotSeg);
+      }
+      if (tailKind === 'multi-dot' || tailKind === 'plain') {
+        return headStartsMultiDot;
+      }
+      return false;
     }
 
     // 3) Lowercase extension word right after the dot (`README.` + `md`, `Gemfile.` + `lock`,
     //    `.eslintrc.` + `json`, `workspaces.svelte.` + `ts`, `vite.config.` + `ts`,
     //    `Button.` + `svelte`, `schema.v2.` + `graphql`)
     if (/^[a-z][a-z0-9]*$/.test(headNoLine)) {
-      if (tailHasDirDotSuffix || (isReverseDns && !hasMultiDotQualifier && !isNumericVersion)) {
-        return false;
+      if (tailKind === 'known-ext') {
+        return tailLastIsMultiDot && (headNoLine === 'ts' || headNoLine === 'js');
       }
-      if (isNumericVersion && COMMAND_LIKE_EXTS.has(headNoLine)) {
-        return false;
+      if (tailKind === 'known-file') {
+        return KNOWN_FILE_EXTS.has(headNoLine);
       }
-      if (tailHasKnownExt) {
-        return hasMultiDotQualifier && (headNoLine === 'ts' || headNoLine === 'js');
-      }
-      if (tailIsDot) {
+      if (tailKind === 'dotfile') {
         return (
-          (!tailHasPlausibleExt || hasMultiDotQualifier) &&
+          (!tailHasPlausibleExt || tailLastIsMultiDot) &&
           !COMMAND_LIKE_EXTS.has(headNoLine) &&
           hasKnownExtensionStrict(cleanTail + headNoLine)
         );
       }
-      if (tailIsKnownFile) {
-        return KNOWN_FILE_EXTS.has(headNoLine);
+      if (tailKind === 'numeric-version') {
+        return !COMMAND_LIKE_EXTS.has(headNoLine) && hasKnownExtensionStrict(cleanTail + headNoLine);
       }
-      if (tailHasPlausibleExt && !hasMultiDotQualifier) return false;
-      if (hasKnownExtensionStrict(cleanTail + headNoLine)) return true;
-      if (
-        hasMultiDotQualifier &&
-        /^[a-z][a-z0-9]{1,7}$/.test(headNoLine) &&
-        !PROSE_STOP_WORDS.has(headNoLine) &&
-        !MULTI_ARG_COMMANDS.has(headNoLine)
-      ) {
-        return true;
+      if (tailKind === 'multi-dot') {
+        if (hasKnownExtensionStrict(cleanTail + headNoLine)) return true;
+        return (
+          /^[a-z][a-z0-9]{1,7}$/.test(headNoLine) &&
+          !PROSE_STOP_WORDS.has(headNoLine) &&
+          !MULTI_ARG_COMMANDS.has(headNoLine)
+        );
       }
+      if (tailKind === 'plain') {
+        return hasKnownExtensionStrict(cleanTail + headNoLine);
+      }
+      return false;
     }
     return false;
   }
