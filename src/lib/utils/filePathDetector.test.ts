@@ -1849,4 +1849,47 @@ describe('detectFileLinks', () => {
     expect(detectFileLinks(bufExtless, 1, extless.length).map((l) => l.text)).toEqual(['/Users/me/project/src/utils']);
     expect(detectFileLinks(bufExtless, 2, extless.length)).toEqual([]);
   });
+
+  // --- Regression tests for Round 11 code review findings ---
+
+  it('guards trailing dots on terminal/non-allowlisted files and URLs while preserving parent-dir .. wraps (Round 11 #1-#2 & Nit)', () => {
+    // Dotfiles & extensionless KNOWN_FILENAMES + `.` must not glue bare filenames or relative paths
+    const sepCases: Array<[string, string, string[], string[]]> = [
+      ['Check /Users/me/project/Makefile.', 'package.json was also updated.', ['/Users/me/project/Makefile'], ['package.json']],
+      ['Check /Users/me/project/.gitignore.', 'package.json was also updated.', ['/Users/me/project/.gitignore'], ['package.json']],
+      ['Check /Users/me/project/.gitignore.', 'app/routes/page.tsx was updated.', ['/Users/me/project/.gitignore'], ['app/routes/page.tsx']],
+      ['Check /Users/me/project/Makefile.', 'client/App.tsx was updated.', ['/Users/me/project/Makefile'], ['client/App.tsx']],
+      ['Updated api/schema.graphql.', 'https://example.com/docs has info.', ['api/schema.graphql'], []],
+      ['Check /Users/me/project/src/utils.', 'https://example.com/docs has info.', ['/Users/me/project/src/utils'], []],
+      ['Updated api/schema.graphql.', 'app/routes/page.tsx was updated.', ['api/schema.graphql'], ['app/routes/page.tsx']],
+      ['Updated api/schema.graphql.', 'client/App.tsx was updated.', ['api/schema.graphql'], ['client/App.tsx']],
+      ['Updated api/schema.graphql.', 'macOS/Linux builds pass.', ['api/schema.graphql'], ['macOS/Linux']],
+      ['Visit https://example.com/app.php.', 'client/App.tsx calls this route.', [], ['client/App.tsx']],
+      ['Updated api/schema.graphql.', 'package.json was also updated.', ['api/schema.graphql'], ['package.json']],
+      ['Check Sources/App/Model.swift.', 'git diff shows the changes.', ['Sources/App/Model.swift'], []],
+      ['Check /Users/me/project/src/utils.', 'package.json was also updated.', ['/Users/me/project/src/utils'], ['package.json']],
+      ['See /Users/me/Library/Logs/com.aiterm.', 'package.json was also updated.', ['/Users/me/Library/Logs/com.aiterm'], ['package.json']],
+    ];
+    for (const [line1, line2, exp1, exp2] of sepCases) {
+      const cols = line1.length;
+      const buf = makeBuffer([line1, line2], cols);
+      expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual(exp1);
+      expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(exp2);
+    }
+
+    // Parent-directory `..` wraps right before `/` still stitch
+    const pd1 = 'See ../..';
+    const bufPd1 = makeBuffer([pd1, '/src/app.ts'], pd1.length);
+    for (const lineNum of [1, 2]) {
+      expect(detectFileLinks(bufPd1, lineNum, pd1.length).map((l) => l.text)).toEqual(['../../src/app.ts']);
+    }
+
+    const pd2 = 'See /Users/me/proj/..';
+    const bufPd2 = makeBuffer([pd2, '/other/file.ts'], pd2.length);
+    for (const lineNum of [1, 2]) {
+      expect(detectFileLinks(bufPd2, lineNum, pd2.length).map((l) => l.text)).toEqual([
+        '/Users/me/proj/../other/file.ts',
+      ]);
+    }
+  });
 });

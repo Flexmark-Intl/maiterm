@@ -64,6 +64,20 @@ const DIR_DOT_SUFFIXES = new Set([
   'app', 'dev', 'noindex', 'd', 'git', 'bundle', 'framework', 'xcodeproj', 'xcworkspace',
 ]);
 
+/** Reverse-DNS TLD prefixes that routinely begin dotted directory names (`com.aiterm.app`, `com.apple.Safari`) */
+const REVERSE_DNS_TLDS = new Set([
+  'com', 'org', 'net', 'io', 'co', 'edu', 'gov', 'dev', 'app', 'me', 'ai',
+]);
+
+/** Intermediate dot-segments in multi-dot filenames (`vite.config.local.ts`, `Button.module.css.d.ts`) */
+const MULTI_DOT_SEGMENTS = new Set([
+  'config', 'module', 'test', 'spec', 'e2e', 'stories', 'story', 'min', 'dev', 'prod',
+  'local', 'staging', 'default', 'base', 'common', 'client', 'server', 'browser', 'node',
+  'shared', 'types', 'type', 'd', 'svelte', 'css', 'rc', 'example', 'sample', 'template',
+  'dist', 'build', 'bundle', 'cjs', 'mjs', 'esm', 'umd', 'iife', 'gen', 'generated',
+  'mock', 'stub', 'bench', 'snapshot', 'snap', 'backup', 'bak', 'orig', 'old', 'new', 'tmp',
+]);
+
 /** Common English words that indicate prose rather than a filename with spaces */
 const PROSE_STOP_WORDS = new Set([
   'is', 'was', 'are', 'were', 'not', 'in', 'on', 'at', 'to', 'for',
@@ -606,42 +620,87 @@ function joinRelation(
   const tailHasLineSuffix = LINE_SUFFIX_RE.test(cleanTail.replace(TRAILING_DELIM_RE, ''));
 
   // Helper for deciding whether a wrapped line ending with `.` genuinely continues across
-  // the dot (e.g. `README.` + `md`, `vite.config.` + `local.ts`, `com.aiterm.` + `app/...`,
-  // `com.apple.` + `Safari/cache.json`, `schema.v2.` + `graphql`) rather than ending a
-  // sentence before next-line prose (`Makefile.` + `Go`, `app.ts.` + `Go`, `app.ts.` + `.env`,
-  // `schema.graphql.` + `Next`, `.gitignore.` + `Next`, `src/utils.` + `Next`, `(Makefile).` + `md`).
+  // the dot (e.g. `../..` + `/src/app.ts`, `com.aiterm.` + `app/...` / `dev/...`,
+  // `com.apple.` + `Safari/cache.json`, `vite.config.` + `local.ts`, `README.` + `md`,
+  // `schema.v2.` + `graphql`) rather than ending a sentence before next-line prose or another path.
   function extendsTrailingDotTail(): boolean {
     if (tailHasLineSuffix) return false;
+    // Parent-directory wrap right before `/` (`../../src/app.ts`, `/Users/me/proj/../other/file.ts`)
+    if (
+      (cleanTail === '..' || cleanTail.endsWith('/..')) &&
+      headToken.startsWith('/') &&
+      !isCommonAbsoluteRoot(headToken)
+    ) {
+      return true;
+    }
+    // Never glue a URL onto a trailing-dot path or a path onto a trailing-dot URL
+    if (/^[a-zA-Z][a-zA-Z0-9+.\-]*:\/\//.test(cleanTail)) return false;
+    if (/^[a-zA-Z][a-zA-Z0-9+.\-]*:\/\//.test(headToken)) return false;
     if (TRAILING_DELIM_RE.test(cleanTail.slice(0, -1))) return false;
     if (LEADING_DELIM_RE.test(headToken) || headToken.startsWith('.')) return false;
     if (isSeparatePathStart(headToken)) return false;
 
-    const headSlash = headToken.indexOf('/');
-    const headFirstSeg = headSlash > 0 ? headToken.slice(0, headSlash) : '';
-    const isDirDotContinuation = headSlash > 0 && DIR_DOT_SUFFIXES.has(headFirstSeg);
-    if (!isDirDotContinuation && startsWithCommonProjectDir(headToken)) return false;
-
     const headNoLine = cleanHead.replace(LINE_SUFFIX_RE, '');
+    const tailWithoutDot = cleanTail.slice(0, -1);
+    const tailBase = tailWithoutDot.includes('/')
+      ? tailWithoutDot.slice(tailWithoutDot.lastIndexOf('/') + 1)
+      : tailWithoutDot;
+    const tailFirstDot = tailBase.indexOf('.');
+    const isReverseDns =
+      tailFirstDot > 0 && REVERSE_DNS_TLDS.has(tailBase.slice(0, tailFirstDot).toLowerCase());
+    const tailLastDot = tailBase.lastIndexOf('.');
+    const tailDotSeg = tailLastDot > 0 ? tailBase.slice(tailLastDot + 1).toLowerCase() : '';
+    const hasMultiDotQualifier =
+      tailLastDot > 0 && (MULTI_DOT_SEGMENTS.has(tailDotSeg) || /^v\d+$/.test(tailDotSeg));
+
     const tailIsTerminalFile =
       hasKnownExtension(cleanTail) ||
       isKnownFilename(cleanTail) ||
-      isDotfile(stripTrailingForCheck(cleanTail));
+      isDotfile(tailWithoutDot);
+    const tailHasOtherExt =
+      hasPlausibleFileExtension(cleanTail) && !isReverseDns && !hasMultiDotQualifier;
 
-    // 1) Dotted directory continuation (`com.aiterm.` + `app/...`, `com.apple.` + `Safari/cache.json`)
-    if (!tailIsTerminalFile && headToken.includes('/')) {
-      return true;
+    // 1) Dotted directory continuation (`com.aiterm.` + `app/...` / `dev/...`,
+    //    `com.apple.` + `Safari/cache.json`, `MyApp.` + `app/Contents/...`)
+    if (!tailIsTerminalFile && !tailHasOtherExt && headToken.includes('/')) {
+      const headSlash = headToken.indexOf('/');
+      const headFirstSeg = headSlash > 0 ? headToken.slice(0, headSlash) : '';
+      const isDirDotContinuation = headSlash > 0 && DIR_DOT_SUFFIXES.has(headFirstSeg);
+      if (isReverseDns && (isDirDotContinuation || !startsWithCommonProjectDir(headToken))) {
+        return true;
+      }
+      if (!hasPlausibleFileExtension(cleanTail) && isDirDotContinuation) {
+        return true;
+      }
+      return false;
     }
-    // 2) Multi-dot filename continuation (`vite.config.` + `local.ts`, `Button.module.` + `css.d.ts`)
-    if (!hasKnownExtension(cleanTail) && headNoLine.includes('.') && hasKnownExtension(cleanTail + headNoLine)) {
-      return true;
+
+    // 2) Multi-dot filename continuation (`vite.config.` + `local.ts`, `Button.module.` + `css.d.ts`,
+    //    `Button.` + `module.css`) — never crosses `/` and never extends a terminal/completed file
+    if (
+      !tailIsTerminalFile &&
+      !headNoLine.includes('/') &&
+      headNoLine.includes('.') &&
+      hasKnownExtension(cleanTail + headNoLine)
+    ) {
+      const headFirstDotSeg = headNoLine.slice(0, headNoLine.indexOf('.')).toLowerCase();
+      const headStartsMultiDot =
+        MULTI_DOT_SEGMENTS.has(headFirstDotSeg) || /^v\d+$/.test(headFirstDotSeg);
+      if (hasMultiDotQualifier || (!hasPlausibleFileExtension(cleanTail) && headStartsMultiDot)) {
+        return true;
+      }
     }
-    // 3) Lowercase extension word right after the dot (`README.` + `md`, `schema.v2.` + `graphql`)
+
+    // 3) Lowercase extension word right after the dot (`README.` + `md`, `vite.config.` + `ts`,
+    //    `Button.` + `svelte`, or `schema.v2.` + `graphql` on multi-dot prefixes)
     if (/^[a-z][a-z0-9]*$/.test(headNoLine)) {
       if (hasKnownExtensionStrict(cleanTail + headNoLine)) return true;
       if (
         !tailIsTerminalFile &&
+        hasMultiDotQualifier &&
         /^[a-z][a-z0-9]{1,7}$/.test(headNoLine) &&
-        !PROSE_STOP_WORDS.has(headNoLine)
+        !PROSE_STOP_WORDS.has(headNoLine) &&
+        !MULTI_ARG_COMMANDS.has(headNoLine)
       ) {
         return true;
       }
