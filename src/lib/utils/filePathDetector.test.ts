@@ -2035,4 +2035,43 @@ describe('detectFileLinks', () => {
       expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(exp2);
     }
   });
+
+  // --- Regression tests for Round 15 code review findings ---
+
+  it('guards reverse-DNS tails in Branches 2-3, strips punctuation in isCommonAbsoluteRoot, and scopes .css/.svelte multi-dot suffixes (Round 15)', () => {
+    const sepCases: Array<[string, string, string[], string[]]> = [
+      // #1: Reverse-DNS tails must not glue onto code/config files via `|| isReverseDns` or `!tailHasPlausibleExt`
+      ['Check /Users/me/dir/com.example.backend.', 'server.ts handles routing.', ['/Users/me/dir/com.example.backend'], ['server.ts']],
+      ['Check /Users/me/dir/com.example.backend.', 'config.json was updated.', ['/Users/me/dir/com.example.backend'], ['config.json']],
+      ['Check /Users/me/dir/com.example.application.', 'server.ts handles routing.', ['/Users/me/dir/com.example.application'], ['server.ts']],
+      ['See /Users/me/Library/Logs/com.aiterm.', 'dev.ts was updated.', ['/Users/me/Library/Logs/com.aiterm'], ['dev.ts']],
+      // #2: Reverse-DNS + `DIR_DOT_SUFFIXES ∩ MULTI_DOT_SEGMENTS` (`com.aiterm.dev.`) in Branches 2 & 3
+      ['Check /Users/me/dir/com.aiterm.dev.', 'config.json was also updated.', ['/Users/me/dir/com.aiterm.dev'], ['config.json']],
+      ['Check /Users/me/dir/com.aiterm.dev.', 'go build', ['/Users/me/dir/com.aiterm.dev'], []],
+      ['Check /Users/me/dir/com.aiterm.dev.', 'bash scripts/run.sh', ['/Users/me/dir/com.aiterm.dev'], ['scripts/run.sh']],
+      ['Check /Users/me/dir/com.aiterm.dev.', 'check the logs.', ['/Users/me/dir/com.aiterm.dev'], []],
+      // Pre-existing #1: `isCommonAbsoluteRoot` strips trailing punctuation (`/tmp.`) across all callers
+      ['Check /Users/me/app.ts', '/tmp. is writable', ['/Users/me/app.ts'], ['/tmp']],
+      ['Check /Users/me/Makefile', '/tmp. is writable', ['/Users/me/Makefile'], ['/tmp']],
+      ['Check /Users/me/dir', '/tmp. is writable', ['/Users/me/dir'], ['/tmp']],
+      // Pre-existing #2: `.css.` / `.svelte.` only accept `.test`/`.spec`/`.d` + `.ts`/`.js`, not `config.json` / `server.ts`
+      ['Check src/styles.css.', 'config.json was updated.', ['src/styles.css'], ['config.json']],
+      ['Check src/App.svelte.', 'server.ts was updated.', ['src/App.svelte'], ['server.ts']],
+    ];
+    for (const [line1, line2, exp1, exp2] of sepCases) {
+      const cols = line1.length;
+      const buf = makeBuffer([line1, line2], cols);
+      expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual(exp1);
+      expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(exp2);
+    }
+
+    // Multi-dot source files starting with `EXTRA_REVERSE_DNS_TLDS` still stitch (`app.v1.config.` + `local.ts`)
+    const cfg = 'Check src/app.v1.config.';
+    const bufCfg = makeBuffer([cfg, 'local.ts for details'], cfg.length);
+    for (const lineNum of [1, 2]) {
+      expect(detectFileLinks(bufCfg, lineNum, cfg.length).map((l) => l.text)).toEqual([
+        'src/app.v1.config.local.ts',
+      ]);
+    }
+  });
 });

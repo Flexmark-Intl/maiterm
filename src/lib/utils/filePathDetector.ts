@@ -246,8 +246,9 @@ function startsNewPathRoot(token: string): boolean {
 }
 
 function isCommonAbsoluteRoot(token: string): boolean {
-  if (!token.startsWith('/')) return false;
-  const rest = token.slice(1);
+  const clean = stripTrailingForCheck(token);
+  if (!clean.startsWith('/')) return false;
+  const rest = clean.slice(1);
   const slash = rest.indexOf('/');
   const first = slash === -1 ? rest : rest.slice(0, slash);
   return COMMON_ROOT_DIRS.has(first);
@@ -666,18 +667,20 @@ function joinRelation(
 
     const tailFirstDot = tailBase.indexOf('.');
     const tailFirstSeg = tailFirstDot > 0 ? tailBase.slice(0, tailFirstDot) : '';
+    const isStrictReverseDns = tailFirstDot > 0 && STRICT_REVERSE_DNS_TLDS.has(tailFirstSeg);
     const isReverseDns =
-      tailFirstDot > 0 &&
-      (STRICT_REVERSE_DNS_TLDS.has(tailFirstSeg) ||
-        (tailBase.indexOf('.', tailFirstDot + 1) !== -1 &&
-          EXTRA_REVERSE_DNS_TLDS.has(tailFirstSeg)));
+      isStrictReverseDns ||
+      (tailFirstDot > 0 &&
+        tailBase.indexOf('.', tailFirstDot + 1) !== -1 &&
+        EXTRA_REVERSE_DNS_TLDS.has(tailFirstSeg));
     const isNumericVersion = /\.\d+$/.test(tailBase);
     const tailLastDot = tailBase.lastIndexOf('.');
     const tailDotSeg = tailLastDot > 0 ? tailBase.slice(tailLastDot + 1).toLowerCase() : '';
     const hasMultiDotQualifier =
       tailLastDot > 0 && (MULTI_DOT_SEGMENTS.has(tailDotSeg) || /^v\d+$/.test(tailDotSeg));
     const tailEndsWithDirDot = tailLastDot > 0 && DIR_DOT_SUFFIXES.has(tailDotSeg);
-    const tailHasDirDotSuffix = tailEndsWithDirDot && !MULTI_DOT_SEGMENTS.has(tailDotSeg);
+    const tailHasDirDotSuffix =
+      tailEndsWithDirDot && (!MULTI_DOT_SEGMENTS.has(tailDotSeg) || isStrictReverseDns);
 
     const tailHasKnownExt = hasKnownExtensionStrict(tailWithoutDot);
     const tailIsKnownFile = isKnownFilenameStrict(tailWithoutDot);
@@ -724,18 +727,25 @@ function joinRelation(
       const isTwoSegReverseDnsLog =
         isReverseDns &&
         tailFirstDot === tailLastDot &&
-        DIR_DOT_SUFFIXES.has(headFirstDotSeg) &&
+        (DIR_DOT_SUFFIXES.has(headFirstDotSeg) || MULTI_DOT_SEGMENTS.has(headFirstDotSeg)) &&
         /\.(?:log|txt|conf|cfg|ini|xml)$/i.test(headNoLine);
+      if (isReverseDns && !hasMultiDotQualifier) {
+        return isTwoSegReverseDnsLog;
+      }
       const headStartsMultiDot =
-        MULTI_DOT_SEGMENTS.has(headFirstDotSeg) ||
-        /^v\d+$/.test(headFirstDotSeg) ||
-        isTwoSegReverseDnsLog;
+        MULTI_DOT_SEGMENTS.has(headFirstDotSeg) || /^v\d+$/.test(headFirstDotSeg);
       if (isNumericVersion && /^\d+\./.test(headNoLine)) {
         return true;
       }
       if (!headStartsMultiDot) return false;
-      if (tailHasKnownExt) return hasMultiDotQualifier;
-      return !tailHasPlausibleExt || hasMultiDotQualifier || isReverseDns;
+      if (tailHasKnownExt) {
+        return (
+          hasMultiDotQualifier &&
+          (headFirstDotSeg === 'test' || headFirstDotSeg === 'spec' || headFirstDotSeg === 'd') &&
+          /\.(?:ts|js|mts|cts)$/i.test(headNoLine)
+        );
+      }
+      return !tailHasPlausibleExt || hasMultiDotQualifier;
     }
 
     // 3) Lowercase extension word right after the dot (`README.` + `md`, `Gemfile.` + `lock`,
