@@ -449,7 +449,7 @@
       if (announce?.accountId === account.id) {
         if (!account.use_token_locally) {
           announce = { ...announce, authWarning: null };
-        } else if (announce.authWarning) {
+        } else if (announce.authWarning?.canSignInAgain) {
           // Browser login is fresh now, but `use_token_locally` is still armed on a broken token.
           announce = {
             ...announce,
