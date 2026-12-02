@@ -531,9 +531,14 @@ whatever Claude Code creates for itself. Implemented in `src-tauri/src/accounts/
 > identity into the user's own `~/.claude.json`, which no discard can undo.
 >
 > So it is a real per-account file: seeded once from the user's copy minus `oauthAccount` and
-> `userID` (project trust and history carry over), then only `mcpServers` refreshed on each
-> reconcile. Verified live: a per-account file with `mcpServers` gives a connected `maiterm`
-> **and** the correct per-account email.
+> `userID` (project trust and history carry over), then `mcpServers` is refreshed on each
+> reconcile and `projects[path].hasTrustDialogAccepted = true` (excluding Hive/internal folders) is
+> union-synced across `~/.claude.json`, any custom `CLAUDE_CONFIG_DIR/.claude.json`, and every
+> managed Claude account root on startup, reconcile, resync, and account switches. That way a
+> project created or trusted under Account 1 does not prompt for folder trust again after switching
+> to Account 2, while `oauthAccount`, `userID`, and per-account project state stay isolated.
+> Verified live: a per-account file with `mcpServers` gives a connected `maiterm` **and** the
+> correct per-account email.
 >
 > Two consequences that cost real config before they were guarded:
 > - `exclude` applies at **seed time only**. Re-applying it each reconcile deletes the identity

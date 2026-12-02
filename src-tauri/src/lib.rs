@@ -520,6 +520,14 @@ pub fn run() {
                         }
                     }
                 }
+                if data
+                    .preferences
+                    .managed_accounts
+                    .iter()
+                    .any(|a| a.runtime == accounts::Runtime::Claude.slug())
+                {
+                    accounts::spawn_claude_trust_sync();
+                }
             }
 
             // Window title is set dynamically from the frontend (workspace name)

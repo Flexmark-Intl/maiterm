@@ -195,9 +195,11 @@ static CLAUDE: RuntimeProfile = RuntimeProfile {
         SharedEntry {
             name: ".claude.json",
             source: Source::HomeRoot,
-            // Seeded once so project trust and history carry over, then only mcpServers is kept
-            // in step. oauthAccount and userID are never copied: they say which account is
-            // signed in, and copying them makes every account claim the same one.
+            // Seeded once so project trust and history carry over; on subsequent runs `mcpServers`
+            // is resynced from `~/.claude.json` and `projects[path].hasTrustDialogAccepted = true`
+            // (excluding Hive/internal folders) is union-synced across `~/.claude.json` and all
+            // managed Claude roots. `oauthAccount` and `userID` are never copied: they say which
+            // account is signed in, and copying them makes every account claim the same one.
             strategy: Strategy::MergeJson {
                 exclude: &["oauthAccount", "userID"],
                 resync: &["mcpServers"],
@@ -333,6 +335,16 @@ pub struct Reconciled {
 /// never removed — it may be the only copy of something, and this module is not entitled to that
 /// call.
 pub fn reconcile(runtime: Runtime, account_id: &str, home_dir: &Path) -> Result<Reconciled, String> {
+    let out = reconcile_one(runtime, account_id, home_dir)?;
+    if runtime == Runtime::Claude {
+        if let Err(e) = sync_claude_project_trust(home_dir) {
+            log::warn!("accounts: syncing Claude folder trust after reconcile: {e}");
+        }
+    }
+    Ok(out)
+}
+
+fn reconcile_one(runtime: Runtime, account_id: &str, home_dir: &Path) -> Result<Reconciled, String> {
     let profile = runtime.profile();
     if !profile.supported {
         return Err(format!("{} accounts are not supported yet", profile.label));
@@ -708,10 +720,15 @@ pub fn resync_roots(runtime: Runtime, home: &Path) -> Result<usize, String> {
         let Some(id) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        match reconcile(runtime, &id, home) {
+        match reconcile_one(runtime, &id, home) {
             Ok(_) => visited += 1,
             // One bad root must not stop the rest from being refreshed.
             Err(e) => log::warn!("accounts: resyncing root {id}: {e}"),
+        }
+    }
+    if runtime == Runtime::Claude {
+        if let Err(e) = sync_claude_project_trust(home) {
+            log::warn!("accounts: syncing Claude folder trust after resync: {e}");
         }
     }
     Ok(visited)
@@ -924,6 +941,316 @@ fn merge_json(
         }
     }
     Err(format!("{} kept changing while being merged", dest.display()))
+}
+
+#[derive(Debug, Clone)]
+struct TrustRoot {
+    path: PathBuf,
+    writable: bool,
+    /// Managed account roots must be regular files (never symlinks) so a legacy write-through
+    /// symlink is never followed. User roots (`~/.claude.json`, custom `CLAUDE_CONFIG_DIR`) may
+    /// be dotfiles symlinks, matching `util::json_file::update_json`.
+    allow_symlink: bool,
+}
+
+/// Union-sync `projects[path].hasTrustDialogAccepted = true` across `~/.claude.json`, any
+/// user-configured `CLAUDE_CONFIG_DIR/.claude.json`, and every managed Claude account root's
+/// `.claude.json` (docs/login.md §5.4).
+///
+/// Each managed Claude account holds its own `.claude.json` so `oauthAccount` and `userID` stay
+/// separate, which otherwise means a project trusted under Account 1 prompts for folder trust
+/// again when switching to Account 2. This propagates only `hasTrustDialogAccepted: true` for
+/// user project folders (never Hive/internal folders, never `oauthAccount`/`userID`, and never
+/// touching `~/.claude.json` from an isolated instance).
+///
+/// Returns the number of `.claude.json` files updated.
+pub fn sync_claude_project_trust(home: &Path) -> Result<usize, String> {
+    if !CLAUDE.supported {
+        return Ok(0);
+    }
+    let global_writable = crate::instance::global_write_refusal().is_none();
+    let mut roots: Vec<TrustRoot> = Vec::new();
+    let mut seen_canon: Vec<PathBuf> = Vec::new();
+    let mut push_root = |path: PathBuf, writable: bool, allow_symlink: bool| {
+        let is_valid = if allow_symlink {
+            fs::metadata(&path).is_ok_and(|m| m.is_file())
+        } else {
+            fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+        };
+        if !is_valid {
+            return;
+        }
+        let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if let Some(idx) = seen_canon.iter().position(|p| p == &key) {
+            // Never upgrade a non-writable global file to writable on dedup.
+            roots[idx].writable = roots[idx].writable && writable;
+            return;
+        }
+        seen_canon.push(key);
+        roots.push(TrustRoot { path, writable, allow_symlink });
+    };
+
+    push_root(home.join(".claude.json"), global_writable, true);
+    if let Some(own) = user_claude_root() {
+        push_root(own.join(".claude.json"), global_writable, true);
+    }
+    if let Some(dir) = accounts_dir().map(|d| d.join(Runtime::Claude.slug())) {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_dir()) {
+                    continue;
+                }
+                push_root(p.join(".claude.json"), true, false);
+            }
+        }
+    }
+
+    if roots.len() < 2 {
+        return Ok(0);
+    }
+
+    let mut excluded: Vec<PathBuf> = Vec::new();
+    if let Some(app_data) = crate::state::persistence::app_data_dir() {
+        if let Some(os_data) = app_data.parent() {
+            excluded.push(os_data.join("com.aiterm.app").join("hive"));
+            excluded.push(os_data.join("com.aiterm.dev").join("hive"));
+        }
+        excluded.push(app_data);
+    }
+    if let Some(hives) = crate::hive::paths::hives_dir() {
+        excluded.push(hives);
+    }
+
+    sync_claude_project_trust_in(&roots, &excluded)
+}
+
+/// Fire-and-forget background wrapper around `sync_claude_project_trust`, for IPC / startup /
+/// switch hooks that must not block the caller.
+pub fn spawn_claude_trust_sync() {
+    let Some(home) = dirs::home_dir() else { return };
+    tauri::async_runtime::spawn_blocking(move || match sync_claude_project_trust(&home) {
+        Ok(0) => {}
+        Ok(n) => log::info!("accounts: synced Claude folder trust across {n} root(s)"),
+        Err(e) => log::warn!("accounts: syncing Claude folder trust failed: {e}"),
+    });
+}
+
+fn has_hive_or_internal_components(path: &Path) -> bool {
+    let mut prev_app_slug = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir => return true,
+            std::path::Component::Normal(os) => {
+                let s = os.to_string_lossy();
+                if s.eq_ignore_ascii_case("wt.noindex") {
+                    return true;
+                }
+                if prev_app_slug && s.eq_ignore_ascii_case("hive") {
+                    return true;
+                }
+                let lower = s.to_ascii_lowercase();
+                prev_app_slug = lower == "com.aiterm.app"
+                    || lower == "com.aiterm.dev"
+                    || lower.starts_with("com.aiterm.dev.");
+            }
+            _ => {
+                prev_app_slug = false;
+            }
+        }
+    }
+    false
+}
+
+fn is_syncable_trust_path(key: &str, excluded_prefixes: &[PathBuf]) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    let path = Path::new(key);
+    if !path.is_absolute() || has_hive_or_internal_components(path) {
+        return false;
+    }
+    if excluded_prefixes.iter().any(|p| path.starts_with(p)) {
+        return false;
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        if has_hive_or_internal_components(&canon)
+            || excluded_prefixes.iter().any(|p| canon.starts_with(p))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn sync_claude_project_trust_in(
+    roots: &[TrustRoot],
+    excluded_prefixes: &[PathBuf],
+) -> Result<usize, String> {
+    if roots.len() < 2 {
+        return Ok(0);
+    }
+
+    // Expand excluded prefixes with their canonical forms (e.g. `/var` -> `/private/var` on macOS).
+    let mut expanded_excluded: Vec<PathBuf> = Vec::with_capacity(excluded_prefixes.len() * 2);
+    for p in excluded_prefixes {
+        if !expanded_excluded.contains(p) {
+            expanded_excluded.push(p.clone());
+        }
+        if let Ok(canon) = fs::canonicalize(p) {
+            if !expanded_excluded.contains(&canon) {
+                expanded_excluded.push(canon);
+            }
+        }
+    }
+
+    let mut per_root_trusted: Vec<Option<std::collections::BTreeSet<String>>> =
+        Vec::with_capacity(roots.len());
+    let mut raw_union: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    for root in roots {
+        if !root.allow_symlink
+            && !fs::symlink_metadata(&root.path).is_ok_and(|m| m.file_type().is_file())
+        {
+            per_root_trusted.push(None);
+            continue;
+        }
+        let Ok(bytes) = fs::read(&root.path) else {
+            per_root_trusted.push(None);
+            continue;
+        };
+        let Ok(serde_json::Value::Object(obj)) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        else {
+            per_root_trusted.push(None);
+            continue;
+        };
+        let mut trusted = std::collections::BTreeSet::new();
+        if let Some(serde_json::Value::Object(projects)) = obj.get("projects") {
+            for (k, v) in projects {
+                if v.get("hasTrustDialogAccepted") == Some(&serde_json::Value::Bool(true)) {
+                    trusted.insert(k.clone());
+                    raw_union.insert(k.clone());
+                }
+            }
+        }
+        per_root_trusted.push(Some(trusted));
+    }
+
+    // Filter each distinct candidate once so `canonicalize` only runs once per unique project path.
+    let union: Vec<String> = raw_union
+        .into_iter()
+        .filter(|k| is_syncable_trust_path(k, &expanded_excluded))
+        .collect();
+    if union.is_empty() {
+        return Ok(0);
+    }
+
+    let mut updated = 0usize;
+    for (root, known) in roots.iter().zip(per_root_trusted.iter()) {
+        if !root.writable {
+            continue;
+        }
+        let Some(known) = known.as_ref() else {
+            continue;
+        };
+        let missing: Vec<&str> = union
+            .iter()
+            .filter(|k| !known.contains(k.as_str()))
+            .map(String::as_str)
+            .collect();
+        if missing.is_empty() {
+            continue;
+        }
+        match apply_trusted_projects_to_file(&root.path, root.allow_symlink, &missing) {
+            Ok(true) => updated += 1,
+            Ok(false) => {}
+            // One contended/unreadable root must not block syncing the rest.
+            Err(e) => log::warn!(
+                "accounts: failed to sync folder trust into {}: {e}",
+                root.path.display()
+            ),
+        }
+    }
+
+    Ok(updated)
+}
+
+fn apply_trusted_projects_to_file(
+    path: &Path,
+    allow_symlink: bool,
+    keys: &[&str],
+) -> Result<bool, String> {
+    let _serial = crate::util::json_file::write_lock();
+    let target = if allow_symlink {
+        match fs::canonicalize(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("resolving {}: {e}", path.display())),
+        }
+    } else {
+        match fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_file() => path.to_path_buf(),
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("stat {}: {e}", path.display())),
+        }
+    };
+
+    for _ in 0..5 {
+        let before = crate::util::json_file::stamp(&target);
+        let bytes = fs::read(&target).map_err(|e| format!("reading {}: {e}", target.display()))?;
+        let Ok(mut doc) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            // Never overwrite a half-written or corrupt config file.
+            return Ok(false);
+        };
+        let Some(root_obj) = doc.as_object_mut() else {
+            return Ok(false);
+        };
+        let projects = root_obj
+            .entry("projects")
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        let Some(projects_obj) = projects.as_object_mut() else {
+            return Ok(false);
+        };
+
+        let mut changed = false;
+        for &key in keys {
+            match projects_obj.get_mut(key) {
+                Some(serde_json::Value::Object(entry)) => {
+                    if entry.get("hasTrustDialogAccepted") != Some(&serde_json::Value::Bool(true)) {
+                        entry.insert(
+                            "hasTrustDialogAccepted".to_string(),
+                            serde_json::Value::Bool(true),
+                        );
+                        changed = true;
+                    }
+                }
+                Some(_) => {
+                    // Leave malformed non-object project entries alone.
+                }
+                None => {
+                    let mut entry = serde_json::Map::new();
+                    entry.insert(
+                        "hasTrustDialogAccepted".to_string(),
+                        serde_json::Value::Bool(true),
+                    );
+                    projects_obj.insert(key.to_string(), serde_json::Value::Object(entry));
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+        let rendered = serde_json::to_vec_pretty(&doc)
+            .map_err(|e| format!("rendering {}: {e}", target.display()))?;
+        if crate::util::json_file::replace_if_unchanged(&target, before, &rendered)
+            .map_err(|e| format!("replacing {}: {e}", target.display()))?
+        {
+            return Ok(true);
+        }
+    }
+    Err(format!("{} kept changing while syncing folder trust", target.display()))
 }
 
 /// Active Claude account that has opted in to using its 1-year `setup-token` for local tabs,
@@ -2495,5 +2822,227 @@ mod tests {
             _ => None,
         };
         assert!(inherited_account_env(own_shell, None).is_empty());
+    }
+
+    #[test]
+    fn claude_project_trust_union_syncs_across_roots_and_preserves_identity() {
+        let base = tmp();
+        let home_json = base.join("home.claude.json");
+        let acct_a = base.join("acct-a.claude.json");
+        let acct_b = base.join("acct-b.claude.json");
+
+        fs::write(
+            &home_json,
+            r#"{
+                "oauthAccount": {"emailAddress": "home@example.com"},
+                "userID": "u-home",
+                "numStartups": 7,
+                "projects": {
+                    "/repo/old": {"hasTrustDialogAccepted": true, "allowedTools": ["Bash"]}
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            &acct_a,
+            r#"{
+                "oauthAccount": {"emailAddress": "a@example.com"},
+                "userID": "u-a",
+                "projects": {
+                    "/repo/new-site": {"hasTrustDialogAccepted": true, "history": ["hi"]},
+                    "/repo/rejected": {"hasTrustDialogAccepted": false}
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            &acct_b,
+            r#"{
+                "oauthAccount": {"emailAddress": "b@example.com"},
+                "userID": "u-b",
+                "projects": {
+                    "/repo/new-site": {"hasTrustDialogAccepted": false, "allowedTools": ["Read"]},
+                    "/repo/from-b": {"hasTrustDialogAccepted": true}
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let roots = vec![
+            TrustRoot { path: home_json.clone(), writable: true, allow_symlink: true },
+            TrustRoot { path: acct_a.clone(), writable: true, allow_symlink: false },
+            TrustRoot { path: acct_b.clone(), writable: true, allow_symlink: false },
+        ];
+
+        assert_eq!(sync_claude_project_trust_in(&roots, &[]).unwrap(), 3);
+        // Second pass must be a complete no-op.
+        assert_eq!(sync_claude_project_trust_in(&roots, &[]).unwrap(), 0);
+
+        let read = |p: &Path| -> serde_json::Value {
+            serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap()
+        };
+        let vh = read(&home_json);
+        let va = read(&acct_a);
+        let vb = read(&acct_b);
+
+        for (name, v) in [("home", &vh), ("a", &va), ("b", &vb)] {
+            for repo in ["/repo/old", "/repo/new-site", "/repo/from-b"] {
+                assert_eq!(
+                    v["projects"][repo]["hasTrustDialogAccepted"],
+                    serde_json::Value::Bool(true),
+                    "{name} should trust {repo}"
+                );
+            }
+        }
+        // Identities and unrelated fields must stay completely isolated.
+        assert_eq!(vh["oauthAccount"]["emailAddress"], "home@example.com");
+        assert_eq!(vh["userID"], "u-home");
+        assert_eq!(vh["numStartups"], 7);
+        assert_eq!(vh["projects"]["/repo/old"]["allowedTools"][0], "Bash");
+        assert_eq!(va["oauthAccount"]["emailAddress"], "a@example.com");
+        assert_eq!(va["userID"], "u-a");
+        assert_eq!(va["projects"]["/repo/new-site"]["history"][0], "hi");
+        // Never trusted anywhere stays false / absent.
+        assert_eq!(va["projects"]["/repo/rejected"]["hasTrustDialogAccepted"], false);
+        assert!(vb["projects"].get("/repo/rejected").is_none());
+        // Existing `false` entry upgraded to `true` without losing its other keys.
+        assert_eq!(vb["oauthAccount"]["emailAddress"], "b@example.com");
+        assert_eq!(vb["projects"]["/repo/new-site"]["allowedTools"][0], "Read");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn claude_project_trust_sync_skips_hive_internal_and_unsafe_paths() {
+        let base = tmp();
+        let excluded_dir = base.join("maiterm-data");
+        let excluded_sub = excluded_dir.join("hive").join("h1").join("home");
+        fs::create_dir_all(&excluded_sub).unwrap();
+
+        #[cfg(unix)]
+        let sneaky_link = {
+            let link = base.join("innocent-looking-link");
+            std::os::unix::fs::symlink(&excluded_sub, &link).unwrap();
+            link
+        };
+
+        let a = base.join("a.claude.json");
+        let b = base.join("b.claude.json");
+        let mut projects = serde_json::Map::new();
+        for p in [
+            "/Users/me/real-project".to_string(),
+            "/Users/me/Library/Application Support/com.aiterm.app/hive/abc/home".to_string(),
+            "/Users/me/Library/Application Support/com.aiterm.dev/hive/abc/scratch".to_string(),
+            "/Users/me/Library/Application Support/com.aiterm.dev.pilot/hive/abc/home".to_string(),
+            "/tmp/somewhere/wt.noindex/worker-1/repo".to_string(),
+            "relative/path".to_string(),
+            "/Users/me/../escape".to_string(),
+            excluded_sub.to_string_lossy().into_owned(),
+        ] {
+            projects.insert(p, serde_json::json!({"hasTrustDialogAccepted": true}));
+        }
+        #[cfg(unix)]
+        projects.insert(
+            sneaky_link.to_string_lossy().into_owned(),
+            serde_json::json!({"hasTrustDialogAccepted": true}),
+        );
+
+        fs::write(&a, serde_json::json!({"projects": projects}).to_string()).unwrap();
+        fs::write(&b, "{}").unwrap();
+
+        let roots = vec![
+            TrustRoot { path: a, writable: true, allow_symlink: false },
+            TrustRoot { path: b.clone(), writable: true, allow_symlink: false },
+        ];
+        assert_eq!(sync_claude_project_trust_in(&roots, &[excluded_dir]).unwrap(), 1);
+
+        let vb: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&b).unwrap()).unwrap();
+        let keys: Vec<&str> = vb["projects"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, vec!["/Users/me/real-project"]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn claude_project_trust_sync_respects_readonly_symlinks_and_corrupt_files() {
+        let base = tmp();
+        let real_home = base.join("dotfiles-claude.json");
+        let home_link = base.join("home-link.claude.json");
+        let acct_ok = base.join("acct-ok.claude.json");
+        let acct_bad = base.join("acct-bad.claude.json");
+        let acct_symlink_target = base.join("should-not-be-touched.json");
+        let acct_symlink = base.join("acct-symlink.claude.json");
+
+        fs::write(
+            &real_home,
+            r#"{"projects":{"/repo/from-home":{"hasTrustDialogAccepted":true}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            &acct_ok,
+            r#"{"projects":{"/repo/from-acct":{"hasTrustDialogAccepted":true}}}"#,
+        )
+        .unwrap();
+        fs::write(&acct_bad, "{not valid json").unwrap();
+        fs::write(
+            &acct_symlink_target,
+            r#"{"projects":{"/repo/secret":{"hasTrustDialogAccepted":true}}}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_home, &home_link).unwrap();
+            std::os::unix::fs::symlink(&acct_symlink_target, &acct_symlink).unwrap();
+        }
+
+        // Case 1: home is read-only (simulating isolated instance `global_write_refusal`).
+        let ro_roots = vec![
+            TrustRoot { path: real_home.clone(), writable: false, allow_symlink: true },
+            TrustRoot { path: acct_ok.clone(), writable: true, allow_symlink: false },
+            TrustRoot { path: acct_bad.clone(), writable: true, allow_symlink: false },
+            #[cfg(unix)]
+            TrustRoot { path: acct_symlink.clone(), writable: true, allow_symlink: false },
+        ];
+        assert_eq!(sync_claude_project_trust_in(&ro_roots, &[]).unwrap(), 1);
+
+        let v_home: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&real_home).unwrap()).unwrap();
+        assert!(v_home["projects"].get("/repo/from-acct").is_none(), "read-only home untouched");
+
+        let v_ok: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&acct_ok).unwrap()).unwrap();
+        assert_eq!(v_ok["projects"]["/repo/from-home"]["hasTrustDialogAccepted"], true);
+        // Symlinked account root was ignored for BOTH reading and writing.
+        assert!(v_ok["projects"].get("/repo/secret").is_none());
+        assert_eq!(fs::read_to_string(&acct_bad).unwrap(), "{not valid json");
+        let v_sym: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&acct_symlink_target).unwrap()).unwrap();
+        assert!(v_sym["projects"].get("/repo/from-home").is_none());
+
+        // Case 2: writable dotfiles symlink for home (`allow_symlink: true`) updates target while
+        // keeping the symlink itself intact.
+        #[cfg(unix)]
+        {
+            let rw_roots = vec![
+                TrustRoot { path: home_link.clone(), writable: true, allow_symlink: true },
+                TrustRoot { path: acct_ok.clone(), writable: true, allow_symlink: false },
+            ];
+            assert_eq!(sync_claude_project_trust_in(&rw_roots, &[]).unwrap(), 1);
+            assert!(
+                fs::symlink_metadata(&home_link).unwrap().file_type().is_symlink(),
+                "dotfiles symlink must remain a symlink"
+            );
+            let v_home2: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&real_home).unwrap()).unwrap();
+            assert_eq!(v_home2["projects"]["/repo/from-acct"]["hasTrustDialogAccepted"], true);
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

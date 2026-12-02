@@ -1957,6 +1957,8 @@ pub fn set_preferences(app: tauri::AppHandle, state: State<'_, Arc<AppState>>, m
         crate::accounts::preserve_remote_seen_hosts(&mut preferences, &app_data.preferences);
         let excludes_changed = app_data.preferences.file_tree_exclude != preferences.file_tree_exclude;
         let git_changed = app_data.preferences.file_tree_git != preferences.file_tree_git;
+        let accounts_changed = app_data.preferences.accounts_enabled != preferences.accounts_enabled
+            || app_data.preferences.active_account_ids != preferences.active_account_ids;
         // Agent marks start or stop reaching the open trees at once.
         if let Some(ft) = tauri::Manager::try_state::<Arc<crate::filetree::FileTreeState>>(&app) {
             ft.agents.set_routing(preferences.file_tree_agent_activity);
@@ -1982,9 +1984,13 @@ pub fn set_preferences(app: tauri::AppHandle, state: State<'_, Arc<AppState>>, m
                 tauri::async_runtime::spawn_blocking(move || ft.set_git_enabled(on));
             }
         }
-        app_data.clone()
+        (app_data.clone(), accounts_changed)
     };
+    let (data_clone, accounts_changed) = data_clone;
     save_state(&data_clone)?;
+    if accounts_changed {
+        crate::accounts::spawn_claude_trust_sync();
+    }
     // Broadcast to all windows so other windows pick up the change
     let _ = app.emit("preferences-changed", &preferences);
     Ok(())

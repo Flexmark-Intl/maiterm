@@ -227,6 +227,9 @@ pub(crate) fn set_active(
         return refuse("not_saved");
     }
     if let Some(h) = handle {
+        if runtime == crate::accounts::Runtime::Claude.slug() {
+            crate::accounts::spawn_claude_trust_sync();
+        }
         let _ = h.emit("preferences-changed", &data_clone.preferences);
     }
     json!({
