@@ -1892,4 +1892,64 @@ describe('detectFileLinks', () => {
       ]);
     }
   });
+
+  // --- Regression tests for Round 12 code review findings ---
+
+  it('prevents false reverse-DNS/URL/comment/command glues while stitching numeric versions, reverse-DNS filenames, and dot-dir wraps (Round 12 #1-#4 & Pre-existing)', () => {
+    // Must stay separate
+    const sepCases: Array<[string, string, string[], string[]]> = [
+      // #1: Non-allowlisted files whose stem matches TLD words (`App.swift`, `app.php`, `Net.cs`)
+      ['Check Sources/App/App.swift.', 'client/App.tsx was updated.', ['Sources/App/App.swift'], ['client/App.tsx']],
+      ['Check Sources/App/App.swift.', 'macOS/Linux builds pass.', ['Sources/App/App.swift'], ['macOS/Linux']],
+      ['Updated backend/app.php.', 'app/routes/page.tsx was updated.', ['backend/app.php'], ['app/routes/page.tsx']],
+      // #2: Wrapped/prefixed URLs (`<https://...>`, `url:https://...`, `url=https://...`)
+      ['See /Users/me/Library/Logs/com.aiterm.', '<https://example.com/docs> for info.', ['/Users/me/Library/Logs/com.aiterm'], []],
+      ['See /Users/me/Library/Logs/com.aiterm.', 'url:https://example.com/docs', ['/Users/me/Library/Logs/com.aiterm'], []],
+      ['Visit <https://example.com/app.php.', 'client/App.tsx calls this route.', [], ['client/App.tsx']],
+      ['Visit url=https://example.com/app.php.', 'client/App.tsx calls this route.', [], ['client/App.tsx']],
+      // #3: `..` followed by `//` comments or protocol-relative URLs (trailing dots stripped by Pass 3)
+      ['See /Users/me/proj/..', '// comment here', ['/Users/me/proj/'], []],
+      ['See ../..', '//example.com/foo.ts', ['../'], []],
+      // Pre-existing #1: Completed files ending in `.` followed by lowercase command words in FILE_EXTENSIONS
+      ['Check src/app.ts.', 'go test ./...', ['src/app.ts'], ['./']],
+      ['Updated api/schema.graphql.', 'log output shows errors.', ['api/schema.graphql'], []],
+      ['Check /Users/me/project/.gitignore.', 'bash scripts/run.sh', ['/Users/me/project/.gitignore'], ['scripts/run.sh']],
+      ['Check /Users/me/project/Makefile.', 'go build', ['/Users/me/project/Makefile'], []],
+      // Pre-existing #2: Extensionless paths or `.app` paths ending in `.` followed by `app/...`
+      ['Check /Users/me/project/src/utils.', 'app/routes/page.tsx was updated.', ['/Users/me/project/src/utils'], ['app/routes/page.tsx']],
+      ['Check /Users/me/project/MyApp.app.', 'app/routes/page.tsx was updated.', ['/Users/me/project/MyApp.app'], ['app/routes/page.tsx']],
+      // Multi-dot prefix followed by standalone filename `package.json`
+      ['Check src/config/vite.config.', 'package.json was also updated.', ['src/config/vite.config'], ['package.json']],
+    ];
+    for (const [line1, line2, exp1, exp2] of sepCases) {
+      const cols = line1.length;
+      const buf = makeBuffer([line1, line2], cols);
+      expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual(exp1);
+      expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(exp2);
+    }
+
+    // Must stitch cleanly
+    const stitchCases: Array<[string, string, string]> = [
+      // #3: Unstyled `..` + `/...`
+      ['Compare with ..', '/src/app.ts', '../src/app.ts'],
+      // #4: Numeric version wraps, reverse-DNS filenames, single-dot `/./` wraps
+      ['See /Users/me/.nvm/versions/node/v20.18.', '1/bin/node', '/Users/me/.nvm/versions/node/v20.18.1/bin/node'],
+      ['See /usr/local/Cellar/openssl@3/3.3.', '2/lib/libssl.dylib', '/usr/local/Cellar/openssl@3/3.3.2/lib/libssl.dylib'],
+      ['See releases/app-1.2.', '3.json', 'releases/app-1.2.3.json'],
+      ['See /Users/me/Library/Logs/com.aiterm.', 'dev.log', '/Users/me/Library/Logs/com.aiterm.dev.log'],
+      ['See /Users/me/proj/.', '/other/file.ts', '/Users/me/proj/./other/file.ts'],
+      // TitleCase macOS `.app` bundle wrap still stitches
+      ['See /Users/me/Applications/MyApp.', 'app/Contents/MacOS/MyApp', '/Users/me/Applications/MyApp.app/Contents/MacOS/MyApp'],
+      // Pre-existing #3: Multi-dot wraps after extensions that are also multi-dot qualifiers (`.svelte.`, `.css.`)
+      ['Check src/stores/workspaces.svelte.', 'test.ts for details', 'src/stores/workspaces.svelte.test.ts'],
+      ['Check src/styles/Button.module.css.', 'd.ts for details', 'src/styles/Button.module.css.d.ts'],
+    ];
+    for (const [line1, line2, expected] of stitchCases) {
+      const cols = line1.length;
+      const buf = makeBuffer([line1, line2], cols);
+      for (const lineNum of [1, 2]) {
+        expect(detectFileLinks(buf, lineNum, cols).map((l) => l.text)).toEqual([expected]);
+      }
+    }
+  });
 });

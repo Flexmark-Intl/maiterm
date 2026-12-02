@@ -64,10 +64,13 @@ const DIR_DOT_SUFFIXES = new Set([
   'app', 'dev', 'noindex', 'd', 'git', 'bundle', 'framework', 'xcodeproj', 'xcworkspace',
 ]);
 
-/** Reverse-DNS TLD prefixes that routinely begin dotted directory names (`com.aiterm.app`, `com.apple.Safari`) */
-const REVERSE_DNS_TLDS = new Set([
-  'com', 'org', 'net', 'io', 'co', 'edu', 'gov', 'dev', 'app', 'me', 'ai',
-]);
+/** Reverse-DNS TLD prefixes that unambiguously begin dotted directory names (case-sensitive) */
+const STRICT_REVERSE_DNS_TLDS = new Set(['com', 'org', 'net', 'edu', 'gov']);
+/** Reverse-DNS TLD prefixes that also occur as filename stems (`app.php`, `dev.tf`), requiring 2+ dots */
+const EXTRA_REVERSE_DNS_TLDS = new Set(['io', 'dev', 'app', 'co', 'me', 'ai']);
+
+/** Doc extensions that commonly follow extensionless KNOWN_FILENAMES (`README.md`, `LICENSE.txt`) */
+const DOC_EXTENSIONS = new Set(['md', 'mdx', 'txt']);
 
 /** Intermediate dot-segments in multi-dot filenames (`vite.config.local.ts`, `Button.module.css.d.ts`) */
 const MULTI_DOT_SEGMENTS = new Set([
@@ -620,24 +623,32 @@ function joinRelation(
   const tailHasLineSuffix = LINE_SUFFIX_RE.test(cleanTail.replace(TRAILING_DELIM_RE, ''));
 
   // Helper for deciding whether a wrapped line ending with `.` genuinely continues across
-  // the dot (e.g. `../..` + `/src/app.ts`, `com.aiterm.` + `app/...` / `dev/...`,
-  // `com.apple.` + `Safari/cache.json`, `vite.config.` + `local.ts`, `README.` + `md`,
-  // `schema.v2.` + `graphql`) rather than ending a sentence before next-line prose or another path.
+  // the dot (e.g. `../..` + `/src/app.ts`, `..` + `/src/app.ts`, `/proj/.` + `/other/file.ts`,
+  // `com.aiterm.` + `app/...` / `dev/...` / `dev.log`, `com.apple.` + `Safari/cache.json`,
+  // `v20.18.` + `1/bin/node`, `app-1.2.` + `3.json`, `vite.config.` + `local.ts`,
+  // `workspaces.svelte.` + `test.ts`, `README.` + `md`, `schema.v2.` + `graphql`) rather than
+  // ending a sentence before next-line prose or another path.
   function extendsTrailingDotTail(): boolean {
     if (tailHasLineSuffix) return false;
-    // Parent-directory wrap right before `/` (`../../src/app.ts`, `/Users/me/proj/../other/file.ts`)
+    // Parent/current-directory wrap right before `/` (`../../src/app.ts`, `../src/app.ts`,
+    // `/Users/me/proj/../other/file.ts`, `/Users/me/proj/./other/file.ts`)
     if (
-      (cleanTail === '..' || cleanTail.endsWith('/..')) &&
+      (cleanTail === '..' || cleanTail.endsWith('/..') || cleanTail.endsWith('/.')) &&
       headToken.startsWith('/') &&
+      !headToken.startsWith('//') &&
+      headToken.length > 1 &&
       !isCommonAbsoluteRoot(headToken)
     ) {
       return true;
     }
     // Never glue a URL onto a trailing-dot path or a path onto a trailing-dot URL
-    if (/^[a-zA-Z][a-zA-Z0-9+.\-]*:\/\//.test(cleanTail)) return false;
-    if (/^[a-zA-Z][a-zA-Z0-9+.\-]*:\/\//.test(headToken)) return false;
+    // (unanchored to catch `<https://...>`, `url=https://...`, `url:https://...`).
+    if (/[a-zA-Z][a-zA-Z0-9+.\-]*:\/\//.test(cleanTail)) return false;
+    if (/[a-zA-Z][a-zA-Z0-9+.\-]*:\/\//.test(headToken)) return false;
     if (TRAILING_DELIM_RE.test(cleanTail.slice(0, -1))) return false;
-    if (LEADING_DELIM_RE.test(headToken) || headToken.startsWith('.')) return false;
+    if (LEADING_DELIM_RE.test(headToken) || headToken.startsWith('<') || headToken.startsWith('.')) {
+      return false;
+    }
     if (isSeparatePathStart(headToken)) return false;
 
     const headNoLine = cleanHead.replace(LINE_SUFFIX_RE, '');
@@ -646,57 +657,74 @@ function joinRelation(
       ? tailWithoutDot.slice(tailWithoutDot.lastIndexOf('/') + 1)
       : tailWithoutDot;
     const tailFirstDot = tailBase.indexOf('.');
+    const tailFirstSeg = tailFirstDot > 0 ? tailBase.slice(0, tailFirstDot) : '';
     const isReverseDns =
-      tailFirstDot > 0 && REVERSE_DNS_TLDS.has(tailBase.slice(0, tailFirstDot).toLowerCase());
+      tailFirstDot > 0 &&
+      (STRICT_REVERSE_DNS_TLDS.has(tailFirstSeg) ||
+        (tailBase.indexOf('.', tailFirstDot + 1) !== -1 &&
+          EXTRA_REVERSE_DNS_TLDS.has(tailFirstSeg)));
+    const isNumericVersion = /\.\d+$/.test(tailBase);
     const tailLastDot = tailBase.lastIndexOf('.');
     const tailDotSeg = tailLastDot > 0 ? tailBase.slice(tailLastDot + 1).toLowerCase() : '';
     const hasMultiDotQualifier =
       tailLastDot > 0 && (MULTI_DOT_SEGMENTS.has(tailDotSeg) || /^v\d+$/.test(tailDotSeg));
 
-    const tailIsTerminalFile =
-      hasKnownExtension(cleanTail) ||
-      isKnownFilename(cleanTail) ||
-      isDotfile(tailWithoutDot);
-    const tailHasOtherExt =
-      hasPlausibleFileExtension(cleanTail) && !isReverseDns && !hasMultiDotQualifier;
+    const tailHasKnownExt = hasKnownExtensionStrict(tailWithoutDot);
+    const tailIsKnownFile = isKnownFilenameStrict(tailWithoutDot);
+    const tailIsDot = isDotfile(tailWithoutDot);
+    const tailHasPlausibleExt = hasPlausibleFileExtension(tailWithoutDot);
 
     // 1) Dotted directory continuation (`com.aiterm.` + `app/...` / `dev/...`,
-    //    `com.apple.` + `Safari/cache.json`, `MyApp.` + `app/Contents/...`)
-    if (!tailIsTerminalFile && !tailHasOtherExt && headToken.includes('/')) {
+    //    `com.apple.` + `Safari/cache.json`, `v20.18.` + `1/bin/node`, `MyApp.` + `app/Contents/...`)
+    if (headToken.includes('/')) {
+      if (tailHasKnownExt || tailIsKnownFile || tailIsDot) return false;
       const headSlash = headToken.indexOf('/');
       const headFirstSeg = headSlash > 0 ? headToken.slice(0, headSlash) : '';
-      const isDirDotContinuation = headSlash > 0 && DIR_DOT_SUFFIXES.has(headFirstSeg);
+      if (!headFirstSeg || headFirstSeg.includes(':')) return false;
+      const isDirDotContinuation = DIR_DOT_SUFFIXES.has(headFirstSeg);
       if (isReverseDns && (isDirDotContinuation || !startsWithCommonProjectDir(headToken))) {
         return true;
       }
-      if (!hasPlausibleFileExtension(cleanTail) && isDirDotContinuation) {
+      if (isNumericVersion && /^\d+\//.test(headToken)) {
         return true;
+      }
+      if (!tailBase.includes('.') && isDirDotContinuation) {
+        if (
+          !COMMON_PROJECT_DIRS.has(headFirstSeg) ||
+          /^[A-Z]/.test(tailBase) ||
+          headToken.startsWith('app/Contents/')
+        ) {
+          return true;
+        }
       }
       return false;
     }
 
     // 2) Multi-dot filename continuation (`vite.config.` + `local.ts`, `Button.module.` + `css.d.ts`,
-    //    `Button.` + `module.css`) — never crosses `/` and never extends a terminal/completed file
-    if (
-      !tailIsTerminalFile &&
-      !headNoLine.includes('/') &&
-      headNoLine.includes('.') &&
-      hasKnownExtension(cleanTail + headNoLine)
-    ) {
+    //    `workspaces.svelte.` + `test.ts`, `Button.module.css.` + `d.ts`, `Button.` + `module.css`,
+    //    `com.aiterm.` + `dev.log`, `releases/app-1.2.` + `3.json`)
+    if (!tailIsKnownFile && !tailIsDot && headNoLine.includes('.') && hasKnownExtension(cleanTail + headNoLine)) {
       const headFirstDotSeg = headNoLine.slice(0, headNoLine.indexOf('.')).toLowerCase();
       const headStartsMultiDot =
         MULTI_DOT_SEGMENTS.has(headFirstDotSeg) || /^v\d+$/.test(headFirstDotSeg);
-      if (hasMultiDotQualifier || (!hasPlausibleFileExtension(cleanTail) && headStartsMultiDot)) {
+      if (isNumericVersion && /^\d+\./.test(headNoLine)) {
         return true;
       }
+      if (!headStartsMultiDot) return false;
+      if (tailHasKnownExt) return hasMultiDotQualifier;
+      return !tailHasPlausibleExt || hasMultiDotQualifier || isReverseDns;
     }
 
     // 3) Lowercase extension word right after the dot (`README.` + `md`, `vite.config.` + `ts`,
-    //    `Button.` + `svelte`, or `schema.v2.` + `graphql` on multi-dot prefixes)
+    //    `Button.` + `svelte`, `schema.v2.` + `graphql`)
     if (/^[a-z][a-z0-9]*$/.test(headNoLine)) {
+      if (tailHasKnownExt || tailIsDot) return false;
+      if (tailIsKnownFile) {
+        return DOC_EXTENSIONS.has(headNoLine);
+      }
+      if (tailHasPlausibleExt && !hasMultiDotQualifier) return false;
       if (hasKnownExtensionStrict(cleanTail + headNoLine)) return true;
       if (
-        !tailIsTerminalFile &&
         hasMultiDotQualifier &&
         /^[a-z][a-z0-9]{1,7}$/.test(headNoLine) &&
         !PROSE_STOP_WORDS.has(headNoLine) &&
@@ -820,6 +848,7 @@ function joinRelation(
     const tailPlausible =
       startsNewPathRoot(cleanTail) ||
       cleanTail.includes('/') ||
+      cleanTail === '..' ||
       !cur.trimmed.includes(' ');
     if (!tailPlausible) return 'none';
 
