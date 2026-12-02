@@ -4,7 +4,7 @@ import { NoteSyncController, normalizeTabNoteContent } from './notesSync';
 describe('NoteSyncController', () => {
   it('never flushes when opened cleanly and adopts external updates live', () => {
     const sync = new NoteSyncController('initial note');
-    expect(sync.shouldFlush()).toBe(false);
+    expect(sync.shouldFlush('initial note')).toBe(false);
 
     // Agent updates the note while user has it open without typing
     const res = sync.receiveFromStore('agent updated note', 'initial note');
@@ -14,8 +14,8 @@ describe('NoteSyncController', () => {
     expect(res.cancelPendingSave).toBe(true);
 
     // Still clean after adopting external content: closing/escaping must NOT write back
-    expect(sync.shouldFlush()).toBe(false);
-    expect(sync.isDirty).toBe(false);
+    expect(sync.shouldFlush('agent updated note')).toBe(false);
+    expect(sync.isDirty('agent updated note')).toBe(false);
     expect(sync.syncedContent).toBe('agent updated note');
   });
 
@@ -24,94 +24,70 @@ describe('NoteSyncController', () => {
     const res = sync.receiveFromStore('v1', 'v1');
     expect(res.applyContent).toBe(false);
     expect(res.conflict).toBeNull();
-    expect(sync.shouldFlush()).toBe(false);
+    expect(sync.shouldFlush('v1')).toBe(false);
   });
 
   it('consumes own in-flight save echoes without clobbering continued typing', () => {
     const sync = new NoteSyncController('hello');
 
     // User types "hello world"
-    sync.markLocalEdit('hello world');
-    expect(sync.shouldFlush()).toBe(true);
+    expect(sync.shouldFlush('hello world')).toBe(true);
 
     // Debounce fires and begins IPC save for "hello world"
     const tok1 = sync.beginSave('hello world');
-    expect(sync.shouldFlush()).toBe(false);
+    expect(sync.shouldFlush('hello world')).toBe(false);
 
     // While IPC is in flight, user keeps typing "hello world!"
-    sync.markLocalEdit('hello world!');
-    expect(sync.shouldFlush()).toBe(true);
+    expect(sync.shouldFlush('hello world!')).toBe(true);
 
     // First IPC save completes and updates the store prop to "hello world"
     const echo = sync.receiveFromStore('hello world', 'hello world!');
     expect(echo.applyContent).toBe(false);
     expect(echo.conflict).toBeNull();
     // Newer keystrokes remain dirty and ready to save
-    expect(sync.shouldFlush()).toBe(true);
+    expect(sync.shouldFlush('hello world!')).toBe(true);
 
     sync.settleSave(tok1, 'hello world');
     expect(sync.syncedContent).toBe('hello world');
   });
 
-  it('does not leave dirty stuck true across overlapping in-flight saves', () => {
+  it('never leaves dirty stuck true across overlapping or duplicate-content in-flight saves', () => {
     const sync = new NoteSyncController('a');
 
-    // Rapid consecutive saves (e.g. two checkbox clicks or table cell commits)
-    sync.markLocalEdit('ab');
+    // Two rapid edits plus toggleMode() queuing a duplicate-content token
     const tok1 = sync.beginSave('ab');
-    sync.markLocalEdit('abc');
     const tok2 = sync.beginSave('abc');
+    const tok3 = sync.beginSave('abc');
     expect(sync.pendingSaveContent).toBe('abc');
+    expect(sync.isDirty('abc')).toBe(false);
 
-    // tok1 echoes while tok2 ("abc") is still in flight
-    const echo1 = sync.receiveFromStore('ab', 'abc');
-    expect(echo1.applyContent).toBe(false);
-    expect(echo1.conflict).toBeNull();
-    expect(sync.isDirty).toBe(false);
+    // Even if tok1 fails, tok2/tok3 still cover "abc", so dirty stays false
+    sync.failSave(tok1);
+    expect(sync.isDirty('abc')).toBe(false);
 
-    // tok2 echoes — controller must return cleanly to !dirty
+    // tok2 echoes while tok3("abc") is still in flight
     const echo2 = sync.receiveFromStore('abc', 'abc');
     expect(echo2.applyContent).toBe(false);
     expect(echo2.conflict).toBeNull();
-    expect(sync.isDirty).toBe(false);
-    expect(sync.shouldFlush()).toBe(false);
+    expect(sync.isDirty('abc')).toBe(false);
 
-    sync.settleSave(tok1, 'abc');
-    sync.settleSave(tok2, 'abc');
+    // tok3 completes with identical content (receiveFromStore short-circuits, settleSave cleans up)
+    const echo3 = sync.receiveFromStore('abc', 'abc');
+    expect(echo3.applyContent).toBe(false);
+    sync.settleSave(tok3, 'abc');
+    expect(sync.isDirty('abc')).toBe(false);
+    expect(sync.shouldFlush('abc')).toBe(false);
 
-    // Next external MCP write must sync live without raising a false conflict
+    // Next external MCP write syncs live without raising a false conflict
     const ext = sync.receiveFromStore('agent v4', 'abc');
     expect(ext.applyContent).toBe(true);
     expect(ext.content).toBe('agent v4');
     expect(ext.conflict).toBeNull();
   });
 
-  it('surfaces conflict when external update races an in-flight save and never rolls back syncedContent', () => {
-    const sync = new NoteSyncController('A');
-    sync.markLocalEdit('B');
-    const tok = sync.beginSave('B');
-
-    // External update "C" arrives while "B" is still in flight
-    const res = sync.receiveFromStore('C', 'B');
-    expect(res.applyContent).toBe(false);
-    expect(res.conflict).toBe('C');
-    expect(sync.syncedContent).toBe('C');
-
-    // If tick() settles tok while store is still "C", syncedContent must NOT roll back to "B"
-    sync.settleSave(tok, 'C');
-    expect(sync.syncedContent).toBe('C');
-
-    // A later external update back to "B" must still be noticed (not dropped as a no-op)
-    sync.acceptExternal();
-    const backToB = sync.receiveFromStore('B', 'C');
-    expect(backToB.applyContent).toBe(true);
-    expect(backToB.content).toBe('B');
-  });
-
   it('surfaces a conflict and blocks auto-save when an external update arrives while dirty', () => {
     const sync = new NoteSyncController('v1');
-    sync.markLocalEdit('user draft');
-    expect(sync.shouldFlush()).toBe(true);
+    expect(sync.shouldFlush('user draft')).toBe(true);
 
     // Agent writes before the user's 1s debounce fires
     const res = sync.receiveFromStore('agent rewrite', 'user draft');
@@ -120,48 +96,107 @@ describe('NoteSyncController', () => {
     expect(res.conflict).toBe('agent rewrite');
     expect(sync.externalConflict).toBe('agent rewrite');
     // Critical: closing/auto-save MUST NOT overwrite the agent's update while conflicted
-    expect(sync.shouldFlush()).toBe(false);
+    expect(sync.shouldFlush('user draft')).toBe(false);
 
     // Further typing keeps the conflict banner active and still blocks silent overwrite
-    sync.markLocalEdit('user draft 2');
-    expect(sync.shouldFlush()).toBe(false);
-    expect(sync.externalConflict).toBe('agent rewrite');
+    expect(sync.shouldFlush('user draft 2')).toBe(false);
 
-    // User clicks "Load latest"
-    const loaded = sync.acceptExternal();
-    expect(loaded).toBe('agent rewrite');
+    // User clicks "Load latest" (no racing save -> store already holds "agent rewrite")
+    const loaded = sync.acceptExternal('agent rewrite');
+    expect(loaded).toEqual({ content: 'agent rewrite', mustPersist: false });
     expect(sync.externalConflict).toBeNull();
-    expect(sync.shouldFlush()).toBe(false);
+    expect(sync.shouldFlush('agent rewrite')).toBe(false);
+  });
+
+  it('Load latest persists external content when racing save already overwrote store', () => {
+    const sync = new NoteSyncController('A');
+    const tokB = sync.beginSave('B');
+
+    // External update "C" arrives while "B" is in flight
+    const ext = sync.receiveFromStore('C', 'B');
+    expect(ext.conflict).toBe('C');
+
+    // Racing save "B" completes first and overwrites the store with "B"
+    const echoB = sync.receiveFromStore('B', 'B');
+    expect(echoB.conflict).toBe('C');
+    sync.settleSave(tokB, 'B');
+
+    // User clicks "Load latest": store holds "B" != "C", so mustPersist is true
+    const acc = sync.acceptExternal('B');
+    expect(acc).toEqual({ content: 'C', mustPersist: true });
+    expect(sync.externalConflict).toBeNull();
+
+    // Caller persists "C" back to store
+    const tokC = sync.beginSave('C');
+    const echoC = sync.receiveFromStore('C', 'C');
+    expect(echoC.applyContent).toBe(false);
+    expect(echoC.conflict).toBeNull();
+    sync.settleSave(tokC, 'C');
+    expect(sync.syncedContent).toBe('C');
+    expect(sync.isDirty('C')).toBe(false);
+  });
+
+  it('Load latest before racing save completes queues accepted content behind in-flight save', () => {
+    const sync = new NoteSyncController('A');
+    const tokB = sync.beginSave('B');
+
+    // External update "C" arrives while "B" is in flight
+    const ext = sync.receiveFromStore('C', 'B');
+    expect(ext.conflict).toBe('C');
+
+    // User clicks "Load latest" BEFORE tokB resolves: mustPersist is true & tokB stays tracked
+    const acc = sync.acceptExternal('C');
+    expect(acc).toEqual({ content: 'C', mustPersist: true });
+    const tokC = sync.beginSave('C');
+
+    // Stale tokB resolves first and briefly sets store to "B": recognized as superseded echo!
+    const echoB = sync.receiveFromStore('B', 'C');
+    expect(echoB.applyContent).toBe(false);
+    expect(echoB.conflict).toBeNull();
+    expect(sync.isDirty('C')).toBe(false);
+
+    // tokC resolves next and restores store to "C"
+    const echoC = sync.receiveFromStore('C', 'C');
+    expect(echoC.applyContent).toBe(false);
+    expect(echoC.conflict).toBeNull();
+    sync.settleSave(tokC, 'C');
+    expect(sync.syncedContent).toBe('C');
+    expect(sync.isDirty('C')).toBe(false);
+  });
+
+  it('never rolls back syncedContent when settleSave runs after a newer external write', () => {
+    const sync = new NoteSyncController('A');
+    const tokB = sync.beginSave('B');
+
+    // External update "C" lands before tick() settles tokB
+    sync.receiveFromStore('C', 'B');
+    sync.settleSave(tokB, 'C');
+    expect(sync.syncedContent).toBe('C');
+
+    const acc = sync.acceptExternal('C');
+    expect(acc).toEqual({ content: 'C', mustPersist: false });
+    const backToB = sync.receiveFromStore('B', 'C');
+    expect(backToB.applyContent).toBe(true);
+    expect(backToB.content).toBe('B');
   });
 
   it('allows explicit keepLocal resolution on conflict', () => {
     const sync = new NoteSyncController('v1');
-    sync.markLocalEdit('user edit');
     sync.receiveFromStore('agent edit', 'user edit');
-    expect(sync.shouldFlush()).toBe(false);
+    expect(sync.shouldFlush('user edit')).toBe(false);
 
     sync.keepLocal();
     expect(sync.externalConflict).toBeNull();
-    expect(sync.shouldFlush()).toBe(true);
+    expect(sync.shouldFlush('user edit')).toBe(true);
   });
 
-  it('restores dirty state if an IPC save fails', () => {
+  it('restores dirty automatically if an IPC save fails', () => {
     const sync = new NoteSyncController('v1');
-    sync.markLocalEdit('v2');
     const tok = sync.beginSave('v2');
-    expect(sync.shouldFlush()).toBe(false);
+    expect(sync.shouldFlush('v2')).toBe(false);
 
-    sync.failSave(tok, 'v2');
-    expect(sync.shouldFlush()).toBe(true);
-  });
-
-  it('clears dirty when user reverts back to synced content', () => {
-    const sync = new NoteSyncController('original');
-    sync.markLocalEdit('original x');
-    expect(sync.shouldFlush()).toBe(true);
-
-    sync.markLocalEdit('original');
-    expect(sync.shouldFlush()).toBe(false);
+    sync.failSave(tok);
+    expect(sync.shouldFlush('v2')).toBe(true);
   });
 
   it('normalizes whitespace-only tab notes consistently with store null representation', () => {
@@ -169,12 +204,11 @@ describe('NoteSyncController', () => {
     expect(normalizeTabNoteContent('keep me')).toBe('keep me');
 
     const sync = new NoteSyncController('old');
-    sync.markLocalEdit(normalizeTabNoteContent('   '));
     const tok = sync.beginSave(normalizeTabNoteContent('   '));
     const echo = sync.receiveFromStore('', normalizeTabNoteContent('   '));
     expect(echo.applyContent).toBe(false);
     expect(echo.conflict).toBeNull();
-    expect(sync.shouldFlush()).toBe(false);
+    expect(sync.shouldFlush(normalizeTabNoteContent('   '))).toBe(false);
     sync.settleSave(tok, '');
   });
 });

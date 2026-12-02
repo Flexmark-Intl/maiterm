@@ -1,21 +1,11 @@
 /**
  * Dirty-tracked external synchronization controller for NotesPanel (tab & workspace notes).
  *
- * Why this exists:
- * Previously, NotesPanel copied workspace notes into local `wsValue` once on open and never
- * synced subsequent external updates (e.g. MCP `writeWorkspaceNote`), while unconditionally
- * saving `wsValue` on auto-save timers, Escape, Close, Back-to-list, and Preview/Edit toggle.
- * Opening a note while an agent edited it silently clobbered the agent's changes with old text.
- * Tab notes had a narrower form of the same bug: external updates re-triggered the debounced
- * auto-save effect and Close/Escape saved even when untouched.
- *
- * With this controller:
- * - Only explicit user edits mark the buffer dirty and arm the save timer.
- * - Clean buffers adopt external store updates immediately without scheduling a save.
- * - Our own in-flight saves are matched on echo so continued typing never triggers a false
- *   conflict or gets clobbered.
- * - If an external update arrives while the user has unsaved local edits, auto-save is cancelled
- *   and a conflict state is surfaced so neither side is silently overwritten.
+ * Invariant: `isDirty(local)` is derived directly from `local !== targetContent`, where
+ * `targetContent` is the latest in-flight local save's content if any save is in flight, or
+ * `lastSyncedContent` otherwise. Because `dirty` is never stored as a separate mutable flag,
+ * overlapping saves, failed saves, mode toggles, and revert-to-original edits can never leave
+ * `dirty` out of sync with the editor buffer.
  */
 
 export interface SaveToken {
@@ -29,8 +19,18 @@ export interface ExternalSyncResult {
   content: string;
   /** Cancel any pending debounced auto-save timer. */
   cancelPendingSave: boolean;
-  /** Non-null when an external update arrived while local edits were unsaved. */
+  /** Non-null when an external update arrived while local edits were unsaved or in flight. */
   conflict: string | null;
+}
+
+export interface AcceptExternalResult {
+  content: string;
+  /**
+   * True when a racing in-flight local save either already overwrote the store or is still in
+   * flight to overwrite it — caller must persist `content` via `beginSave(content)` so the
+   * accepted external version wins in FIFO IPC order instead of being silently reverted.
+   */
+  mustPersist: boolean;
 }
 
 export function normalizeTabNoteContent(content: string): string {
@@ -39,17 +39,12 @@ export function normalizeTabNoteContent(content: string): string {
 
 export class NoteSyncController {
   private lastSyncedContent: string;
-  private dirty = false;
   private conflict: string | null = null;
   private inFlight: SaveToken[] = [];
   private nextTokenId = 1;
 
   constructor(initialContent: string) {
     this.lastSyncedContent = initialContent;
-  }
-
-  get isDirty(): boolean {
-    return this.dirty;
   }
 
   get externalConflict(): string | null {
@@ -65,33 +60,32 @@ export class NoteSyncController {
     return this.inFlight.length > 0 ? this.inFlight[this.inFlight.length - 1].content : null;
   }
 
-  /** Reset state when switching to a different note or reopening from the store. */
-  reset(content: string): void {
-    this.lastSyncedContent = content;
-    this.dirty = false;
-    this.conflict = null;
-    this.inFlight = [];
+  /** Content that will be stored once all currently in-flight local saves complete. */
+  private get targetContent(): string {
+    return this.pendingSaveContent ?? this.lastSyncedContent;
   }
 
-  /** Record a user edit to the local buffer (pass normalized store representation). */
-  markLocalEdit(normalizedLocalContent: string): void {
-    if (this.conflict !== null) {
-      this.dirty = true;
-      return;
-    }
-    this.dirty = normalizedLocalContent !== this.lastSyncedContent || this.inFlight.length > 0;
+  /** Derived: true iff the local buffer diverges from what is synced or already in flight. */
+  isDirty(normalizedLocalContent: string): boolean {
+    return normalizedLocalContent !== this.targetContent;
   }
 
   /** True only when there are unsaved local edits and no unresolved external conflict. */
-  shouldFlush(): boolean {
-    return this.dirty && this.conflict === null;
+  shouldFlush(normalizedLocalContent: string): boolean {
+    return this.conflict === null && this.isDirty(normalizedLocalContent);
+  }
+
+  /** Reset state when switching to a different note or reopening from the store. */
+  reset(content: string): void {
+    this.lastSyncedContent = content;
+    this.conflict = null;
+    this.inFlight = [];
   }
 
   /** Begin persisting `normalizedContent`; returns a token for `settleSave` / `failSave`. */
   beginSave(normalizedContent: string): SaveToken {
     const token: SaveToken = { id: this.nextTokenId++, content: normalizedContent };
     this.inFlight.push(token);
-    this.dirty = false;
     return token;
   }
 
@@ -110,12 +104,9 @@ export class NoteSyncController {
     }
   }
 
-  /** Restore dirty state if the IPC save failed so the user's edit is not silently lost. */
-  failSave(token: SaveToken, normalizedLocalContent: string): void {
+  /** Remove a failed save token; `isDirty(local)` automatically reflects unsaved edits. */
+  failSave(token: SaveToken): void {
     this.inFlight = this.inFlight.filter(t => t.id !== token.id);
-    if (normalizedLocalContent !== this.lastSyncedContent) {
-      this.dirty = true;
-    }
   }
 
   /**
@@ -132,21 +123,12 @@ export class NoteSyncController {
       };
     }
 
-    // Consume echo of one of our own in-flight saves without clobbering newer typing.
+    // Consume echo of one of our own in-flight saves without clobbering newer typing or
+    // dismissing an existing conflict surfaced while it was in flight.
     const matchIdx = this.inFlight.findIndex(t => t.content === incoming);
     if (matchIdx !== -1) {
       this.inFlight.splice(0, matchIdx + 1);
       this.lastSyncedContent = incoming;
-      const latestPending = this.pendingSaveContent;
-      if (normalizedLocalContent === incoming && latestPending === null) {
-        this.dirty = false;
-      } else if (
-        !this.dirty &&
-        normalizedLocalContent !== incoming &&
-        latestPending !== normalizedLocalContent
-      ) {
-        this.dirty = true;
-      }
       return {
         applyContent: false,
         content: normalizedLocalContent,
@@ -155,11 +137,14 @@ export class NoteSyncController {
       };
     }
 
+    // Check dirty BEFORE advancing `lastSyncedContent` so we know whether the user had
+    // unsaved edits relative to the previous synced/in-flight state.
+    const hadLocalEdits = this.isDirty(normalizedLocalContent) || this.inFlight.length > 0;
+
     // Genuine external update (e.g. MCP agent write).
     this.lastSyncedContent = incoming;
 
     if (normalizedLocalContent === incoming && this.inFlight.length === 0) {
-      this.dirty = false;
       this.conflict = null;
       return {
         applyContent: false,
@@ -169,7 +154,7 @@ export class NoteSyncController {
       };
     }
 
-    if (!this.dirty && this.conflict === null && this.inFlight.length === 0) {
+    if (!hadLocalEdits && this.conflict === null) {
       return {
         applyContent: true,
         content: incoming,
@@ -188,19 +173,23 @@ export class NoteSyncController {
     };
   }
 
-  /** User chose "Load latest": discard local edits and adopt the latest external version. */
-  acceptExternal(): string {
+  /**
+   * User chose "Load latest": discard local edits and adopt the latest external version.
+   * Keeps any still-in-flight local save tokens intact so their stale echoes are recognized as
+   * superseded when `mustPersist` queues the accepted external content right behind them.
+   */
+  acceptExternal(currentStoreContent: string): AcceptExternalResult {
     const latest = this.conflict ?? this.lastSyncedContent;
-    this.lastSyncedContent = latest;
-    this.dirty = false;
+    const mustPersist = latest !== currentStoreContent || this.inFlight.length > 0;
     this.conflict = null;
-    this.inFlight = [];
-    return latest;
+    if (!mustPersist) {
+      this.lastSyncedContent = latest;
+    }
+    return { content: latest, mustPersist };
   }
 
-  /** User chose "Keep mine": clear conflict and mark dirty so caller can immediately save. */
+  /** User chose "Keep mine": clear conflict so caller can immediately persist local edits. */
   keepLocal(): void {
     this.conflict = null;
-    this.dirty = true;
   }
 }

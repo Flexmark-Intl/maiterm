@@ -187,33 +187,31 @@
   }
 
   function onTabInput() {
-    tabSync.markLocalEdit(normalizeTabNoteContent(value));
     clearSaveTimer();
-    if (tabSync.shouldFlush()) {
+    if (tabSync.shouldFlush(normalizeTabNoteContent(value))) {
       saveTimer = setTimeout(() => flushTabSave(), 1000);
     }
   }
 
   function onWsInput() {
-    wsSync.markLocalEdit(wsValue);
     clearWsSaveTimer();
-    if (wsSync.shouldFlush()) {
+    if (wsSync.shouldFlush(wsValue)) {
       wsSaveTimer = setTimeout(() => flushWsSave(), 1000);
     }
   }
 
   function flushTabSave(force = false) {
     clearSaveTimer();
-    if (!force && !tabSync.shouldFlush()) return;
     const content = untrack(() => value);
     const normalized = normalizeTabNoteContent(content);
+    if (!force && !tabSync.shouldFlush(normalized)) return;
     const token = tabSync.beginSave(normalized);
     void workspacesStore
       .setTabNotes(workspaceId, paneId, tabId, normalized || null)
       .then(() => tick())
       .then(
         () => tabSync.settleSave(token, notes ?? ''),
-        () => tabSync.failSave(token, normalizeTabNoteContent(value))
+        () => tabSync.failSave(token)
       );
   }
 
@@ -221,8 +219,8 @@
     clearWsSaveTimer();
     const noteId = untrack(() => editingNoteId);
     if (!noteId) return;
-    if (!force && !wsSync.shouldFlush()) return;
     const content = untrack(() => wsValue);
+    if (!force && !wsSync.shouldFlush(content)) return;
     const m = untrack(() => wsMode);
     lastSyncedWsMode = m;
     const token = wsSync.beginSave(content);
@@ -236,7 +234,7 @@
           }
         },
         () => {
-          if (editingNoteId === noteId) wsSync.failSave(token, wsValue);
+          if (editingNoteId === noteId) wsSync.failSave(token);
         }
       );
   }
@@ -244,12 +242,21 @@
   function acceptExternalConflict() {
     if (scope === 'tab') {
       clearSaveTimer();
-      value = tabSync.acceptExternal();
+      const { content, mustPersist } = tabSync.acceptExternal(notes ?? '');
+      value = content;
       tabConflict = null;
+      if (mustPersist) {
+        flushTabSave(true);
+      }
     } else {
       clearWsSaveTimer();
-      wsValue = wsSync.acceptExternal();
+      const currentStore = editingNote?.content ?? '';
+      const { content, mustPersist } = wsSync.acceptExternal(currentStore);
+      wsValue = content;
       wsConflict = null;
+      if (mustPersist) {
+        flushWsSave(true);
+      }
     }
   }
 
@@ -320,7 +327,7 @@
         return;
       }
       lastSyncedWsMode = wsMode;
-      if (wsSync.shouldFlush()) {
+      if (wsSync.shouldFlush(wsValue)) {
         flushWsSave();
       } else {
         // Persist the mode change alongside the latest in-flight or synced content so toggling
@@ -338,7 +345,7 @@
               }
             },
             () => {
-              if (editingNoteId === noteId) wsSync.failSave(token, wsValue);
+              if (editingNoteId === noteId) wsSync.failSave(token);
             }
           );
       }
@@ -397,11 +404,9 @@
       const idx = parseInt(checkbox.dataset.index, 10);
       if (scope === 'tab') {
         value = handleCheckboxToggle(value, idx);
-        tabSync.markLocalEdit(normalizeTabNoteContent(value));
         flushTabSave();
       } else {
         wsValue = handleCheckboxToggle(wsValue, idx);
-        wsSync.markLocalEdit(wsValue);
         flushWsSave();
       }
       return;
@@ -432,11 +437,9 @@
   function commitSrc(next: string) {
     if (scope === 'tab') {
       value = next;
-      tabSync.markLocalEdit(normalizeTabNoteContent(value));
       flushTabSave();
     } else {
       wsValue = next;
-      wsSync.markLocalEdit(wsValue);
       flushWsSave();
     }
   }
@@ -577,7 +580,7 @@
       .then(() => tick())
       .then(
         () => tabSync.settleSave(token, notes ?? ''),
-        () => tabSync.failSave(token, normalizeTabNoteContent(value))
+        () => tabSync.failSave(token)
       );
     confirmingTabClear = false;
     if (mode === 'render') {
@@ -589,11 +592,11 @@
 
   async function moveTabNoteToWorkspace() {
     if (!value.trim()) return;
-    clearSaveTimer();
     const contentToMove = value;
     const modeToMove = mode !== 'source' ? mode : null;
     const created = await workspacesStore.addWorkspaceNote(workspaceId, contentToMove, modeToMove);
     if (!created) return;
+    clearSaveTimer();
     value = '';
     tabSync.keepLocal();
     tabConflict = null;
@@ -603,7 +606,7 @@
       await tick();
       tabSync.settleSave(token, notes ?? '');
     } catch {
-      tabSync.failSave(token, normalizeTabNoteContent(value));
+      tabSync.failSave(token);
       return;
     }
     if (mode === 'render') {
