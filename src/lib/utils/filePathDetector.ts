@@ -638,13 +638,14 @@ function joinRelation(
     if (/[a-zA-Z][a-zA-Z0-9+.\-]*:\/\//.test(cleanTail)) return false;
     if (/[a-zA-Z][a-zA-Z0-9+.\-]*:\/\//.test(headToken)) return false;
     // Parent/current-directory wrap right before `/` (`../../src/app.ts`, `../src/app.ts`,
-    // `/Users/me/proj/../other/file.ts`, `/Users/me/proj/./other/file.ts`). Require a valid
+    // `/Users/me/proj/../other/file.ts:42:5`, `/Users/me/proj/./other/file.ts`). Require a valid
     // path character right after `/` (never `//`, `/*`, `/=`, `/<tag>`, or bare `/`).
+    const strippedHead = stripTrailingForCheck(headToken);
     if (
       (cleanTail === '..' || cleanTail.endsWith('/..') || cleanTail.endsWith('/.')) &&
       /^\/[\p{L}\p{N}_.@~+\-]/u.test(headToken) &&
-      !DISALLOWED_PATH_CHARS_RE.test(headToken) &&
-      !isCommonAbsoluteRoot(headToken)
+      !DISALLOWED_PATH_CHARS_RE.test(strippedHead) &&
+      !isCommonAbsoluteRoot(strippedHead)
     ) {
       return true;
     }
@@ -675,8 +676,8 @@ function joinRelation(
     const tailDotSeg = tailLastDot > 0 ? tailBase.slice(tailLastDot + 1).toLowerCase() : '';
     const hasMultiDotQualifier =
       tailLastDot > 0 && (MULTI_DOT_SEGMENTS.has(tailDotSeg) || /^v\d+$/.test(tailDotSeg));
-    const tailHasDirDotSuffix =
-      tailLastDot > 0 && DIR_DOT_SUFFIXES.has(tailDotSeg) && !MULTI_DOT_SEGMENTS.has(tailDotSeg);
+    const tailEndsWithDirDot = tailLastDot > 0 && DIR_DOT_SUFFIXES.has(tailDotSeg);
+    const tailHasDirDotSuffix = tailEndsWithDirDot && !MULTI_DOT_SEGMENTS.has(tailDotSeg);
 
     const tailHasKnownExt = hasKnownExtensionStrict(tailWithoutDot);
     const tailIsKnownFile = isKnownFilenameStrict(tailWithoutDot);
@@ -686,7 +687,7 @@ function joinRelation(
     // 1) Dotted directory continuation (`com.aiterm.` + `app/...` / `dev/...`,
     //    `com.apple.` + `Safari/cache.json`, `v20.18.` + `1/bin/node`, `MyApp.` + `app/Contents/...`)
     if (headToken.includes('/')) {
-      if (tailHasKnownExt || tailIsKnownFile || tailIsDot) return false;
+      if (tailHasKnownExt || tailIsKnownFile || tailIsDot || tailEndsWithDirDot) return false;
       const headSlash = headToken.indexOf('/');
       const headFirstSeg = headSlash > 0 ? headToken.slice(0, headSlash) : '';
       if (!headFirstSeg || headFirstSeg.includes(':')) return false;
@@ -720,10 +721,15 @@ function joinRelation(
       hasKnownExtension(cleanTail + headNoLine)
     ) {
       const headFirstDotSeg = headNoLine.slice(0, headNoLine.indexOf('.')).toLowerCase();
+      const isTwoSegReverseDnsLog =
+        isReverseDns &&
+        tailFirstDot === tailLastDot &&
+        DIR_DOT_SUFFIXES.has(headFirstDotSeg) &&
+        /\.(?:log|txt|conf|cfg|ini|xml)$/i.test(headNoLine);
       const headStartsMultiDot =
         MULTI_DOT_SEGMENTS.has(headFirstDotSeg) ||
         /^v\d+$/.test(headFirstDotSeg) ||
-        (isReverseDns && DIR_DOT_SUFFIXES.has(headFirstDotSeg));
+        isTwoSegReverseDnsLog;
       if (isNumericVersion && /^\d+\./.test(headNoLine)) {
         return true;
       }
@@ -738,14 +744,14 @@ function joinRelation(
     if (/^[a-z][a-z0-9]*$/.test(headNoLine)) {
       if (tailHasDirDotSuffix) return false;
       if (tailHasKnownExt) {
+        return hasMultiDotQualifier && (headNoLine === 'ts' || headNoLine === 'js');
+      }
+      if (tailIsDot) {
         return (
-          hasMultiDotQualifier &&
+          (!tailHasPlausibleExt || hasMultiDotQualifier) &&
           !COMMAND_LIKE_EXTS.has(headNoLine) &&
           hasKnownExtensionStrict(cleanTail + headNoLine)
         );
-      }
-      if (tailIsDot) {
-        return !COMMAND_LIKE_EXTS.has(headNoLine) && hasKnownExtensionStrict(cleanTail + headNoLine);
       }
       if (tailIsKnownFile) {
         return KNOWN_FILE_EXTS.has(headNoLine);

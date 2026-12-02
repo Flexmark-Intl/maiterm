@@ -1995,4 +1995,44 @@ describe('detectFileLinks', () => {
       }
     }
   });
+
+  // --- Regression tests for Round 14 code review findings ---
+
+  it('handles parent-dir wraps with :line/punctuation and guards extended dotfiles, completed reverse-DNS dirs, and non-ts/js .css/.svelte tails (Round 14)', () => {
+    const stitchCases: Array<[string, string, string]> = [
+      ['See /Users/me/proj/..', '/other/file.ts:42:5', '/Users/me/proj/../other/file.ts'],
+      ['See /Users/me/proj/..', '/other/file.ts, then test.', '/Users/me/proj/../other/file.ts'],
+      ['Error in /Users/me/proj/.', '/other/file.ts:', '/Users/me/proj/./other/file.ts'],
+      ['Check `/Users/me/proj/..', '/other/file.ts`', '/Users/me/proj/../other/file.ts'],
+    ];
+    for (const [line1, line2, expected] of stitchCases) {
+      const cols = line1.length;
+      const buf = makeBuffer([line1, line2], cols);
+      for (const lineNum of [1, 2]) {
+        expect(detectFileLinks(buf, lineNum, cols).map((l) => l.text)).toEqual([expected]);
+      }
+    }
+
+    const sepCases: Array<[string, string, string[], string[]]> = [
+      // #1 related: `/tmp.` after `/.` must stay separate
+      ['Check /Users/me/proj/.', '/tmp. is writable', ['/Users/me/proj/'], ['/tmp']],
+      // #2: Dotfile with plausible non-allowlisted extension (`.settings.plist.`) + `json`
+      ['Check /Users/me/app/.settings.plist.', 'json is preferred.', ['/Users/me/app/.settings.plist'], []],
+      // #3: Completed reverse-DNS bundle IDs + `app.ts`
+      ['Check /Users/me/dir/com.aiterm.dev.', 'app.ts was updated.', ['/Users/me/dir/com.aiterm.dev'], ['app.ts']],
+      ['Check /Users/me/dir/com.example.backend.', 'app.ts handles routing.', ['/Users/me/dir/com.example.backend'], ['app.ts']],
+      // Nit: `.css.` + `html`, `.svelte.` + `css`
+      ['Check src/styles.css.', 'html was updated.', ['src/styles.css'], []],
+      ['Check src/App.svelte.', 'css is scoped.', ['src/App.svelte'], []],
+      // Pre-existing: Completed reverse-DNS dir-suffix paths (`com.aiterm.app.`) + relative paths
+      ['Check /Users/me/dir/com.aiterm.app.', 'app/routes/page.tsx was updated.', ['/Users/me/dir/com.aiterm.app'], ['app/routes/page.tsx']],
+      ['Check /Users/me/dir/com.aiterm.app.', 'client/App.tsx was updated.', ['/Users/me/dir/com.aiterm.app'], ['client/App.tsx']],
+    ];
+    for (const [line1, line2, exp1, exp2] of sepCases) {
+      const cols = line1.length;
+      const buf = makeBuffer([line1, line2], cols);
+      expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual(exp1);
+      expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(exp2);
+    }
+  });
 });
