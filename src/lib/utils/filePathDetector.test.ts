@@ -2291,16 +2291,39 @@ describe('detectFileLinks', () => {
       ['Check /Users/me/dir/org.example.v2.dev.', 'config.json was updated.', ['/Users/me/dir/org.example.v2.dev'], ['config.json']],
       ['Check /Users/me/dir/org.example.server.dev.', 'go build', ['/Users/me/dir/org.example.server.dev'], []],
       ['Check /Users/me/dir/io.example.client.dev.', 'go build', ['/Users/me/dir/io.example.client.dev'], []],
-      // Pre-existing: Single-dot hidden directory names (`.git.`, `.noindex.`) stay dir-dot in Branch 3
+      // Pre-existing: Single-dot hidden directory names (`.git.`, `.noindex.`, `.bundle.`, `.dev.`, `.d.`) stay dir-dot in Branch 3
       ['Check /Users/me/proj/.git.', 'md files are skipped.', ['/Users/me/proj/.git'], []],
       ['Check /Users/me/proj/.git.', 'json files are skipped.', ['/Users/me/proj/.git'], []],
       ['Check /Users/me/proj/.noindex.', 'md files are skipped.', ['/Users/me/proj/.noindex'], []],
+      ['Check /Users/me/proj/.bundle.', 'md files are skipped.', ['/Users/me/proj/.bundle'], []],
+      ['Check /Users/me/proj/.bundle.', 'json files are skipped.', ['/Users/me/proj/.bundle'], []],
+      ['Check /Users/me/proj/.dev.', 'md files are skipped.', ['/Users/me/proj/.dev'], []],
+      ['Check /Users/me/proj/.d.', 'md files are skipped.', ['/Users/me/proj/.d'], []],
+      // Round 21: 4+ segment multi-dot filenames with interior FILE_ONLY_QUALIFIERS must not glue in Branch 1
+      ['Check src/app.dev.config.local.', 'client/App.tsx was updated.', ['src/app.dev.config.local'], ['client/App.tsx']],
+      ['Check src/app.dev.config.local.', 'app/routes/page.tsx was updated.', ['src/app.dev.config.local'], ['app/routes/page.tsx']],
+      ['Check src/org.auth.config.local.', 'client/App.tsx was updated.', ['src/org.auth.config.local'], ['client/App.tsx']],
     ];
     for (const [line1, line2, exp1, exp2] of sepCases) {
       const cols = line1.length;
       const buf = makeBuffer([line1, line2], cols);
       expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual(exp1);
       expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(exp2);
+    }
+
+    const r21StitchCases: Array<[string, string, string]> = [
+      ['Check src/app.dev.config.local.', 'ts for details', 'src/app.dev.config.local.ts'],
+      ['Check src/org.auth.config.local.', 'ts for details', 'src/org.auth.config.local.ts'],
+      ['Check src/app.auth.config.prod.', 'json for details', 'src/app.auth.config.prod.json'],
+      ['Check src/app.auth.test.local.', 'ts for details', 'src/app.auth.test.local.ts'],
+      ['Check src/app.dev.config.local.', 'dev.ts for details', 'src/app.dev.config.local.dev.ts'],
+    ];
+    for (const [line1, line2, expected] of r21StitchCases) {
+      const cols = line1.length;
+      const buf = makeBuffer([line1, line2], cols);
+      for (const lineNum of [1, 2]) {
+        expect(detectFileLinks(buf, lineNum, cols).map((l) => l.text)).toEqual([expected]);
+      }
     }
   });
 });

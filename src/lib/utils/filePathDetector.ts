@@ -71,12 +71,15 @@ const DOMAIN_OR_STEM_TLDS = new Set(['org', 'net']);
 /** Reverse-DNS TLD prefixes that also occur as filename stems (`app.php`, `dev.tf`), requiring 2+ dots */
 const EXTRA_REVERSE_DNS_TLDS = new Set(['io', 'dev', 'app', 'co', 'me', 'ai']);
 
-/** Unambiguous code qualifiers after `org.`/`net.`/`app.`/`dev.` stems (distinguishes `net.test.` from `org.example.`) */
-const STEM_CODE_QUALIFIERS = new Set([
+/** Unambiguous filename-only qualifiers (never reverse-DNS subpackages) */
+const FILE_ONLY_QUALIFIERS = new Set([
   'config', 'module', 'test', 'spec', 'e2e', 'stories', 'story', 'min', 'types', 'type',
   'd', 'svelte', 'css', 'cjs', 'mjs', 'esm', 'umd', 'iife', 'rc', 'gen', 'generated',
-  'mock', 'stub', 'bench', 'snapshot', 'snap', 'bundle', 'server', 'client',
+  'mock', 'stub', 'bench', 'snapshot', 'snap', 'bundle',
 ]);
+
+/** Unambiguous code qualifiers after `org.`/`net.`/`app.`/`dev.` stems (distinguishes `net.test.` from `org.example.`) */
+const STEM_CODE_QUALIFIERS = new Set([...FILE_ONLY_QUALIFIERS, 'server', 'client']);
 
 /** Distribution artifact qualifiers allowed directly after a numeric version (`dist/app.1.2.min.js`) */
 const VERSION_ARTIFACT_SEGMENTS = new Set(['min', 'esm', 'cjs', 'mjs', 'umd', 'iife', 'bundle', 'd']);
@@ -685,26 +688,23 @@ function joinRelation(
     const tailFirstDot = tailBase.indexOf('.');
     const tailFirstSeg = tailFirstDot > 0 ? tailBase.slice(0, tailFirstDot) : '';
     const tailSecondDot = tailFirstDot > 0 ? tailBase.indexOf('.', tailFirstDot + 1) : -1;
-    const tailSecondSeg =
-      tailFirstDot > 0
-        ? (tailSecondDot === -1
-            ? tailBase.slice(tailFirstDot + 1)
-            : tailBase.slice(tailFirstDot + 1, tailSecondDot)
-          ).toLowerCase()
-        : '';
+    const tailRestSegs =
+      tailFirstDot > 0 ? tailBase.slice(tailFirstDot + 1).toLowerCase().split('.') : [];
+    const tailSecondSeg = tailRestSegs[0] ?? '';
     const tailLastDot = tailBase.lastIndexOf('.');
     const tailDotSeg = tailLastDot > 0 ? tailBase.slice(tailLastDot + 1).toLowerCase() : '';
     const tailDirSeg = tailLastDot >= 0 ? tailBase.slice(tailLastDot + 1).toLowerCase() : '';
+    const isNumericVersion = /\.\d+$/.test(tailBase);
+    const tailEndsWithDirDot = tailLastDot >= 0 && DIR_DOT_SUFFIXES.has(tailDirSeg);
+    const tailLastIsMultiDot =
+      tailLastDot > 0 && (MULTI_DOT_SEGMENTS.has(tailDotSeg) || /^v\d+$/.test(tailDotSeg));
     const isStemCodeOrVersion =
       STEM_CODE_QUALIFIERS.has(tailSecondSeg) ||
       /^v\d+$/.test(tailSecondSeg) ||
       /^\d+$/.test(tailSecondSeg) ||
       STEM_CODE_QUALIFIERS.has(tailDotSeg) ||
-      /^v\d+$/.test(tailDotSeg);
-    const isNumericVersion = /\.\d+$/.test(tailBase);
-    const tailEndsWithDirDot = tailLastDot >= 0 && DIR_DOT_SUFFIXES.has(tailDirSeg);
-    const tailLastIsMultiDot =
-      tailLastDot > 0 && (MULTI_DOT_SEGMENTS.has(tailDotSeg) || /^v\d+$/.test(tailDotSeg));
+      /^v\d+$/.test(tailDotSeg) ||
+      (tailLastIsMultiDot && tailRestSegs.some((seg) => FILE_ONLY_QUALIFIERS.has(seg)));
 
     // Mutually exclusive classification of `tailBase` so rules never collide across overlapping flags.
     type TailKind =
@@ -727,12 +727,12 @@ function joinRelation(
     let tailKind: TailKind;
     if (tailHasKnownExt) tailKind = 'known-ext';
     else if (tailIsKnownFile) tailKind = 'known-file';
-    else if (tailEndsWithDirDot && !MULTI_DOT_SEGMENTS.has(tailDirSeg)) tailKind = 'dir-dot';
+    else if (tailEndsWithDirDot && (tailLastDot === 0 || !MULTI_DOT_SEGMENTS.has(tailDirSeg))) tailKind = 'dir-dot';
     else if (tailIsDot) tailKind = 'dotfile';
     else if (isNumericVersion) tailKind = 'numeric-version';
     else if (isReverseDns) tailKind = 'reverse-dns';
     else if (tailLastIsMultiDot) tailKind = 'multi-dot';
-    else if (tailHasPlausibleExt) tailKind = 'other-ext';
+    else if (tailHasPlausibleExt || tailBase.includes('.')) tailKind = 'other-ext';
     else tailKind = 'plain';
 
     // 1) Dotted directory continuation (`com.aiterm.` + `app/...` / `dev/...`,
