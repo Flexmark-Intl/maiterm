@@ -520,13 +520,14 @@ pub fn run() {
                         }
                     }
                 }
-                if data
+                let has_claude_accounts = data
                     .preferences
                     .managed_accounts
                     .iter()
-                    .any(|a| a.runtime == accounts::Runtime::Claude.slug())
-                {
-                    accounts::spawn_claude_trust_sync();
+                    .any(|a| a.runtime == accounts::Runtime::Claude.slug());
+                drop(data);
+                if has_claude_accounts || accounts::user_claude_root().is_some() {
+                    accounts::sync_claude_project_trust_for_home();
                 }
             }
 

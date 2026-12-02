@@ -37,6 +37,14 @@ impl Homes {
     pub fn real() -> Option<Self> {
         let home = dirs::home_dir()?;
         let mut claude_json = vec![home.join(".claude.json")];
+        if let Some(own) = crate::accounts::user_claude_root() {
+            let p = own.join(".claude.json");
+            let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            let home_canon = fs::canonicalize(&claude_json[0]).unwrap_or_else(|_| claude_json[0].clone());
+            if canon != home_canon && fs::metadata(&p).is_ok_and(|m| m.is_file()) {
+                claude_json.push(p);
+            }
+        }
         let mut claude_history = vec![home.join(".claude/history.jsonl")];
         // Account roots hold their OWN `.claude.json` and `history.jsonl` (accounts/mod.rs: the
         // rest is symlinked to ~/.claude, which is already covered).
@@ -493,33 +501,38 @@ fn claude(h: &Homes, old: &Path, new: &Path, r: &mut AgentReport) {
     }
 
     let mut trust_files = 0;
-    for f in &h.claude_json {
-        let res = update_json(f, |v| {
-            let mut n = v.get_mut("projects").and_then(Value::as_object_mut).map_or(0, |m| rekey(m, old, new));
-            if let Some(repos) = v.get_mut("githubRepoPaths").and_then(Value::as_object_mut) {
-                for list in repos.values_mut().filter_map(Value::as_array_mut) {
-                    for p in list.iter_mut() {
-                        if let Some(rb) = p.as_str().and_then(|s| rebase(s, old, new)) {
-                            if p.as_str() != Some(rb.as_str()) {
-                                *p = Value::String(rb);
-                                n += 1;
+    {
+        // Serialize against `accounts::sync_claude_project_trust` so an unlocked read pass cannot
+        // observe a half-migrated set of `.claude.json` files and resurrect the old path.
+        let _trust_sync = crate::accounts::claude_trust_sync_lock();
+        for f in &h.claude_json {
+            let res = update_json(f, |v| {
+                let mut n = v.get_mut("projects").and_then(Value::as_object_mut).map_or(0, |m| rekey(m, old, new));
+                if let Some(repos) = v.get_mut("githubRepoPaths").and_then(Value::as_object_mut) {
+                    for list in repos.values_mut().filter_map(Value::as_array_mut) {
+                        for p in list.iter_mut() {
+                            if let Some(rb) = p.as_str().and_then(|s| rebase(s, old, new)) {
+                                if p.as_str() != Some(rb.as_str()) {
+                                    *p = Value::String(rb);
+                                    n += 1;
+                                }
                             }
                         }
+                        let mut seen = vec![];
+                        list.retain(|p| {
+                            let keep = !seen.contains(p);
+                            seen.push(p.clone());
+                            keep
+                        });
                     }
-                    let mut seen = vec![];
-                    list.retain(|p| {
-                        let keep = !seen.contains(p);
-                        seen.push(p.clone());
-                        keep
-                    });
                 }
+                n > 0
+            });
+            match res {
+                Ok(true) => trust_files += 1,
+                Ok(false) => {}
+                Err(e) => r.warnings.push(format!("Claude: couldn't update {}: {e}", f.display())),
             }
-            n > 0
-        });
-        match res {
-            Ok(true) => trust_files += 1,
-            Ok(false) => {}
-            Err(e) => r.warnings.push(format!("Claude: couldn't update {}: {e}", f.display())),
         }
     }
     if trust_files > 0 {

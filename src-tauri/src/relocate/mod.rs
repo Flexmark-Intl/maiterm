@@ -107,7 +107,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Component-wise prefix match. A path typed at a prompt (OSC 7 reports `$PWD`) keeps the case
 /// it was typed in, so on a volume that folds case the match folds too; elsewhere it is exact.
-fn strip_root<'a>(path: &'a Path, root: &Path) -> Option<PathBuf> {
+pub(crate) fn strip_root<'a>(path: &'a Path, root: &Path) -> Option<PathBuf> {
     let fold = case_insensitive(root);
     let mut p = path.components();
     for rc in root.components() {

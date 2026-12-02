@@ -228,7 +228,7 @@ pub(crate) fn set_active(
     }
     if let Some(h) = handle {
         if runtime == crate::accounts::Runtime::Claude.slug() {
-            crate::accounts::spawn_claude_trust_sync();
+            crate::accounts::sync_claude_project_trust_for_home();
         }
         let _ = h.emit("preferences-changed", &data_clone.preferences);
     }

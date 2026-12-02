@@ -1989,7 +1989,7 @@ pub fn set_preferences(app: tauri::AppHandle, state: State<'_, Arc<AppState>>, m
     let (data_clone, accounts_changed) = data_clone;
     save_state(&data_clone)?;
     if accounts_changed {
-        crate::accounts::spawn_claude_trust_sync();
+        crate::accounts::sync_claude_project_trust_for_home();
     }
     // Broadcast to all windows so other windows pick up the change
     let _ = app.emit("preferences-changed", &preferences);

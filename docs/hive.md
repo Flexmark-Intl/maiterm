@@ -1152,10 +1152,11 @@ replaced the file from a copy read before them. Every maiTerm edit of these file
   never load (§7.7). A reviewer whose launch would raise the trust dialog is a launch failure,
   never a dialog anything answers.
 - **Every account root that needs one.** A respawn after an account switch, or a resume, can
-  come up under a different account than the one the folder was made under, and the seed-once
-  merge in `accounts/mod.rs` carries only `mcpServers`, never a later trust write. So an entry
-  maiTerm writes goes into the `.claude.json` of **every** root `Homes::real()` covers
-  (`accounts/`, per-account roots), through relocate's change-detecting `update_file`
+  come up under a different account than the one the folder was made under; while user project
+  trust is union-synced across Claude roots, `accounts::sync_claude_project_trust` explicitly
+  excludes Hive and internal folders so retired Hive entries are never resurrected. So an entry
+  maiTerm writes for a Hive folder goes into the `.claude.json` of **every** root `Homes::real()`
+  covers (`accounts/`, per-account roots), through relocate's change-detecting `update_file`
   (`relocate/agents.rs:118-147`) lifted into a shared helper. Claude 2.1.309 re-reads and merges
   rather than writing back a stale copy (the entry survived a storm of six sessions); the helper
   covers the small unlocked race that remains.
@@ -3680,9 +3681,9 @@ account, with `expect`, 68–69 live sessions.
     load, plus the mandatory Write/Edit deny on `.claude/**` and `.mcp.json` for every worker
     (spike 10).
   - Removal deletes only the keys maiTerm wrote, never Claude's own repo entry.
-- **Each account root needs its own entry where one is needed.** The seed-once merge in
-  `accounts/mod.rs` carries only `mcpServers`, not a later trust write. A respawn after an account
-  switch wasn't exercised.
+- **Each account root needs its own entry where one is needed.** Hive folders are excluded from
+  the user-project trust union-sync in `accounts/mod.rs`, so Hive writes and removes its own
+  entries per root. A respawn after an account switch wasn't exercised.
 
 **Spike 10 re-run**, with scratch outside `/tmp/claude-<uid>` (git 2.54.0, macOS Seatbelt):
 - **Writes outside the working folder are refused** by default in auto and default mode

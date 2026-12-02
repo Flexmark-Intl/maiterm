@@ -686,6 +686,7 @@ pub fn remove_root(runtime: Runtime, account_id: &str) -> Result<(), String> {
     if !root.exists() {
         return Ok(());
     }
+    let _trust_sync = claude_trust_sync_lock();
     remove_tree_without_following(&root)
 }
 
@@ -705,25 +706,23 @@ pub fn remove_root(runtime: Runtime, account_id: &str) -> Result<(), String> {
 /// Enumerates the directory rather than the account list: a root that preferences no longer knows
 /// about is exactly the one nothing else will fix, and reconciling it costs a no-op.
 pub fn resync_roots(runtime: Runtime, home: &Path) -> Result<usize, String> {
-    let Some(dir) = accounts_dir().map(|d| d.join(runtime.slug())) else {
-        return Ok(0);
-    };
-    if !dir.exists() {
-        return Ok(0);
-    }
     let mut visited = 0usize;
-    for entry in fs::read_dir(&dir).map_err(|e| format!("reading {}: {e}", dir.display()))? {
-        let entry = entry.map_err(|e| format!("reading {}: {e}", dir.display()))?;
-        if !entry.path().is_dir() {
-            continue;
-        }
-        let Some(id) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        match reconcile_one(runtime, &id, home) {
-            Ok(_) => visited += 1,
-            // One bad root must not stop the rest from being refreshed.
-            Err(e) => log::warn!("accounts: resyncing root {id}: {e}"),
+    if let Some(dir) = accounts_dir().map(|d| d.join(runtime.slug())) {
+        if dir.exists() {
+            for entry in fs::read_dir(&dir).map_err(|e| format!("reading {}: {e}", dir.display()))? {
+                let entry = entry.map_err(|e| format!("reading {}: {e}", dir.display()))?;
+                if !entry.path().is_dir() {
+                    continue;
+                }
+                let Some(id) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                match reconcile_one(runtime, &id, home) {
+                    Ok(_) => visited += 1,
+                    // One bad root must not stop the rest from being refreshed.
+                    Err(e) => log::warn!("accounts: resyncing root {id}: {e}"),
+                }
+            }
         }
     }
     if runtime == Runtime::Claude {
@@ -943,6 +942,15 @@ fn merge_json(
     Err(format!("{} kept changing while being merged", dest.display()))
 }
 
+/// Serializes whole-fleet `.claude.json` trust reads/writes against `relocate::agents::claude`
+/// and `accounts::remove_root`, so a union-sync never reads a half-relocated set of roots or
+/// writes a temp file into a root being deleted. Always acquired BEFORE `util::json_file::write_lock`.
+static TRUST_SYNC_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+pub(crate) fn claude_trust_sync_lock() -> parking_lot::MutexGuard<'static, ()> {
+    TRUST_SYNC_LOCK.lock()
+}
+
 #[derive(Debug, Clone)]
 struct TrustRoot {
     path: PathBuf,
@@ -1013,8 +1021,8 @@ pub fn sync_claude_project_trust(home: &Path) -> Result<usize, String> {
     let mut excluded: Vec<PathBuf> = Vec::new();
     if let Some(app_data) = crate::state::persistence::app_data_dir() {
         if let Some(os_data) = app_data.parent() {
-            excluded.push(os_data.join("com.aiterm.app").join("hive"));
-            excluded.push(os_data.join("com.aiterm.dev").join("hive"));
+            excluded.push(os_data.join("com.aiterm.app"));
+            excluded.push(os_data.join("com.aiterm.dev"));
         }
         excluded.push(app_data);
     }
@@ -1025,41 +1033,47 @@ pub fn sync_claude_project_trust(home: &Path) -> Result<usize, String> {
     sync_claude_project_trust_in(&roots, &excluded)
 }
 
-/// Fire-and-forget background wrapper around `sync_claude_project_trust`, for IPC / startup /
-/// switch hooks that must not block the caller.
-pub fn spawn_claude_trust_sync() {
+/// Synchronously run `sync_claude_project_trust` for the current user's home directory, logging
+/// results. Used at startup and on account switches/toggles so immediate tab spawns, reloads, and
+/// Hive trust checks never race an unsynced `.claude.json`.
+pub fn sync_claude_project_trust_for_home() {
     let Some(home) = dirs::home_dir() else { return };
-    tauri::async_runtime::spawn_blocking(move || match sync_claude_project_trust(&home) {
+    match sync_claude_project_trust(&home) {
         Ok(0) => {}
         Ok(n) => log::info!("accounts: synced Claude folder trust across {n} root(s)"),
         Err(e) => log::warn!("accounts: syncing Claude folder trust failed: {e}"),
-    });
+    }
 }
 
 fn has_hive_or_internal_components(path: &Path) -> bool {
-    let mut prev_app_slug = false;
     for comp in path.components() {
         match comp {
             std::path::Component::ParentDir => return true,
             std::path::Component::Normal(os) => {
                 let s = os.to_string_lossy();
-                if s.eq_ignore_ascii_case("wt.noindex") {
-                    return true;
-                }
-                if prev_app_slug && s.eq_ignore_ascii_case("hive") {
+                if s.eq_ignore_ascii_case("wt.noindex")
+                    || s.eq_ignore_ascii_case("stack-wt.noindex")
+                {
                     return true;
                 }
                 let lower = s.to_ascii_lowercase();
-                prev_app_slug = lower == "com.aiterm.app"
+                if lower == "com.aiterm.app"
                     || lower == "com.aiterm.dev"
-                    || lower.starts_with("com.aiterm.dev.");
+                    || lower.starts_with("com.aiterm.dev.")
+                {
+                    return true;
+                }
             }
-            _ => {
-                prev_app_slug = false;
-            }
+            _ => {}
         }
     }
     false
+}
+
+fn matches_excluded_prefix(path: &Path, excluded_prefixes: &[PathBuf]) -> bool {
+    excluded_prefixes
+        .iter()
+        .any(|prefix| path.starts_with(prefix) || crate::relocate::strip_root(path, prefix).is_some())
 }
 
 fn is_syncable_trust_path(key: &str, excluded_prefixes: &[PathBuf]) -> bool {
@@ -1070,15 +1084,16 @@ fn is_syncable_trust_path(key: &str, excluded_prefixes: &[PathBuf]) -> bool {
     if !path.is_absolute() || has_hive_or_internal_components(path) {
         return false;
     }
-    if excluded_prefixes.iter().any(|p| path.starts_with(p)) {
+    if matches_excluded_prefix(path, excluded_prefixes) {
         return false;
     }
-    if let Ok(canon) = fs::canonicalize(path) {
-        if has_hive_or_internal_components(&canon)
-            || excluded_prefixes.iter().any(|p| canon.starts_with(p))
-        {
-            return false;
-        }
+    // Canonicalize the longest existing ancestor so symlinks pointing into Hive or app-data
+    // directories are still caught even after the leaf subfolder was deleted.
+    let canon = crate::filetree::paths::canon_existing(path);
+    if has_hive_or_internal_components(&canon)
+        || matches_excluded_prefix(&canon, excluded_prefixes)
+    {
+        return false;
     }
     true
 }
@@ -1091,18 +1106,7 @@ fn sync_claude_project_trust_in(
         return Ok(0);
     }
 
-    // Expand excluded prefixes with their canonical forms (e.g. `/var` -> `/private/var` on macOS).
-    let mut expanded_excluded: Vec<PathBuf> = Vec::with_capacity(excluded_prefixes.len() * 2);
-    for p in excluded_prefixes {
-        if !expanded_excluded.contains(p) {
-            expanded_excluded.push(p.clone());
-        }
-        if let Ok(canon) = fs::canonicalize(p) {
-            if !expanded_excluded.contains(&canon) {
-                expanded_excluded.push(canon);
-            }
-        }
-    }
+    let _serial = claude_trust_sync_lock();
 
     let mut per_root_trusted: Vec<Option<std::collections::BTreeSet<String>>> =
         Vec::with_capacity(roots.len());
@@ -1136,12 +1140,38 @@ fn sync_claude_project_trust_in(
         per_root_trusted.push(Some(trusted));
     }
 
-    // Filter each distinct candidate once so `canonicalize` only runs once per unique project path.
-    let union: Vec<String> = raw_union
+    // Fast path: only filter & canonicalize keys that are actually missing from at least one
+    // writable root, so steady-state syncs do zero `canon_existing` syscalls and zero writes.
+    let missing_candidates: Vec<String> = raw_union
+        .into_iter()
+        .filter(|k| {
+            roots.iter().zip(per_root_trusted.iter()).any(|(root, known)| {
+                root.writable && known.as_ref().is_some_and(|set| !set.contains(k.as_str()))
+            })
+        })
+        .collect();
+    if missing_candidates.is_empty() {
+        return Ok(0);
+    }
+
+    // Expand excluded prefixes via `canon_existing` so even non-existent prefixes under a
+    // symlinked parent (e.g. `/var` -> `/private/var`) match their canonical form.
+    let mut expanded_excluded: Vec<PathBuf> = Vec::with_capacity(excluded_prefixes.len() * 2);
+    for p in excluded_prefixes {
+        if !expanded_excluded.contains(p) {
+            expanded_excluded.push(p.clone());
+        }
+        let canon = crate::filetree::paths::canon_existing(p);
+        if !expanded_excluded.contains(&canon) {
+            expanded_excluded.push(canon);
+        }
+    }
+
+    let syncable_missing: Vec<String> = missing_candidates
         .into_iter()
         .filter(|k| is_syncable_trust_path(k, &expanded_excluded))
         .collect();
-    if union.is_empty() {
+    if syncable_missing.is_empty() {
         return Ok(0);
     }
 
@@ -1153,7 +1183,7 @@ fn sync_claude_project_trust_in(
         let Some(known) = known.as_ref() else {
             continue;
         };
-        let missing: Vec<&str> = union
+        let missing: Vec<&str> = syncable_missing
             .iter()
             .filter(|k| !known.contains(k.as_str()))
             .map(String::as_str)
@@ -2918,12 +2948,14 @@ mod tests {
         let excluded_dir = base.join("maiterm-data");
         let excluded_sub = excluded_dir.join("hive").join("h1").join("home");
         fs::create_dir_all(&excluded_sub).unwrap();
+        let nonexistent_excluded = base.join("not-created-yet");
 
         #[cfg(unix)]
-        let sneaky_link = {
+        let (sneaky_link, sneaky_deleted_child) = {
             let link = base.join("innocent-looking-link");
             std::os::unix::fs::symlink(&excluded_sub, &link).unwrap();
-            link
+            let deleted_child = link.join("deleted-coordinator").join("home");
+            (link, deleted_child)
         };
 
         let a = base.join("a.claude.json");
@@ -2934,18 +2966,28 @@ mod tests {
             "/Users/me/Library/Application Support/com.aiterm.app/hive/abc/home".to_string(),
             "/Users/me/Library/Application Support/com.aiterm.dev/hive/abc/scratch".to_string(),
             "/Users/me/Library/Application Support/com.aiterm.dev.pilot/hive/abc/home".to_string(),
+            "/Users/me/Library/Application Support/com.aiterm.dev/accounts/claude/id1".to_string(),
+            "/Users/me/Library/Application Support/com.aiterm.dev/stack-wt.noindex/svc/repo".to_string(),
             "/tmp/somewhere/wt.noindex/worker-1/repo".to_string(),
+            "/tmp/somewhere/stack-wt.noindex/svc/repo".to_string(),
             "relative/path".to_string(),
             "/Users/me/../escape".to_string(),
             excluded_sub.to_string_lossy().into_owned(),
+            nonexistent_excluded.join("sub").to_string_lossy().into_owned(),
         ] {
             projects.insert(p, serde_json::json!({"hasTrustDialogAccepted": true}));
         }
         #[cfg(unix)]
-        projects.insert(
-            sneaky_link.to_string_lossy().into_owned(),
-            serde_json::json!({"hasTrustDialogAccepted": true}),
-        );
+        {
+            projects.insert(
+                sneaky_link.to_string_lossy().into_owned(),
+                serde_json::json!({"hasTrustDialogAccepted": true}),
+            );
+            projects.insert(
+                sneaky_deleted_child.to_string_lossy().into_owned(),
+                serde_json::json!({"hasTrustDialogAccepted": true}),
+            );
+        }
 
         fs::write(&a, serde_json::json!({"projects": projects}).to_string()).unwrap();
         fs::write(&b, "{}").unwrap();
@@ -2954,7 +2996,10 @@ mod tests {
             TrustRoot { path: a, writable: true, allow_symlink: false },
             TrustRoot { path: b.clone(), writable: true, allow_symlink: false },
         ];
-        assert_eq!(sync_claude_project_trust_in(&roots, &[excluded_dir]).unwrap(), 1);
+        assert_eq!(
+            sync_claude_project_trust_in(&roots, &[excluded_dir, nonexistent_excluded]).unwrap(),
+            1
+        );
 
         let vb: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&b).unwrap()).unwrap();
