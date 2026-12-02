@@ -119,6 +119,43 @@ struct FrameSignal {
     closed: bool,
 }
 
+/// Per-tab serialization locks for `spawn_pty`.
+///
+/// `spawn_terminal` runs off the main thread in `spawn_blocking` so PTY creation and OS keychain
+/// reads never block the UI event loop. Two DIFFERENT tabs spawn in parallel; two overlapping
+/// spawns for the SAME `tab_id` (e.g. HMR remount or rapid respawn while the first is reading the
+/// keychain) serialize here so the second sees the first's `pty_registry` entry and cleanly kills
+/// it instead of leaking an orphaned shell or letting an older spawn overwrite `tab_accounts`.
+static TAB_SPAWN_LOCKS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, Arc<parking_lot::Mutex<()>>>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+struct TabSpawnCleanup {
+    tab_id: String,
+    lock: Arc<parking_lot::Mutex<()>>,
+}
+
+impl Drop for TabSpawnCleanup {
+    fn drop(&mut self) {
+        let mut map = TAB_SPAWN_LOCKS.lock();
+        if let Some(entry) = map.get(&self.tab_id) {
+            if Arc::ptr_eq(entry, &self.lock) && Arc::strong_count(entry) == 2 {
+                map.remove(&self.tab_id);
+            }
+        }
+    }
+}
+
+fn tab_spawn_lock(tab_id: &str) -> TabSpawnCleanup {
+    let lock = {
+        let mut map = TAB_SPAWN_LOCKS.lock();
+        map.entry(tab_id.to_string())
+            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
+            .clone()
+    };
+    TabSpawnCleanup { tab_id: tab_id.to_string(), lock }
+}
+
 pub fn spawn_pty(
     app_handle: &AppHandle,
     state: &Arc<AppState>,
@@ -128,6 +165,10 @@ pub fn spawn_pty(
     rows: u16,
     cwd: Option<String>,
 ) -> Result<(), String> {
+    // Declared before `_tab_spawn_guard` so Rust drops the mutex guard first (LIFO), then
+    // `TabSpawnCleanup::drop` prunes the map entry once no other caller holds a clone.
+    let tab_spawn = tab_spawn_lock(tab_id);
+    let _tab_spawn_guard = tab_spawn.lock.lock();
     log::info!("spawn_pty: pty_id={}, tab_id={}, cols={}, rows={}", pty_id, tab_id, cols, rows);
 
     // Auto-kill any previous PTY for this tab (handles HMR remount, frontend crash, etc.)

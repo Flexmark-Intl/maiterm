@@ -958,9 +958,55 @@ pub(crate) fn local_token_account_at<'a>(
     Some(account)
 }
 
+/// Whether a Hive launch line in an already-spawned tab may leave `CLAUDE_CODE_OAUTH_TOKEN`
+/// (and `CLAUDE_CODE_SUBSCRIPTION_TYPE`) in that shell's environment instead of unsetting them.
+///
+/// Returns `(keep_oauth_token, keep_subscription_type)`. **Requires proof from `tab_account` that
+/// THIS tab's shell actually spawned with a local 1-year token for the SAME Claude account that is
+/// currently active.** Without that proof (e.g. the user switched from Account A to Account B after
+/// the Hive tab spawned, or the PTY fell back to `/login` at spawn, or `hiveRun` is spawning a
+/// sandboxed build job), both variables MUST be unset so Account A's token can never silently bill
+/// under Account B's `CLAUDE_CONFIG_DIR` (`docs/login.md` §2.2 / §6.1).
+pub fn preserve_tab_local_token_env(
+    prefs: &crate::state::Preferences,
+    tab_account: Option<&tab_record::TabAccount>,
+) -> (bool, bool) {
+    preserve_tab_local_token_env_at(prefs, tab_account, now_unix_secs())
+}
+
+pub(crate) fn preserve_tab_local_token_env_at(
+    prefs: &crate::state::Preferences,
+    tab_account: Option<&tab_record::TabAccount>,
+    now: u64,
+) -> (bool, bool) {
+    let Some(acct) = local_token_account_at(prefs, now) else {
+        return (false, false);
+    };
+    let Some(tab) = tab_account else {
+        return (false, false);
+    };
+    if !tab.local_token {
+        return (false, false);
+    }
+    let same_account = tab
+        .local
+        .get(Runtime::Claude.slug())
+        .is_some_and(|a| a.id == acct.id);
+    if !same_account {
+        return (false, false);
+    }
+    let keep_plan = remote::valid_subscription_plan(acct.plan.as_deref()).is_some();
+    (true, keep_plan)
+}
+
 /// The env changes a newly spawned tab needs for every runtime the user has an active account
-/// for: variables to set, and variables to remove. **Never carries credential material** — safe
-/// for metadata callers like `hive::launch::unset_vars`.
+/// for: variables to set, and variables to remove. **Never carries credential material, and ALWAYS
+/// includes `CLAUDE_CODE_OAUTH_TOKEN` and `CLAUDE_CODE_SUBSCRIPTION_TYPE` in `unset`** — safe for
+/// metadata callers like `hive::queue` (sandboxed build jobs) and `hive::launch::check_env`.
+///
+/// Callers launching a Claude agent inside an already-spawned PTY (`hive::launch`) check
+/// `preserve_tab_local_token_env(prefs, tab_account)` to decide whether to retain that tab's own
+/// verified local token.
 ///
 /// Returns nothing at all unless setup is complete **and** the feature is enabled — a
 /// configured-but-disabled state must inject nothing (§10), and that rule lives here rather
@@ -970,29 +1016,14 @@ pub(crate) fn local_token_account_at<'a>(
 /// rather than honoured: a dangling pointer must not silently hand a tab a config root that
 /// nothing owns.
 pub fn spawn_env_for(prefs: &crate::state::Preferences) -> (Vec<(String, String)>, Vec<String>) {
-    spawn_env_for_at(prefs, now_unix_secs())
-}
-
-fn spawn_env_for_at(
-    prefs: &crate::state::Preferences,
-    now: u64,
-) -> (Vec<(String, String)>, Vec<String>) {
     let mut set = Vec::new();
     let mut unset = Vec::new();
-    let local_token = local_token_account_at(prefs, now).is_some();
     for (runtime, account_id) in active_accounts(prefs) {
         if let Some((s, mut u)) = spawn_env(runtime, &account_id) {
-            if runtime == Runtime::Claude {
-                if local_token {
-                    // `spawn_env_for_pty` injects `OAUTH_TOKEN_ENV` (and plan hint) directly into
-                    // the PTY; keeping them out of `unset` also keeps Hive's launch line from
-                    // stripping the PTY's token before invoking `claude`.
-                    u.retain(|k| k != OAUTH_TOKEN_ENV && k != SUBSCRIPTION_TYPE_ENV);
-                } else if !u.iter().any(|k| k == SUBSCRIPTION_TYPE_ENV) {
-                    // Scrub any plan hint inherited from a parent token-authed shell so an
-                    // interactive-login tab never carries a stale client-side plan override.
-                    u.push(SUBSCRIPTION_TYPE_ENV.to_string());
-                }
+            if runtime == Runtime::Claude && !u.iter().any(|k| k == SUBSCRIPTION_TYPE_ENV) {
+                // Scrub any plan hint inherited from a parent token-authed shell so an
+                // interactive-login tab never carries a stale client-side plan override.
+                u.push(SUBSCRIPTION_TYPE_ENV.to_string());
             }
             set.extend(s);
             unset.extend(u);
@@ -1054,7 +1085,7 @@ pub(crate) fn spawn_env_for_pty_with(
     now: u64,
     read_token: impl Fn(&str) -> Result<Option<vault::Secret>, vault::VaultError>,
 ) -> LocalSpawnEnv {
-    let (mut set, mut unset) = spawn_env_for_at(prefs, now);
+    let (mut set, mut unset) = spawn_env_for(prefs);
     if !prefs.accounts_setup_complete || !prefs.accounts_enabled || !CLAUDE.supported {
         return LocalSpawnEnv {
             set,
@@ -2405,11 +2436,39 @@ mod tests {
         assert!(missing.unset.iter().any(|k| k == OAUTH_TOKEN_ENV));
         assert!(missing.unset.iter().any(|k| k == SUBSCRIPTION_TYPE_ENV));
 
-        // Metadata-only spawn_env_for leaves OAUTH_TOKEN_ENV out of unset when eligible
-        // (so Hive launch doesn't strip the PTY's injected token) and never sets the secret.
-        let (meta_set, meta_unset) = spawn_env_for_at(&p, 1_500);
+        // Metadata-only `spawn_env_for` ALWAYS scrubs OAUTH_TOKEN_ENV and SUBSCRIPTION_TYPE_ENV
+        // (protecting sandboxed Hive build jobs and check_env) and never carries secrets.
+        let (meta_set, meta_unset) = spawn_env_for(&p);
         assert!(!meta_set.iter().any(|(k, _)| k == OAUTH_TOKEN_ENV));
-        assert!(!meta_unset.iter().any(|k| k == OAUTH_TOKEN_ENV));
+        assert!(meta_unset.iter().any(|k| k == OAUTH_TOKEN_ENV));
+        assert!(meta_unset.iter().any(|k| k == SUBSCRIPTION_TYPE_ENV));
+
+        // `preserve_tab_local_token_env_at` only retains the PTY's token when the tab spawned
+        // under the SAME active account with `local_token == true`.
+        let mut same_tab = tab_record::for_spawn(&p);
+        same_tab.local_token = true;
+        p.managed_accounts[0].plan = Some("max".into());
+        assert_eq!(preserve_tab_local_token_env_at(&p, Some(&same_tab), 1_500), (true, true));
+        // Unrecognized plan retains token but still scrubs SUBSCRIPTION_TYPE_ENV.
+        p.managed_accounts[0].plan = Some("bogus".into());
+        assert_eq!(preserve_tab_local_token_env_at(&p, Some(&same_tab), 1_500), (true, false));
+        // Tab that fell back to /login at spawn (local_token == false) must scrub.
+        same_tab.local_token = false;
+        assert_eq!(preserve_tab_local_token_env_at(&p, Some(&same_tab), 1_500), (false, false));
+        // Tab spawned under a DIFFERENT account (Account A -> switched to Account B) must scrub!
+        let mut other_tab = tab_record::TabAccount {
+            local: [(
+                "claude".to_string(),
+                tab_record::AccountRef { id: "a-old".into(), label: "old".into() },
+            )]
+            .into(),
+            local_token: true,
+            remote: None,
+        };
+        assert_eq!(preserve_tab_local_token_env_at(&p, Some(&other_tab), 1_500), (false, false));
+        // Unknown tab record must scrub.
+        other_tab.local.clear();
+        assert_eq!(preserve_tab_local_token_env_at(&p, None, 1_500), (false, false));
     }
 
     #[test]

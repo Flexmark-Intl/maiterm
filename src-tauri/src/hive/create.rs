@@ -272,6 +272,8 @@ fn login_check(prefs: &crate::state::Preferences) -> Option<String> {
             cmd.env(crate::accounts::OAUTH_TOKEN_ENV, secret.expose());
             if let Some(p) = plan {
                 cmd.env(crate::accounts::SUBSCRIPTION_TYPE_ENV, p);
+            } else {
+                cmd.env_remove(crate::accounts::SUBSCRIPTION_TYPE_ENV);
             }
         } else {
             cmd.env_remove(crate::accounts::OAUTH_TOKEN_ENV);

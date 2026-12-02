@@ -217,7 +217,7 @@ pub async fn read_account_identity(
 
     let (out, text_out) = tauri::async_runtime::spawn_blocking(move || {
         let run_status = |flag: &str| {
-            let mut cmd = Command::new(&cli);
+            let mut cmd = crate::util::proc::command(&cli);
             cmd.args(["auth", "status", flag]);
             cmd.env(&config_env, &root);
             for var in &scrub {
@@ -943,7 +943,8 @@ pub async fn reauth_account_login(
     // an observed runtime 401 or aging session): nothing to do, and running a login anyway could
     // only make it worse — a wrong account answering would then be signed out of a root that worked.
     let current = read_account_identity(runtime.clone(), account_id.clone()).await?;
-    if matches(&current) && !current.login_expired && !force.unwrap_or(false) {
+    let had_valid_login = matches(&current) && !current.login_expired;
+    if had_valid_login && !force.unwrap_or(false) {
         return Ok(current);
     }
 
@@ -964,17 +965,26 @@ pub async fn reauth_account_login(
         {
             Ok(identity) => identity,
             Err(e) => {
-                // The login may have SUCCEEDED and only the identity read after it failed — or a
-                // cancel or timeout may have killed the child just after it saved a credential.
-                // Either way there may now be a login nobody has checked, possibly the browser's
-                // other account. The root was signed out (or wrong) to begin with, so signing it
-                // out loses nothing, and leaving it is the §6.1 failure. `begin_account_login`
-                // covers the same case by removing its root, which this one cannot do.
-                if let Err(out) = sign_out_root(rt, &account_id).await {
-                    return Err(format!(
-                        "{e} — and signing {label} back out failed ({out}), so it may be signed \
-                         in as an account nobody checked. Verify it before using it."
-                    ));
+                // When the root ALREADY held a valid matching login (forced re-auth of an aging
+                // or expiring-soon session), cancelling or timing out must NOT revoke that
+                // working login — check whether the root still holds the same account first, and
+                // only sign out if a late race overwrote it with a DIFFERENT account.
+                let should_sign_out = if had_valid_login {
+                    match read_account_identity(runtime.clone(), account_id.clone()).await {
+                        Ok(after) if matches(&after) => false,
+                        Ok(after) if !after.is_account_login && !after.logged_in => false,
+                        _ => true,
+                    }
+                } else {
+                    true
+                };
+                if should_sign_out {
+                    if let Err(out) = sign_out_root(rt, &account_id).await {
+                        return Err(format!(
+                            "{e} — and signing {label} back out failed ({out}), so it may be signed \
+                             in as an account nobody checked. Verify it before using it."
+                        ));
+                    }
                 }
                 return Err(e);
             }
@@ -2096,6 +2106,7 @@ const TOKEN_MINTED_BUT_DISCARDED: &str =
 #[tauri::command]
 pub async fn mint_account_token(
     app: tauri::AppHandle,
+    state: tauri::State<'_, std::sync::Arc<crate::state::AppState>>,
     runtime: String,
     account_id: String,
     timeout_secs: Option<u64>,
@@ -2181,6 +2192,9 @@ pub async fn mint_account_token(
     .await
     .map_err(|e| format!("vault task failed: {e}"))?;
     stored.map_err(|e| format!("could not store the token: {e}"))?;
+
+    // A freshly minted and live-verified token replaces any revoked/broken local token.
+    clear_account_auth_failure(&app, &state, &account_id, Some(true));
 
     Ok(TokenMint {
         minted_at: std::time::SystemTime::now()
@@ -2894,8 +2908,11 @@ pub async fn discard_account_root(
     //
     // Best effort, like the sign-out below: a missing keychain must not make an account
     // unremovable.
-    if let Err(e) = accounts::vault::delete(&account_id) {
-        log::warn!("accounts: could not remove the vault entry for {account_id}: {e}");
+    let id_for_vault = account_id.clone();
+    match tauri::async_runtime::spawn_blocking(move || accounts::vault::delete(&id_for_vault)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => log::warn!("accounts: could not remove the vault entry for {account_id}: {e}"),
+        Err(e) => log::warn!("accounts: vault delete task failed for {account_id}: {e}"),
     }
 
     // Best effort: a failure is logged, never returned — see the doc comment.

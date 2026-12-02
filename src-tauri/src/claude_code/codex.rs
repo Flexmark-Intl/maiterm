@@ -619,11 +619,22 @@ fn edit_hooks_json(
     })
 }
 
-/// Atomic write of a file only maiTerm writes (its prompt): a temp file renamed over the target.
+/// Atomic write of a file only maiTerm writes (its prompt): a unique temp file renamed over the target
+/// so concurrent startup spawns calling `ensure_launch_helper` never collide on the same temp path.
 #[allow(dead_code)]
 fn atomic_write(path: &Path, contents: &str) -> Result<(), String> {
-    let tmp = path.with_extension("maiterm-tmp");
-    fs::write(&tmp, contents).map_err(|e| format!("write tmp {:?}: {}", tmp, e))?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("maiterm");
+    let tmp = path.with_file_name(format!("{file_name}.maiterm-tmp-{}-{seq}", std::process::id()));
+    fs::write(&tmp, contents).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("write tmp {:?}: {}", tmp, e)
+    })?;
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("rename {:?} -> {:?}: {}", tmp, path, e)

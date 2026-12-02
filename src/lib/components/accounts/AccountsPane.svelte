@@ -96,16 +96,16 @@
   $effect(() => {
     let unlisten: UnlistenFn | null = null;
     let dead = false;
+    let sawEvent = false;
     void (async () => {
-      try {
-        authFailures = await commands.getAccountAuthFailures();
-      } catch (e) {
-        logError(`[accounts] loading auth failures failed: ${e}`);
-      }
+      // Subscribe BEFORE fetching the snapshot so an auth failure emitted in the gap is never
+      // dropped, and guard the snapshot write with `sawEvent` so a slower snapshot never
+      // overwrites a newer live event.
       try {
         const fn = await listen<Record<string, AccountAuthFailure>>(
           commands.ACCOUNT_AUTH_FAILURES_EVENT,
           e => {
+            sawEvent = true;
             authFailures = e.payload ?? {};
           },
         );
@@ -113,6 +113,15 @@
         else unlisten = fn;
       } catch (e) {
         logError(`[accounts] listening for auth failures failed: ${e}`);
+      }
+      if (dead) return;
+      try {
+        const snapshot = await commands.getAccountAuthFailures();
+        if (!dead && !sawEvent) {
+          authFailures = snapshot;
+        }
+      } catch (e) {
+        logError(`[accounts] loading auth failures failed: ${e}`);
       }
     })();
     return () => {
@@ -309,6 +318,17 @@
       const identity = await commands.readAccountIdentity(account.runtime, account.id);
       identities = { ...identities, [account.id]: identity };
 
+      // Settings-file rungs like `apiKeyHelper` (docs/login.md §2.2 rung 4) outrank BOTH
+      // interactive `/login` (rung 7) AND `CLAUDE_CODE_OAUTH_TOKEN` (rung 5) and cannot be
+      // scrubbed from the environment. Surface that FIRST even when `use_token_locally` is on.
+      if (!identity.is_account_login && identity.shadowed_by) {
+        error =
+          `${account.label} is shadowed by ${identity.shadowed_by}, which outranks managed ` +
+          `accounts (including 1-year tokens). Remove or unset ${identity.shadowed_by} before ` +
+          `using this account.`;
+        return;
+      }
+
       // When local tabs are opted in to the 1-year setup-token, verify THAT credential live
       // against Anthropic (on a throwaway probe root — zero transcripts left behind) so Verify
       // stays honest about what local tabs actually authenticate with.
@@ -338,9 +358,7 @@
       // other rung answering reports logged_in with no email at all.
       if (!identity.is_account_login) {
         error = identity.logged_in
-          ? `${account.label} is signed in, but as ` +
-            `${identity.shadowed_by ?? 'something else'} rather than this account. ` +
-            `Remove it and add it again.`
+          ? `${account.label} is signed in, but not as this account. Remove it and add it again.`
           : `${account.label} is signed out. Use “Sign in again” — it keeps its 1-year token and SSH hosts.`;
         return;
       }
@@ -383,9 +401,10 @@
     if (identity?.shadowed_by) return false;
     if (identity && !identity.is_account_login) return true;
     if (identity?.login_expired || identity?.login_status) return true;
+    const localTokenLive = usingValidLocalToken(account, tokenPresent);
     const failure = authFailures[account.id];
-    if (failure && !failure.via_local_token) return true;
-    if (!usingValidLocalToken(account, tokenPresent) && loginAgeDays(account) >= LOGIN_AGE_WARN_DAYS) {
+    if (failure && !failure.via_local_token && !localTokenLive) return true;
+    if (!localTokenLive && loginAgeDays(account) >= LOGIN_AGE_WARN_DAYS) {
       return true;
     }
     return false;
@@ -428,7 +447,15 @@
         plan: identity.plan ?? account.plan,
       });
       if (announce?.accountId === account.id) {
-        announce = { ...announce, authWarning: null };
+        if (!account.use_token_locally) {
+          announce = { ...announce, authWarning: null };
+        } else if (announce.authWarning) {
+          // Browser login is fresh now, but `use_token_locally` is still armed on a broken token.
+          announce = {
+            ...announce,
+            authWarning: { ...announce.authWarning, canSignInAgain: false },
+          };
+        }
       }
       notice =
         `${account.label} is signed in again. New tabs use it; reload a running tab if its ` +
@@ -463,18 +490,41 @@
       let authWarning: SwitchAuthWarning | null = null;
       const failure = authFailures[account.id];
 
-      if (account.use_token_locally) {
+      // Always read the root identity during pre-flight: settings-file rungs like `apiKeyHelper`
+      // outrank BOTH browser logins and 1-year tokens (§2.2), and when a local token is broken
+      // we need to know whether the fallback browser login is actually healthy or also needs
+      // re-auth.
+      let identity: AccountIdentity | undefined = identities[account.id];
+      try {
+        identity = await commands.readAccountIdentity(account.runtime, account.id);
+        identities = { ...identities, [account.id]: identity };
+      } catch (e) {
+        logError(`[accounts] pre-flight identity check failed for ${account.id}: ${e}`);
+      }
+
+      if (identity && !identity.is_account_login && identity.shadowed_by) {
+        authWarning = {
+          tone: 'error',
+          headline: `${account.label} is shadowed by ${identity.shadowed_by}`,
+          detail:
+            `${identity.shadowed_by} outranks managed accounts in Claude Code's credential ` +
+            `precedence (including 1-year tokens), so local tabs will not run as ${account.label} ` +
+            `until it is removed or unset.`,
+        };
+      } else if (account.use_token_locally) {
         try {
           const tok = await commands.verifyAccountLocalToken(account.runtime, account.id, {
             liveProbe: false,
           });
           if (tok.status !== 'valid') {
+            const browserBroken = !identity?.is_account_login || !!identity?.login_expired;
             authWarning = {
               tone: 'error',
               headline: `${account.label}'s 1-year local token is ${tok.status}`,
-              detail:
-                `${tok.detail ?? 'Local tabs cannot use the 1-year token and will fall back to the browser login.'}`,
-              canSignInAgain: true,
+              detail: browserBroken
+                ? `${tok.detail ?? 'Local tabs cannot use the 1-year token.'} The fallback browser login is also signed out or expired — mint a new token or sign in again before reloading.`
+                : `${tok.detail ?? 'Local tabs cannot use the 1-year token and will fall back to the browser login.'} Mint a new 1-year token to keep avoiding ~30-day expiry.`,
+              canSignInAgain: browserBroken,
               canMintToken: true,
             };
           } else if (failure?.via_local_token) {
@@ -490,15 +540,8 @@
           logError(`[accounts] pre-flight local token check failed for ${account.id}: ${e}`);
         }
       } else {
-        let identity: AccountIdentity | undefined = identities[account.id];
-        try {
-          identity = await commands.readAccountIdentity(account.runtime, account.id);
-          identities = { ...identities, [account.id]: identity };
-        } catch (e) {
-          logError(`[accounts] pre-flight identity check failed for ${account.id}: ${e}`);
-        }
         const ageDays = loginAgeDays(account);
-        if (identity && !identity.is_account_login && !identity.shadowed_by) {
+        if (identity && !identity.is_account_login) {
           authWarning = {
             tone: 'error',
             headline: `${account.label}'s local login is signed out`,
@@ -699,6 +742,11 @@
           : `Local tabs will use the browser login for ${account.label}.`;
       }
     } catch (e) {
+      if (opts?.fromSwitchModal) {
+        // Rethrow so `AccountSwitchModal` renders the error inside the modal rather than behind
+        // its backdrop.
+        throw e;
+      }
       error = e instanceof Error ? e.message : String(e);
     } finally {
       busy = false;
@@ -1035,6 +1083,7 @@
             {@const tokenPresent = hasToken[account.id] ?? !!account.token_minted_at}
             {@const validToken = hasValidRecordedToken(account, tokenPresent)}
             {@const localTokenLive = usingValidLocalToken(account, tokenPresent)}
+            {@const activeFailure = failure && failure.via_local_token === localTokenLive ? failure : null}
             {@const ageDays = loginAgeDays(account)}
             {@const summary = tokenSummary(account, tokenPresent, isActive)}
             <li class="card" class:active={isActive} class:live={isActive && enabled}>
@@ -1064,12 +1113,16 @@
                       {/if}
                     </div>
                   {/if}
-                  {#if failure}
+                  {#if identity && !identity.is_account_login && identity.shadowed_by}
                     <div class="meta-line warn">
-                      {#if failure.via_local_token}
-                        Local tab auth failed using the 1-year token ({agoLabel(failure.at)}) — verify or re-mint the token
+                      Resolving as {identity.shadowed_by}, not this account
+                    </div>
+                  {:else if activeFailure}
+                    <div class="meta-line warn">
+                      {#if activeFailure.via_local_token}
+                        Local tab auth failed using the 1-year token ({agoLabel(activeFailure.at)}) — verify or re-mint the token
                       {:else}
-                        Local tab reported an expired login ({agoLabel(failure.at)}) — sign in again or enable the 1-year token locally
+                        Local tab reported an expired login ({agoLabel(activeFailure.at)}) — sign in again or enable the 1-year token locally
                       {/if}
                     </div>
                   {:else if identity && !identity.is_account_login && !localTokenLive}
@@ -1078,8 +1131,6 @@
                         <!-- Nothing is answering. A different problem from being shadowed,
                              with a different fix, so it must not borrow that wording. -->
                         Signed out — sign in again to use this account locally
-                      {:else if identity.shadowed_by}
-                        Resolving as {identity.shadowed_by}, not this account
                       {:else}
                         Signed in, but not as this account
                       {/if}
@@ -1372,6 +1423,7 @@
     subtitle={announce.subtitle}
     destination={announce.destination}
     authWarning={announce.authWarning ?? null}
+    suspended={!!reauthing || !!minting}
     onEnableLocalToken={announceAccount
       ? () => setUseTokenLocally(announceAccount, true, { fromSwitchModal: true })
       : undefined}

@@ -560,13 +560,24 @@ pub fn unset_vars(prefs: &crate::state::Preferences) -> Vec<String> {
 }
 
 fn unset_vars_for(prefs: &crate::state::Preferences) -> Vec<String> {
+    unset_vars_for_tab(prefs, None)
+}
+
+fn unset_vars_for_tab(
+    prefs: &crate::state::Preferences,
+    tab_account: Option<&crate::accounts::tab_record::TabAccount>,
+) -> Vec<String> {
+    let (keep_oauth_token, keep_subscription_type) =
+        crate::accounts::preserve_tab_local_token_env(prefs, tab_account);
     let mut out: Vec<String> = Vec::new();
     let names = crate::state::agent_runtime::AGENT_ENV_MARKERS
         .iter()
         .chain(HIVE_EXTRA_UNSET)
         .map(|s| s.to_string())
         .chain(crate::accounts::spawn_env_for(prefs).1)
-        .filter(|n| n != CONFIG_ENV);
+        .filter(|n| n != CONFIG_ENV)
+        .filter(|n| !(keep_oauth_token && n == crate::accounts::OAUTH_TOKEN_ENV))
+        .filter(|n| !(keep_subscription_type && n == crate::accounts::SUBSCRIPTION_TYPE_ENV));
     for n in names {
         let is_name = !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         if is_name && !out.contains(&n) {
@@ -616,8 +627,24 @@ pub fn check_env(prefs: &crate::state::Preferences, root: Option<&Path>) -> Vec<
 
 /// The whole typed line for a launch under `root`: the guard, the worker's first-launch setup,
 /// then `hive_launch_line` with what that root removes and sets. One root, read once, for all three.
+#[cfg(test)]
 fn launch_text(prefs: &crate::state::Preferences, root: Option<&Path>, setup: &str, record: &LaunchRecord, args: &[String]) -> String {
-    format!("{}{setup}{}", config_guard(root), hive_launch_line(record, args, &unset_vars_for(prefs), &account_set_for(root)))
+    launch_text_for_tab(prefs, None, root, setup, record, args)
+}
+
+fn launch_text_for_tab(
+    prefs: &crate::state::Preferences,
+    tab_account: Option<&crate::accounts::tab_record::TabAccount>,
+    root: Option<&Path>,
+    setup: &str,
+    record: &LaunchRecord,
+    args: &[String],
+) -> String {
+    format!(
+        "{}{setup}{}",
+        config_guard(root),
+        hive_launch_line(record, args, &unset_vars_for_tab(prefs, tab_account), &account_set_for(root))
+    )
 }
 
 /// Holds a launch's whole text, which the tab's shell sources (`typed_launch`).
@@ -984,6 +1011,17 @@ pub const DONE_REFUSAL: &str = "This Hive is done: it starts no agent until your
 /// task list, where a worker's brief is its task's detail. Blocks: trust writes, the version
 /// probe, file writes, and before a worker's first session its cargo seed.
 pub fn prepare_launch(hive: &Hive, role: &str, tab_id: &str, tasks: &[crate::state::Task], prefs: &crate::state::Preferences) -> Result<String, String> {
+    prepare_launch_with_tab(hive, role, tab_id, tasks, prefs, None)
+}
+
+pub fn prepare_launch_with_tab(
+    hive: &Hive,
+    role: &str,
+    tab_id: &str,
+    tasks: &[crate::state::Task],
+    prefs: &crate::state::Preferences,
+    tab_account: Option<&crate::accounts::tab_record::TabAccount>,
+) -> Result<String, String> {
     // Before anything touches a home or probes Claude: a restart's session restore and a Hive
     // view's remount of a Done Hive type nothing, and the frontend reads this string as quiet.
     if hive.status == super::record::STATUS_DONE {
@@ -1001,13 +1039,20 @@ pub fn prepare_launch(hive: &Hive, role: &str, tab_id: &str, tasks: &[crate::sta
         return Err(super::new_goal::IN_PROGRESS_REFUSAL.to_string());
     }
     match role {
-        ROLE_COORDINATOR => prepare_coordinator(hive, &paths, prefs),
-        ROLE_WORKER => prepare_worker(hive, &paths, tab_id, tasks, prefs),
+        ROLE_COORDINATOR => prepare_coordinator(hive, &paths, prefs, tab_account),
+        ROLE_WORKER => prepare_worker(hive, &paths, tab_id, tasks, prefs, tab_account),
         other => Err(format!("A Hive has no \"{other}\" agent to launch.")),
     }
 }
 
-fn prepare_worker(hive: &Hive, paths: &HivePaths, tab_id: &str, tasks: &[crate::state::Task], prefs: &crate::state::Preferences) -> Result<String, String> {
+fn prepare_worker(
+    hive: &Hive,
+    paths: &HivePaths,
+    tab_id: &str,
+    tasks: &[crate::state::Task],
+    prefs: &crate::state::Preferences,
+    tab_account: Option<&crate::accounts::tab_record::TabAccount>,
+) -> Result<String, String> {
     // No record, no launch: without worker.json and launch.json the fallback is the generic
     // launch, unsandboxed in the human's folder.
     let missing = |why: String| {
@@ -1074,10 +1119,15 @@ fn prepare_worker(hive: &Hive, paths: &HivePaths, tab_id: &str, tasks: &[crate::
     let setup = if w.setup_done { String::new() } else { first_launch_setup(hive, paths, &w)? };
     let args = hive_launch_args(&record, resume.as_deref());
     log::info!("hive {}: launching worker {} ({})", hive.id, w.slug, if resume.is_some() { "resume" } else { "new session" });
-    typed_launch(&task, &launch_text(prefs, root.as_deref(), &setup, &record, &args))
+    typed_launch(&task, &launch_text_for_tab(prefs, tab_account, root.as_deref(), &setup, &record, &args))
 }
 
-fn prepare_coordinator(hive: &Hive, paths: &HivePaths, prefs: &crate::state::Preferences) -> Result<String, String> {
+fn prepare_coordinator(
+    hive: &Hive,
+    paths: &HivePaths,
+    prefs: &crate::state::Preferences,
+    tab_account: Option<&crate::accounts::tab_record::TabAccount>,
+) -> Result<String, String> {
     let task = paths.coordinator_task();
     // No record, no launch: the fallback would be exactly the generic launch this replaces.
     let existing = read_record(&task).map_err(|e| {
@@ -1112,7 +1162,7 @@ fn prepare_coordinator(hive: &Hive, paths: &HivePaths, prefs: &crate::state::Pre
     let resume = last_session_in(&task, hive.chapter());
     let args = hive_launch_args(&record, resume.as_deref());
     log::info!("hive {}: launching the coordinator ({})", hive.id, if resume.is_some() { "resume" } else { "first launch of this goal" });
-    typed_launch(&task, &launch_text(prefs, root.as_deref(), "", &record, &args))
+    typed_launch(&task, &launch_text_for_tab(prefs, tab_account, root.as_deref(), "", &record, &args))
 }
 
 /// The advisor a worker gets when its Hive follows the human's Claude settings, as the settings
@@ -1137,9 +1187,12 @@ pub async fn hive_launch_command(state: State<'_, Arc<AppState>>, tab_id: String
         let tasks = if role == ROLE_WORKER { ws.tasks.clone() } else { Vec::new() };
         (hive, role, tasks, data.preferences.clone())
     };
-    tauri::async_runtime::spawn_blocking(move || prepare_launch(&hive, &role, &tab_id, &tasks, &prefs))
-        .await
-        .map_err(|e| e.to_string())?
+    let tab_account = state.tab_accounts.read().get(&tab_id).cloned();
+    tauri::async_runtime::spawn_blocking(move || {
+        prepare_launch_with_tab(&hive, &role, &tab_id, &tasks, &prefs, tab_account.as_ref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
@@ -1331,6 +1384,54 @@ pub(crate) mod tests {
         });
         p.active_account_ids.insert("claude".into(), id.into());
         p
+    }
+
+    #[test]
+    fn hive_launch_only_preserves_local_token_for_matching_tab_spawn() {
+        if !crate::accounts::Runtime::Claude.profile().supported {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut p = managed("acct-b");
+        p.managed_accounts[0].use_token_locally = true;
+        p.managed_accounts[0].token_minted_at = Some(now);
+        p.managed_accounts[0].plan = Some("max".into());
+
+        // Generic `unset_vars` (used by sandboxed hiveRun jobs and check_env) always scrubs.
+        let generic = unset_vars(&p);
+        assert!(generic.iter().any(|k| k == crate::accounts::OAUTH_TOKEN_ENV));
+        assert!(generic.iter().any(|k| k == crate::accounts::SUBSCRIPTION_TYPE_ENV));
+
+        // Tab spawned under acct-a with a local token, then active switched to acct-b:
+        // MUST unset acct-a's token so relaunch under acct-b's root never bills acct-a.
+        let tab_a = crate::accounts::tab_record::TabAccount {
+            local: [(
+                "claude".to_string(),
+                crate::accounts::tab_record::AccountRef { id: "acct-a".into(), label: "A".into() },
+            )]
+            .into(),
+            local_token: true,
+            remote: None,
+        };
+        let cross = unset_vars_for_tab(&p, Some(&tab_a));
+        assert!(cross.iter().any(|k| k == crate::accounts::OAUTH_TOKEN_ENV));
+        assert!(cross.iter().any(|k| k == crate::accounts::SUBSCRIPTION_TYPE_ENV));
+
+        // Tab spawned under acct-b with local_token == true and valid plan: preserves both.
+        let mut tab_b = crate::accounts::tab_record::for_spawn(&p);
+        tab_b.local_token = true;
+        let same = unset_vars_for_tab(&p, Some(&tab_b));
+        assert!(!same.iter().any(|k| k == crate::accounts::OAUTH_TOKEN_ENV));
+        assert!(!same.iter().any(|k| k == crate::accounts::SUBSCRIPTION_TYPE_ENV));
+
+        // Invalid/absent plan: preserves token, still scrubs SUBSCRIPTION_TYPE_ENV.
+        p.managed_accounts[0].plan = None;
+        let no_plan = unset_vars_for_tab(&p, Some(&tab_b));
+        assert!(!no_plan.iter().any(|k| k == crate::accounts::OAUTH_TOKEN_ENV));
+        assert!(no_plan.iter().any(|k| k == crate::accounts::SUBSCRIPTION_TYPE_ENV));
     }
 
     /// Runs a whole typed launch line (`launch_text`) through a real `sh`, with a stand-in
@@ -1777,7 +1878,7 @@ pub(crate) mod tests {
         });
         crate::hive::worker::write_worker(&p.task("t-auth"), &b).unwrap();
         let prefs = crate::state::Preferences::default();
-        let e = prepare_worker(&h, &p, "tab-rev", &[], &prefs).unwrap_err();
+        let e = prepare_worker(&h, &p, "tab-rev", &[], &prefs, None).unwrap_err();
         assert!(e.contains("has given its verdict"), "{e}");
         let _ = fs::remove_dir_all(&base);
     }

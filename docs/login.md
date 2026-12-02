@@ -852,14 +852,18 @@ card (off by default; cleared whenever the token is removed). When enabled:
   `projects`, `ide`, skills/plugins, and merged `.claude.json` MCP servers intact).
 - Expired, unrecorded, missing, or unreadable vault tokens are refused and scrubbed, falling back
   to the root's interactive `/login` with a warning log.
-- `accounts::vault::read_cached` serializes cold misses in process memory (kept in step by
-  `store`, `read`, and `delete`) and `spawn_terminal` runs in `spawn_blocking`, so restoring many
-  local tabs at startup queries the OS keychain once and never blocks the UI thread.
+- `accounts::vault::read_cached` serializes all vault operations under one leaf lock and
+  coalesces missing/error responses for 5 seconds, while `spawn_terminal` runs in `spawn_blocking`
+  with per-tab spawn serialization, so restoring many local tabs at startup queries the OS keychain
+  once without blocking the UI thread or racing same-tab respawns.
 - `accounts::inherited_account_env` scrubs `CLAUDE_CODE_OAUTH_TOKEN` and
   `CLAUDE_CODE_SUBSCRIPTION_TYPE` when a child maiTerm is launched from inside a maiTerm tab.
-- Hive `unset_vars_for` preserves `CLAUDE_CODE_OAUTH_TOKEN` / `CLAUDE_CODE_SUBSCRIPTION_TYPE`
-  when `local_token_account` is active (so Hive tabs inherit the PTY token without writing it to
-  argv), and `hive::create::login_check` mirrors the same token env.
+- Hive `unset_vars_for` (used by sandboxed `hiveRun` jobs and `check_env`) always unsets
+  `CLAUDE_CODE_OAUTH_TOKEN` and `CLAUDE_CODE_SUBSCRIPTION_TYPE`; `hive_launch_command` preserves
+  the PTY's token (and plan hint only when valid) strictly when `state.tab_accounts` proves that
+  tab spawned with `local_token: true` under the *same* currently active Claude account (so an
+  account switch on an existing Hive tab never leaves the old account's token active under the new
+  account's `CLAUDE_CONFIG_DIR`). `hive::create::login_check` mirrors the same token env.
 - The §8 scope trade-off (no Remote Control or claude.ai web connectors locally; local MCP
   servers and hooks work normally) is stated right beneath the **Use for local tabs** switch.
 
@@ -1045,8 +1049,10 @@ not covered by a valid local 1-year token), and never when another credential is
 invoked after a runtime auth failure or aging session). **Rust checks the identity that comes
 back against the account's recorded email + org, read from state, never from the caller**: the
 browser reuses its session (§5.1), and a different account left in the root would run every new
-tab under this one's name as someone else. A mismatch is signed straight back out (the root was
-already signed out, so that is the state it started in) and reported. No failure removes the
+tab under this one's name as someone else. A mismatch is signed straight back out and reported.
+When a forced re-auth of a still-valid matching login is cancelled or fails before replacing the
+root, Rust re-checks the root and leaves the existing matching login intact rather than revoking
+it (signing out only if a late race overwrote it with a different account). No failure removes the
 root, unlike `begin_account_login`. It passes `auth login --email <recorded email>` (§5.3), which
 pre-fills the sign-in page — a hint only; a browser session for another account still answers, so
 the identity check stays the guard.

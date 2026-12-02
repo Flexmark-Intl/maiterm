@@ -42,6 +42,9 @@
     /** Pre-flight local auth warning when switching to an account whose local login is expired,
      *  signed out, failed recently, or approaching Claude's ~30-day limit. */
     authWarning?: SwitchAuthWarning | null;
+    /** True while a child modal (re-auth or token mint) is open on top of this one. Restores
+     *  keyboard focus to `panelEl` when the child closes so Escape stays trapped here. */
+    suspended?: boolean;
     onEnableLocalToken?: () => void | Promise<void>;
     onSignInAgain?: () => void;
     onMintToken?: () => void;
@@ -53,6 +56,7 @@
     subtitle,
     destination,
     authWarning = null,
+    suspended = false,
     onEnableLocalToken,
     onSignInAgain,
     onMintToken,
@@ -123,6 +127,7 @@
   });
 
   $effect(() => {
+    if (suspended) return;
     const id = requestAnimationFrame(() => panelEl?.focus());
     return () => cancelAnimationFrame(id);
   });
@@ -303,7 +308,7 @@
         <section>
           <div class="section-head">
             <h4>{totalTabs} running tab{totalTabs === 1 ? '' : 's'}</h4>
-            <Button variant="secondary" disabled={pending} onclick={reloadEverything}>
+            <Button variant="secondary" disabled={pending || fixingAuth} onclick={reloadEverything}>
               Reload all
             </Button>
           </div>
@@ -318,7 +323,7 @@
                 {:else if wp?.state === 'done'}
                   <span class="done" class:warn={!!wp.stalled}>{doneLabel(wp)}</span>
                 {:else}
-                  <Button variant="ghost" disabled={pending} onclick={() => reload(w, undefined, wKey)}>
+                  <Button variant="ghost" disabled={pending || fixingAuth} onclick={() => reload(w, undefined, wKey)}>
                     Reload window
                   </Button>
                 {/if}
@@ -344,7 +349,7 @@
                       {fromWindow ? (p.stalled ? 'See above' : 'Reloaded') : doneLabel(p)}
                     </span>
                   {:else}
-                    <Button variant="ghost" disabled={pending} onclick={() => reload(w, [ws.id], wsKey)}>
+                    <Button variant="ghost" disabled={pending || fixingAuth} onclick={() => reload(w, [ws.id], wsKey)}>
                       Reload
                     </Button>
                   {/if}

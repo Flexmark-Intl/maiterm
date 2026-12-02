@@ -25,18 +25,32 @@
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
 use crate::state::persistence::app_data_slug;
 
-/// Process-local cache of vault tokens, keyed by `account_id`.
+/// How long `read_cached` coalesces a missing-entry or keychain error during a startup tab-spawn
+/// burst, so restoring 20 tabs when a keychain item is absent or the user clicks Deny on a macOS
+/// ACL prompt hits the keychain once instead of 20 times in a row.
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(5);
+
+enum CachedToken {
+    Present(Secret),
+    Absent(Instant),
+    Failed { at: Instant, detail: String },
+}
+
+/// Process-local cache + serializer for OS keychain token operations, keyed by `account_id`.
 ///
-/// Only `read_cached` (the PTY spawn path for opt-in local tokens) reads from here. Holding the
-/// mutex across a cold miss serializes concurrent startup tab spawns so restoring 20 tabs hits
-/// the OS keychain ONCE instead of racing 20 simultaneous keychain reads / ACL prompts.
-/// `store`, `delete`, and uncached `read` keep this map in step. Never serialized or logged.
-static CACHE: LazyLock<Mutex<HashMap<String, Secret>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// **Every keychain operation (`store`, `read`, `read_cached`, `delete`) holds this lock across
+/// the syscall and the map update.** Because `CACHE` is a leaf lock (never acquires any other
+/// lock) and every caller runs off the UI/async executor (`spawn_blocking`), serializing here
+/// prevents an in-flight `read` of an old token from overwriting a concurrent `delete` or `store`
+/// of a replacement token, AND collapses concurrent startup `read_cached` misses into one lookup.
+static CACHE: LazyLock<Mutex<HashMap<String, CachedToken>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// A token in memory. Exists so the value cannot be printed by accident.
 ///
@@ -183,25 +197,27 @@ pub fn store(account_id: &str, token: &Secret) -> Result<(), VaultError> {
             detail: "that does not look like a setup-token — refusing to store it".into(),
         });
     }
+    let mut cache = CACHE.lock();
     entry(account_id)?
         .set_password(token.expose())
         .map_err(map_err("store"))?;
-    CACHE.lock().insert(account_id.to_string(), token.clone());
+    cache.insert(account_id.to_string(), CachedToken::Present(token.clone()));
     Ok(())
 }
 
 /// Read an account's token back directly from the OS keychain. `Ok(None)` means "none stored",
-/// which is ordinary. Refreshes (or evicts) the process-local cache so changes made externally
-/// in Keychain Access are reflected immediately.
+/// which is ordinary. Serialized under `CACHE` so an older read cannot overwrite a newer `store`
+/// or resurrect a token after `delete`, while reflecting external Keychain Access edits at once.
 pub fn read(account_id: &str) -> Result<Option<Secret>, VaultError> {
+    let mut cache = CACHE.lock();
     match entry(account_id)?.get_password() {
         Ok(v) => {
             let secret = Secret::new(v);
-            CACHE.lock().insert(account_id.to_string(), secret.clone());
+            cache.insert(account_id.to_string(), CachedToken::Present(secret.clone()));
             Ok(Some(secret))
         }
         Err(keyring::Error::NoEntry) => {
-            CACHE.lock().remove(account_id);
+            cache.remove(account_id);
             Ok(None)
         }
         Err(e) => Err(map_err("read")(e)),
@@ -210,20 +226,43 @@ pub fn read(account_id: &str) -> Result<Option<Secret>, VaultError> {
 
 /// Read an account's token using the process-local cache first, serializing cold misses so bulk
 /// tab spawns (app restart / workspace reload) hit the OS keychain once per account instead of
-/// launching N concurrent keychain lookups.
+/// launching N concurrent keychain lookups or N back-to-back macOS ACL prompts on Deny.
 pub fn read_cached(account_id: &str) -> Result<Option<Secret>, VaultError> {
     let mut cache = CACHE.lock();
-    if let Some(secret) = cache.get(account_id) {
-        return Ok(Some(secret.clone()));
+    match cache.get(account_id) {
+        Some(CachedToken::Present(secret)) => return Ok(Some(secret.clone())),
+        Some(CachedToken::Absent(at)) if at.elapsed() < NEGATIVE_CACHE_TTL => return Ok(None),
+        Some(CachedToken::Failed { at, detail }) if at.elapsed() < NEGATIVE_CACHE_TTL => {
+            return Err(VaultError::Failed {
+                op: "read",
+                detail: detail.clone(),
+            });
+        }
+        _ => {}
     }
     match entry(account_id)?.get_password() {
         Ok(v) => {
             let secret = Secret::new(v);
-            cache.insert(account_id.to_string(), secret.clone());
+            cache.insert(account_id.to_string(), CachedToken::Present(secret.clone()));
             Ok(Some(secret))
         }
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(map_err("read")(e)),
+        Err(keyring::Error::NoEntry) => {
+            cache.insert(account_id.to_string(), CachedToken::Absent(Instant::now()));
+            Ok(None)
+        }
+        Err(e) => {
+            let err = map_err("read")(e);
+            if let VaultError::Failed { ref detail, .. } = err {
+                cache.insert(
+                    account_id.to_string(),
+                    CachedToken::Failed {
+                        at: Instant::now(),
+                        detail: detail.clone(),
+                    },
+                );
+            }
+            Err(err)
+        }
     }
 }
 
@@ -237,9 +276,10 @@ pub fn read_cached(account_id: &str) -> Result<Option<Secret>, VaultError> {
 /// Idempotent: removing a token that is not there succeeds, so a half-finished
 /// removal can be retried without a spurious error.
 pub fn delete(account_id: &str) -> Result<(), VaultError> {
+    let mut cache = CACHE.lock();
     match entry(account_id)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => {
-            CACHE.lock().remove(account_id);
+            cache.remove(account_id);
             Ok(())
         }
         Err(e) => Err(map_err("delete")(e)),
