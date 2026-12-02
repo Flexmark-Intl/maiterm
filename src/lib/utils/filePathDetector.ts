@@ -685,15 +685,24 @@ function joinRelation(
     const tailFirstDot = tailBase.indexOf('.');
     const tailFirstSeg = tailFirstDot > 0 ? tailBase.slice(0, tailFirstDot) : '';
     const tailSecondDot = tailFirstDot > 0 ? tailBase.indexOf('.', tailFirstDot + 1) : -1;
-    const tailRestSegs =
-      tailFirstDot > 0 ? tailBase.slice(tailFirstDot + 1).toLowerCase().split('.') : [];
-    const hasCodeOrVersionSeg = tailRestSegs.some(
-      (seg) => STEM_CODE_QUALIFIERS.has(seg) || /^v\d+$/.test(seg),
-    );
+    const tailSecondSeg =
+      tailFirstDot > 0
+        ? (tailSecondDot === -1
+            ? tailBase.slice(tailFirstDot + 1)
+            : tailBase.slice(tailFirstDot + 1, tailSecondDot)
+          ).toLowerCase()
+        : '';
     const tailLastDot = tailBase.lastIndexOf('.');
     const tailDotSeg = tailLastDot > 0 ? tailBase.slice(tailLastDot + 1).toLowerCase() : '';
+    const tailDirSeg = tailLastDot >= 0 ? tailBase.slice(tailLastDot + 1).toLowerCase() : '';
+    const isStemCodeOrVersion =
+      STEM_CODE_QUALIFIERS.has(tailSecondSeg) ||
+      /^v\d+$/.test(tailSecondSeg) ||
+      /^\d+$/.test(tailSecondSeg) ||
+      STEM_CODE_QUALIFIERS.has(tailDotSeg) ||
+      /^v\d+$/.test(tailDotSeg);
     const isNumericVersion = /\.\d+$/.test(tailBase);
-    const tailEndsWithDirDot = tailLastDot > 0 && DIR_DOT_SUFFIXES.has(tailDotSeg);
+    const tailEndsWithDirDot = tailLastDot >= 0 && DIR_DOT_SUFFIXES.has(tailDirSeg);
     const tailLastIsMultiDot =
       tailLastDot > 0 && (MULTI_DOT_SEGMENTS.has(tailDotSeg) || /^v\d+$/.test(tailDotSeg));
 
@@ -711,14 +720,14 @@ function joinRelation(
     const isReverseDns =
       tailFirstDot > 0 &&
       (STRICT_REVERSE_DNS_TLDS.has(tailFirstSeg) ||
-        (!hasCodeOrVersionSeg &&
+        (!isStemCodeOrVersion &&
           (DOMAIN_OR_STEM_TLDS.has(tailFirstSeg) ||
             (tailSecondDot !== -1 && EXTRA_REVERSE_DNS_TLDS.has(tailFirstSeg)))));
 
     let tailKind: TailKind;
     if (tailHasKnownExt) tailKind = 'known-ext';
     else if (tailIsKnownFile) tailKind = 'known-file';
-    else if (tailEndsWithDirDot && !MULTI_DOT_SEGMENTS.has(tailDotSeg)) tailKind = 'dir-dot';
+    else if (tailEndsWithDirDot && !MULTI_DOT_SEGMENTS.has(tailDirSeg)) tailKind = 'dir-dot';
     else if (tailIsDot) tailKind = 'dotfile';
     else if (isNumericVersion) tailKind = 'numeric-version';
     else if (isReverseDns) tailKind = 'reverse-dns';

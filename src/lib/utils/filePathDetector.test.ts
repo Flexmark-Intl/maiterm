@@ -2257,4 +2257,50 @@ describe('detectFileLinks', () => {
       expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(exp2);
     }
   });
+
+  // --- Regression tests for Round 20 code review findings ---
+
+  it('preserves 2nd-segment-numeric stems, interior-qualifier reverse-DNS paths, and single-dot hidden dirs (Round 20)', () => {
+    const stitchCases: Array<[string, string, string]> = [
+      // #1: 2nd-segment-numeric filenames under EXTRA_REVERSE_DNS_TLDS / DOMAIN_OR_STEM_TLDS
+      ['Check src/app.1.2.dev.', 'ts for details', 'src/app.1.2.dev.ts'],
+      ['Check src/app.1.local.', 'ts for details', 'src/app.1.local.ts'],
+      ['Check src/org.1.prod.', 'json for details', 'src/org.1.prod.json'],
+      ['Check dist/dev.2.0.dist.', 'js for prod', 'dist/dev.2.0.dist.js'],
+      ['Check releases/app.1.2.bak.', 'json for details', 'releases/app.1.2.bak.json'],
+      ['Check src/app.1.local.', 'dev.ts for details', 'src/app.1.local.dev.ts'],
+    ];
+    for (const [line1, line2, expected] of stitchCases) {
+      const cols = line1.length;
+      const buf = makeBuffer([line1, line2], cols);
+      for (const lineNum of [1, 2]) {
+        expect(detectFileLinks(buf, lineNum, cols).map((l) => l.text)).toEqual([expected]);
+      }
+    }
+
+    const sepCases: Array<[string, string, string[], string[]]> = [
+      // #1: 2nd-segment-numeric stems must not glue in Branch 1
+      ['Check src/app.1.local.', 'client/App.tsx was updated.', ['src/app.1.local'], ['client/App.tsx']],
+      ['Check releases/app.1.2.beta.', 'app/routes/page.tsx was updated.', ['releases/app.1.2.beta'], ['app/routes/page.tsx']],
+      ['Check src/org.2.local.', 'client/App.tsx was updated.', ['src/org.2.local'], ['client/App.tsx']],
+      // #2: Reverse-DNS paths with interior `v2`/`server`/`client` and non-qualifier leaf stay reverse-DNS
+      ['Check /Users/me/dir/org.example.v2.application.', 'go build', ['/Users/me/dir/org.example.v2.application'], []],
+      ['Check /Users/me/dir/org.example.server.application.', 'config.json was updated.', ['/Users/me/dir/org.example.server.application'], ['config.json']],
+      ['Check /Users/me/dir/org.example.v2.dev.', 'go build', ['/Users/me/dir/org.example.v2.dev'], []],
+      ['Check /Users/me/dir/org.example.v2.dev.', 'check the logs.', ['/Users/me/dir/org.example.v2.dev'], []],
+      ['Check /Users/me/dir/org.example.v2.dev.', 'config.json was updated.', ['/Users/me/dir/org.example.v2.dev'], ['config.json']],
+      ['Check /Users/me/dir/org.example.server.dev.', 'go build', ['/Users/me/dir/org.example.server.dev'], []],
+      ['Check /Users/me/dir/io.example.client.dev.', 'go build', ['/Users/me/dir/io.example.client.dev'], []],
+      // Pre-existing: Single-dot hidden directory names (`.git.`, `.noindex.`) stay dir-dot in Branch 3
+      ['Check /Users/me/proj/.git.', 'md files are skipped.', ['/Users/me/proj/.git'], []],
+      ['Check /Users/me/proj/.git.', 'json files are skipped.', ['/Users/me/proj/.git'], []],
+      ['Check /Users/me/proj/.noindex.', 'md files are skipped.', ['/Users/me/proj/.noindex'], []],
+    ];
+    for (const [line1, line2, exp1, exp2] of sepCases) {
+      const cols = line1.length;
+      const buf = makeBuffer([line1, line2], cols);
+      expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual(exp1);
+      expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(exp2);
+    }
+  });
 });
