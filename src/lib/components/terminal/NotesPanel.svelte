@@ -212,7 +212,7 @@
       .setTabNotes(workspaceId, paneId, tabId, normalized || null)
       .then(() => tick())
       .then(
-        () => tabSync.settleSave(token),
+        () => tabSync.settleSave(token, notes ?? ''),
         () => tabSync.failSave(token, normalizeTabNoteContent(value))
       );
   }
@@ -231,7 +231,9 @@
       .then(() => tick())
       .then(
         () => {
-          if (editingNoteId === noteId) wsSync.settleSave(token);
+          if (editingNoteId === noteId) {
+            wsSync.settleSave(token, editingNote?.content ?? content);
+          }
         },
         () => {
           if (editingNoteId === noteId) wsSync.failSave(token, wsValue);
@@ -311,17 +313,19 @@
       workspacesStore.setTabNotesMode(workspaceId, paneId, tabId, mode);
     } else {
       wsMode = wsMode === 'source' ? 'render' : 'source';
-      lastSyncedWsMode = wsMode;
       if (!editingNoteId) return;
       if (wsConflict !== null) {
-        // Don't overwrite a conflicting external update just to toggle preview mode.
+        // Don't overwrite a conflicting external update just to toggle preview mode, and leave
+        // `lastSyncedWsMode` unchanged so a later content update won't spuriously reset `wsMode`.
         return;
       }
+      lastSyncedWsMode = wsMode;
       if (wsSync.shouldFlush()) {
         flushWsSave();
       } else {
-        // Note content is clean — persist only the mode change alongside the latest synced content.
-        const latest = editingNote?.content ?? wsValue;
+        // Persist the mode change alongside the latest in-flight or synced content so toggling
+        // mode while a save is still in flight never regresses to stale store content.
+        const latest = wsSync.pendingSaveContent ?? editingNote?.content ?? wsValue;
         const noteId = editingNoteId;
         const token = wsSync.beginSave(latest);
         void workspacesStore
@@ -329,7 +333,9 @@
           .then(() => tick())
           .then(
             () => {
-              if (editingNoteId === noteId) wsSync.settleSave(token);
+              if (editingNoteId === noteId) {
+                wsSync.settleSave(token, editingNote?.content ?? latest);
+              }
             },
             () => {
               if (editingNoteId === noteId) wsSync.failSave(token, wsValue);
@@ -570,7 +576,7 @@
       .setTabNotes(workspaceId, paneId, tabId, null)
       .then(() => tick())
       .then(
-        () => tabSync.settleSave(token),
+        () => tabSync.settleSave(token, notes ?? ''),
         () => tabSync.failSave(token, normalizeTabNoteContent(value))
       );
     confirmingTabClear = false;
@@ -586,14 +592,20 @@
     clearSaveTimer();
     const contentToMove = value;
     const modeToMove = mode !== 'source' ? mode : null;
-    await workspacesStore.addWorkspaceNote(workspaceId, contentToMove, modeToMove);
+    const created = await workspacesStore.addWorkspaceNote(workspaceId, contentToMove, modeToMove);
+    if (!created) return;
     value = '';
     tabSync.keepLocal();
     tabConflict = null;
     const token = tabSync.beginSave('');
-    await workspacesStore.setTabNotes(workspaceId, paneId, tabId, null);
-    await tick();
-    tabSync.settleSave(token);
+    try {
+      await workspacesStore.setTabNotes(workspaceId, paneId, tabId, null);
+      await tick();
+      tabSync.settleSave(token, notes ?? '');
+    } catch {
+      tabSync.failSave(token, normalizeTabNoteContent(value));
+      return;
+    }
     if (mode === 'render') {
       mode = 'source';
       lastSyncedTabMode = 'source';

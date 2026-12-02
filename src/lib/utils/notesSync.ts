@@ -60,6 +60,11 @@ export class NoteSyncController {
     return this.lastSyncedContent;
   }
 
+  /** Latest content currently being persisted by an in-flight local save, if any. */
+  get pendingSaveContent(): string | null {
+    return this.inFlight.length > 0 ? this.inFlight[this.inFlight.length - 1].content : null;
+  }
+
   /** Reset state when switching to a different note or reopening from the store. */
   reset(content: string): void {
     this.lastSyncedContent = content;
@@ -90,12 +95,18 @@ export class NoteSyncController {
     return token;
   }
 
-  /** Clean up an in-flight token after Svelte has flushed its microtask effects. */
-  settleSave(token: SaveToken): void {
+  /**
+   * Clean up an in-flight token after Svelte has flushed its microtask effects.
+   * Pass the store's current content so `lastSyncedContent` is never rolled back if a newer
+   * external write already moved the store past `token.content` before `tick()` resolved.
+   */
+  settleSave(token: SaveToken, currentStoreContent: string): void {
     const idx = this.inFlight.findIndex(t => t.id === token.id);
     if (idx !== -1) {
       this.inFlight.splice(idx, 1);
-      this.lastSyncedContent = token.content;
+      if (currentStoreContent === token.content) {
+        this.lastSyncedContent = token.content;
+      }
     }
   }
 
@@ -126,7 +137,14 @@ export class NoteSyncController {
     if (matchIdx !== -1) {
       this.inFlight.splice(0, matchIdx + 1);
       this.lastSyncedContent = incoming;
-      if (!this.dirty && normalizedLocalContent !== incoming) {
+      const latestPending = this.pendingSaveContent;
+      if (normalizedLocalContent === incoming && latestPending === null) {
+        this.dirty = false;
+      } else if (
+        !this.dirty &&
+        normalizedLocalContent !== incoming &&
+        latestPending !== normalizedLocalContent
+      ) {
         this.dirty = true;
       }
       return {
@@ -140,7 +158,7 @@ export class NoteSyncController {
     // Genuine external update (e.g. MCP agent write).
     this.lastSyncedContent = incoming;
 
-    if (normalizedLocalContent === incoming) {
+    if (normalizedLocalContent === incoming && this.inFlight.length === 0) {
       this.dirty = false;
       this.conflict = null;
       return {
@@ -151,7 +169,7 @@ export class NoteSyncController {
       };
     }
 
-    if (!this.dirty && this.conflict === null) {
+    if (!this.dirty && this.conflict === null && this.inFlight.length === 0) {
       return {
         applyContent: true,
         content: incoming,
@@ -160,7 +178,7 @@ export class NoteSyncController {
       };
     }
 
-    // User has unsaved local edits — surface conflict and block auto-save overwrite.
+    // User has unsaved or in-flight local edits — surface conflict and block auto-save overwrite.
     this.conflict = incoming;
     return {
       applyContent: false,

@@ -49,8 +49,63 @@ describe('NoteSyncController', () => {
     // Newer keystrokes remain dirty and ready to save
     expect(sync.shouldFlush()).toBe(true);
 
-    sync.settleSave(tok1);
+    sync.settleSave(tok1, 'hello world');
     expect(sync.syncedContent).toBe('hello world');
+  });
+
+  it('does not leave dirty stuck true across overlapping in-flight saves', () => {
+    const sync = new NoteSyncController('a');
+
+    // Rapid consecutive saves (e.g. two checkbox clicks or table cell commits)
+    sync.markLocalEdit('ab');
+    const tok1 = sync.beginSave('ab');
+    sync.markLocalEdit('abc');
+    const tok2 = sync.beginSave('abc');
+    expect(sync.pendingSaveContent).toBe('abc');
+
+    // tok1 echoes while tok2 ("abc") is still in flight
+    const echo1 = sync.receiveFromStore('ab', 'abc');
+    expect(echo1.applyContent).toBe(false);
+    expect(echo1.conflict).toBeNull();
+    expect(sync.isDirty).toBe(false);
+
+    // tok2 echoes — controller must return cleanly to !dirty
+    const echo2 = sync.receiveFromStore('abc', 'abc');
+    expect(echo2.applyContent).toBe(false);
+    expect(echo2.conflict).toBeNull();
+    expect(sync.isDirty).toBe(false);
+    expect(sync.shouldFlush()).toBe(false);
+
+    sync.settleSave(tok1, 'abc');
+    sync.settleSave(tok2, 'abc');
+
+    // Next external MCP write must sync live without raising a false conflict
+    const ext = sync.receiveFromStore('agent v4', 'abc');
+    expect(ext.applyContent).toBe(true);
+    expect(ext.content).toBe('agent v4');
+    expect(ext.conflict).toBeNull();
+  });
+
+  it('surfaces conflict when external update races an in-flight save and never rolls back syncedContent', () => {
+    const sync = new NoteSyncController('A');
+    sync.markLocalEdit('B');
+    const tok = sync.beginSave('B');
+
+    // External update "C" arrives while "B" is still in flight
+    const res = sync.receiveFromStore('C', 'B');
+    expect(res.applyContent).toBe(false);
+    expect(res.conflict).toBe('C');
+    expect(sync.syncedContent).toBe('C');
+
+    // If tick() settles tok while store is still "C", syncedContent must NOT roll back to "B"
+    sync.settleSave(tok, 'C');
+    expect(sync.syncedContent).toBe('C');
+
+    // A later external update back to "B" must still be noticed (not dropped as a no-op)
+    sync.acceptExternal();
+    const backToB = sync.receiveFromStore('B', 'C');
+    expect(backToB.applyContent).toBe(true);
+    expect(backToB.content).toBe('B');
   });
 
   it('surfaces a conflict and blocks auto-save when an external update arrives while dirty', () => {
@@ -120,6 +175,6 @@ describe('NoteSyncController', () => {
     expect(echo.applyContent).toBe(false);
     expect(echo.conflict).toBeNull();
     expect(sync.shouldFlush()).toBe(false);
-    sync.settleSave(tok);
+    sync.settleSave(tok, '');
   });
 });
