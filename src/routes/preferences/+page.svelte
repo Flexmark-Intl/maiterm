@@ -277,7 +277,7 @@
     {
       id: 'claude_code',
       label: 'Claude Code',
-      blurb: 'Writes to ~/.claude/settings.json and your global git config. Claude Code picks the settings up on its next session. These also travel to SSH hosts you bridge to — applied on connect, and removed again on the next connect after you switch a rule off. A host you only ever `ssh` into by hand is never touched.',
+      blurb: 'Writes to ~/.claude/settings.json, ~/.claude.json and your global git config. Claude Code picks the settings up on its next session. These also travel to SSH hosts you bridge to — applied on connect, and removed again on the next connect after you switch a rule off. A host you only ever `ssh` into by hand is never touched.',
       rules: [
         {
           id: 'cc_disable_telemetry',
@@ -318,6 +318,11 @@
           id: 'cc_classic_renderer',
           label: 'Keep the classic terminal UI',
           hint: 'Sets tui: "default". New Claude Code installs can switch themselves to the fullscreen renderer, which draws on the alternate screen: nothing it prints reaches the terminal\'s scrollback, so in maiTerm you can\'t scroll back through a session, search it or keep it across a restart, and you can only select what\'s on screen. Run /tui fullscreen inside Claude Code to opt back in, and this switch reads as off. On by default: maiTerm applies it once, unless you already chose fullscreen. Switch it off and it stays off.',
+        },
+        {
+          id: 'cc_reject_env_api_key',
+          label: 'Never offer my shell\'s API key',
+          hint: 'If your shell exports ANTHROPIC_API_KEY, Claude Code asks whether to use it, most often when your login has expired, and saying yes bills the key instead of your account. This answers No for you: it adds the key\'s last 20 characters to customApiKeyResponses.rejected in ~/.claude.json and in each maiTerm account, the record Claude Code keeps of that answer. Claude then uses your login, or asks you to /login. The variable itself is left alone, so code you run still sees it. A key you already said yes to is left as it is. Checked again at every launch, so a new key is caught too. Switching this off removes only the entries maiTerm added. On by default — maiTerm applies it once; switch it off and it stays off.',
         },
         {
           id: 'cc_allow_memory_writes',

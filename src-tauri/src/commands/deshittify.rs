@@ -69,8 +69,13 @@ const AGY_ALLOW_RULES: &[(&str, &str)] = &[
 
 /// Rules maiTerm applies on its own, once per user account (`seed_default_rules`).
 /// After that the usual rule holds — disk is the toggle — so switching one off sticks.
-const DEFAULT_ON_RULES: &[&str] =
-    &[RULE_REMOTE_CONTROL, RULE_MEMORY_WRITES, RULE_ARTIFACT_COMMENTS, RULE_CLASSIC_RENDERER];
+const DEFAULT_ON_RULES: &[&str] = &[
+    RULE_REMOTE_CONTROL,
+    RULE_MEMORY_WRITES,
+    RULE_ARTIFACT_COMMENTS,
+    RULE_CLASSIC_RENDERER,
+    RULE_REJECT_ENV_API_KEY,
+];
 
 /// Which default-on rules have been settled: seeded by maiTerm, or toggled by the
 /// user. One rule id per line. Lives beside the state it protects rather than in
@@ -418,6 +423,322 @@ fn set_remote_control(enabled: bool) -> Result<(), String> {
         }
         Ok(())
     })
+}
+
+// ─── An API key in the shell ───────────────────────────────────────────────
+
+/// Rule id for answering "No" ahead of time to Claude Code's "Detected a custom API key in your
+/// environment — use it?" question.
+///
+/// Claude Code (2.1.334) uses `ANTHROPIC_API_KEY` in an interactive session only when the key's
+/// last 20 characters (after a trim) are in `customApiKeyResponses.approved` in its `.claude.json`;
+/// it asks only when they are in neither that list nor `rejected`. So a suffix in `rejected` means
+/// no question and no key: Claude falls through to the login, and an expired login sends the user
+/// to `/login` rather than offering to bill the key. `/logout` clears `approved` and keeps
+/// `rejected`. The variable itself is left alone, so the key still reaches what Claude's Bash tool
+/// runs — stripping it from the environment would break every project that calls the API.
+///
+/// Unlike the other rules, the state can't be read off the settings alone: which suffix to reject
+/// depends on which key the shell exports today. So the toggle is the marker file
+/// (`api_key_marker_path`), which records which rejections maiTerm added, and every launch re-reads
+/// the key so a rotated one is rejected too. A suffix already in `approved` is the user's answer
+/// and is never touched.
+const RULE_REJECT_ENV_API_KEY: &str = "cc_reject_env_api_key";
+
+/// How many trailing characters of the key Claude Code keys its answer by (`.trim().slice(-20)`).
+const API_KEY_SUFFIX_LEN: usize = 20;
+
+/// The rule's on switch, and its undo record: one SHA-256 (hex) per line of each suffix maiTerm
+/// put into a `rejected` list. Hashes rather than the suffixes, so this file holds no key
+/// material; switching the rule off removes exactly the entries whose hash is listed, never one
+/// the user rejected through Claude Code's own question. Beside the other Deshittify markers, not
+/// per maiTerm build, for the same reason as `seeded_marker_path`.
+fn api_key_marker_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".maiterm").join("claude-api-key-rejected"))
+}
+
+fn suffix_hash(suffix: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(suffix.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The part of a key Claude Code records its answer under, or None for no key.
+fn api_key_suffix(raw: &str) -> Option<String> {
+    let key = raw.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = key.chars().collect();
+    Some(chars[chars.len().saturating_sub(API_KEY_SUFFIX_LEN)..].iter().collect())
+}
+
+/// Every `.claude.json` a Claude session started from maiTerm reads its answer from: the user's
+/// own, the one under a `CLAUDE_CONFIG_DIR` they exported themselves, and each managed account's
+/// root. A root's file is merged from the user's once at creation and then only `mcpServers`
+/// follows (`accounts::reconcile_at`), so existing roots have to be written one by one; a new one
+/// inherits the rejection from the user's file.
+fn claude_json_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        out.push(home.join(".claude.json"));
+    }
+    if let Some(root) = crate::accounts::user_claude_root() {
+        out.push(root.join(".claude.json"));
+    }
+    if let Some(dir) = crate::accounts::accounts_dir().map(|d| d.join(crate::accounts::Runtime::Claude.slug())) {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                if e.path().is_dir() {
+                    out.push(e.path().join(".claude.json"));
+                }
+            }
+        }
+    }
+    out.dedup();
+    out
+}
+
+/// `customApiKeyResponses.<list>` as strings, or an error when it is there but isn't a list of
+/// them: a shape we don't know is not something to rewrite.
+fn response_list<'a>(
+    obj: &'a mut serde_json::Map<String, serde_json::Value>,
+    list: &str,
+) -> Result<&'a mut Vec<serde_json::Value>, String> {
+    let responses = obj
+        .entry("customApiKeyResponses")
+        .or_insert_with(|| serde_json::json!({ "approved": [], "rejected": [] }));
+    let responses = responses.as_object_mut().ok_or("customApiKeyResponses is not an object")?;
+    responses
+        .entry(list)
+        .or_insert_with(|| serde_json::json!([]))
+        .as_array_mut()
+        .ok_or_else(|| format!("customApiKeyResponses.{list} is not a list"))
+}
+
+/// Add `suffix` to `rejected` unless the user already answered for this key either way. True
+/// when it was added.
+fn reject_suffix_in(obj: &mut serde_json::Map<String, serde_json::Value>, suffix: &str) -> Result<bool, String> {
+    let has = |v: &Vec<serde_json::Value>| v.iter().any(|x| x.as_str() == Some(suffix));
+    if obj
+        .get("customApiKeyResponses")
+        .and_then(|r| r.get("approved"))
+        .and_then(|a| a.as_array())
+        .is_some_and(has)
+    {
+        return Ok(false);
+    }
+    let rejected = response_list(obj, "rejected")?;
+    if has(rejected) {
+        return Ok(false);
+    }
+    rejected.push(serde_json::Value::String(suffix.to_string()));
+    Ok(true)
+}
+
+/// Remove from `rejected` every entry whose hash is in `ours`. True when something went.
+fn unreject_ours_in(obj: &mut serde_json::Map<String, serde_json::Value>, ours: &[String]) -> bool {
+    let Some(rejected) = obj
+        .get_mut("customApiKeyResponses")
+        .and_then(|r| r.get_mut("rejected"))
+        .and_then(|a| a.as_array_mut())
+    else {
+        return false;
+    };
+    let before = rejected.len();
+    rejected.retain(|x| !x.as_str().is_some_and(|s| ours.contains(&suffix_hash(s))));
+    rejected.len() != before
+}
+
+/// The key suffixes Claude would see: the one in maiTerm's own environment (a Windows user
+/// variable, `launchctl setenv`, or a dev build started from a terminal) and the one the user's
+/// login shell exports, which is where every tab's `claude` gets it and which a Dock-launched
+/// maiTerm never sees.
+fn current_api_key_suffixes() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in [std::env::var("ANTHROPIC_API_KEY").ok(), login_shell_api_key_tail()].into_iter().flatten() {
+        if let Some(s) = api_key_suffix(&raw) {
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+const PROBE_START: &str = "__MAITERM_APIKEY_START__";
+const PROBE_END: &str = "__MAITERM_APIKEY_END__";
+
+/// The tail of `ANTHROPIC_API_KEY` as an interactive login shell (the shell a tab runs) exports
+/// it. Only its last 64 bytes cross into maiTerm (`tail -c`), enough for the 20 Claude Code keys
+/// by after a trim. `printenv` and `;`-lists read the same in sh, bash, zsh and fish. The markers
+/// fence the answer off from whatever the rc files print, and the answer is taken as soon as the
+/// end marker arrives, so an rc file that leaves a background job holding stdout can't stall it;
+/// the deadline only turns a shell that never gets there into "no key found".
+#[cfg(unix)]
+fn login_shell_api_key_tail() -> Option<String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
+    let script = format!(
+        "echo; echo {PROBE_START}; printenv ANTHROPIC_API_KEY | tail -c 64; echo; echo {PROBE_END}"
+    );
+    let mut child = Command::new(&shell)
+        .args(["-l", "-i", "-c", &script])
+        .env("TERM", "dumb")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| log::warn!("Deshittify: could not start {shell} to read ANTHROPIC_API_KEY: {e}"))
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut inside = false;
+        let mut got = String::new();
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if line.trim() == PROBE_START {
+                inside = true;
+                got.clear();
+            } else if line.trim() == PROBE_END && inside {
+                let _ = tx.send(got);
+                return;
+            } else if inside {
+                got.push_str(&line);
+            }
+        }
+    });
+    let answer = rx.recv_timeout(std::time::Duration::from_secs(20));
+    let _ = child.kill();
+    let _ = child.wait();
+    match answer {
+        Ok(tail) => Some(tail),
+        Err(_) => {
+            log::warn!("Deshittify: {shell} did not answer for ANTHROPIC_API_KEY");
+            None
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn login_shell_api_key_tail() -> Option<String> {
+    None
+}
+
+/// One record line: the hash of a suffix maiTerm added, a tab, and the file it went into. Kept
+/// per FILE because a user's own "No" in one `.claude.json` must survive switching the rule off,
+/// even where maiTerm added the same suffix to another; and walked as recorded, not as
+/// `claude_json_paths` lists today, so an account root or `CLAUDE_CONFIG_DIR` that has since
+/// gone out of sight is still cleaned up.
+type Record = (String, PathBuf);
+
+fn read_records(path: &std::path::Path) -> Vec<Record> {
+    read_seeded(path)
+        .into_iter()
+        .filter_map(|l| l.split_once('\t').map(|(h, p)| (h.to_string(), PathBuf::from(p))))
+        .collect()
+}
+
+fn write_records(path: &std::path::Path, records: &[Record]) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+    }
+    let body: String = records.iter().map(|(h, p)| format!("{h}\t{}\n", p.display())).collect();
+    fs::write(path, body).map_err(|e| format!("Cannot write {}: {e}", path.display()))
+}
+
+/// Serializes the switch with the launch sync: without it, a switch-off that lands while the
+/// sync is reading the shell is followed by the sync's writes, which then have no record and
+/// can never be removed by the switch.
+static API_KEY_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+fn reject_api_key_applied() -> bool {
+    api_key_marker_path().is_some_and(|p| p.exists())
+}
+
+/// Switch the rule on (the marker; `sync_api_key_rejection` then does the work, which needs a
+/// shell and so is kept off the startup path) or off (every rejection maiTerm added, removed from
+/// the file it was added to). A file that can't be cleaned keeps its records and the rule stays
+/// on, so nothing is left behind without a way back.
+fn set_reject_api_key(enabled: bool) -> Result<(), String> {
+    let marker = api_key_marker_path().ok_or("Could not determine home directory")?;
+    let _guard = API_KEY_LOCK.lock();
+    if enabled {
+        if !marker.exists() {
+            write_records(&marker, &[])?;
+        }
+        return Ok(());
+    }
+    let records = read_records(&marker);
+    let mut files: Vec<&PathBuf> = records.iter().map(|(_, p)| p).collect();
+    files.sort();
+    files.dedup();
+    let mut kept: Vec<Record> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for file in files {
+        let ours: Vec<String> = records.iter().filter(|(_, p)| p == file).map(|(h, _)| h.clone()).collect();
+        let res = crate::util::json_file::edit_json_object(file, false, |doc| {
+            Ok(doc.as_object_mut().is_some_and(|o| unreject_ours_in(o, &ours)))
+        });
+        if let Err(e) = res {
+            errors.push(format!("Could not undo the API key rejection in {}: {e}", file.display()));
+            kept.extend(ours.into_iter().map(|h| (h, file.clone())));
+        }
+    }
+    if !errors.is_empty() {
+        write_records(&marker, &kept)?;
+        return Err(errors.join("; "));
+    }
+    match fs::remove_file(&marker) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("Cannot remove {}: {e}", marker.display())),
+        _ => Ok(()),
+    }
+}
+
+/// While the rule is on: reject the key the shell exports now in every `.claude.json`, and record
+/// what was added. A file that fails is logged and the rest still go; the next launch retries.
+pub fn sync_api_key_rejection() {
+    let Some(marker) = api_key_marker_path() else { return };
+    if !marker.exists() {
+        return;
+    }
+    // The shell is read outside the lock: it can take seconds, and the switch must not wait on it.
+    let suffixes = current_api_key_suffixes();
+    if suffixes.is_empty() {
+        return;
+    }
+    let _guard = API_KEY_LOCK.lock();
+    // Switched off while the shell was being read: nothing to do.
+    if !marker.exists() {
+        return;
+    }
+    let mut records = read_records(&marker);
+    let before = records.len();
+    for path in claude_json_paths() {
+        for suffix in &suffixes {
+            let res = crate::util::json_file::edit_json_object(&path, false, |doc| {
+                let obj = doc.as_object_mut().ok_or("not a JSON object")?;
+                reject_suffix_in(obj, suffix)
+            });
+            match res {
+                Ok(true) => {
+                    log::info!("Deshittify: Claude Code won't offer the shell's API key ({})", path.display());
+                    let rec = (suffix_hash(suffix), path.clone());
+                    if !records.contains(&rec) {
+                        records.push(rec);
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => log::warn!("Deshittify: could not reject the API key in {}: {e}", path.display()),
+            }
+        }
+    }
+    if records.len() != before {
+        if let Err(e) = write_records(&marker, &records) {
+            log::warn!("Deshittify: could not record the API key rejection: {e}");
+        }
+    }
 }
 
 // ─── Auto-memory writes ────────────────────────────────────────────────────
@@ -1151,6 +1472,13 @@ fn build_status() -> DeshittifyStatus {
     });
     rules.push(memory_writes_status(&settings, &settings_err));
     rules.push(commit_hook_status());
+    // Its own marker, not settings.json, so an unreadable settings file doesn't block it.
+    rules.push(DeshittifyRuleStatus {
+        id: RULE_REJECT_ENV_API_KEY.into(),
+        applied: reject_api_key_applied(),
+        blocked: false,
+        detail: None,
+    });
 
     // Antigravity (`agy`) rules read `~/.gemini/antigravity-cli/settings.json` independently so
     // an unreadable Claude settings file never blocks Antigravity toggles (or vice versa).
@@ -1197,6 +1525,7 @@ fn apply_rule_inner(id: &str, enabled: bool) -> Result<(), String> {
         RULE_REMOTE_CONTROL => set_remote_control(enabled),
         RULE_CLASSIC_RENDERER => set_classic_renderer(enabled),
         RULE_MEMORY_WRITES => set_memory_writes(enabled),
+        RULE_REJECT_ENV_API_KEY => set_reject_api_key(enabled),
         other => Err(format!("Unknown deshittification rule: {other}")),
     }
 }
@@ -1369,6 +1698,127 @@ except Exception as e:
             pass
     sys.exit(0)"#;
 
+/// `RULE_REJECT_ENV_API_KEY` on a remote host, with that host's own key: the one in the setup
+/// shell's environment, else the one its interactive login shell exports (a bridge runs this
+/// script through a non-interactive ssh command, which reads neither `.zshrc` nor, mostly,
+/// `.bashrc`). Same record as locally — `~/.maiterm/claude-api-key-rejected`, hashes of what was
+/// added — so switching the rule off removes only those, and a host whose record is absent is
+/// only read. Covers `~/.claude.json` and the one under an exported `CLAUDE_CONFIG_DIR`; never
+/// creates either. Pure ASCII, no single quotes.
+const PY_REMOTE_API_KEY: &str = r#"import json,os,sys,hashlib,subprocess,tempfile
+d=json.load(sys.stdin)
+home=os.path.expanduser("~")
+m=os.path.join(home,".maiterm","claude-api-key-rejected")
+files=[os.path.join(home,".claude.json")]
+c=os.environ.get("CLAUDE_CONFIG_DIR")
+if c and os.path.join(c,".claude.json") not in files:
+    files.append(os.path.join(c,".claude.json"))
+def h(x):
+    return hashlib.sha256(x.encode("utf-8")).hexdigest()
+def load(p):
+    try:
+        if not os.path.exists(p):
+            return None
+        s=json.load(open(p))
+        return s if isinstance(s,dict) else None
+    except Exception:
+        return None
+def save(p,s):
+    p=os.path.realpath(p)
+    t=None
+    try:
+        mode=os.stat(p).st_mode&0o7777
+        fd,t=tempfile.mkstemp(prefix=".maiterm-",dir=os.path.dirname(p))
+        with os.fdopen(fd,"w") as f:
+            f.write(json.dumps(s,indent=2))
+        os.chmod(t,mode)
+        os.replace(t,p)
+        return True
+    except Exception:
+        if t is not None:
+            try:
+                os.unlink(t)
+            except OSError:
+                pass
+        return False
+def ours():
+    try:
+        return [tuple(l.rstrip("\n").split("\t",1)) for l in open(m) if "\t" in l]
+    except Exception:
+        return []
+def keep(o):
+    try:
+        os.makedirs(os.path.dirname(m),exist_ok=True)
+        open(m,"w").write("".join(a+"\t"+b+"\n" for a,b in o))
+    except Exception:
+        pass
+def lists(s):
+    r=s.get("customApiKeyResponses")
+    if r is None:
+        r=s["customApiKeyResponses"]={"approved":[],"rejected":[]}
+    if not isinstance(r,dict):
+        return None
+    for n in ("approved","rejected"):
+        if r.get(n) is None:
+            r[n]=[]
+        if not isinstance(r[n],list):
+            return None
+    return r
+if d["apiKey"]!="set":
+    if not os.path.exists(m):
+        sys.exit(0)
+    o=ours()
+    left=[]
+    for p in sorted(set(b for a,b in o)):
+        mine=[a for a,b in o if b==p]
+        s=load(p)
+        r=s.get("customApiKeyResponses") if s else None
+        rj=r.get("rejected") if isinstance(r,dict) else None
+        if isinstance(rj,list):
+            k=[x for x in rj if not (isinstance(x,str) and h(x) in mine)]
+            if len(k)!=len(rj):
+                r["rejected"]=k
+                if not save(p,s):
+                    left+=[(a,p) for a in mine]
+    if left:
+        keep(left)
+        sys.exit(0)
+    try:
+        os.unlink(m)
+    except OSError:
+        pass
+    sys.exit(0)
+k=os.environ.get("ANTHROPIC_API_KEY","")
+if not k.strip():
+    try:
+        sh=os.environ.get("SHELL") or "/bin/sh"
+        cmd="echo; echo "+d["start"]+"; printenv ANTHROPIC_API_KEY | tail -c 64; echo; echo "+d["end"]
+        env=dict(os.environ)
+        env["TERM"]="dumb"
+        out=subprocess.run([sh,"-l","-i","-c",cmd],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=20,env=env).stdout.decode("utf-8","replace").splitlines()
+        a=[i for i,l in enumerate(out) if l.strip()==d["start"]]
+        b=[i for i,l in enumerate(out) if l.strip()==d["end"]]
+        k="".join(out[a[-1]+1:b[-1]]) if a and b and b[-1]>a[-1] else ""
+    except Exception:
+        k=""
+k=k.strip()
+o=ours()
+n=len(o)
+if k:
+    x=k[-20:]
+    for p in files:
+        s=load(p)
+        if s is None:
+            continue
+        r=lists(s)
+        if r is None or x in r["approved"] or x in r["rejected"]:
+            continue
+        r["rejected"].append(x)
+        if save(p,s) and (h(x),p) not in o:
+            o.append((h(x),p))
+if n!=len(o) or not os.path.exists(m):
+    keep(o)"#;
+
 /// Render a shell script that makes a remote account match this machine's rules.
 ///
 /// This machine is the source of truth in both directions: a rule that is off
@@ -1483,6 +1933,18 @@ fn render_remote_setup_script_with(
         lines.push("fi".into());
     }
 
+    // Its own record on the host, so it doesn't depend on reading settings.json here. With the
+    // rule off and no record there, the script only checks for the record.
+    let api_key_payload = serde_json::json!({
+        "apiKey": if applied(RULE_REJECT_ENV_API_KEY) { "set" } else { "unset" },
+        "start": PROBE_START,
+        "end": PROBE_END,
+    });
+    lines.push(format!("__desh_key='{}'", api_key_payload.to_string().replace('\'', r"'\''")));
+    lines.push("if command -v python3 >/dev/null 2>&1; then".into());
+    lines.push(format!("printf '%s' \"$__desh_key\" | python3 -c '{PY_REMOTE_API_KEY}'"));
+    lines.push("fi".into());
+
     lines.push("__gh=\"$HOME/.maiterm/githooks\"".into());
     lines.push("__cur=$(git config --global --get core.hooksPath 2>/dev/null)".into());
 
@@ -1546,6 +2008,13 @@ fn render_remote_setup_script_with(
 /// without a read at launch a fix would wait until someone opened the section.
 pub fn seed_default_rules() {
     let _ = build_status();
+    seed_pending_rules();
+    // After seeding, so a first launch rejects the key too. On its own thread: it starts the
+    // user's login shell, which must not hold up the window.
+    std::thread::spawn(sync_api_key_rejection);
+}
+
+fn seed_pending_rules() {
     let Some(marker) = seeded_marker_path() else {
         return;
     };
@@ -1613,8 +2082,11 @@ pub async fn deshittify_set_rule(id: String, enabled: bool) -> Result<Deshittify
         return Err(why);
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let result = apply_rule(&id, enabled);
-        result.map(|_| build_status())
+        apply_rule(&id, enabled)?;
+        if enabled && id == RULE_REJECT_ENV_API_KEY {
+            sync_api_key_rejection();
+        }
+        Ok(build_status())
     })
     .await
     .map_err(|e| format!("Apply task failed: {e}"))?
@@ -1649,6 +2121,9 @@ pub async fn deshittify_set_rules(
             if let Err(e) = apply_rule(id, enabled) {
                 errors.push(e);
             }
+        }
+        if enabled && ids.iter().any(|id| id == RULE_REJECT_ENV_API_KEY) {
+            sync_api_key_rejection();
         }
         (build_status(), errors)
     })
@@ -1916,6 +2391,7 @@ mod tests {
             RULE_CLASSIC_RENDERER,
             RULE_AGY_ALLOW_ALL_MCP,
             RULE_AGY_ALLOW_ALL_COMMANDS,
+            RULE_REJECT_ENV_API_KEY,
         ] {
             rules.push(DeshittifyRuleStatus {
                 id: id.into(),
@@ -1936,9 +2412,152 @@ mod tests {
             .env("HOME", home)
             .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            // The API-key rule reads both: never the developer's own key or shell.
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env("SHELL", "/bin/sh")
             .current_dir(home)
             .output()
             .unwrap()
+    }
+
+    const TEST_KEY: &str = "sk-ant-api03-not-a-real-key-ABCDEFGHIJKLMNOPQRST";
+    const TEST_SUFFIX: &str = "ABCDEFGHIJKLMNOPQRST";
+
+    fn responses(path: &PathBuf) -> (Vec<String>, Vec<String>) {
+        let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let list = |n: &str| {
+            v["customApiKeyResponses"][n]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default()
+        };
+        (list("approved"), list("rejected"))
+    }
+
+    #[test]
+    fn api_key_suffix_matches_claude_codes_trim_and_last_twenty() {
+        assert_eq!(api_key_suffix(&format!("  {TEST_KEY}\n")).as_deref(), Some(TEST_SUFFIX));
+        assert_eq!(api_key_suffix("short").as_deref(), Some("short"));
+        assert_eq!(api_key_suffix(" \n"), None);
+    }
+
+    #[test]
+    fn rejecting_leaves_an_approved_key_and_undo_removes_only_ours() {
+        let mut obj = serde_json::json!({ "theme": "dark" }).as_object().unwrap().clone();
+        assert!(reject_suffix_in(&mut obj, TEST_SUFFIX).unwrap());
+        assert!(!reject_suffix_in(&mut obj, TEST_SUFFIX).unwrap(), "added twice");
+        obj["customApiKeyResponses"]["rejected"].as_array_mut().unwrap().push("users-own-no".into());
+        assert!(unreject_ours_in(&mut obj, &[suffix_hash(TEST_SUFFIX)]));
+        assert_eq!(obj["customApiKeyResponses"]["rejected"], serde_json::json!(["users-own-no"]));
+        assert_eq!(obj["theme"], "dark");
+
+        let mut approved = serde_json::json!({ "customApiKeyResponses": { "approved": [TEST_SUFFIX], "rejected": [] } })
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(!reject_suffix_in(&mut approved, TEST_SUFFIX).unwrap(), "overrode the user's yes");
+        assert_eq!(approved["customApiKeyResponses"]["rejected"], serde_json::json!([]));
+
+        let mut odd = serde_json::json!({ "customApiKeyResponses": { "rejected": "x" } }).as_object().unwrap().clone();
+        assert!(reject_suffix_in(&mut odd, TEST_SUFFIX).is_err(), "rewrote a shape it doesn't know");
+    }
+
+    #[test]
+    fn remote_script_rejects_the_hosts_key_and_undoes_only_its_own() {
+        let home = scratch("remote-apikey");
+        let cj = home.join(".claude.json");
+        fs::write(&cj, r#"{"numStartups":3,"customApiKeyResponses":{"approved":[],"rejected":["users-own-no"]}}"#).unwrap();
+        let on = render_remote_setup_script_from(&status_with(true), true);
+        let run_with_key = |script: &str| {
+            Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .env("HOME", &home)
+                .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("ANTHROPIC_API_KEY", TEST_KEY)
+                .env_remove("CLAUDE_CONFIG_DIR")
+                .env("SHELL", "/bin/sh")
+                .current_dir(&home)
+                .output()
+                .unwrap()
+        };
+        for _ in 0..2 {
+            let out = run_with_key(&on);
+            assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        let (_, rejected) = responses(&cj);
+        assert_eq!(rejected, vec!["users-own-no".to_string(), TEST_SUFFIX.to_string()]);
+        let marker = home.join(".maiterm/claude-api-key-rejected");
+        let recorded = fs::read_to_string(&marker).unwrap();
+        assert_eq!(
+            recorded,
+            format!("{}\t{}\n", suffix_hash(TEST_SUFFIX), cj.display()),
+            "the record must hold a hash and its file, never the key"
+        );
+        assert!(!recorded.contains(TEST_SUFFIX));
+
+        let out = run_remote_script(&render_remote_setup_script_from(&status_with(false), true), &home);
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let (_, rejected) = responses(&cj);
+        assert_eq!(rejected, vec!["users-own-no".to_string()]);
+        assert!(!marker.exists());
+        let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cj).unwrap()).unwrap();
+        assert_eq!(v["numStartups"], 3);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn switching_off_keeps_a_no_the_user_gave_in_another_file() {
+        let home = scratch("remote-apikey-per-file");
+        let cfg = home.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        let users = home.join(".claude.json");
+        let added = cfg.join(".claude.json");
+        fs::write(&users, format!(r#"{{"customApiKeyResponses":{{"approved":[],"rejected":["{TEST_SUFFIX}"]}}}}"#)).unwrap();
+        fs::write(&added, "{}").unwrap();
+        let run = |script: &str| {
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .env("HOME", &home)
+                .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("ANTHROPIC_API_KEY", TEST_KEY)
+                .env("CLAUDE_CONFIG_DIR", &cfg)
+                .env("SHELL", "/bin/sh")
+                .current_dir(&home)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&render_remote_setup_script_from(&status_with(true), true));
+        assert_eq!(responses(&added).1, vec![TEST_SUFFIX.to_string()]);
+        run(&render_remote_setup_script_from(&status_with(false), true));
+        assert_eq!(responses(&added).1, Vec::<String>::new(), "maiTerm's entry stayed");
+        assert_eq!(responses(&users).1, vec![TEST_SUFFIX.to_string()], "the user's own No was removed");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn remote_script_reads_a_key_only_the_login_shell_exports() {
+        let home = scratch("remote-apikey-profile");
+        let cj = home.join(".claude.json");
+        fs::write(&cj, "{}").unwrap();
+        // `sh -l` reads ~/.profile; a non-interactive ssh command would not have.
+        fs::write(home.join(".profile"), format!("export ANTHROPIC_API_KEY='{TEST_KEY}'\necho rc noise\n")).unwrap();
+        let out = run_remote_script(&render_remote_setup_script_from(&status_with(true), true), &home);
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(responses(&cj).1, vec![TEST_SUFFIX.to_string()]);
+
+        // A host with no .claude.json gets none made for it.
+        let bare = scratch("remote-apikey-bare");
+        let out = run_remote_script(&render_remote_setup_script_from(&status_with(true), true), &bare);
+        assert!(out.status.success());
+        assert!(!bare.join(".claude.json").exists());
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&bare);
     }
 
     fn git_global(home: &PathBuf, key: &str) -> String {
