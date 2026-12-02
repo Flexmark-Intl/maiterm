@@ -552,16 +552,21 @@ fn unreject_suffix_in(obj: &mut serde_json::Map<String, serde_json::Value>, suff
 /// variable, `launchctl setenv`, or a dev build started from a terminal) and the one the user's
 /// login shell exports, which is where every tab's `claude` gets it and which a Dock-launched
 /// maiTerm never sees.
-fn current_api_key_suffixes() -> Vec<String> {
+///
+/// Err when the shell couldn't be read: that is not "no key", and switching off must not pass
+/// for done over an entry it never saw.
+fn current_api_key_suffixes() -> Result<Vec<String>, Vec<String>> {
+    let shell = login_shell_api_key_tail();
+    let read = shell.is_some();
     let mut out: Vec<String> = Vec::new();
-    for raw in [std::env::var("ANTHROPIC_API_KEY").ok(), login_shell_api_key_tail()].into_iter().flatten() {
+    for raw in [std::env::var("ANTHROPIC_API_KEY").ok(), shell].into_iter().flatten() {
         if let Some(s) = api_key_suffix(&raw) {
             if !out.contains(&s) {
                 out.push(s);
             }
         }
     }
-    out
+    if read { Ok(out) } else { Err(out) }
 }
 
 const PROBE_START: &str = "__MAITERM_APIKEY_START__";
@@ -622,9 +627,10 @@ fn login_shell_api_key_tail() -> Option<String> {
     }
 }
 
+/// No login shell to ask: what the process environment holds is the whole answer.
 #[cfg(not(unix))]
 fn login_shell_api_key_tail() -> Option<String> {
-    None
+    Some(String::new())
 }
 
 /// Serializes the switch with the launch sync: without it, a switch-off that lands while the
@@ -652,7 +658,9 @@ fn set_reject_api_key(enabled: bool) -> Result<(), String> {
         return Ok(());
     }
     // Read outside the lock: it can take seconds.
-    let suffixes = current_api_key_suffixes();
+    let suffixes = current_api_key_suffixes().map_err(|_| {
+        "Couldn't read ANTHROPIC_API_KEY from your login shell, so maiTerm can't tell which key to take back out. The rule is still on; try again.".to_string()
+    })?;
     let _guard = API_KEY_LOCK.lock();
     let mut errors: Vec<String> = Vec::new();
     for path in claude_json_paths() {
@@ -681,7 +689,8 @@ pub fn sync_api_key_rejection() {
         return;
     }
     // The shell is read outside the lock: it can take seconds, and the switch must not wait on it.
-    let suffixes = current_api_key_suffixes();
+    // A shell that didn't answer still leaves the process's own key to reject.
+    let suffixes = current_api_key_suffixes().unwrap_or_else(|partial| partial);
     if suffixes.is_empty() {
         return;
     }
@@ -1666,9 +1675,10 @@ except Exception as e:
 /// setup shell's environment, else from its interactive login shell (a bridge runs this script
 /// through a non-interactive ssh command, which reads neither `.zshrc` nor, mostly, `.bashrc`).
 /// The probe answers at its end marker, never at EOF, so an rc file that leaves a background job
-/// holding stdout can't stall it; the deadline only turns a shell that never gets there into "no
-/// key". On: the suffix joins `rejected` in `~/.claude.json` and the one under `CLAUDE_CONFIG_DIR`,
-/// and the empty marker `~/.maiterm/claude-api-key-rejected` notes the host was touched. Off: only
+/// holding stdout can't stall it. A shell that misses the deadline is not "no key": switching on
+/// goes ahead with what the environment holds, switching off stops and keeps the marker, so the
+/// next connect tries again. On: the suffix joins `rejected` in `~/.claude.json` and the one under
+/// `CLAUDE_CONFIG_DIR`, and the empty marker `~/.maiterm/claude-api-key-rejected` notes the host was touched. Off: only
 /// on a host with that marker, the suffix is taken out again, and the marker goes only when every
 /// file was cleaned. Never creates a `.claude.json`. Pure ASCII, no single quotes.
 const PY_REMOTE_API_KEY: &str = r#"import json,os,sys,subprocess,tempfile,threading,queue
@@ -1704,20 +1714,24 @@ def probe():
     t.daemon=True
     t.start()
     try:
-        r=q.get(timeout=20)
+        r=q.get(timeout=d["probeTimeout"])
     except queue.Empty:
         r=None
     try:
         p.kill()
     except Exception:
         pass
-    return r or ("","")
+    return r
 k=os.environ.get("ANTHROPIC_API_KEY","")
 c=os.environ.get("CLAUDE_CONFIG_DIR","")
 if not k.strip() or not c:
-    pk,pc=probe()
-    k=k if k.strip() else pk
-    c=c or pc
+    pr=probe()
+    if pr is None:
+        if not on:
+            sys.exit(0)
+        pr=("","")
+    k=k if k.strip() else pr[0]
+    c=c or pr[1]
 k=k.strip()
 files=[os.path.join(home,".claude.json")]
 if c:
@@ -1909,6 +1923,7 @@ fn render_remote_setup_script_with(
         "start": PROBE_START,
         "sep": PROBE_SEP,
         "end": PROBE_END,
+        "probeTimeout": 20,
     });
     lines.push(format!("__desh_key='{}'", api_key_payload.to_string().replace('\'', r"'\''")));
     lines.push("if command -v python3 >/dev/null 2>&1; then".into());
@@ -2506,6 +2521,17 @@ mod tests {
         assert!(responses(&cj).1.is_empty());
         assert!(responses(&cfg.join(".claude.json")).1.is_empty());
         assert!(!home.join(".maiterm/claude-api-key-rejected").exists());
+
+        // Switching off with a shell that never answers keeps the marker: not knowing the key is
+        // not "no key".
+        fs::write(&cj, format!(r#"{{"customApiKeyResponses":{{"approved":[],"rejected":["{TEST_SUFFIX}"]}}}}"#)).unwrap();
+        fs::write(home.join(".maiterm/claude-api-key-rejected"), "").unwrap();
+        fs::write(home.join(".profile"), "sleep 30\n").unwrap();
+        let off = render_remote_setup_script_from(&status_with(false), true).replace("\"probeTimeout\":20", "\"probeTimeout\":1");
+        let out = run_remote_script(&off, &home);
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(home.join(".maiterm/claude-api-key-rejected").exists(), "the marker went with the key unread");
+        assert_eq!(responses(&cj).1, vec![TEST_SUFFIX.to_string()]);
 
         // A host with no .claude.json gets none made for it.
         let bare = scratch("remote-apikey-bare");
