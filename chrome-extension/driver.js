@@ -718,7 +718,7 @@ export async function runAction(tabId, action, args = {}, onStart = () => {}) {
   } catch (e) {
     // Mid-command ("Detached while handling command") or between two commands ("Debugger is not
     // attached to the tab"): the same thing to the agent.
-    if (!/detached while handling command|debugger is not attached/i.test(String(e?.message ?? e))) throw e;
+    if (e?.isPageException || !/detached while handling command|debugger is not attached/i.test(String(e?.message ?? e))) throw e;
     // Pushed out mid-command (another extension's frame appeared). A read is safe to repeat; an
     // action may or may not have happened, so the agent is told to look before repeating it.
     attached.delete(tabId);

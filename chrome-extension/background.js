@@ -348,12 +348,15 @@ async function onFrame(host, raw) {
         await chrome.windows.update(t.windowId, { focused: true });
         return reply({ result: { ok: true } });
       } catch (e) {
-        if (isDeadTabError(e) && !(await isTabOpen(chromeTabId))) {
-          forget(chromeTabId);
-          agentActed.delete(chromeTabId);
-          agentActing.delete(chromeTabId);
-          await unlinkChromeTab(chromeTabId, 'closed');
-          return reply({ error: 'That Chrome tab is no longer open and has been unlinked.', deadTab: true });
+        if (isDeadTabError(e)) {
+          if (!(await isTabOpen(chromeTabId))) {
+            forget(chromeTabId);
+            agentActed.delete(chromeTabId);
+            agentActing.delete(chromeTabId);
+            await unlinkChromeTab(chromeTabId, 'closed');
+            return reply({ error: 'That Chrome tab is no longer open and has been unlinked.', deadTab: true });
+          }
+          return reply({ error: String(e?.message ?? e), deadTab: false });
         }
         return reply({ error: String(e?.message ?? e) });
       }
@@ -367,13 +370,17 @@ async function onFrame(host, raw) {
       // Counted from when the action really starts: attaching can take seconds (another extension's frame).
       reply({ result: await runAction(chromeTabId, action, args ?? {}, () => (started.at = Date.now())) });
     } catch (e) {
-      if (isDeadTabError(e) && !(await isTabOpen(chromeTabId))) {
-        dead = true;
-        forget(chromeTabId);
-        agentActed.delete(chromeTabId);
-        agentActing.delete(chromeTabId);
-        await unlinkChromeTab(chromeTabId, 'closed');
-        reply({ error: 'That Chrome tab is no longer open and has been unlinked.', deadTab: true });
+      if (isDeadTabError(e)) {
+        if (!(await isTabOpen(chromeTabId))) {
+          dead = true;
+          forget(chromeTabId);
+          agentActed.delete(chromeTabId);
+          agentActing.delete(chromeTabId);
+          await unlinkChromeTab(chromeTabId, 'closed');
+          reply({ error: 'That Chrome tab is no longer open and has been unlinked.', deadTab: true });
+        } else {
+          reply({ error: String(e?.message ?? e), deadTab: false });
+        }
       } else if (e?.isPageException) {
         reply({ error: String(e?.message ?? e), deadTab: false });
       } else {
