@@ -677,7 +677,9 @@ function joinRelation(
     const tailLastDot = tailBase.lastIndexOf('.');
     const tailDotSeg = tailLastDot > 0 ? tailBase.slice(tailLastDot + 1).toLowerCase() : '';
     const hasMultiDotQualifier =
-      tailLastDot > 0 && (MULTI_DOT_SEGMENTS.has(tailDotSeg) || /^v\d+$/.test(tailDotSeg));
+      !isStrictReverseDns &&
+      tailLastDot > 0 &&
+      (MULTI_DOT_SEGMENTS.has(tailDotSeg) || /^v\d+$/.test(tailDotSeg));
     const tailEndsWithDirDot = tailLastDot > 0 && DIR_DOT_SUFFIXES.has(tailDotSeg);
     const tailHasDirDotSuffix =
       tailEndsWithDirDot && (!MULTI_DOT_SEGMENTS.has(tailDotSeg) || isStrictReverseDns);
@@ -723,6 +725,9 @@ function joinRelation(
       headNoLine.includes('.') &&
       hasKnownExtension(cleanTail + headNoLine)
     ) {
+      if (isNumericVersion && /^\d+\./.test(headNoLine)) {
+        return true;
+      }
       const headFirstDotSeg = headNoLine.slice(0, headNoLine.indexOf('.')).toLowerCase();
       const isTwoSegReverseDnsLog =
         isReverseDns &&
@@ -734,9 +739,6 @@ function joinRelation(
       }
       const headStartsMultiDot =
         MULTI_DOT_SEGMENTS.has(headFirstDotSeg) || /^v\d+$/.test(headFirstDotSeg);
-      if (isNumericVersion && /^\d+\./.test(headNoLine)) {
-        return true;
-      }
       if (!headStartsMultiDot) return false;
       if (tailHasKnownExt) {
         return (
@@ -752,7 +754,9 @@ function joinRelation(
     //    `.eslintrc.` + `json`, `workspaces.svelte.` + `ts`, `vite.config.` + `ts`,
     //    `Button.` + `svelte`, `schema.v2.` + `graphql`)
     if (/^[a-z][a-z0-9]*$/.test(headNoLine)) {
-      if (tailHasDirDotSuffix) return false;
+      if (tailHasDirDotSuffix || (isReverseDns && !hasMultiDotQualifier && !isNumericVersion)) {
+        return false;
+      }
       if (tailHasKnownExt) {
         return hasMultiDotQualifier && (headNoLine === 'ts' || headNoLine === 'js');
       }

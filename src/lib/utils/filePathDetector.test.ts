@@ -2074,4 +2074,41 @@ describe('detectFileLinks', () => {
       ]);
     }
   });
+
+  // --- Regression tests for Round 16 code review findings ---
+
+  it('checks numeric versions before reverse-DNS and isolates strict reverse-DNS from multi-dot qualifiers (Round 16)', () => {
+    const stitchCases: Array<[string, string, string]> = [
+      // #1: Dot-separated versioned filenames starting with EXTRA_REVERSE_DNS_TLDS (`app`, `dev`, `io`)
+      ['See releases/app.1.2.', '3.json', 'releases/app.1.2.3.json'],
+      ['See dist/dev.2.0.', '1.js', 'dist/dev.2.0.1.js'],
+      // #2a: `com.example.` (`example` is in MULTI_DOT_SEGMENTS) + `app.log`
+      ['See /Users/me/Library/Logs/com.example.', 'app.log', '/Users/me/Library/Logs/com.example.app.log'],
+    ];
+    for (const [line1, line2, expected] of stitchCases) {
+      const cols = line1.length;
+      const buf = makeBuffer([line1, line2], cols);
+      for (const lineNum of [1, 2]) {
+        expect(detectFileLinks(buf, lineNum, cols).map((l) => l.text)).toEqual([expected]);
+      }
+    }
+
+    const sepCases: Array<[string, string, string[], string[]]> = [
+      // #2b: Strict reverse-DNS ending in MULTI_DOT_SEGMENTS (`example`, `prod`) must not glue code/prose
+      ['Check /Users/me/dir/com.example.', 'server.ts handles routing.', ['/Users/me/dir/com.example'], ['server.ts']],
+      ['Check /Users/me/dir/com.aiterm.prod.', 'config.json was updated.', ['/Users/me/dir/com.aiterm.prod'], ['config.json']],
+      ['Check /Users/me/dir/com.aiterm.prod.', 'check the logs.', ['/Users/me/dir/com.aiterm.prod'], []],
+      ['Check /Users/me/dir/com.aiterm.prod.', 'go build', ['/Users/me/dir/com.aiterm.prod'], []],
+      // Pre-existing: Long (>8 char) reverse-DNS leaf segment (`application`) in Branch 3
+      ['Check /Users/me/dir/com.example.application.', 'go build', ['/Users/me/dir/com.example.application'], []],
+      ['Check /Users/me/dir/com.example.application.', 'bash scripts/run.sh', ['/Users/me/dir/com.example.application'], ['scripts/run.sh']],
+      ['Check /Users/me/dir/com.example.application.', 'log output shows errors.', ['/Users/me/dir/com.example.application'], []],
+    ];
+    for (const [line1, line2, exp1, exp2] of sepCases) {
+      const cols = line1.length;
+      const buf = makeBuffer([line1, line2], cols);
+      expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual(exp1);
+      expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(exp2);
+    }
+  });
 });
