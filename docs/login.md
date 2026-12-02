@@ -858,12 +858,13 @@ card (off by default; cleared whenever the token is removed). When enabled:
   once without blocking the UI thread or racing same-tab respawns.
 - `accounts::inherited_account_env` scrubs `CLAUDE_CODE_OAUTH_TOKEN` and
   `CLAUDE_CODE_SUBSCRIPTION_TYPE` when a child maiTerm is launched from inside a maiTerm tab.
-- Hive `unset_vars_for` (used by sandboxed `hiveRun` jobs and `check_env`) always unsets
-  `CLAUDE_CODE_OAUTH_TOKEN` and `CLAUDE_CODE_SUBSCRIPTION_TYPE`; `hive_launch_command` preserves
-  the PTY's token (and plan hint only when valid) strictly when `state.tab_accounts` proves that
-  tab spawned with `local_token: true` under the *same* currently active Claude account (so an
-  account switch on an existing Hive tab never leaves the old account's token active under the new
-  account's `CLAUDE_CONFIG_DIR`). `hive::create::login_check` mirrors the same token env.
+- Under a managed Claude account, Hive `unset_vars_for` (used by sandboxed `hiveRun` jobs and
+  `check_env`) always unsets `CLAUDE_CODE_OAUTH_TOKEN` and `CLAUDE_CODE_SUBSCRIPTION_TYPE`;
+  `hive_launch_command` preserves the PTY's token (and plan hint only when valid) strictly when
+  `state.tab_accounts` proves that tab spawned with `local_token: true` under the *same* currently
+  active Claude account, and explicitly unsets both whenever a `local_token: true` tab no longer
+  matches (including after an account switch, disabling managed accounts, or removing the last
+  Claude account). `hive::create::login_check` mirrors the same token env.
 - The §8 scope trade-off (no Remote Control or claude.ai web connectors locally; local MCP
   servers and hooks work normally) is stated right beneath the **Use for local tabs** switch.
 

@@ -453,7 +453,12 @@
           // Browser login is fresh now, but `use_token_locally` is still armed on a broken token.
           announce = {
             ...announce,
-            authWarning: { ...announce.authWarning, canSignInAgain: false },
+            authWarning: {
+              ...announce.authWarning,
+              detail:
+                'The fallback browser login is signed in again, so local tabs will fall back to it until you mint a new 1-year token.',
+              canSignInAgain: false,
+            },
           };
         }
       }
@@ -517,7 +522,7 @@
             liveProbe: false,
           });
           if (tok.status !== 'valid') {
-            const browserBroken = !identity?.is_account_login || !!identity?.login_expired;
+            const browserBroken = !!(identity && (!identity.is_account_login || identity.login_expired));
             authWarning = {
               tone: 'error',
               headline: `${account.label}'s 1-year local token is ${tok.status}`,

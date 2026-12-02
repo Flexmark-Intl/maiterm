@@ -567,12 +567,26 @@ fn unset_vars_for_tab(
     prefs: &crate::state::Preferences,
     tab_account: Option<&crate::accounts::tab_record::TabAccount>,
 ) -> Vec<String> {
+    let tab_had_local_token = tab_account.is_some_and(|t| t.local_token);
     let (keep_oauth_token, keep_subscription_type) =
         crate::accounts::preserve_tab_local_token_env(prefs, tab_account);
+    // If this tab's PTY received maiTerm's opt-in local token at spawn, explicitly unset both
+    // token vars whenever it no longer matches the current active account — even if managed
+    // accounts were since disabled or the last Claude account was removed (in which case
+    // `spawn_env_for(prefs).1` is empty).
+    let tab_token_vars: &[&str] = if tab_had_local_token {
+        &[
+            crate::accounts::OAUTH_TOKEN_ENV,
+            crate::accounts::SUBSCRIPTION_TYPE_ENV,
+        ]
+    } else {
+        &[]
+    };
     let mut out: Vec<String> = Vec::new();
     let names = crate::state::agent_runtime::AGENT_ENV_MARKERS
         .iter()
         .chain(HIVE_EXTRA_UNSET)
+        .chain(tab_token_vars)
         .map(|s| s.to_string())
         .chain(crate::accounts::spawn_env_for(prefs).1)
         .filter(|n| n != CONFIG_ENV)
@@ -1432,6 +1446,22 @@ pub(crate) mod tests {
         let no_plan = unset_vars_for_tab(&p, Some(&tab_b));
         assert!(!no_plan.iter().any(|k| k == crate::accounts::OAUTH_TOKEN_ENV));
         assert!(no_plan.iter().any(|k| k == crate::accounts::SUBSCRIPTION_TYPE_ENV));
+
+        // Managed accounts turned off after a local-token Hive tab spawned: MUST still unset
+        // both injected token vars even though `spawn_env_for(prefs).1` is now empty.
+        let mut disabled = p.clone();
+        disabled.accounts_enabled = false;
+        let after_disable = unset_vars_for_tab(&disabled, Some(&tab_b));
+        assert!(after_disable.iter().any(|k| k == crate::accounts::OAUTH_TOKEN_ENV));
+        assert!(after_disable.iter().any(|k| k == crate::accounts::SUBSCRIPTION_TYPE_ENV));
+
+        // Last Claude account removed while managed accounts remain on: MUST still unset both.
+        let mut emptied = p.clone();
+        emptied.managed_accounts.clear();
+        emptied.active_account_ids.clear();
+        let after_remove = unset_vars_for_tab(&emptied, Some(&tab_b));
+        assert!(after_remove.iter().any(|k| k == crate::accounts::OAUTH_TOKEN_ENV));
+        assert!(after_remove.iter().any(|k| k == crate::accounts::SUBSCRIPTION_TYPE_ENV));
     }
 
     /// Runs a whole typed launch line (`launch_text`) through a real `sh`, with a stand-in

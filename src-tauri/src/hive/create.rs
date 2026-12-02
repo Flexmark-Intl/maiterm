@@ -247,8 +247,9 @@ fn login_check(prefs: &crate::state::Preferences) -> Option<String> {
     let root = launch::launch_config_root(prefs);
     // When the active managed account opts in to its 1-year setup-token for local tabs,
     // `pty::manager::spawn_pty` injects `CLAUDE_CODE_OAUTH_TOKEN` (and plan hint) into the tab's
-    // shell and `launch::unset_vars` preserves it. Mirror that here so the Create sheet doesn't
-    // falsely warn about an expired interactive `/login` when the tab will use the 1-year token.
+    // shell and `hive_launch_command` / `launch::unset_vars_for_tab` preserves it for matching
+    // tabs. Mirror that here so the Create sheet doesn't falsely warn about an expired interactive
+    // `/login` when the tab will use the 1-year token.
     let local_token = crate::accounts::local_token_account(prefs).and_then(|acct| {
         match crate::accounts::vault::read_cached(&acct.id) {
             Ok(Some(secret)) if secret.looks_like_setup_token() => Some((

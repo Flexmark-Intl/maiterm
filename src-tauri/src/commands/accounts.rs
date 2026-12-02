@@ -990,7 +990,7 @@ pub async fn reauth_account_login(
             }
         };
     if matches(&identity) && !identity.login_expired {
-        clear_account_auth_failure(&app, &state, &account_id, None);
+        clear_account_auth_failure(&app, &state, &account_id, Some(false));
         return Ok(identity);
     }
     if matches(&identity) && identity.login_expired {
