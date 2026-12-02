@@ -20,6 +20,11 @@ use crate::state::AppState;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// How soon a link to a closed maiTerm tab is dropped (and its Chrome tab detached).
 const PRUNE_EVERY: Duration = Duration::from_secs(5);
+/// Send a WebSocket-level Ping probe if no frame arrived from the extension for this long
+/// (the extension sends JSON `ping` every 20 s).
+const WS_PING_AFTER: Duration = Duration::from_secs(45);
+/// Drop a silent half-open connection if still no frame (including Pong) arrives by this long.
+const WS_DEAD_AFTER: Duration = Duration::from_secs(75);
 
 /// Is this the upgrade's `Origin` one of our extensions? A web page can open a socket to
 /// localhost too, but its Origin is its own site, and a browser won't let it forge one.
@@ -85,8 +90,28 @@ async fn run(socket: WebSocket, state: Arc<AppState>, app: AppHandle) {
     let conn_id = uuid::Uuid::new_v4().to_string();
     let browser = p.get("browser").and_then(|v| v.as_str()).unwrap_or("Chrome").to_string();
     let version = p.get("version").and_then(|v| v.as_str()).unwrap_or("?").to_string();
+    let client_id = p
+        .get("clientId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(str::to_string);
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    REG.lock().conns.insert(conn_id.clone(), Conn { tx, browser: browser.clone(), version: version.clone() });
+    {
+        let mut reg = REG.lock();
+        // If the same browser profile reconnected while an older half-open socket is still
+        // lingering, drop the stale socket and its links first so we never duplicate links
+        // or keep a dead connection around.
+        if let Some(cid) = client_id.as_deref() {
+            for old_id in super::replace_stale_client_conns(&mut reg, cid) {
+                log::info!("[browser-link] replacing stale {browser} connection {old_id} for reconnecting profile");
+            }
+        }
+        reg.conns.insert(
+            conn_id.clone(),
+            Conn { tx, browser: browser.clone(), version: version.clone(), client_id },
+        );
+    }
     log::info!("[browser-link] {browser} extension {version} connected");
 
     // The links it already holds (it kept them across a service-worker restart or our relaunch).
@@ -143,11 +168,28 @@ async fn run(socket: WebSocket, state: Arc<AppState>, app: AppHandle) {
 
     let mut prune_tick = tokio::time::interval(PRUNE_EVERY);
     prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_rx = tokio::time::Instant::now();
+    let mut probed = false;
     loop {
         tokio::select! {
-            _ = prune_tick.tick() => prune(&state, &app),
+            _ = prune_tick.tick() => {
+                let elapsed = last_rx.elapsed();
+                if elapsed >= WS_DEAD_AFTER {
+                    log::warn!("[browser-link] {browser} extension silent for {}s; closing stale connection", elapsed.as_secs());
+                    break;
+                }
+                if elapsed >= WS_PING_AFTER && !probed {
+                    probed = true;
+                    if write.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
+                prune(&state, &app);
+            }
             msg = read.next() => match msg {
                 Some(Ok(WsMessage::Text(t))) => {
+                    last_rx = tokio::time::Instant::now();
+                    probed = false;
                     let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
                     if let Some(out) = handle(&v, &conn_id, &browser, &version, &state, &app) {
                         if write.send(WsMessage::Text(out.into())).await.is_err() {
@@ -156,10 +198,15 @@ async fn run(socket: WebSocket, state: Arc<AppState>, app: AppHandle) {
                     }
                 }
                 Some(Ok(WsMessage::Ping(d))) => {
+                    last_rx = tokio::time::Instant::now();
+                    probed = false;
                     let _ = write.send(WsMessage::Pong(d)).await;
                 }
+                Some(Ok(WsMessage::Pong(_))) | Some(Ok(WsMessage::Binary(_))) => {
+                    last_rx = tokio::time::Instant::now();
+                    probed = false;
+                }
                 Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
-                _ => {}
             },
             out = rx.recv() => match out {
                 Some(s) => {
@@ -179,11 +226,15 @@ async fn run(socket: WebSocket, state: Arc<AppState>, app: AppHandle) {
 /// whose waiters then answer "disconnected".
 fn drop_conn(conn_id: &str, app: &AppHandle) {
     let mut reg = REG.lock();
-    reg.conns.remove(conn_id);
+    let existed = reg.conns.remove(conn_id).is_some();
+    let before = reg.links.len();
     reg.links.retain(|l| l.conn_id != conn_id);
     reg.pending.retain(|_, (c, _)| c != conn_id);
+    let changed = existed || reg.links.len() != before;
     drop(reg);
-    emit_changed(app);
+    if changed {
+        emit_changed(app);
+    }
 }
 
 fn parse_link(v: &Value, conn_id: &str, browser: &str) -> Option<Link> {

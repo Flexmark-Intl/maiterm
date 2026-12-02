@@ -19,8 +19,8 @@ pub fn browser_link_links(state: State<'_, Arc<AppState>>, app: AppHandle) -> Ve
 
 /// Bring a linked Chrome tab to the front (the tab strip's browser mark).
 #[tauri::command]
-pub async fn browser_link_reveal(maiterm_tab_id: String, handle: String) -> Result<(), String> {
-    browser_link::reveal(&maiterm_tab_id, &handle).await
+pub async fn browser_link_reveal(app: AppHandle, maiterm_tab_id: String, handle: String) -> Result<(), String> {
+    browser_link::reveal(&app, &maiterm_tab_id, &handle).await
 }
 
 /// Bring the host manifests in line with the (already saved) preference: written when on,

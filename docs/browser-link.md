@@ -144,13 +144,13 @@ Extension → maiTerm:
 
 | method | params | result |
 |---|---|---|
-| `hello` (first frame, within 5 s) | `{token, protocol, version, browser, links:[Link], handleFloors?:{maitermTabId: n}}` | `{instance, protocol, accepted:[chromeTabId], handles:{chromeTabId: handle}}` (handles beside `accepted`, not in it: an older extension reads `accepted` as ids) |
+| `hello` (first frame, within 5 s) | `{token, protocol, version, browser, clientId?, links:[Link], handleFloors?:{maitermTabId: n}}` | `{instance, protocol, accepted:[chromeTabId], handles:{chromeTabId: handle}}` (handles beside `accepted`, not in it: an older extension reads `accepted` as ids; `clientId` lets a reconnecting profile replace any stale half-open socket instead of duplicating links) |
 | `listTabs` | — | `{tabs:[{id, name, workspace, window, runtime, front, linked:[{handle, title, browser}]}], windows}` agent tabs only, in §1.7 order |
 | `link` | `{maitermTabId, chromeTabId, title, url, purpose?, openerChromeTabId?}` | `{ok, handle}` / error (cap, closed tab, opener not that agent's) |
 | `purpose` | `{chromeTabId, purpose}` — the human wrote (or cleared, `""`) what the tab is for | `{ok}`; an older maiTerm answers unknown method and the note stays in the extension |
 | `unlink` | `{chromeTabId, reason?}` — `unlinked` \| `closed` \| `cancelled` \| `moved`, for the agent's notice | `{ok}` |
 | `tabUpdated` (notif) | `{chromeTabId, title, url}` | |
-| `ping` | — | `{}` (keeps the MV3 service worker alive) |
+| `ping` | — | `{}` (keeps the MV3 service worker alive; a failed/timed-out ping tears down the stale socket and reconnects; maiTerm also sends a WebSocket Ping after 45 s of silence and drops dead sockets at 75 s) |
 
 maiTerm → extension:
 
@@ -162,7 +162,11 @@ maiTerm → extension:
 
 Every change the extension makes to its stored links goes through one queue (`mutateLinks`): each
 is read → await → write, and two interleaved lost the newer write (a re-link racing maiTerm's
-`unlinked` for the old tab).
+`unlinked` for the old tab). Dead Chrome tabs (closed while the worker was asleep, replaced via
+`tabs.onReplaced`, window closed, or failing a `reveal`/tool call with `No tab with id: …`) are
+pruned against `chrome.tabs.query({})` on startup, before `hello`, on alarm/window close, and on
+command failure — and maiTerm also drops the link immediately on any dead-tab error so the tab-strip
+browser mark never stays stuck even with an older extension.
 
 **Turning the feature off ends everything at once** (`browser_link::shut_down`): every link is
 `unlinked`, every connection closed, a new `hello` is refused, and the tools refuse too — an

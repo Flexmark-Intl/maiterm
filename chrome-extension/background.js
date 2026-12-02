@@ -81,18 +81,90 @@ function browserName() {
   return 'Chromium';
 }
 
+/** Stable per-profile identifier so a reconnecting browser replaces any stale half-open socket in maiTerm. */
+async function getClientId() {
+  const { clientId } = await chrome.storage.local.get('clientId');
+  if (clientId) return clientId;
+  const fresh = crypto.randomUUID();
+  await chrome.storage.local.set({ clientId: fresh });
+  return fresh;
+}
+
+function isDeadTabError(err) {
+  return /no tab with id|no target with given id|tab not found/i.test(String(err?.message ?? err));
+}
+
+/** Drop stored links whose Chrome tab no longer exists and notify their maiTerm instance.
+ *  Must run inside `mutateLinks`. Returns the pruned array, or null when nothing changed. */
+async function filterLiveLinks(links) {
+  if (!links.length) return null;
+  let tabs;
+  try {
+    tabs = await chrome.tabs.query({});
+  } catch {
+    return null;
+  }
+  const open = new Set(tabs.map((t) => t.id));
+  const dead = links.filter((l) => !open.has(l.chromeTabId));
+  if (!dead.length) return null;
+  for (const l of dead) {
+    forget(l.chromeTabId);
+    agentActed.delete(l.chromeTabId);
+    agentActing.delete(l.chromeTabId);
+    await request(l.host, 'unlink', { chromeTabId: l.chromeTabId, reason: 'closed' }).catch(() => {});
+  }
+  return links.filter((l) => open.has(l.chromeTabId));
+}
+
+async function pruneDeadLinks() {
+  await mutateLinks((links) => filterLiveLinks(links));
+}
+
 // ── connections ─────────────────────────────────────────────────────────────
 
-function request(host, method, params) {
+function dropSocket(host, ws, nextStatus = 'disconnected') {
   const c = conns.get(host);
-  if (!c.ws || c.ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error('not connected'));
+  if (c.ws !== ws) return;
+  c.ws = undefined;
+  if (c.status !== 'refused') c.status = nextStatus;
+  for (const p of c.pending.values()) p.reject(new Error('disconnected'));
+  c.pending.clear();
+  try {
+    if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) ws.close();
+  } catch {
+    // already closed
+  }
+}
+
+function request(host, method, params, timeoutMs = 10000) {
+  const c = conns.get(host);
+  if (c.status !== 'connected' || !c.ws || c.ws.readyState !== WebSocket.OPEN) {
+    return Promise.reject(new Error('not connected'));
+  }
+  const ws = c.ws;
   const id = c.nextId++;
   return new Promise((resolve, reject) => {
-    c.pending.set(id, { resolve, reject });
-    c.ws.send(JSON.stringify({ id, method, params }));
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       if (c.pending.delete(id)) reject(new Error('maiTerm did not answer'));
-    }, 10000);
+    }, timeoutMs);
+    c.pending.set(id, {
+      resolve: (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      reject: (e) => {
+        clearTimeout(timer);
+        reject(e);
+      },
+    });
+    try {
+      ws.send(JSON.stringify({ id, method, params }));
+    } catch (e) {
+      clearTimeout(timer);
+      c.pending.delete(id);
+      dropSocket(host, ws);
+      reject(e);
+    }
   });
 }
 
@@ -117,14 +189,32 @@ async function connect(host) {
     return;
   }
 
-  const ws = new WebSocket(`ws://127.0.0.1:${disc.port}/browser-link`);
+  let ws;
+  try {
+    ws = new WebSocket(`ws://127.0.0.1:${disc.port}/browser-link`);
+  } catch (e) {
+    c.status = 'disconnected';
+    c.error = String(e?.message ?? e);
+    return;
+  }
   c.ws = ws;
+  const connectTimer = setTimeout(() => {
+    if (c.ws === ws && c.status !== 'connected') dropSocket(host, ws);
+  }, 10000);
+
   ws.onopen = async () => {
+    // Prune dead Chrome tabs before announcing links so closed tabs are never revived in maiTerm.
+    await pruneDeadLinks().catch(() => {});
+    if (c.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
     const links = (await getLinks()).filter((l) => l.host === host);
     const handleFloors = await handleFloorsFor(host);
+    const clientId = await getClientId().catch(() => undefined);
+    if (c.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
     const id = c.nextId++;
     c.pending.set(id, {
       resolve: async (r) => {
+        clearTimeout(connectTimer);
+        if (c.ws !== ws) return;
         c.status = 'connected';
         c.instance = r.instance;
         c.error = undefined;
@@ -141,38 +231,52 @@ async function connect(host) {
             await detach(l.chromeTabId);
             await unmark(l);
           }
+          // If a Chrome tab closed while `hello` was in flight, maiTerm accepted it before hearing
+          // `unlink`: reconcile by telling maiTerm it is gone.
+          const keptForHost = new Set(kept.filter((l) => l.host === host).map((l) => l.chromeTabId));
+          for (const chromeTabId of accepted) {
+            if (!keptForHost.has(chromeTabId)) {
+              await request(host, 'unlink', { chromeTabId, reason: 'closed' }).catch(() => {});
+            }
+          }
           for (const l of kept) if (l.host === host) l.handle = handles[l.chromeTabId] ?? l.handle;
           return kept;
         });
       },
       reject: (e) => {
+        clearTimeout(connectTimer);
+        if (c.ws !== ws) return;
         c.status = 'refused';
         c.error = String(e?.message ?? e);
         ws.close();
       },
     });
-    ws.send(
-      JSON.stringify({
-        id,
-        method: 'hello',
-        params: {
-          token: disc.token,
-          protocol: PROTOCOL,
-          version: VERSION,
-          browser: browserName(),
-          links: links.map(({ maitermTabId, chromeTabId, handle, openedBy, title, url, purpose }) => ({ maitermTabId, chromeTabId, handle, openedBy, title, url, purpose })),
-          handleFloors,
-        },
-      }),
-    );
+    try {
+      ws.send(
+        JSON.stringify({
+          id,
+          method: 'hello',
+          params: {
+            token: disc.token,
+            protocol: PROTOCOL,
+            version: VERSION,
+            browser: browserName(),
+            clientId,
+            links: links.map(({ maitermTabId, chromeTabId, handle, openedBy, title, url, purpose }) => ({ maitermTabId, chromeTabId, handle, openedBy, title, url, purpose })),
+            handleFloors,
+          },
+        }),
+      );
+    } catch {
+      clearTimeout(connectTimer);
+      c.pending.delete(id);
+      dropSocket(host, ws);
+    }
   };
   ws.onmessage = (ev) => onFrame(host, ev.data);
   ws.onclose = () => {
-    if (c.ws !== ws) return;
-    c.ws = undefined;
-    if (c.status !== 'refused') c.status = 'disconnected';
-    for (const p of c.pending.values()) p.reject(new Error('disconnected'));
-    c.pending.clear();
+    clearTimeout(connectTimer);
+    dropSocket(host, ws);
   };
   ws.onerror = () => {};
 }
@@ -198,7 +302,10 @@ async function onFrame(host, raw) {
     const { chromeTabId, action, args } = msg.params ?? {};
     // maiTerm only relays for a link, but the link must be OURS and still to this instance.
     const link = (await getLinks()).find((l) => l.host === host && l.chromeTabId === chromeTabId);
-    if (!link) return reply({ error: 'That Chrome tab is no longer linked.' });
+    if (!link) {
+      request(host, 'unlink', { chromeTabId, reason: 'closed' }).catch(() => {});
+      return reply({ error: 'That Chrome tab is no longer linked.' });
+    }
     // The human, from maiTerm: show me that tab. Not an agent action, and needs no debugger.
     if (action === 'reveal') {
       try {
@@ -206,6 +313,13 @@ async function onFrame(host, raw) {
         await chrome.windows.update(t.windowId, { focused: true });
         return reply({ result: { ok: true } });
       } catch (e) {
+        if (isDeadTabError(e)) {
+          forget(chromeTabId);
+          agentActed.delete(chromeTabId);
+          agentActing.delete(chromeTabId);
+          await unlinkChromeTab(chromeTabId, 'closed');
+          return reply({ error: 'That Chrome tab is no longer open and has been unlinked.' });
+        }
         return reply({ error: String(e?.message ?? e) });
       }
     }
@@ -217,7 +331,15 @@ async function onFrame(host, raw) {
       // Counted from when the action really starts: attaching can take seconds (another extension's frame).
       reply({ result: await runAction(chromeTabId, action, args ?? {}, () => (started.at = Date.now())) });
     } catch (e) {
-      reply({ error: String(e?.message ?? e) });
+      if (isDeadTabError(e)) {
+        forget(chromeTabId);
+        agentActed.delete(chromeTabId);
+        agentActing.delete(chromeTabId);
+        await unlinkChromeTab(chromeTabId, 'closed');
+        reply({ error: 'That Chrome tab is no longer open and has been unlinked.' });
+      } else {
+        reply({ error: String(e?.message ?? e) });
+      }
     } finally {
       if (acts) {
         const left = (agentActing.get(chromeTabId) ?? []).filter((t) => t !== started);
@@ -264,24 +386,39 @@ async function ensureConnected() {
 }
 
 // Keep the worker (and the sockets) alive: Chrome 116+ counts WebSocket traffic as activity.
+// If a ping times out or fails, tear down the stale socket and reconnect so the browser never
+// thinks it is connected while maiTerm has dropped or restarted.
 setInterval(() => {
   for (const h of HOSTS) {
-    if (conns.get(h).status === 'connected') request(h, 'ping').catch(() => {});
+    const c = conns.get(h);
+    const ws = c.ws;
+    if (c.status === 'connected' && ws) {
+      request(h, 'ping').catch(() => {
+        if (c.ws === ws) {
+          dropSocket(h, ws);
+          connect(h).catch(() => {});
+        }
+      });
+    }
   }
 }, PING_MS);
 
 chrome.alarms.create('reconnect', { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((a) => {
-  if (a.name === 'reconnect') ensureConnected();
+  if (a.name === 'reconnect') {
+    pruneDeadLinks().catch(() => {});
+    ensureConnected();
+  }
 });
 chrome.runtime.onStartup.addListener(ensureConnected);
 chrome.runtime.onInstalled.addListener(ensureConnected);
 ensureConnected();
-// Groups our links no longer own: storage was cleared under them (§1.8). In the queue, so a link
-// being made right now isn't swept before its placement is stored.
+// Prune dead Chrome tabs and sweep groups our links no longer own (§1.8). In the queue, so a
+// link being made right now isn't swept before its placement is stored.
 mutateLinks(async (links) => {
-  await sweepOrphans(links);
-  return null;
+  const next = await filterLiveLinks(links);
+  await sweepOrphans(next ?? links);
+  return next;
 });
 
 // ── linking (only from the popup: the human's click) ────────────────────────
@@ -430,6 +567,20 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   unlinkChromeTab(tabId, 'closed');
 });
 
+// Chrome swaps a tab's id on prerender/instant navigation without firing `tabs.onRemoved`; drop
+// the replaced id so it never lingers as a dead link ("No tab with id: ...").
+chrome.tabs.onReplaced.addListener((_addedTabId, removedTabId) => {
+  forget(removedTabId);
+  agentActed.delete(removedTabId);
+  agentActing.delete(removedTabId);
+  unlinkChromeTab(removedTabId, 'closed');
+});
+
+// Reconcile when a browser window closes in case any tab's `onRemoved` raced a worker wakeup.
+chrome.windows.onRemoved.addListener(() => {
+  pruneDeadLinks().catch(() => {});
+});
+
 chrome.tabs.onUpdated.addListener(async (tabId, change, tab) => {
   if (!('title' in change) && !('url' in change)) {
     if (change.status === 'complete') paintBadges(await getLinks());
@@ -466,7 +617,28 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   (async () => {
     switch (msg?.type) {
       case 'state': {
+        await pruneDeadLinks().catch(() => {});
+        // Verify supposedly-connected sockets right away so the popup never shows "connected"
+        // on a dead socket after sleep/wake or a maiTerm restart.
+        await Promise.all(
+          HOSTS.map(async (h) => {
+            const c = conns.get(h);
+            const ws = c.ws;
+            if (c.status === 'connected' && ws) {
+              try {
+                await request(h, 'ping', undefined, 1500);
+              } catch {
+                if (c.ws === ws) dropSocket(h, ws);
+              }
+            }
+          }),
+        );
         await ensureConnected();
+        // Give a freshly opened localhost WebSocket a brief moment to finish `hello` so the
+        // popup opens directly on the connected state instead of stuck on "connecting…".
+        for (let i = 0; i < 10 && HOSTS.some((h) => conns.get(h).status === 'connecting'); i++) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
         const instances = HOSTS.map((h) => {
           const c = conns.get(h);
           return { host: h, status: c.status, instance: c.instance, error: c.error };
@@ -491,7 +663,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         await link(msg.host, msg.maitermTab, msg.chromeTab);
         return { ok: true };
       case 'unlink':
-        await unlinkChromeTab(msg.chromeTabId);
+        await unlinkChromeTab(msg.chromeTabId, msg.reason ?? 'unlinked');
         return { ok: true };
       case 'setPurpose':
         await setPurpose(msg.chromeTabId, msg.purpose);

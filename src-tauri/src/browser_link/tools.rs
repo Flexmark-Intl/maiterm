@@ -6,7 +6,10 @@ use serde_json::Value;
 use std::sync::Arc;
 use tauri::AppHandle;
 
-use super::{command, connected, current_handle, links_of, pick, prune, site_of, tab_name, take_news, Link};
+use super::{
+    command, connected, current_handle, drop_dead_link, is_dead_tab_error, links_of, pick, prune, site_of,
+    tab_name, take_news, Link,
+};
 use crate::state::AppState;
 
 /// The tool → extension action table. `browserStatus` never reaches the extension.
@@ -217,6 +220,10 @@ pub async fn handle_tool(tool: &str, arguments: &Value, state: &Arc<AppState>, a
         _ => None,
     };
     let out = match command(&link, action, args).await {
+        Err(e) if is_dead_tab_error(&e) => {
+            drop_dead_link(app, &link, false);
+            serde_json::json!({ "tab": link.handle, "error": "That Chrome tab is no longer open and has been unlinked." })
+        }
         Err(e) => serde_json::json!({ "tab": link.handle, "error": e }),
         Ok(r) => match action {
             "screenshot" => match r.get("data").and_then(|d| d.as_str()) {

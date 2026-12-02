@@ -119,6 +119,9 @@ struct Conn {
     tx: mpsc::UnboundedSender<String>,
     browser: String,
     version: String,
+    /// Stable per-browser-profile identifier sent in `hello` so a reconnecting profile
+    /// replaces any stale half-open socket from the same profile instead of duplicating links.
+    client_id: Option<String>,
 }
 
 /// Does this extension version hold several tabs per agent (0.2.0 and later)? An older one is
@@ -834,9 +837,68 @@ fn tab_name(state: &Arc<AppState>, tab_id: &str) -> Option<String> {
         .map(|t| t.name.clone())
 }
 
+/// Does an error string from the extension mean the linked Chrome tab is dead or gone
+/// (closed tab/window, replaced tab id, or extension already unlinked it)?
+pub(crate) fn is_dead_tab_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("no tab with id")
+        || lower.contains("no target with given id")
+        || lower.contains("tab not found")
+        || lower.contains("no longer linked")
+        || lower.contains("no longer open")
+}
+
+/// Remove a link whose Chrome tab is confirmed dead from `REG`, queue `unlinked` on its
+/// socket, and clear `current`. Returns true if the link was still present on that connection.
+fn drop_dead_link_inner(link: &Link, tell_agent: bool) -> bool {
+    let mut reg = REG.lock();
+    let Some(i) = reg
+        .links
+        .iter()
+        .position(|l| l.conn_id == link.conn_id && l.chrome_tab_id == link.chrome_tab_id)
+    else {
+        return false;
+    };
+    let gone = reg.links.remove(i);
+    notify_unlinked(&reg, &gone, "That Chrome tab is no longer open.");
+    if tell_agent {
+        reg.tell(&gone.maiterm_tab_id, format!("{} was closed.", gone.describe()));
+    }
+    reg.forget_current(&gone);
+    true
+}
+
+/// Remove a link whose Chrome tab is confirmed dead, tell the extension (for older extension
+/// versions that haven't cleaned up yet), and notify the UI so the tab-strip browser mark clears.
+pub(crate) fn drop_dead_link(app: &AppHandle, link: &Link, tell_agent: bool) -> bool {
+    let dropped = drop_dead_link_inner(link, tell_agent);
+    if dropped {
+        emit_changed(app);
+    }
+    dropped
+}
+
+/// Drop any stale connections belonging to the same reconnecting browser profile (`client_id`)
+/// along with their links and pending waiters, returning the replaced connection ids.
+fn replace_stale_client_conns(reg: &mut Registry, client_id: &str) -> Vec<String> {
+    let stale: Vec<String> = reg
+        .conns
+        .iter()
+        .filter(|(_, c)| c.client_id.as_deref() == Some(client_id))
+        .map(|(id, _)| id.clone())
+        .collect();
+    for old_id in &stale {
+        reg.conns.remove(old_id);
+        reg.links.retain(|l| l.conn_id != *old_id);
+        reg.pending.retain(|_, (c, _)| c != old_id);
+    }
+    stale
+}
+
 /// The human, from maiTerm's tab strip: bring that linked Chrome tab to the front. Not an agent
 /// tool (`tools::action_for` has no `reveal`), and the extension does it without the debugger.
-pub async fn reveal(maiterm_tab_id: &str, handle: &str) -> Result<(), String> {
+/// If the Chrome tab is gone, unlink it immediately so the browser mark does not stay stuck.
+pub async fn reveal(app: &AppHandle, maiterm_tab_id: &str, handle: &str) -> Result<(), String> {
     let link = REG
         .lock()
         .links
@@ -844,7 +906,14 @@ pub async fn reveal(maiterm_tab_id: &str, handle: &str) -> Result<(), String> {
         .find(|l| l.maiterm_tab_id == maiterm_tab_id && l.handle == handle)
         .cloned()
         .ok_or_else(|| "That Chrome tab is no longer linked.".to_string())?;
-    command(&link, "reveal", Value::Null).await.map(|_| ())
+    match command(&link, "reveal", Value::Null).await {
+        Ok(_) => Ok(()),
+        Err(e) if is_dead_tab_error(&e) => {
+            drop_dead_link(app, &link, true);
+            Err("That Chrome tab is no longer open and has been unlinked.".into())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Every live link with its maiTerm tab's name: what the tab strip's browser indicator draws. The
@@ -1134,5 +1203,86 @@ mod tests {
         assert_eq!(resolve_announced(&state, &mut link("closed", "c1", 9)), None);
         assert_eq!(resolve_announced(&state, &mut link("loop-a", "c1", 10)), None);
         REG.lock().renamed.clear();
+    }
+
+    #[test]
+    fn dead_tab_errors_are_classified_precisely() {
+        assert!(is_dead_tab_error("No tab with id: 394058103."));
+        assert!(is_dead_tab_error("Could not attach to the tab: No target with given id"));
+        assert!(is_dead_tab_error("Tab not found"));
+        assert!(is_dead_tab_error("That Chrome tab is no longer linked."));
+        assert!(is_dead_tab_error("That Chrome tab is no longer open and has been unlinked."));
+        assert!(!is_dead_tab_error("Another extension's frame is in this page"));
+        assert!(!is_dead_tab_error("That element is no longer on the page: take a new browserSnapshot."));
+        assert!(!is_dead_tab_error("The browser disconnected before answering."));
+        assert!(!is_dead_tab_error("The browser did not answer within 30 s."));
+    }
+
+    #[test]
+    fn drop_dead_link_removes_only_matching_conn_notifies_and_respects_tell_agent() {
+        let _serial = SERIAL.lock();
+        reset();
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        {
+            let mut reg = REG.lock();
+            reg.conns.insert("c1".into(), Conn { tx: tx1, browser: "Chrome".into(), version: "0.2.5".into(), client_id: None });
+            reg.conns.insert("c2".into(), Conn { tx: tx2, browser: "Brave".into(), version: "0.2.5".into(), client_id: None });
+        }
+        let l1 = set_link(link("tab-dead", "c1", 394058103), true).unwrap();
+        let l2 = set_link(link("tab-dead", "c2", 394058103), true).unwrap();
+        assert_eq!(current_handle("tab-dead").as_deref(), Some("b1"));
+
+        // Dropping l1 with tell_agent=true removes only c1's link, clears current, notifies c1, and records news.
+        assert!(drop_dead_link_inner(&l1, true));
+        assert!(!drop_dead_link_inner(&l1, true), "second drop is a no-op");
+        assert_eq!(links_of("tab-dead").len(), 1);
+        assert_eq!(links_of("tab-dead")[0].conn_id, "c2");
+        assert!(rx1.try_recv().unwrap().contains("\"unlinked\""));
+        assert!(rx2.try_recv().is_err());
+        assert_eq!(take_news("tab-dead").len(), 1);
+
+        // Dropping l2 with tell_agent=false removes c2's link without queuing duplicate news.
+        assert!(drop_dead_link_inner(&l2, false));
+        assert!(links_of("tab-dead").is_empty());
+        assert!(take_news("tab-dead").is_empty());
+        assert!(rx2.try_recv().unwrap().contains("\"unlinked\""));
+
+        REG.lock().conns.clear();
+        reset();
+    }
+
+    #[test]
+    fn reconnecting_client_id_replaces_only_its_own_stale_connection() {
+        let _serial = SERIAL.lock();
+        reset();
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let (otx1, mut orx1) = oneshot::channel();
+        let (otx2, mut orx2) = oneshot::channel();
+        {
+            let mut reg = REG.lock();
+            reg.conns.insert("old-a".into(), Conn { tx: tx1, browser: "Chrome".into(), version: "0.2.5".into(), client_id: Some("profile-a".into()) });
+            reg.conns.insert("live-b".into(), Conn { tx: tx2, browser: "Brave".into(), version: "0.2.5".into(), client_id: Some("profile-b".into()) });
+            reg.pending.insert(1, ("old-a".into(), otx1));
+            reg.pending.insert(2, ("live-b".into(), otx2));
+        }
+        set_link(link("tab-z", "old-a", 10), true).unwrap();
+        set_link(link("tab-z", "live-b", 20), true).unwrap();
+
+        let replaced = {
+            let mut reg = REG.lock();
+            replace_stale_client_conns(&mut reg, "profile-a")
+        };
+        assert_eq!(replaced, vec!["old-a"]);
+        assert!(!REG.lock().conns.contains_key("old-a"));
+        assert!(REG.lock().conns.contains_key("live-b"));
+        assert_eq!(links_of("tab-z").iter().map(|l| l.chrome_tab_id).collect::<Vec<_>>(), vec![20]);
+        assert!(orx1.try_recv().is_err(), "stale pending waiter dropped");
+        assert!(matches!(orx2.try_recv(), Err(oneshot::error::TryRecvError::Empty)), "other profile waiter untouched");
+
+        REG.lock().conns.clear();
+        REG.lock().pending.clear();
+        reset();
     }
 }
