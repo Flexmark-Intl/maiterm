@@ -1952,4 +1952,47 @@ describe('detectFileLinks', () => {
       }
     }
   });
+
+  // --- Regression tests for Round 13 code review findings ---
+
+  it('guards trailing-slash URLs, C block comments, empty tailBase, and dir-suffix paths while stitching .svelte.ts, Gemfile.lock, .eslintrc.json, and com.aiterm.app.log (Round 13)', () => {
+    const sepCases: Array<[string, string, string[], string[]]> = [
+      // #1: URL ending in `/.` before non-common root absolute path
+      ['Visit https://example.com/.', '/srv/app.ts handles this.', [], ['/srv/app.ts']],
+      ['Visit <https://example.com/.', '/srv/app.ts handles this.', [], ['/srv/app.ts']],
+      // #3: `/.` and `/..` before C block comments / operators
+      ['See /Users/me/proj/.', '/* block comment */', ['/Users/me/proj/'], []],
+      ['See /Users/me/proj/..', '/* block comment */', ['/Users/me/proj/'], []],
+      // Pre-existing #1: Empty tailBase (`Check /Users/me/project/.`) must not glue onto next line
+      ['Check /Users/me/project/.', 'dev/server.ts was updated.', ['/Users/me/project/'], ['dev/server.ts']],
+      ['Check /Users/me/project/.', 'config.json was updated.', ['/Users/me/project/'], ['config.json']],
+      ['Check /Users/me/project/.', 'go build', ['/Users/me/project/'], []],
+      // Pre-existing #2: Dir-suffix paths (`MyApp.app.`, `repo.git.`) must not glue in Branches 2-3
+      ['Check /Users/me/project/MyApp.app.', 'config.json was also updated.', ['/Users/me/project/MyApp.app'], ['config.json']],
+      ['Check /Users/me/project/MyApp.app.', 'go build', ['/Users/me/project/MyApp.app'], []],
+      ['Check /Users/me/project/repo.git.', 'bash scripts/run.sh', ['/Users/me/project/repo.git'], ['scripts/run.sh']],
+    ];
+    for (const [line1, line2, exp1, exp2] of sepCases) {
+      const cols = line1.length;
+      const buf = makeBuffer([line1, line2], cols);
+      expect(detectFileLinks(buf, 1, cols).map((l) => l.text)).toEqual(exp1);
+      expect(detectFileLinks(buf, 2, cols).map((l) => l.text)).toEqual(exp2);
+    }
+
+    const stitchCases: Array<[string, string, string]> = [
+      // #2: `.svelte.ts`, `Gemfile.lock`, `.eslintrc.json`
+      ['Check src/lib/stores/workspaces.svelte.', 'ts for details', 'src/lib/stores/workspaces.svelte.ts'],
+      ['Check /Users/me/app/Gemfile.', 'lock was updated.', '/Users/me/app/Gemfile.lock'],
+      ['Check /Users/me/app/.eslintrc.', 'json was updated.', '/Users/me/app/.eslintrc.json'],
+      // Nit: `com.aiterm.` + `app.log`
+      ['See /Users/me/Library/Logs/com.aiterm.', 'app.log', '/Users/me/Library/Logs/com.aiterm.app.log'],
+    ];
+    for (const [line1, line2, expected] of stitchCases) {
+      const cols = line1.length;
+      const buf = makeBuffer([line1, line2], cols);
+      for (const lineNum of [1, 2]) {
+        expect(detectFileLinks(buf, lineNum, cols).map((l) => l.text)).toEqual([expected]);
+      }
+    }
+  });
 });

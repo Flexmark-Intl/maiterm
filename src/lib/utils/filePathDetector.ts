@@ -69,8 +69,11 @@ const STRICT_REVERSE_DNS_TLDS = new Set(['com', 'org', 'net', 'edu', 'gov']);
 /** Reverse-DNS TLD prefixes that also occur as filename stems (`app.php`, `dev.tf`), requiring 2+ dots */
 const EXTRA_REVERSE_DNS_TLDS = new Set(['io', 'dev', 'app', 'co', 'me', 'ai']);
 
-/** Doc extensions that commonly follow extensionless KNOWN_FILENAMES (`README.md`, `LICENSE.txt`) */
-const DOC_EXTENSIONS = new Set(['md', 'mdx', 'txt']);
+/** Extensions that commonly follow extensionless KNOWN_FILENAMES (`README.md`, `LICENSE.txt`, `Gemfile.lock`) */
+const KNOWN_FILE_EXTS = new Set(['md', 'mdx', 'txt', 'lock']);
+
+/** Extensions that are also common lowercase shell commands or prose starters */
+const COMMAND_LIKE_EXTS = new Set(['go', 'log', 'bash', 'sh', 'zsh', 'fish', 'less', 'env']);
 
 /** Intermediate dot-segments in multi-dot filenames (`vite.config.local.ts`, `Button.module.css.d.ts`) */
 const MULTI_DOT_SEGMENTS = new Set([
@@ -630,21 +633,21 @@ function joinRelation(
   // ending a sentence before next-line prose or another path.
   function extendsTrailingDotTail(): boolean {
     if (tailHasLineSuffix) return false;
-    // Parent/current-directory wrap right before `/` (`../../src/app.ts`, `../src/app.ts`,
-    // `/Users/me/proj/../other/file.ts`, `/Users/me/proj/./other/file.ts`)
-    if (
-      (cleanTail === '..' || cleanTail.endsWith('/..') || cleanTail.endsWith('/.')) &&
-      headToken.startsWith('/') &&
-      !headToken.startsWith('//') &&
-      headToken.length > 1 &&
-      !isCommonAbsoluteRoot(headToken)
-    ) {
-      return true;
-    }
     // Never glue a URL onto a trailing-dot path or a path onto a trailing-dot URL
     // (unanchored to catch `<https://...>`, `url=https://...`, `url:https://...`).
     if (/[a-zA-Z][a-zA-Z0-9+.\-]*:\/\//.test(cleanTail)) return false;
     if (/[a-zA-Z][a-zA-Z0-9+.\-]*:\/\//.test(headToken)) return false;
+    // Parent/current-directory wrap right before `/` (`../../src/app.ts`, `../src/app.ts`,
+    // `/Users/me/proj/../other/file.ts`, `/Users/me/proj/./other/file.ts`). Require a valid
+    // path character right after `/` (never `//`, `/*`, `/=`, `/<tag>`, or bare `/`).
+    if (
+      (cleanTail === '..' || cleanTail.endsWith('/..') || cleanTail.endsWith('/.')) &&
+      /^\/[\p{L}\p{N}_.@~+\-]/u.test(headToken) &&
+      !DISALLOWED_PATH_CHARS_RE.test(headToken) &&
+      !isCommonAbsoluteRoot(headToken)
+    ) {
+      return true;
+    }
     if (TRAILING_DELIM_RE.test(cleanTail.slice(0, -1))) return false;
     if (LEADING_DELIM_RE.test(headToken) || headToken.startsWith('<') || headToken.startsWith('.')) {
       return false;
@@ -656,6 +659,10 @@ function joinRelation(
     const tailBase = tailWithoutDot.includes('/')
       ? tailWithoutDot.slice(tailWithoutDot.lastIndexOf('/') + 1)
       : tailWithoutDot;
+    // A trailing-slash directory ending a sentence (`Check /Users/me/project/.`) has empty
+    // `tailBase`; without a `/...` continuation handled above, never glue onto line 2.
+    if (!tailBase) return false;
+
     const tailFirstDot = tailBase.indexOf('.');
     const tailFirstSeg = tailFirstDot > 0 ? tailBase.slice(0, tailFirstDot) : '';
     const isReverseDns =
@@ -668,6 +675,8 @@ function joinRelation(
     const tailDotSeg = tailLastDot > 0 ? tailBase.slice(tailLastDot + 1).toLowerCase() : '';
     const hasMultiDotQualifier =
       tailLastDot > 0 && (MULTI_DOT_SEGMENTS.has(tailDotSeg) || /^v\d+$/.test(tailDotSeg));
+    const tailHasDirDotSuffix =
+      tailLastDot > 0 && DIR_DOT_SUFFIXES.has(tailDotSeg) && !MULTI_DOT_SEGMENTS.has(tailDotSeg);
 
     const tailHasKnownExt = hasKnownExtensionStrict(tailWithoutDot);
     const tailIsKnownFile = isKnownFilenameStrict(tailWithoutDot);
@@ -702,11 +711,19 @@ function joinRelation(
 
     // 2) Multi-dot filename continuation (`vite.config.` + `local.ts`, `Button.module.` + `css.d.ts`,
     //    `workspaces.svelte.` + `test.ts`, `Button.module.css.` + `d.ts`, `Button.` + `module.css`,
-    //    `com.aiterm.` + `dev.log`, `releases/app-1.2.` + `3.json`)
-    if (!tailIsKnownFile && !tailIsDot && headNoLine.includes('.') && hasKnownExtension(cleanTail + headNoLine)) {
+    //    `com.aiterm.` + `dev.log` / `app.log`, `releases/app-1.2.` + `3.json`)
+    if (
+      !tailIsKnownFile &&
+      !tailIsDot &&
+      !tailHasDirDotSuffix &&
+      headNoLine.includes('.') &&
+      hasKnownExtension(cleanTail + headNoLine)
+    ) {
       const headFirstDotSeg = headNoLine.slice(0, headNoLine.indexOf('.')).toLowerCase();
       const headStartsMultiDot =
-        MULTI_DOT_SEGMENTS.has(headFirstDotSeg) || /^v\d+$/.test(headFirstDotSeg);
+        MULTI_DOT_SEGMENTS.has(headFirstDotSeg) ||
+        /^v\d+$/.test(headFirstDotSeg) ||
+        (isReverseDns && DIR_DOT_SUFFIXES.has(headFirstDotSeg));
       if (isNumericVersion && /^\d+\./.test(headNoLine)) {
         return true;
       }
@@ -715,12 +732,23 @@ function joinRelation(
       return !tailHasPlausibleExt || hasMultiDotQualifier || isReverseDns;
     }
 
-    // 3) Lowercase extension word right after the dot (`README.` + `md`, `vite.config.` + `ts`,
+    // 3) Lowercase extension word right after the dot (`README.` + `md`, `Gemfile.` + `lock`,
+    //    `.eslintrc.` + `json`, `workspaces.svelte.` + `ts`, `vite.config.` + `ts`,
     //    `Button.` + `svelte`, `schema.v2.` + `graphql`)
     if (/^[a-z][a-z0-9]*$/.test(headNoLine)) {
-      if (tailHasKnownExt || tailIsDot) return false;
+      if (tailHasDirDotSuffix) return false;
+      if (tailHasKnownExt) {
+        return (
+          hasMultiDotQualifier &&
+          !COMMAND_LIKE_EXTS.has(headNoLine) &&
+          hasKnownExtensionStrict(cleanTail + headNoLine)
+        );
+      }
+      if (tailIsDot) {
+        return !COMMAND_LIKE_EXTS.has(headNoLine) && hasKnownExtensionStrict(cleanTail + headNoLine);
+      }
       if (tailIsKnownFile) {
-        return DOC_EXTENSIONS.has(headNoLine);
+        return KNOWN_FILE_EXTS.has(headNoLine);
       }
       if (tailHasPlausibleExt && !hasMultiDotQualifier) return false;
       if (hasKnownExtensionStrict(cleanTail + headNoLine)) return true;
