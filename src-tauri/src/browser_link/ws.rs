@@ -11,8 +11,8 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
 
 use super::{
-    drop_others_for_one_tab_extension, emit_changed, front_tab, holds_several, prune, remove_link_by_chrome, reserve_handles, set_link,
-    tab_exists, tab_used, tell, token, Conn, Link, ALLOWED_EXTENSION_IDS, PROTOCOL, REG,
+    drop_others_for_one_tab_extension, emit_changed, front_tab, holds_several, prune, remove_link_by_chrome, reserve_handles,
+    set_link_for_conn, tab_exists, tab_used, tell, token, CommandError, Conn, Link, ALLOWED_EXTENSION_IDS, PROTOCOL, REG,
 };
 use crate::state::AppState;
 
@@ -23,8 +23,9 @@ const PRUNE_EVERY: Duration = Duration::from_secs(5);
 /// Send a WebSocket-level Ping probe if no frame arrived from the extension for this long
 /// (the extension sends JSON `ping` every 20 s).
 const WS_PING_AFTER: Duration = Duration::from_secs(45);
-/// Drop a silent half-open connection if still no frame (including Pong) arrives by this long.
-const WS_DEAD_AFTER: Duration = Duration::from_secs(75);
+/// Drop a half-open connection if no frame (including Pong) arrives within this long AFTER
+/// sending a Ping probe, so wake-from-sleep always gets a probe before closing.
+const WS_PONG_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Is this the upgrade's `Origin` one of our extensions? A web page can open a socket to
 /// localhost too, but its Origin is its own site, and a browser won't let it forge one.
@@ -138,7 +139,7 @@ async fn run(socket: WebSocket, state: Arc<AppState>, app: AppHandle) {
     for l in p.get("links").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
         if let Some(mut link) = parse_link(&l, &conn_id, &browser) {
             if let Some(changed) = super::resolve_announced(&state, &mut link) {
-                let Ok(stored) = set_link(link, false) else { continue };
+                let Ok(stored) = set_link_for_conn(link, false) else { continue };
                 accepted.push(stored.chrome_tab_id);
                 handles.insert(stored.chrome_tab_id.to_string(), Value::String(stored.handle.clone()));
                 if changed {
@@ -169,27 +170,39 @@ async fn run(socket: WebSocket, state: Arc<AppState>, app: AppHandle) {
     let mut prune_tick = tokio::time::interval(PRUNE_EVERY);
     prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_rx = tokio::time::Instant::now();
-    let mut probed = false;
+    let mut probed_at: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {
-            _ = prune_tick.tick() => {
-                let elapsed = last_rx.elapsed();
-                if elapsed >= WS_DEAD_AFTER {
-                    log::warn!("[browser-link] {browser} extension silent for {}s; closing stale connection", elapsed.as_secs());
-                    break;
+            biased;
+            out = rx.recv() => match out {
+                Some(s) => {
+                    if write.send(WsMessage::Text(s.into())).await.is_err() {
+                        break;
+                    }
                 }
-                if elapsed >= WS_PING_AFTER && !probed {
-                    probed = true;
+                None => break,
+            },
+            _ = prune_tick.tick() => {
+                if let Some(sent_at) = probed_at {
+                    if sent_at.elapsed() >= WS_PONG_TIMEOUT {
+                        log::warn!(
+                            "[browser-link] {browser} extension did not answer ping within {}s; closing stale connection",
+                            sent_at.elapsed().as_secs()
+                        );
+                        break;
+                    }
+                } else if last_rx.elapsed() >= WS_PING_AFTER {
                     if write.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
                         break;
                     }
+                    probed_at = Some(tokio::time::Instant::now());
                 }
                 prune(&state, &app);
             }
             msg = read.next() => match msg {
                 Some(Ok(WsMessage::Text(t))) => {
                     last_rx = tokio::time::Instant::now();
-                    probed = false;
+                    probed_at = None;
                     let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
                     if let Some(out) = handle(&v, &conn_id, &browser, &version, &state, &app) {
                         if write.send(WsMessage::Text(out.into())).await.is_err() {
@@ -199,22 +212,14 @@ async fn run(socket: WebSocket, state: Arc<AppState>, app: AppHandle) {
                 }
                 Some(Ok(WsMessage::Ping(d))) => {
                     last_rx = tokio::time::Instant::now();
-                    probed = false;
+                    probed_at = None;
                     let _ = write.send(WsMessage::Pong(d)).await;
                 }
                 Some(Ok(WsMessage::Pong(_))) | Some(Ok(WsMessage::Binary(_))) => {
                     last_rx = tokio::time::Instant::now();
-                    probed = false;
+                    probed_at = None;
                 }
                 Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
-            },
-            out = rx.recv() => match out {
-                Some(s) => {
-                    if write.send(WsMessage::Text(s.into())).await.is_err() {
-                        break;
-                    }
-                }
-                None => break,
             },
         }
     }
@@ -261,7 +266,10 @@ fn handle(v: &Value, conn_id: &str, browser: &str, version: &str, state: &Arc<Ap
         let waiter = REG.lock().pending.remove(&id);
         if let Some((_, tx)) = waiter {
             let r = match v.get("error") {
-                Some(e) if !e.is_null() => Err(e.as_str().map(str::to_string).unwrap_or_else(|| e.to_string())),
+                Some(e) if !e.is_null() => Err(CommandError {
+                    message: e.as_str().map(str::to_string).unwrap_or_else(|| e.to_string()),
+                    dead_tab: v.get("deadTab").and_then(|b| b.as_bool()),
+                }),
                 _ => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
             };
             let _ = tx.send(r);
@@ -288,7 +296,7 @@ fn handle(v: &Value, conn_id: &str, browser: &str, version: &str, state: &Arc<Ap
             } else if opener.is_some() && opener_link.as_ref().is_none_or(|l| l.maiterm_tab_id != link.maiterm_tab_id) {
                 Err("The tab that opened this one isn't linked to that agent.".into())
             } else {
-                match set_link(link, true) {
+                match set_link_for_conn(link, true) {
                     Err(e) => Err(e),
                     Ok(stored) => {
                         if !holds_several(version) {

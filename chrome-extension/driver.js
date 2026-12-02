@@ -650,7 +650,9 @@ async function evaluate(tabId, args) {
     userGesture: true,
   });
   if (r.exceptionDetails) {
-    throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? 'The expression threw');
+    const err = new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? 'The expression threw');
+    err.isPageException = true;
+    throw err;
   }
   return { type: r.result.type, value: r.result.value ?? r.result.description ?? null };
 }

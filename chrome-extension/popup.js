@@ -187,7 +187,7 @@ async function goTo(chromeTabId) {
     await chrome.windows.update(t.windowId, { focused: true });
     window.close();
   } catch (e) {
-    if (/no tab with id|tab not found/i.test(String(e?.message ?? e))) {
+    if (/no tab with (?:given )?id|no target with given id/i.test(String(e?.message ?? e))) {
       await ask({ type: 'unlink', chromeTabId, reason: 'closed' }).catch(() => {});
       await render();
       showError('That Chrome tab is no longer open and has been unlinked.');

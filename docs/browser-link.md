@@ -150,7 +150,7 @@ Extension → maiTerm:
 | `purpose` | `{chromeTabId, purpose}` — the human wrote (or cleared, `""`) what the tab is for | `{ok}`; an older maiTerm answers unknown method and the note stays in the extension |
 | `unlink` | `{chromeTabId, reason?}` — `unlinked` \| `closed` \| `cancelled` \| `moved`, for the agent's notice | `{ok}` |
 | `tabUpdated` (notif) | `{chromeTabId, title, url}` | |
-| `ping` | — | `{}` (keeps the MV3 service worker alive; a failed/timed-out ping tears down the stale socket and reconnects; maiTerm also sends a WebSocket Ping after 45 s of silence and drops dead sockets at 75 s) |
+| `ping` | — | `{}` (keeps the MV3 service worker alive; a failed/timed-out ping tears down the stale socket and reconnects; maiTerm also sends a WebSocket Ping after 45 s of silence and drops sockets that fail to answer within 30 s) |
 
 maiTerm → extension:
 

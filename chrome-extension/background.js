@@ -62,6 +62,11 @@ function mutateLinks(fn) {
   return run;
 }
 
+/** Read links after any in-flight `mutateLinks` (such as `link()` or `hello` reconciliation) finishes. */
+function readLinksQueued() {
+  return linksQueue.then(() => getLinks());
+}
+
 async function paintBadges(links) {
   const tabs = await chrome.tabs.query({});
   for (const t of tabs) {
@@ -82,16 +87,31 @@ function browserName() {
 }
 
 /** Stable per-profile identifier so a reconnecting browser replaces any stale half-open socket in maiTerm. */
-async function getClientId() {
-  const { clientId } = await chrome.storage.local.get('clientId');
-  if (clientId) return clientId;
-  const fresh = crypto.randomUUID();
-  await chrome.storage.local.set({ clientId: fresh });
-  return fresh;
+let clientIdPromise;
+function getClientId() {
+  clientIdPromise ??= (async () => {
+    const { clientId } = await chrome.storage.local.get('clientId');
+    if (clientId) return clientId;
+    const fresh = crypto.randomUUID();
+    await chrome.storage.local.set({ clientId: fresh });
+    return fresh;
+  })().catch((e) => {
+    clientIdPromise = undefined;
+    throw e;
+  });
+  return clientIdPromise;
 }
 
 function isDeadTabError(err) {
-  return /no tab with id|no target with given id|tab not found/i.test(String(err?.message ?? err));
+  if (err?.isPageException) return false;
+  return /no tab with (?:given )?id|no target with given id/i.test(String(err?.message ?? err));
+}
+
+async function isTabOpen(chromeTabId) {
+  return chrome.tabs.get(chromeTabId).then(
+    () => true,
+    () => false,
+  );
 }
 
 /** Drop stored links whose Chrome tab no longer exists and notify their maiTerm instance.
@@ -111,7 +131,9 @@ async function filterLiveLinks(links) {
     forget(l.chromeTabId);
     agentActed.delete(l.chromeTabId);
     agentActing.delete(l.chromeTabId);
-    await request(l.host, 'unlink', { chromeTabId: l.chromeTabId, reason: 'closed' }).catch(() => {});
+    // Fire without awaiting inside `linksQueue` (ws.send runs synchronously in FIFO order) so a
+    // half-open socket never stalls popup open or `hello` handshakes.
+    request(l.host, 'unlink', { chromeTabId: l.chromeTabId, reason: 'closed' }, 2000).catch(() => {});
   }
   return links.filter((l) => open.has(l.chromeTabId));
 }
@@ -126,6 +148,7 @@ function dropSocket(host, ws, nextStatus = 'disconnected') {
   const c = conns.get(host);
   if (c.ws !== ws) return;
   c.ws = undefined;
+  c.syncing = false;
   if (c.status !== 'refused') c.status = nextStatus;
   for (const p of c.pending.values()) p.reject(new Error('disconnected'));
   c.pending.clear();
@@ -189,6 +212,10 @@ async function connect(host) {
     return;
   }
 
+  // Prune dead Chrome tabs BEFORE opening the WebSocket so Rust's 5 s `HELLO_TIMEOUT` is never
+  // consumed by storage reconciliation or another host's queue.
+  await pruneDeadLinks().catch(() => {});
+
   let ws;
   try {
     ws = new WebSocket(`ws://127.0.0.1:${disc.port}/browser-link`);
@@ -203,10 +230,13 @@ async function connect(host) {
   }, 10000);
 
   ws.onopen = async () => {
-    // Prune dead Chrome tabs before announcing links so closed tabs are never revived in maiTerm.
-    await pruneDeadLinks().catch(() => {});
+    // Filter stored links against live Chrome tabs without waiting on `linksQueue` so `hello`
+    // always goes out well within Rust's 5 s `HELLO_TIMEOUT`.
+    const open = await chrome.tabs
+      .query({})
+      .then((tabs) => new Set(tabs.map((t) => t.id)), () => null);
     if (c.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
-    const links = (await getLinks()).filter((l) => l.host === host);
+    const links = (await getLinks()).filter((l) => l.host === host && (!open || open.has(l.chromeTabId)));
     const handleFloors = await handleFloorsFor(host);
     const clientId = await getClientId().catch(() => undefined);
     if (c.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
@@ -216,6 +246,7 @@ async function connect(host) {
         clearTimeout(connectTimer);
         if (c.ws !== ws) return;
         c.status = 'connected';
+        c.syncing = true;
         c.instance = r.instance;
         c.error = undefined;
         // A maiTerm from before several tabs per agent (3.11.0) sends no `handles`: to it a link
@@ -225,30 +256,34 @@ async function connect(host) {
         // the handle maiTerm kept or gave them.
         const accepted = new Set(r.accepted ?? []);
         const handles = r.handles ?? {};
-        await mutateLinks(async (all) => {
-          const kept = all.filter((l) => l.host !== host || accepted.has(l.chromeTabId));
-          for (const l of all.filter((l) => !kept.includes(l))) {
-            await detach(l.chromeTabId);
-            await unmark(l);
-          }
-          // If a Chrome tab closed while `hello` was in flight, maiTerm accepted it before hearing
-          // `unlink`: reconcile by telling maiTerm it is gone.
-          const keptForHost = new Set(kept.filter((l) => l.host === host).map((l) => l.chromeTabId));
-          for (const chromeTabId of accepted) {
-            if (!keptForHost.has(chromeTabId)) {
-              await request(host, 'unlink', { chromeTabId, reason: 'closed' }).catch(() => {});
+        try {
+          await mutateLinks(async (all) => {
+            const kept = all.filter((l) => l.host !== host || accepted.has(l.chromeTabId));
+            for (const l of all.filter((l) => !kept.includes(l))) {
+              await detach(l.chromeTabId);
+              await unmark(l);
             }
-          }
-          for (const l of kept) if (l.host === host) l.handle = handles[l.chromeTabId] ?? l.handle;
-          return kept;
-        });
+            // If a Chrome tab closed while `hello` was in flight, maiTerm accepted it before hearing
+            // `unlink`: reconcile by telling maiTerm it is gone (ws.send runs synchronously in FIFO order).
+            const keptForHost = new Set(kept.filter((l) => l.host === host).map((l) => l.chromeTabId));
+            for (const chromeTabId of accepted) {
+              if (!keptForHost.has(chromeTabId)) {
+                request(host, 'unlink', { chromeTabId, reason: 'closed' }, 2000).catch(() => {});
+              }
+            }
+            for (const l of kept) if (l.host === host) l.handle = handles[l.chromeTabId] ?? l.handle;
+            return kept;
+          });
+        } finally {
+          if (c.ws === ws) c.syncing = false;
+        }
       },
       reject: (e) => {
         clearTimeout(connectTimer);
         if (c.ws !== ws) return;
         c.status = 'refused';
         c.error = String(e?.message ?? e);
-        ws.close();
+        dropSocket(host, ws, 'refused');
       },
     });
     try {
@@ -301,10 +336,10 @@ async function onFrame(host, raw) {
   if (msg.method === 'command') {
     const { chromeTabId, action, args } = msg.params ?? {};
     // maiTerm only relays for a link, but the link must be OURS and still to this instance.
-    const link = (await getLinks()).find((l) => l.host === host && l.chromeTabId === chromeTabId);
+    // Wait for `linksQueue` so an in-flight `link()` finishes writing storage before we check.
+    const link = (await readLinksQueued()).find((l) => l.host === host && l.chromeTabId === chromeTabId);
     if (!link) {
-      request(host, 'unlink', { chromeTabId, reason: 'closed' }).catch(() => {});
-      return reply({ error: 'That Chrome tab is no longer linked.' });
+      return reply({ error: 'That Chrome tab is no longer linked.', deadTab: true });
     }
     // The human, from maiTerm: show me that tab. Not an agent action, and needs no debugger.
     if (action === 'reveal') {
@@ -313,12 +348,12 @@ async function onFrame(host, raw) {
         await chrome.windows.update(t.windowId, { focused: true });
         return reply({ result: { ok: true } });
       } catch (e) {
-        if (isDeadTabError(e)) {
+        if (isDeadTabError(e) && !(await isTabOpen(chromeTabId))) {
           forget(chromeTabId);
           agentActed.delete(chromeTabId);
           agentActing.delete(chromeTabId);
           await unlinkChromeTab(chromeTabId, 'closed');
-          return reply({ error: 'That Chrome tab is no longer open and has been unlinked.' });
+          return reply({ error: 'That Chrome tab is no longer open and has been unlinked.', deadTab: true });
         }
         return reply({ error: String(e?.message ?? e) });
       }
@@ -326,17 +361,21 @@ async function onFrame(host, raw) {
     const acts = OPENING_ACTIONS.has(action);
     // Its own token: two actions can start in the same millisecond, and one ending must not end both.
     const started = { at: Date.now() };
+    let dead = false;
     if (acts) agentActing.set(chromeTabId, [...(agentActing.get(chromeTabId) ?? []), started]);
     try {
       // Counted from when the action really starts: attaching can take seconds (another extension's frame).
       reply({ result: await runAction(chromeTabId, action, args ?? {}, () => (started.at = Date.now())) });
     } catch (e) {
-      if (isDeadTabError(e)) {
+      if (isDeadTabError(e) && !(await isTabOpen(chromeTabId))) {
+        dead = true;
         forget(chromeTabId);
         agentActed.delete(chromeTabId);
         agentActing.delete(chromeTabId);
         await unlinkChromeTab(chromeTabId, 'closed');
-        reply({ error: 'That Chrome tab is no longer open and has been unlinked.' });
+        reply({ error: 'That Chrome tab is no longer open and has been unlinked.', deadTab: true });
+      } else if (e?.isPageException) {
+        reply({ error: String(e?.message ?? e), deadTab: false });
       } else {
         reply({ error: String(e?.message ?? e) });
       }
@@ -345,7 +384,7 @@ async function onFrame(host, raw) {
         const left = (agentActing.get(chromeTabId) ?? []).filter((t) => t !== started);
         if (left.length) agentActing.set(chromeTabId, left);
         else agentActing.delete(chromeTabId);
-        agentActed.set(chromeTabId, Math.max(agentActed.get(chromeTabId) ?? 0, started.at));
+        if (!dead) agentActed.set(chromeTabId, Math.max(agentActed.get(chromeTabId) ?? 0, started.at));
       }
     }
   } else if (msg.method === 'unlinked') {
@@ -425,29 +464,37 @@ mutateLinks(async (links) => {
 
 /** Unlink a Chrome tab. `reason` tells its agent why: unlinked | closed | cancelled | moved. */
 async function unlinkChromeTab(chromeTabId, reason = 'unlinked') {
+  let pendingUnlinks = [];
   await mutateLinks(async (links) => {
     const gone = links.filter((l) => l.chromeTabId === chromeTabId);
     if (!gone.length) return null;
-    for (const l of gone) await request(l.host, 'unlink', { chromeTabId, reason }).catch(() => {});
+    // Send synchronously while inside `linksQueue` so FIFO order ahead of any later `link` is
+    // preserved, without blocking `linksQueue` on a half-open socket timeout.
+    pendingUnlinks = gone.map((l) => request(l.host, 'unlink', { chromeTabId, reason }, 2000).catch(() => {}));
     await detach(chromeTabId);
     for (const l of gone) await unmark(l);
     return links.filter((l) => l.chromeTabId !== chromeTabId);
   });
+  if (reason === 'unlinked' && pendingUnlinks.length) {
+    await Promise.all(pendingUnlinks);
+  }
 }
 
 /** The human wrote what a linked tab is for (the popup). Its agent is told. */
 async function setPurpose(chromeTabId, text) {
   const purpose = String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, PURPOSE_MAX);
+  let pending = [];
   await mutateLinks(async (links) => {
     const mine = links.filter((l) => l.chromeTabId === chromeTabId);
     if (!mine.length) throw new Error('That tab is no longer linked.');
     for (const l of mine) {
       l.purpose = purpose;
       // A maiTerm from before purpose notes doesn't know the method: the note stays here only.
-      await request(l.host, 'purpose', { chromeTabId, purpose }).catch(() => {});
+      pending.push(request(l.host, 'purpose', { chromeTabId, purpose }, 2000).catch(() => {}));
     }
     return links;
   });
+  if (pending.length) await Promise.all(pending);
 }
 const PURPOSE_MAX = 200;
 
@@ -472,7 +519,9 @@ async function link(host, maitermTab, chromeTab, openerChromeTabId) {
     // This maiTerm already moved the tab on its side; another maiTerm holding it is told.
     // Relinked or moved to another agent: a wait still running for the old link ends.
     if (previous.length) release(chromeTab.id);
-    for (const l of previous) if (l.host !== host) await request(l.host, 'unlink', { chromeTabId: l.chromeTabId, reason: 'moved' }).catch(() => {});
+    for (const l of previous) {
+      if (l.host !== host) request(l.host, 'unlink', { chromeTabId: l.chromeTabId, reason: 'moved' }, 2000).catch(() => {});
+    }
     const opener = all.find((l) => l.chromeTabId === openerChromeTabId);
     const rest = all.filter((l) => !previous.includes(l));
     const entry = {
@@ -617,9 +666,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   (async () => {
     switch (msg?.type) {
       case 'state': {
-        await pruneDeadLinks().catch(() => {});
-        // Verify supposedly-connected sockets right away so the popup never shows "connected"
-        // on a dead socket after sleep/wake or a maiTerm restart.
+        // Verify supposedly-connected sockets FIRST so any half-open socket is torn down within
+        // 1.5 s (immediately rejecting stuck requests) before pruning or reconnecting.
         await Promise.all(
           HOSTS.map(async (h) => {
             const c = conns.get(h);
@@ -633,17 +681,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             }
           }),
         );
+        await pruneDeadLinks().catch(() => {});
         await ensureConnected();
-        // Give a freshly opened localhost WebSocket a brief moment to finish `hello` so the
-        // popup opens directly on the connected state instead of stuck on "connecting…".
-        for (let i = 0; i < 10 && HOSTS.some((h) => conns.get(h).status === 'connecting'); i++) {
+        // Give a freshly opened localhost WebSocket a brief moment to finish `hello` and its
+        // link reconciliation so the popup opens directly on the post-reconciliation state.
+        for (let i = 0; i < 15 && HOSTS.some((h) => conns.get(h).status === 'connecting' || conns.get(h).syncing); i++) {
           await new Promise((r) => setTimeout(r, 50));
         }
         const instances = HOSTS.map((h) => {
           const c = conns.get(h);
           return { host: h, status: c.status, instance: c.instance, error: c.error };
         });
-        return { instances, links: await getLinks() };
+        return { instances, links: await readLinksQueued() };
       }
       case 'listTabs': {
         const out = [];

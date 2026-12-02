@@ -179,12 +179,34 @@ fn handle_number(h: &str) -> Option<u32> {
     h.strip_prefix('b')?.parse().ok()
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct CommandError {
+    pub(crate) message: String,
+    /// Optional explicit hint from the extension (`deadTab: true/false`). When present it is
+    /// authoritative (e.g. `false` on a `browserEval` page exception); older extensions omit it
+    /// and fall back to `is_dead_tab_error`.
+    pub(crate) dead_tab: Option<bool>,
+}
+
+impl CommandError {
+    pub(crate) fn plain(message: impl Into<String>) -> Self {
+        Self { message: message.into(), dead_tab: None }
+    }
+
+    pub(crate) fn is_dead_tab(&self, action: &str) -> bool {
+        match self.dead_tab {
+            Some(flag) => flag,
+            None => is_dead_tab_error(&self.message, action == "eval"),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Registry {
     conns: HashMap<String, Conn>,
     links: Vec<Link>,
     /// Commands awaiting the extension, with the connection each went to.
-    pending: HashMap<u64, (String, oneshot::Sender<Result<Value, String>>)>,
+    pending: HashMap<u64, (String, oneshot::Sender<Result<Value, CommandError>>)>,
     next_id: u64,
     /// Every reload's old tab id → new one. A link can miss its remap (the extension was
     /// disconnected, or its `hello` was in flight), and both the re-announce and `prune` follow
@@ -419,8 +441,7 @@ fn resolve_announced(state: &Arc<AppState>, link: &mut Link) -> Option<bool> {
 /// not a re-announce) an agent's first link becomes its current tab; nothing else does
 /// (`Registry.current`): a reconnect must not pick a current tab the agent never named. Returns
 /// the link as stored.
-fn set_link(mut link: Link, fresh: bool) -> Result<Link, String> {
-    let mut reg = REG.lock();
+fn set_link_in(reg: &mut Registry, mut link: Link, fresh: bool) -> Result<Link, String> {
     let same = |l: &Link| l.conn_id == link.conn_id && l.chrome_tab_id == link.chrome_tab_id;
     if let Some(i) = reg.links.iter().position(|l| same(l) && l.maiterm_tab_id == link.maiterm_tab_id) {
         let l = &mut reg.links[i];
@@ -454,6 +475,22 @@ fn set_link(mut link: Link, fresh: bool) -> Result<Link, String> {
     }
     reg.links.push(link.clone());
     Ok(link)
+}
+
+#[cfg(test)]
+fn set_link(link: Link, fresh: bool) -> Result<Link, String> {
+    let mut reg = REG.lock();
+    set_link_in(&mut reg, link, fresh)
+}
+
+/// Like `set_link`, but refuses to insert links for a connection that was already closed or
+/// replaced (e.g. a stale socket draining a buffered frame after `replace_stale_client_conns`).
+fn set_link_for_conn(link: Link, fresh: bool) -> Result<Link, String> {
+    let mut reg = REG.lock();
+    if !reg.conns.contains_key(&link.conn_id) {
+        return Err("The browser connection was replaced or closed.".into());
+    }
+    set_link_in(&mut reg, link, fresh)
 }
 
 /// The extension's record of the highest handle each agent tab has had (`hello`), so a maiTerm
@@ -684,11 +721,11 @@ fn connected() -> bool {
 }
 
 /// Send an action to the extension holding this link and wait for its answer.
-async fn command(link: &Link, action: &str, args: Value) -> Result<Value, String> {
+async fn command(link: &Link, action: &str, args: Value) -> Result<Value, CommandError> {
     let (id, orx) = {
         let mut reg = REG.lock();
         let Some(conn) = reg.conns.get(&link.conn_id) else {
-            return Err("The browser holding your linked tab disconnected from maiTerm.".into());
+            return Err(CommandError::plain("The browser holding your linked tab disconnected from maiTerm."));
         };
         let tx = conn.tx.clone();
         reg.next_id += 1;
@@ -702,16 +739,16 @@ async fn command(link: &Link, action: &str, args: Value) -> Result<Value, String
         });
         if tx.send(frame.to_string()).is_err() {
             reg.pending.remove(&id);
-            return Err("The browser holding your linked tab disconnected from maiTerm.".into());
+            return Err(CommandError::plain("The browser holding your linked tab disconnected from maiTerm."));
         }
         (id, orx)
     };
     match tokio::time::timeout(COMMAND_TIMEOUT, orx).await {
         Ok(Ok(r)) => r,
-        Ok(Err(_)) => Err("The browser disconnected before answering.".into()),
+        Ok(Err(_)) => Err(CommandError::plain("The browser disconnected before answering.")),
         Err(_) => {
             REG.lock().pending.remove(&id);
-            Err(format!("The browser did not answer within {} s.", COMMAND_TIMEOUT.as_secs()))
+            Err(CommandError::plain(format!("The browser did not answer within {} s.", COMMAND_TIMEOUT.as_secs())))
         }
     }
 }
@@ -837,26 +874,64 @@ fn tab_name(state: &Arc<AppState>, tab_id: &str) -> Option<String> {
         .map(|t| t.name.clone())
 }
 
-/// Does an error string from the extension mean the linked Chrome tab is dead or gone
-/// (closed tab/window, replaced tab id, or extension already unlinked it)?
-pub(crate) fn is_dead_tab_error(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("no tab with id")
+/// Does an error string from an older extension (without an explicit `deadTab` boolean) mean the
+/// linked Chrome tab is dead or gone? Uses exact extension messages and anchored Chrome/CDP
+/// prefixes so untrusted `browserEval` page exceptions (e.g. `Error: Tab not found` or
+/// `Modal is no longer open`) never unlink a live tab.
+pub(crate) fn is_dead_tab_error(err: &str, is_eval: bool) -> bool {
+    let lower = err.trim().to_ascii_lowercase();
+    if lower == "that chrome tab is no longer linked."
+        || lower == "that chrome tab is no longer open and has been unlinked."
+    {
+        return true;
+    }
+    if lower.starts_with("no tab with id:")
+        || lower.starts_with("no tab with given id")
+        || lower.starts_with("could not attach to the tab: no tab with given id")
+        || lower.starts_with("no target with given id")
+        || lower.starts_with("could not attach to the tab: no target with given id")
+    {
+        return true;
+    }
+    if is_eval {
+        return false;
+    }
+    // Non-eval actions never return arbitrary page JS exception strings, so JSON-wrapped CDP
+    // errors (e.g. `{"code":-32000,"message":"No target with given id"}`) are safe to match.
+    lower.contains("no tab with id:")
+        || lower.contains("no tab with given id")
         || lower.contains("no target with given id")
-        || lower.contains("tab not found")
-        || lower.contains("no longer linked")
-        || lower.contains("no longer open")
 }
 
-/// Remove a link whose Chrome tab is confirmed dead from `REG`, queue `unlinked` on its
-/// socket, and clear `current`. Returns true if the link was still present on that connection.
+/// Does `current` match `original` directly or via its `reg.renamed` reload chain?
+fn tab_id_matches(reg: &Registry, original: &str, current: &str) -> bool {
+    if original == current {
+        return true;
+    }
+    let mut id = original;
+    for _ in 0..16 {
+        let Some(next) = reg.renamed.get(id) else {
+            return false;
+        };
+        if next == current {
+            return true;
+        }
+        id = next;
+    }
+    false
+}
+
+/// Remove the specific dead link instance from `REG`, queue `unlinked` on its socket, and clear
+/// `current`. Matching `(conn_id, chrome_tab_id, handle, maiterm_tab_id/renamed)` ensures an
+/// in-flight error for an old link never destroys a live link after a move or re-link.
 fn drop_dead_link_inner(link: &Link, tell_agent: bool) -> bool {
     let mut reg = REG.lock();
-    let Some(i) = reg
-        .links
-        .iter()
-        .position(|l| l.conn_id == link.conn_id && l.chrome_tab_id == link.chrome_tab_id)
-    else {
+    let Some(i) = reg.links.iter().position(|l| {
+        l.conn_id == link.conn_id
+            && l.chrome_tab_id == link.chrome_tab_id
+            && l.handle == link.handle
+            && tab_id_matches(&reg, &link.maiterm_tab_id, &l.maiterm_tab_id)
+    }) else {
         return false;
     };
     let gone = reg.links.remove(i);
@@ -908,11 +983,14 @@ pub async fn reveal(app: &AppHandle, maiterm_tab_id: &str, handle: &str) -> Resu
         .ok_or_else(|| "That Chrome tab is no longer linked.".to_string())?;
     match command(&link, "reveal", Value::Null).await {
         Ok(_) => Ok(()),
-        Err(e) if is_dead_tab_error(&e) => {
-            drop_dead_link(app, &link, true);
-            Err("That Chrome tab is no longer open and has been unlinked.".into())
+        Err(e) if e.is_dead_tab("reveal") => {
+            if drop_dead_link(app, &link, true) {
+                Err("That Chrome tab is no longer open and has been unlinked.".into())
+            } else {
+                Err(e.message)
+            }
         }
-        Err(e) => Err(e),
+        Err(e) => Err(e.message),
     }
 }
 
@@ -1207,19 +1285,38 @@ mod tests {
 
     #[test]
     fn dead_tab_errors_are_classified_precisely() {
-        assert!(is_dead_tab_error("No tab with id: 394058103."));
-        assert!(is_dead_tab_error("Could not attach to the tab: No target with given id"));
-        assert!(is_dead_tab_error("Tab not found"));
-        assert!(is_dead_tab_error("That Chrome tab is no longer linked."));
-        assert!(is_dead_tab_error("That Chrome tab is no longer open and has been unlinked."));
-        assert!(!is_dead_tab_error("Another extension's frame is in this page"));
-        assert!(!is_dead_tab_error("That element is no longer on the page: take a new browserSnapshot."));
-        assert!(!is_dead_tab_error("The browser disconnected before answering."));
-        assert!(!is_dead_tab_error("The browser did not answer within 30 s."));
+        // Genuine Chrome / CDP / extension dead-tab errors
+        assert!(is_dead_tab_error("No tab with id: 394058103.", false));
+        assert!(is_dead_tab_error("No tab with id: 394058103.", true));
+        assert!(is_dead_tab_error("Could not attach to the tab: No tab with given id 394058103.", false));
+        assert!(is_dead_tab_error("Could not attach to the tab: No tab with given id 394058103.", true));
+        assert!(is_dead_tab_error("No tab with given id 394058103.", true));
+        assert!(is_dead_tab_error("Could not attach to the tab: No target with given id", false));
+        assert!(is_dead_tab_error(r#"{"code":-32000,"message":"No target with given id"}"#, false));
+        assert!(is_dead_tab_error("That Chrome tab is no longer linked.", false));
+        assert!(is_dead_tab_error("That Chrome tab is no longer linked.", true));
+        assert!(is_dead_tab_error("That Chrome tab is no longer open and has been unlinked.", false));
+        assert!(is_dead_tab_error("That Chrome tab is no longer open and has been unlinked.", true));
+
+        // Page exceptions from `browserEval` must never unlink a live tab
+        assert!(!is_dead_tab_error("Error: Tab not found\n    at <anonymous>:1:7", true));
+        assert!(!is_dead_tab_error("Tab not found", false));
+        assert!(!is_dead_tab_error("Error: Modal is no longer open", true));
+        assert!(!is_dead_tab_error("Account is no longer linked", true));
+        assert!(!is_dead_tab_error("Error: No tab with id: 123\n    at <anonymous>:1:7", true));
+        // Explicit `deadTab` boolean from the updated extension is authoritative
+        assert!(!CommandError { message: "No tab with id: 123.".into(), dead_tab: Some(false) }.is_dead_tab("eval"));
+        assert!(CommandError { message: "custom".into(), dead_tab: Some(true) }.is_dead_tab("eval"));
+
+        // Unrelated transient / extension errors
+        assert!(!is_dead_tab_error("Another extension's frame is in this page", false));
+        assert!(!is_dead_tab_error("That element is no longer on the page: take a new browserSnapshot.", false));
+        assert!(!is_dead_tab_error("The browser disconnected before answering.", false));
+        assert!(!is_dead_tab_error("The browser did not answer within 30 s.", false));
     }
 
     #[test]
-    fn drop_dead_link_removes_only_matching_conn_notifies_and_respects_tell_agent() {
+    fn drop_dead_link_removes_only_matching_instance_notifies_and_respects_tell_agent() {
         let _serial = SERIAL.lock();
         reset();
         let (tx1, mut rx1) = mpsc::unbounded_channel();
@@ -1233,14 +1330,36 @@ mod tests {
         let l2 = set_link(link("tab-dead", "c2", 394058103), true).unwrap();
         assert_eq!(current_handle("tab-dead").as_deref(), Some("b1"));
 
-        // Dropping l1 with tell_agent=true removes only c1's link, clears current, notifies c1, and records news.
-        assert!(drop_dead_link_inner(&l1, true));
-        assert!(!drop_dead_link_inner(&l1, true), "second drop is a no-op");
-        assert_eq!(links_of("tab-dead").len(), 1);
-        assert_eq!(links_of("tab-dead")[0].conn_id, "c2");
+        // Moving tab 394058103 to another agent (tab-other) on c1: stale error for l1 must NOT drop tab-other's live link.
+        let moved = set_link(link("tab-other", "c1", 394058103), true).unwrap();
+        assert_eq!(moved.handle, "b1");
+        assert_eq!(take_news("tab-dead").len(), 1, "moving l1 notifies its previous owner");
+        assert!(!drop_dead_link_inner(&l1, true), "stale error from old owner must not drop moved link");
+        assert_eq!(links_of("tab-other").len(), 1);
+        assert!(rx1.try_recv().is_err());
+
+        // Re-linking to the same agent under a newer handle (b2): stale error for b1 must NOT drop b2.
+        let _ = remove_link_by_chrome("c1", 394058103, "unlinked");
+        let l1_relinked = set_link(link("tab-other", "c1", 394058103), true).unwrap();
+        assert_eq!(l1_relinked.handle, "b2");
+        assert!(!drop_dead_link_inner(&moved, false), "stale error for b1 must not drop b2");
+        assert_eq!(links_of("tab-other").len(), 1);
+
+        // Reloaded maiTerm tab (tab-other -> tab-reloaded): dead-tab error for tab-other still matches via renamed chain.
+        {
+            let mut reg = REG.lock();
+            reg.renamed.insert("tab-other".into(), "tab-reloaded".into());
+            for l in &mut reg.links {
+                if l.maiterm_tab_id == "tab-other" {
+                    l.maiterm_tab_id = "tab-reloaded".into();
+                }
+            }
+        }
+        assert!(drop_dead_link_inner(&l1_relinked, true));
+        assert!(!drop_dead_link_inner(&l1_relinked, true), "second drop is a no-op");
+        assert!(links_of("tab-reloaded").is_empty());
         assert!(rx1.try_recv().unwrap().contains("\"unlinked\""));
-        assert!(rx2.try_recv().is_err());
-        assert_eq!(take_news("tab-dead").len(), 1);
+        assert_eq!(take_news("tab-reloaded").len(), 1);
 
         // Dropping l2 with tell_agent=false removes c2's link without queuing duplicate news.
         assert!(drop_dead_link_inner(&l2, false));
@@ -1249,6 +1368,7 @@ mod tests {
         assert!(rx2.try_recv().unwrap().contains("\"unlinked\""));
 
         REG.lock().conns.clear();
+        REG.lock().renamed.clear();
         reset();
     }
 
@@ -1267,8 +1387,8 @@ mod tests {
             reg.pending.insert(1, ("old-a".into(), otx1));
             reg.pending.insert(2, ("live-b".into(), otx2));
         }
-        set_link(link("tab-z", "old-a", 10), true).unwrap();
-        set_link(link("tab-z", "live-b", 20), true).unwrap();
+        set_link_for_conn(link("tab-z", "old-a", 10), true).unwrap();
+        set_link_for_conn(link("tab-z", "live-b", 20), true).unwrap();
 
         let replaced = {
             let mut reg = REG.lock();
@@ -1280,6 +1400,8 @@ mod tests {
         assert_eq!(links_of("tab-z").iter().map(|l| l.chrome_tab_id).collect::<Vec<_>>(), vec![20]);
         assert!(orx1.try_recv().is_err(), "stale pending waiter dropped");
         assert!(matches!(orx2.try_recv(), Err(oneshot::error::TryRecvError::Empty)), "other profile waiter untouched");
+        // Replaced connection can no longer insert links via `set_link_for_conn`.
+        assert!(set_link_for_conn(link("tab-z", "old-a", 11), true).is_err());
 
         REG.lock().conns.clear();
         REG.lock().pending.clear();

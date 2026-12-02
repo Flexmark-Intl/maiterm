@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tauri::AppHandle;
 
 use super::{
-    command, connected, current_handle, drop_dead_link, is_dead_tab_error, links_of, pick, prune, site_of,
+    command, connected, current_handle, drop_dead_link, links_of, pick, prune, site_of,
     tab_name, take_news, Link,
 };
 use crate::state::AppState;
@@ -220,11 +220,15 @@ pub async fn handle_tool(tool: &str, arguments: &Value, state: &Arc<AppState>, a
         _ => None,
     };
     let out = match command(&link, action, args).await {
-        Err(e) if is_dead_tab_error(&e) => {
-            drop_dead_link(app, &link, false);
-            serde_json::json!({ "tab": link.handle, "error": "That Chrome tab is no longer open and has been unlinked." })
+        Err(e) if e.is_dead_tab(action) => {
+            let msg = if drop_dead_link(app, &link, false) {
+                "That Chrome tab is no longer open and has been unlinked.".to_string()
+            } else {
+                e.message
+            };
+            serde_json::json!({ "tab": link.handle, "error": msg })
         }
-        Err(e) => serde_json::json!({ "tab": link.handle, "error": e }),
+        Err(e) => serde_json::json!({ "tab": link.handle, "error": e.message }),
         Ok(r) => match action {
             "screenshot" => match r.get("data").and_then(|d| d.as_str()) {
                 Some(data) => serde_json::json!({ "__mcp_content": [
