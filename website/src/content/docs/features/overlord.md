@@ -15,7 +15,7 @@ With a dozen agents running, what you lose isn't any single answer — it's trac
 
 ## Rules
 
-A rule is a **condition**, a set of **guards**, and a **sequence** of steps. The checkpoint rule that ships with it is the worked example: *when an idle agent's context reaches 35% and 130k tokens, tell it to prepare for compaction by committing finished work, cleaning up its board rows and noting where it is; when that turn ends, send `/compact`* — waiting for each step to genuinely land before sending the next, rather than firing both into a busy tab.
+A rule is a **condition**, a set of **guards**, and a **sequence** of steps. The checkpoint rule that ships with it is the worked example: *when an idle agent's context reaches 35% and 130k tokens, tell it to prepare for compaction by committing finished work, cleaning up its board rows and noting where it is; when that turn ends, send `/compact`, and once it has compacted, tell it to carry on* — waiting for each step to genuinely land before sending the next, rather than firing both into a busy tab.
 
 Conditions fire on **semantic state**, not on terminal output (that's what [triggers](/features/triggers/) are for):
 
@@ -49,7 +49,7 @@ Guards are **human-only**. The supervisor agent can propose changes to a rule's 
 
 | Rule | What it does |
 |------|--------------|
-| **Checkpoint before compaction** | When an **idle** agent reaches 35% context and 130k tokens, have it commit finished work (never half-finished work), update docs, memory and code comments, clean up its own rows on the [task board](/features/tasks/) and leave a note on the task it's in the middle of saying where it is and what comes next — then compact. Claude Code, Codex and Antigravity tabs all get the `/compact` |
+| **Checkpoint before compaction** | When an **idle** agent reaches 35% context and 130k tokens, have it commit finished work (never half-finished work), update docs, memory and code comments, clean up its own rows on the [task board](/features/tasks/) and leave a note on the task it's in the middle of saying where it is and what comes next — then compact, and once the context has dropped, tell the agent to pick its work back up. Claude Code, Codex and Antigravity tabs all get the `/compact` |
 | **Checkpoint a busy agent** | The same checkpoint for an agent that never goes idle: at 55% context and 130k tokens it interrupts the working agent, instead of letting it hit the auto-compact wall mid-thought. It shares a cooldown with the rule above, so a tab gets one checkpoint, not two |
 | **Review after commit** | After a commit lands, have the agent get non-trivial work reviewed, following maiTerm's review brief, before moving on |
 | **Keep a task list** | A tab doing sustained work with nothing on the [maiTerm board](/features/tasks/) gets nudged to record it |

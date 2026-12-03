@@ -9,7 +9,7 @@ maiTerm includes a full-featured code editor built on CodeMirror 6, living along
 
 ## Features
 
-- **Click to open** — click any file path in terminal output to open it in an editor tab. A file that's already open is brought forward instead of opened twice, however the path is spelled (`./src/a.ts`, `../x`, `~/notes`); the same path on an SSH host and on this computer are different files
+- **Click to open** — click any file path in terminal output to open it in an editor tab, including one that wraps across lines, which links as one path. Things that only look like paths, such as version numbers and domain-style names, aren't linked. A file that's already open is brought forward instead of opened twice, however the path is spelled (`./src/a.ts`, `../x`, `~/notes`); the same path on an SSH host and on this computer are different files
 - **Files** — browse the project in the [Files](/features/files/) column; a single click opens a file in an italic preview tab that the next click reuses, and **Reveal in Files** on a tab's menu shows its file in the tree
 - **Cmd+O** — file dialog that defaults to the active terminal's CWD
 - **Local + remote files** — remote files read/written via SCP, transparent to the user

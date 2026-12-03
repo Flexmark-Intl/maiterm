@@ -208,7 +208,7 @@ const EVERYTHING = [
   },
   {
     title: 'Deshittify your agent',
-    body: 'One Preferences section switches off the parts of a coding agent that serve its vendor: telemetry, error uploads, feedback nags, Remote Control (off by default), other people’s comments on your claude.ai artifacts arriving as prompts (ignored by default), the fullscreen renderer that keeps a session out of your scrollback (classic UI kept by default), and the <code>Co-Authored-By</code> trailer in your history.',
+    body: 'One Preferences section switches off the parts of a coding agent that serve its vendor: telemetry, error uploads, feedback nags, Remote Control (off by default), other people’s comments on your claude.ai artifacts arriving as prompts (ignored by default), the fullscreen renderer that keeps a session out of your scrollback (classic UI kept by default), Claude Code’s offer to bill your shell’s <code>ANTHROPIC_API_KEY</code> when your login runs out (declined by default), and the <code>Co-Authored-By</code> trailer in your history.',
   },
   {
     // v3.18.0. Backed by features/agent-defaults.md, checked against src-tauri/src/agent_defaults.rs
@@ -935,16 +935,20 @@ const EVERYTHING = [
           <p>
             An <code>ANTHROPIC_API_KEY</code> or a cloud-provider variable outranks a
             subscription login while still reporting itself as signed in. maiTerm strips those
-            out of every tab it starts under a managed account, and <strong>Verify</strong>
-            reads back the identity that genuinely resolved — not a green light.
+            out of every tab it starts under a managed account, declines in advance the key your
+            shell profile exports, and <strong>Verify</strong> reads back the identity that
+            genuinely resolved — not a green light.
           </p>
         </div>
       </div>
       <p class="ln-note band-note">
         Off until you turn it on. macOS and Linux for now, and Claude Code today; the other
         runtimes are named as not yet available rather than half-wired. SSH tabs can run as the
-        active account too, on the hosts you choose — the one place maiTerm does hold a token,
-        so it is opt-in per account and the trade-off is spelled out before one is made.
+        active account too, on the hosts you choose, and local tabs can use the same 1-year token
+        instead of a browser login that runs out after about 30 days — the one place maiTerm
+        does hold a token, so it is opt-in per account and the trade-off is spelled out before
+        one is made. Switching to an account whose login has run out says so before any tab
+        reloads.
       </p>
       <a class="ln-cta-link" href="/features/accounts/">How accounts work</a>
     </div>

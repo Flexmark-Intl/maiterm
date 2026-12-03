@@ -9,7 +9,7 @@ Claude Code has a single login slot. One credential, shared by every terminal yo
 
 ## What maiTerm actually holds
 
-For the tabs on this computer, nothing — and this is the load-bearing distinction in the whole feature. (The one exception is opt-in, for SSH hosts, and has [its own section](#ssh-hosts).)
+For the tabs on this computer, nothing — and this is the load-bearing distinction in the whole feature. (The exceptions are opt-in: a token for [SSH hosts](#ssh-hosts), which local tabs can [use too](#local-tabs-on-the-1-year-token) if you switch that on.)
 
 Each account is its own **configuration directory**. maiTerm creates the directory, links your existing setup into it and tells the agent to use it — and stops at the credential: the agent runs its own sign-in, stores it its own way, refreshes it on its own timer and signs out of it on its own. maiTerm never reads, writes or parses a login, and never touches the keychain entry or credentials file one lives in.
 
@@ -49,9 +49,10 @@ Inside each card sits that account's **SSH hosts** section, with a one-line summ
 |---|---|
 | **Use** | Makes this the account new tabs launch under — SSH tabs included, on the hosts it covers |
 | **Verify** | Reads back the identity this account currently resolves to |
-| **Sign in again** | Shown on an account that has been signed out. Signs it back in and keeps its SSH token and hosts, instead of removing it and adding it again. A sign-in that comes back as a different account is signed straight back out |
+| **Sign in again** | Shown on an account that has been signed out, whose login has expired or failed, or whose login is close to Claude's ~30-day limit. Signs it back in and keeps its SSH token and hosts, instead of removing it and adding it again. A sign-in that comes back as a different account is signed straight back out |
 | **Remove** | Signs the account out, deletes its directory and forgets its SSH token. If it was active, another account becomes active — and that account's SSH host settings take effect |
-| **SSH hosts → Set up…** | Mints this account's remote token — see [SSH hosts](#ssh-hosts) |
+| **SSH hosts → Set up…** | Mints this account's 1-year token — see [SSH hosts](#ssh-hosts) |
+| **Use for local tabs** | Local tabs started under this account use its 1-year token instead of the browser login — see [below](#local-tabs-on-the-1-year-token). Off by default |
 | **Use on every SSH host** | Sends the token to every host while this account is active |
 | **Add host** | Names one host at a time instead |
 | **Remove token** | Stops maiTerm handing the token out, and forgets every host that depended on it |
@@ -74,6 +75,10 @@ So switching decides what *new* tabs use. Tabs already open keep the account the
 
 There is no per-tab or per-workspace assignment behind this. One account per runtime is active at a time, and a tab reads it once, at spawn. Two accounts can be live together because each tab keeps what it started with. maiTerm notes which account a running shell started under — that is what [maiLink](/features/mailink/) shows beside a chat — but the note lasts only as long as that shell, so a tab that respawns later (a restart, a reload, a resumed workspace) comes back under whatever is active *then*.
 
+### The switch checks the login first
+
+Claude's browser login runs out after about 30 days, even on an account nobody has used in the meantime, and a tab that starts on an expired one stops at `/login`. So when you switch to an account whose login has expired, is signed out, recently failed to sign in or is close to that limit, the switch dialog says so before any tab is reloaded, with the fix beside it: **Use 1-year token for local tabs** when the account has a valid [1-year token](#local-tabs-on-the-1-year-token), **Sign in again…**, or **Mint 1-year token…** when it has none.
+
 To move tabs across, respawn their shells — reloading a tab (`Cmd+Shift+R`) keeps its name, directory and scrollback and restarts the shell inside it. Switching accounts offers to do that for you at the granularity you think in: everything, one window, or one workspace.
 
 Declining is a perfectly good answer, and often the right one. An agent mid-turn is interrupted by a reload, and your next new tab picks the account up anyway. Reloading a workspace you are not currently looking at is the one to think twice about: its tabs come back, but their shells do not start until you next open that workspace, so an agent running there stops now and is out of reach until you visit it. In practice, reload the workspace you are in and leave the rest.
@@ -83,6 +88,8 @@ Declining is a perfectly good answer, and often the right one. An agent mid-turn
 Relocating an agent's configuration directory relocates *everything* in it — hooks, skills, slash commands, permissions and MCP servers included. Left alone, that would mean a tab under a managed account quietly lost its maiTerm integration, its task tools and its own project history.
 
 It doesn't. Those are shared into every account, so a tab running as one behaves exactly like a tab that isn't. It is a different login, not a different setup.
+
+Folder trust is carried across too. Claude Code asks whether you trust a folder the first time it runs there, and records the answer per configuration directory; maiTerm copies every folder you've trusted under one account (or with no managed account at all) into the others, at launch and whenever you switch, so switching accounts doesn't bring the question back. Only a yes is copied: a folder no account trusts still asks.
 
 One thing Claude Code itself gets wrong here: it is meant to write to its own memory without asking, but it misses that whenever its configuration directory runs through a link — which an account's always does — so every memory write would ask for permission, and auto mode would refuse it. The [Deshittification](/features/deshittification/) rule **Stop asking to write memory** approves those writes and nothing else, and it is on by default.
 
@@ -119,6 +126,12 @@ To check a session, run `/status` in the remote agent. **Auth token: CLAUDE_CODE
 
 **Check it, because a wrong answer does not look wrong.** Whenever the token is missing, expired or not accepted, the tab does not fail — it comes up as whatever login the host already has, and the work is billed there. maiTerm sends a notification when it cannot *deliver* the token (unless notifications are off), but it cannot see what happens on the host after that. A token past the year the card counts down is not sent at all — you get the same notification, telling you to mint a new one, instead of a session that quietly runs as someone else.
 
+### Local tabs on the 1-year token
+
+The same token can stand in for the browser login on this computer. Switch on **Use for local tabs** in the account's card (it needs a token that hasn't expired) and every local tab started under that account, while it is the active one, authenticates with the token: maiTerm reads it from the keychain and hands it to the tab's shell when the tab starts, as it does for an SSH host. Tabs already running keep what they started with.
+
+That is for the account whose tabs you restore or reload weeks later: a browser login expires after about 30 days whether or not it was used, the token lasts a year. The trade-offs are the token's, below — local MCP servers and hooks work as usual, Remote Control and claude.ai connectors don't. If the token expires or its mint was never recorded, local tabs fall back to the browser login, and the card says so. **Verify** checks the token itself while this is on.
+
 ### What the token trades away
 
 - **It bills your subscription, not API credits** — the same plan the account already has.
@@ -136,5 +149,5 @@ To check a session, run `/status` in the remote agent. **Auth token: CLAUDE_CODE
 - **SSH hosts need a POSIX login shell.** The token is picked up with `.`, which bash, zsh, sh, dash and ksh understand. A remote user whose login shell is csh or tcsh gets the file read and deleted without the token ever being set.
 - **SSH hosts need a keychain here.** A Linux machine with no Secret Service running — a headless box, say — has nowhere safe to keep the token, and setting one up fails there.
 - **Claude Code today.** The other runtimes are named in the sign-in dialog as not yet available, rather than half-wired.
-- **A key your own shell exports is still a key.** maiTerm cleans the environment it starts a tab in, but your shell profile runs afterwards, inside the tab. An `ANTHROPIC_API_KEY` exported there still outranks the account, and Verify — which asks from outside your shell — will not see it.
+- **A key your own shell exports is still a key.** maiTerm cleans the environment it starts a tab in, but your shell profile runs afterwards, inside the tab, and Verify — which asks from outside your shell — will not see what it exports. For an `ANTHROPIC_API_KEY` there, the [Deshittification](/features/deshittification/) rule **Never offer my shell's API key** (on by default) records a No to that key in every account, so an interactive Claude Code session uses the account instead of asking to bill the key. With the rule off, Claude Code asks, and a yes bills the key.
 - **Not for managed machines.** This is a solo and small-team feature. Where an administrator has set a login policy, working around it is not something maiTerm should automate.

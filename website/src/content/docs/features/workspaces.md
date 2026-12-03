@@ -98,6 +98,7 @@ Your coding agent — Claude Code, Codex or Antigravity — shares the same pane
 
 - **Markdown or plain text** — your choice per tab
 - **Agent-maintained** — ask your agent to write, update, and tidy your notes via MCP tools
+- **Live while open** — a note an agent changes while you have it open updates in place. If you were typing in it at the same time, nothing is saved over: the panel says it was **Updated externally while you were editing**, and you choose **Load latest** or **Keep mine**. Until you do, your typing is kept — switch tab, close the panel or open another note, and it's back with the choice when you return
 - **Interactive checkboxes** — rendered in preview mode
 - **Editable tables** — click any table cell in preview mode to edit it in place; `Tab` moves between cells
 - **Edit and preview modes** — state persisted per tab

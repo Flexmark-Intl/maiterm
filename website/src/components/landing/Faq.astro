@@ -17,7 +17,7 @@ const FAQS = [
   },
   {
     q: 'Does maiTerm see my API keys or proxy my prompts?',
-    a: 'No. maiTerm launches the agent CLIs already installed on your machine and they keep using their own accounts, authentication and configuration. Your conversations go from that local CLI to its provider. maiTerm is not a model gateway and never asks you for your model provider\'s key. The one thing it can sit in the path of is an MCP server you choose to add in Preferences → MCP servers, or a media provider you set up for a Hive: then maiTerm holds that server\'s sign-in or key in your system\'s credential store and passes your agents\' tool calls to it, without writing their arguments or results to its log.',
+    a: 'No, with one narrow exception below. maiTerm launches the agent CLIs already installed on your machine and they keep using their own accounts, authentication and configuration. Your conversations go from that local CLI to its provider. maiTerm is not a model gateway and never asks you for your model provider\'s key. One exception: if your shell exports an ANTHROPIC_API_KEY, maiTerm reads the end of it — only the last characters, which Claude Code itself keys its answer by — to record a No to that key in Claude Code\'s settings, so an expired login can\'t quietly bill it. It is a Deshittification rule, on by default, and you can switch it off. The one thing it can sit in the path of is an MCP server you choose to add in Preferences → MCP servers, or a media provider you set up for a Hive: then maiTerm holds that server\'s sign-in or key in your system\'s credential store and passes your agents\' tool calls to it, without writing their arguments or results to its log.',
   },
   {
     q: 'Can maiTerm manage my MCP servers?',
@@ -41,7 +41,7 @@ const FAQS = [
   },
   {
     q: 'Can I be signed in to two Claude accounts at once?',
-    a: 'Yes, and Claude Code on its own cannot — it has a single login slot, shared by every terminal you open. maiTerm gives each account its own configuration directory and starts each new tab under whichever account you have made active, so a client\'s account can be working in one tab while your own runs in the next. For those local tabs it never holds the credential: the agent does its own sign-in, refresh and sign-out, and maiTerm owns only the folder. SSH tabs can run as the active account too, on hosts you choose — that needs a long-lived token, which maiTerm keeps in your system keychain, so it is opt-in per account. Off by default, macOS and Linux for now.',
+    a: 'Yes, and Claude Code on its own cannot — it has a single login slot, shared by every terminal you open. maiTerm gives each account its own configuration directory and starts each new tab under whichever account you have made active, so a client\'s account can be working in one tab while your own runs in the next. For those local tabs it holds no credential by default: the agent does its own sign-in, refresh and sign-out, and maiTerm owns only the folder. SSH tabs can run as the active account too, on hosts you choose — that needs a 1-year token, which maiTerm keeps in your system keychain, so it is opt-in per account, and local tabs can opt in to the same token so a browser login\'s 30-day expiry never catches them. Off by default, macOS and Linux for now.',
   },
   {
     q: 'Which coding agents does it support?',

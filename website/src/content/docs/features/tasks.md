@@ -89,11 +89,11 @@ Agents name their workstream as they go, by name rather than by id, so a job is 
 
 Press `Cmd+Shift+E` — or click the lanes icon in the tab bar — to open the task panel beside the terminal. It's the same dock as [notes](/features/workspaces/#per-tab-notes) (`Cmd+E`), per tab, and you can drag its left edge to resize it; the width is remembered.
 
-The panel answers one question — *what am I doing here* — so it shows **this tab's work**, in the order the agent will do it. What's in flight sits at the top under **Now**, with a spinner and the workstream each task belongs to; the rest is grouped by workstream, in [run order](#the-list-is-the-run-order), with a count on each heading. Everything else is a pointer: the foot of the panel carries toggles for `N unclaimed`, `N parked`, `N done` and `N dropped`, which show those rows when you want them, and a closing line says how many tasks are in flight on other tabs.
+The panel answers one question — *what am I doing here* — so it shows **this tab's work**, in the order the agent will do it. It's grouped by workstream, in [run order](#the-list-is-the-run-order), with a count on each heading, and the task in flight stays where it sits in its workstream, marked with a spinner, so you can see where in the flow the agent is. Finished tasks waiting for [your check](#checking-the-agents-work) leave the flow for a **For you to check** section under it, each labelled with its workstream. Everything else is a pointer: the foot of the panel carries toggles for `N unclaimed`, `N parked`, `N done` and `N dropped`, which show those rows when you want them, and a closing line says how many tasks are in flight on other tabs.
 
 ![An agent working through its task panel with Auto-continue on: maiTerm has just typed it the next task, and the panel shows numbered tasks in run order, tasks in review, a blocked task and the stop line](/screenshots/tasks-panel.webp)
 
-A row is kept quiet: a drag handle, its place in the run, the title, and a chip only when the lane is something other than To-do — **Blocked**, **Agent reviewing**, or Parked, Done and Dropped when those are shown. A finished task the agent wants you to look at has no chip; it carries a strip instead (see [Checking the agent's work](#checking-the-agents-work)). Click the title to open the row: its description, which you can edit in place, when the task was added and by whom, and its log. Double-click the title to rename it.
+A row is kept quiet: a drag handle, its place in the run, the title, and a chip only when the lane is something other than To-do — **Blocked**, **Agent reviewing**, or Parked, Done and Dropped when those are shown. A finished task the agent wants you to look at has no chip; it carries a strip instead (see [Checking the agent's work](#checking-the-agents-work)). Click the title to open the row: its description, which you can edit in place, when the task was added and by whom, and its log. Double-click the title to rename it. What the agent wrote — titles, descriptions, notes in the log — can be selected and copied, and web addresses in it are links that open in your browser (an open description, being a text box, lists its links underneath).
 
 ### One menu per row
 
@@ -174,7 +174,7 @@ The row carries a green strip, *Done · the agent asked you to check it*, with t
 - **Looks good** — the flag comes off, and that's all.
 - **Needs changes…** — type what needs changing and press **Send back**. The task goes back to To-do with your words in its log, first in this tab's run order (or first among the tasks with no workstream, which always run last), and the agent is told. With Auto-continue on, the queue hands it over instead, at once if the agent is idle.
 
-A flagged task shows even while Done tasks are hidden. Your own move of a task to Done is never flagged for your own check. Tasks that were in **Review: you** in an earlier version become flagged Done tasks when you update, and so do ones that arrive that way in a [shared workspace](/features/workspace-share/) from an older build.
+A flagged task shows in **For you to check** even while Done tasks are hidden. Your own move of a task to Done is never flagged for your own check. Tasks that were in **Review: you** in an earlier version become flagged Done tasks when you update, and so do ones that arrive that way in a [shared workspace](/features/workspace-share/) from an older build.
 
 ## On your phone
 
@@ -219,7 +219,7 @@ Ask an agent to reorder its work and it can, with `updateTasks`, the way you wou
 - **Workstreams**: rename one, or move it first, last or above another. As in the panel, workstream order is the project's, so it applies to every tab; tasks with no workstream always run last.
 - **Auto-continue**: switch it on for its own tab, and draw a stop line where there is none.
 
-Some of it stays yours. Only you switch Auto-continue off, and only you move or remove a stop line: an agent that needs to stop ends its turn with its task still Active, which pauses the queue, or stops on a question. **Looks good** and **Needs changes** are yours too; no agent tool reaches them.
+Some of it stays yours. Only you switch Auto-continue off, and only you move or remove a stop line — but the line sits under its task, so it moves with that task when the agent reorders the list, and work the agent places above it runs. The panel always shows exactly what will run. An agent that needs to stop ends its turn with its task still Active, which pauses the queue, or stops on a question. **Looks good** and **Needs changes** are yours too; no agent tool reaches them.
 
 ### Deleting is guarded
 
