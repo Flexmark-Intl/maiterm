@@ -2871,6 +2871,9 @@ mod tests {
         assert!(inherited_account_env(own_shell, None).is_empty());
     }
 
+    // POSIX project keys ("/repo/...") aren't absolute on Windows, where managed accounts
+    // aren't offered.
+    #[cfg(unix)]
     #[test]
     fn claude_project_trust_union_syncs_across_roots_and_preserves_identity() {
         let base = tmp();
@@ -2959,6 +2962,9 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    // POSIX project keys ("/repo/...") aren't absolute on Windows, where managed accounts
+    // aren't offered.
+    #[cfg(unix)]
     #[test]
     fn claude_project_trust_sync_skips_hive_internal_and_unsafe_paths() {
         let base = tmp();
@@ -3041,6 +3047,9 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    // POSIX project keys ("/repo/...") aren't absolute on Windows, where managed accounts
+    // aren't offered.
+    #[cfg(unix)]
     #[test]
     fn claude_project_trust_sync_respects_readonly_symlinks_and_corrupt_files() {
         let base = tmp();
