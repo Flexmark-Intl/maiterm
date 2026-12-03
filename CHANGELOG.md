@@ -1,5 +1,33 @@
 # Changelog
 
+## v3.22.0
+
+Claude Code can no longer quietly bill your shell's API key, accounts warn you before a login runs out, notes keep up with an agent's edits, and the Tasks panel shows where in the flow the agent is.
+
+### Claude Code and accounts
+
+- **Never offer my shell's API key** (Preferences → Deshittification, on by default). If your shell exports `ANTHROPIC_API_KEY`, Claude Code asks whether to use it, most often when your login has expired, and a yes bills that key instead of your account. maiTerm now answers No for you, in `~/.claude.json` and in each maiTerm account, and on SSH hosts you bridge to. The variable itself is left alone, so code you run still sees it.
+- **Use the 1-year token for local tabs.** Claude's browser login runs out after about 30 days, even on an account nobody is using. An account with a 1-year token can now use it for its local tabs too (off by default, switched on from the account's card), so tabs restored on that account keep working.
+- **Switching accounts checks the login first.** When the account you switch to has an expired login, recently failed to sign in, or is close to the 30-day limit, the switch dialog says so before your tabs reload, with **Use 1-year token for local tabs**, **Mint 1-year token…** or **Sign in again…** right there.
+- **Folder trust carries across accounts.** A folder you trusted under one managed account no longer asks for trust again after you switch to another.
+
+### Notes
+
+- **An open note keeps up with an agent's edits.** A note an agent changes while you have it open updates in place. If you were typing in it at the same time, maiTerm shows the conflict instead of saving over either version.
+- **Your typing is kept during a conflict.** Switching tab, closing the note or opening another one no longer loses what you typed; it comes back with the conflict when you reopen the note.
+
+### Tasks
+
+- **The running task stays in its workstream**, marked where it sits, so you can see where in the flow the agent is. Tasks flagged for your check move to a **For you to check** section under the flow, labelled with their workstream.
+- **Agent text in the panel can be selected and copied, and web addresses in it are links.** Links in task cards open in your browser.
+- Agents may now reorder tasks across your stop line. The line stays under its task, so the panel always shows exactly what will run.
+
+### Terminal and agents
+
+- **File paths that wrap across lines are clickable** as one link, and fewer things that only look like paths (version numbers, domain-style names) are linked.
+- **After the Overlord's compaction ritual, the agent is told to carry on** with what it was doing.
+- **Browser link:** a Chrome tab that was closed or crashed is unlinked from its agent automatically, once maiTerm's Chrome extension updates to its next version.
+
 ## v3.21.0
 
 Any program can now tell maiTerm what it's doing, a project's stack can live in its repo, and work you want to look at no longer holds up the tasks after it.
