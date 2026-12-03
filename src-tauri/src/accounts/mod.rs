@@ -1014,7 +1014,10 @@ pub fn sync_claude_project_trust(home: &Path) -> Result<usize, String> {
         }
     }
 
-    if roots.len() < 2 {
+    // Only a managed account root makes this maiTerm's business. Without one, the user's own
+    // `~/.claude.json` and their own `CLAUDE_CONFIG_DIR` are two identities they keep apart on
+    // purpose, and launch (which runs this unconditionally) must not merge them.
+    if roots.len() < 2 || !roots.iter().any(|r| !r.allow_symlink) {
         return Ok(0);
     }
 

@@ -521,8 +521,8 @@ pub fn run() {
                     }
                 }
             }
-            // Non-destructive and fast no-op when fewer than 2 Claude roots exist on disk, so
-            // run even on a fresh/unloaded state (e.g. custom `CLAUDE_CONFIG_DIR` or existing roots).
+            // A no-op unless a managed Claude account root exists on disk, so it runs even when the
+            // state didn't load (the roots on disk are what it reads, not the preferences).
             accounts::sync_claude_project_trust_for_home();
 
             // Window title is set dynamically from the frontend (workspace name)
