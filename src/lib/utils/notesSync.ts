@@ -37,6 +37,32 @@ export function normalizeTabNoteContent(content: string): string {
   return content.trim() ? content : '';
 }
 
+/**
+ * Human drafts held across a close while an external-update conflict was unresolved.
+ *
+ * Under a conflict nothing auto-saves (that would overwrite the agent's write), so leaving the
+ * editor — a tab switch remounts the panel, closing it, opening another workspace note — would
+ * otherwise drop the human's typing silently. The draft is held here (in memory, keyed by note)
+ * and the conflict comes back when that note is opened again, so neither side is lost.
+ */
+const heldDrafts = new Map<string, string>();
+
+export function holdDraft(key: string, local: string): void {
+  heldDrafts.set(key, local);
+}
+
+/** Take (and forget) a held draft for `key`, if one is waiting. */
+export function takeHeldDraft(key: string): string | null {
+  const draft = heldDrafts.get(key);
+  if (draft === undefined) return null;
+  heldDrafts.delete(key);
+  return draft;
+}
+
+export function dropHeldDraft(key: string): void {
+  heldDrafts.delete(key);
+}
+
 export class NoteSyncController {
   private lastSyncedContent: string;
   private conflict: string | null = null;
@@ -80,6 +106,23 @@ export class NoteSyncController {
     this.lastSyncedContent = content;
     this.conflict = null;
     this.inFlight = [];
+  }
+
+  /**
+   * True when leaving the editor now would lose the human's text: a conflict is unresolved
+   * (so no flush will run) and the buffer differs from the stored version.
+   */
+  hasUnsavedConflictDraft(normalizedLocalContent: string): boolean {
+    return this.conflict !== null && normalizedLocalContent !== this.lastSyncedContent;
+  }
+
+  /**
+   * Reopen with a held draft over `storeContent`: the store's version is synced, and the draft
+   * stands as unsaved local edits in conflict with it (unless the two now agree).
+   */
+  restoreHeldDraft(normalizedDraft: string, storeContent: string): void {
+    this.reset(storeContent);
+    this.conflict = normalizedDraft === storeContent ? null : storeContent;
   }
 
   /** Begin persisting `normalizedContent`; returns a token for `settleSave` / `failSave`. */

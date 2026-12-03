@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { NoteSyncController, normalizeTabNoteContent } from './notesSync';
+import {
+  NoteSyncController,
+  normalizeTabNoteContent,
+  holdDraft,
+  takeHeldDraft,
+  dropHeldDraft,
+} from './notesSync';
 
 describe('NoteSyncController', () => {
   it('never flushes when opened cleanly and adopts external updates live', () => {
@@ -210,5 +216,47 @@ describe('NoteSyncController', () => {
     expect(echo.conflict).toBeNull();
     expect(sync.shouldFlush(normalizeTabNoteContent('   '))).toBe(false);
     sync.settleSave(tok, '');
+  });
+});
+
+describe('drafts held across a close under an unresolved conflict', () => {
+  it('flags a conflicted draft as unsaved, and a clean or matching buffer as not', () => {
+    const sync = new NoteSyncController('A');
+    expect(sync.hasUnsavedConflictDraft('A')).toBe(false);
+    expect(sync.hasUnsavedConflictDraft('mine')).toBe(false); // dirty, but no conflict: it flushes
+    sync.receiveFromStore('agent', 'mine');
+    expect(sync.externalConflict).toBe('agent');
+    expect(sync.shouldFlush('mine')).toBe(false); // a close would NOT save it
+    expect(sync.hasUnsavedConflictDraft('mine')).toBe(true);
+    expect(sync.hasUnsavedConflictDraft('agent')).toBe(false);
+  });
+
+  it('restores the draft over the stored version with the conflict back up', () => {
+    const sync = new NoteSyncController('ignored');
+    sync.restoreHeldDraft('mine', 'agent');
+    expect(sync.externalConflict).toBe('agent');
+    expect(sync.isDirty('mine')).toBe(true);
+    // The store prop echoing the same version on mount keeps the conflict
+    const res = sync.receiveFromStore('agent', 'mine');
+    expect(res.applyContent).toBe(false);
+    expect(res.conflict).toBe('agent');
+    // Load latest adopts the stored version without another write
+    expect(sync.acceptExternal('agent')).toEqual({ content: 'agent', mustPersist: false });
+  });
+
+  it('restores without a conflict when the store already matches the draft', () => {
+    const sync = new NoteSyncController('');
+    sync.restoreHeldDraft('same', 'same');
+    expect(sync.externalConflict).toBeNull();
+    expect(sync.isDirty('same')).toBe(false);
+  });
+
+  it('a held draft is taken once, and can be dropped', () => {
+    holdDraft('k1', 'draft');
+    expect(takeHeldDraft('k1')).toBe('draft');
+    expect(takeHeldDraft('k1')).toBeNull();
+    holdDraft('k2', 'draft');
+    dropHeldDraft('k2');
+    expect(takeHeldDraft('k2')).toBeNull();
   });
 });

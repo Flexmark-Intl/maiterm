@@ -5,7 +5,13 @@
   import { Marked, Renderer, type Tokens } from 'marked';
   import { open as shellOpen } from '@tauri-apps/plugin-shell';
   import { scanTables, displayCellText, encodeCellText, type TableSpan } from '$lib/utils/markdownTable';
-  import { NoteSyncController, normalizeTabNoteContent } from '$lib/utils/notesSync';
+  import {
+    NoteSyncController,
+    normalizeTabNoteContent,
+    holdDraft,
+    takeHeldDraft,
+    dropHeldDraft,
+  } from '$lib/utils/notesSync';
   import Icon from '$lib/components/Icon.svelte';
   import IconButton from '$lib/components/ui/IconButton.svelte';
   import type { WorkspaceNote } from '$lib/tauri/types';
@@ -35,6 +41,18 @@
   // svelte-ignore state_referenced_locally
   let lastSyncedTabMode: 'source' | 'render' = (notesMode ?? 'source') as 'source' | 'render';
   let tabConflict = $state<string | null>(null);
+  // svelte-ignore state_referenced_locally -- the panel is keyed per tab, so tabId never changes
+  const tabDraftKey = `tab:${tabId}`;
+  {
+    // A draft held when this tab's panel closed under an unresolved conflict comes back with it.
+    const held = takeHeldDraft(tabDraftKey);
+    if (held !== null) {
+      // svelte-ignore state_referenced_locally
+      tabSync.restoreHeldDraft(held, normalizeTabNoteContent(notes ?? ''));
+      value = held;
+      tabConflict = tabSync.externalConflict;
+    }
+  }
 
   // Workspace notes state
   let editingNoteId = $state<string | null>(null);
@@ -139,6 +157,7 @@
         clearTimeout(wsSaveTimer);
         wsSaveTimer = null;
       }
+      dropHeldDraft(wsDraftKey(noteId));
       wsSync.reset('');
       wsConflict = null;
       editingNoteId = null;
@@ -272,7 +291,28 @@
     }
   }
 
+  function wsDraftKey(noteId: string): string {
+    return `ws:${workspaceId}:${noteId}`;
+  }
+
+  /**
+   * Under an unresolved conflict no flush runs, so leaving the open workspace note would drop
+   * the human's text: hold it, and it returns (with the conflict) when the note is reopened.
+   */
+  function holdWsDraftIfConflicted() {
+    const noteId = untrack(() => editingNoteId);
+    const local = untrack(() => wsValue);
+    if (noteId && wsSync.hasUnsavedConflictDraft(local)) {
+      holdDraft(wsDraftKey(noteId), local);
+    }
+  }
+
   onDestroy(() => {
+    const localTab = normalizeTabNoteContent(untrack(() => value));
+    if (tabSync.hasUnsavedConflictDraft(localTab)) {
+      holdDraft(tabDraftKey, localTab);
+    }
+    holdWsDraftIfConflicted();
     flushTabSave();
     flushWsSave();
     clearSaveTimer();
@@ -286,6 +326,7 @@
       if (scope === 'tab') {
         flushTabSave();
       } else if (editingNoteId) {
+        holdWsDraftIfConflicted();
         flushWsSave();
         editingNoteId = null;
         wsSync.reset('');
@@ -597,6 +638,15 @@
     const created = await workspacesStore.addWorkspaceNote(workspaceId, contentToMove, modeToMove);
     if (!created) return;
     clearSaveTimer();
+    if (tabSync.externalConflict !== null) {
+      // The human's text now lives in the workspace note; the tab keeps the external version
+      // rather than having it cleared out from under the agent that wrote it.
+      const { content, mustPersist } = tabSync.acceptExternal(normalizeTabNoteContent(notes ?? ''));
+      value = content;
+      tabConflict = null;
+      if (mustPersist) flushTabSave(true);
+      return;
+    }
     value = '';
     tabSync.keepLocal();
     tabConflict = null;
@@ -618,19 +668,26 @@
 
   // Workspace note helpers
   async function openNote(note: WorkspaceNote) {
+    holdWsDraftIfConflicted();
     flushWsSave();
     clearWsSaveTimer();
     const m = (note.mode ?? 'source') as 'source' | 'render';
-    wsSync.reset(note.content);
+    const held = takeHeldDraft(wsDraftKey(note.id));
+    if (held !== null) {
+      wsSync.restoreHeldDraft(held, note.content);
+    } else {
+      wsSync.reset(note.content);
+    }
     lastSyncedWsMode = m;
-    wsConflict = null;
+    wsConflict = wsSync.externalConflict;
     editingNoteId = note.id;
-    wsValue = note.content;
+    wsValue = held ?? note.content;
     wsMode = m;
     wsView = 'editor';
   }
 
   async function createNewNote() {
+    holdWsDraftIfConflicted();
     flushWsSave();
     clearWsSaveTimer();
     const note = await workspacesStore.addWorkspaceNote(workspaceId, '', null);
@@ -646,6 +703,7 @@
   }
 
   async function confirmDeleteNote(noteId: string) {
+    dropHeldDraft(wsDraftKey(noteId));
     if (editingNoteId === noteId) {
       clearWsSaveTimer();
       wsSync.reset('');
@@ -732,6 +790,7 @@
         <IconButton
           tooltip="All workspace notes"
           onclick={() => {
+            holdWsDraftIfConflicted();
             flushWsSave();
             editingNoteId = null;
             wsSync.reset('');
