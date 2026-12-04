@@ -300,7 +300,17 @@
         const item = list[nextIndex];
         restoreCurrentLabel = item.label;
         try {
-          if (item.preserveOrder) terminalsStore.markPreserveOrderOnWake(item.tabId);
+          const exists = workspacesStore.workspaces
+            .find(w => w.id === item.workspaceId)
+            ?.panes.some(p => p.id === item.paneId && p.tabs.some(t => t.id === item.tabId));
+          if (!exists) {
+            if (item.preserveOrder) terminalsStore.clearPreserveOrderOnWake(item.tabId);
+            restoreDone += 1;
+            continue;
+          }
+          if (item.preserveOrder && !terminalsStore.get(item.tabId) && !terminalsStore.isSpawning(item.tabId)) {
+            terminalsStore.markPreserveOrderOnWake(item.tabId);
+          }
           // A woken tab shouldn't sit behind its pane's resume-on-click gate.
           pendingResumePanes.delete(item.paneId);
           activatedWorkspaceIds.add(item.workspaceId);
@@ -438,7 +448,9 @@
       const items = (e as CustomEvent<RestoreItem[]>).detail;
       if (!items?.length) return;
       for (const item of items) {
-        if (item.preserveOrder) terminalsStore.markPreserveOrderOnWake(item.tabId);
+        if (item.preserveOrder && !terminalsStore.get(item.tabId) && !terminalsStore.isSpawning(item.tabId)) {
+          terminalsStore.markPreserveOrderOnWake(item.tabId);
+        }
       }
       restoreGate += 1;
       queueRestore(items).finally(() => { restoreGate -= 1; });

@@ -626,6 +626,7 @@ function createWorkspacesStore() {
       const doomed = workspaces.find(w => w.id === workspaceId);
       await commands.deleteWorkspace(workspaceId);
       for (const t of [...(doomed?.panes.flatMap(p => p.tabs) ?? []), ...(doomed?.archived_tabs ?? [])]) {
+        terminalsStore.clearPreserveOrderOnWake(t.id);
         logDroppedFollowUps(t, 'removed with its workspace');
       }
       // Looked up AFTER the await: a workspace created meanwhile (inserted after the active
@@ -807,13 +808,14 @@ function createWorkspacesStore() {
         for (const tab of pane.tabs) {
           tab.wake_on_resume = false; // keep local mirror in sync with backend
           if (!wakeSet.has(tab.id)) continue;
-          terminalsStore.markPreserveOrderOnWake(tab.id);
+          const preserveOrder = !isStripHidden(tab);
+          if (preserveOrder) terminalsStore.markPreserveOrderOnWake(tab.id);
           const item = {
             workspaceId: ws.id,
             paneId: pane.id,
             tabId: tab.id,
             label: `${ws.name} › ${tab.name || 'Terminal'}`,
-            preserveOrder: true,
+            preserveOrder,
           };
           if (tab.id === pane.active_tab_id) items.unshift(item);
           else items.push(item);
@@ -1227,7 +1229,10 @@ function createWorkspacesStore() {
       // last tab of a split pane closed with Cmd+W (closeTabOrPane) or by its shell exiting.
       const doomed = workspaces.find(w => w.id === workspaceId)?.panes.find(p => p.id === paneId)?.tabs ?? [];
       await commands.deletePane(workspaceId, paneId);
-      for (const t of doomed) logDroppedFollowUps(t, 'closed with its pane');
+      for (const t of doomed) {
+        terminalsStore.clearPreserveOrderOnWake(t.id);
+        logDroppedFollowUps(t, 'closed with its pane');
+      }
       // Reload workspace to get updated split_root from backend
       const data = await commands.getWindowData();
       const freshWsPane = data.workspaces.find(w => w.id === workspaceId);
@@ -2032,8 +2037,10 @@ function createWorkspacesStore() {
      * order. Placement: when the resume was a click and the tab the user came
      * from (`anchorTabId`) is still in the active group, land right after that
      * anchor — the resumed tab appears next to where the user just was. Otherwise
-     * (workspace resume, auto-resume, no live anchor) fall back to the end of the
-     * active group, i.e. just before the first still-suspended terminal tab.
+     * (auto-resume, no live anchor) fall back to the end of the active group,
+     * i.e. just before the first still-suspended terminal tab. (Programmatic
+     * suspend→wake flows that preserve existing slots — Move project and
+     * workspace resume — bypass promotion via `preserveOrderOnWake`.)
      * That makes drag-reordering within the active group meaningful and lets the
      * most-recently-used tabs settle at the front, so once everything is
      * suspended they stay where they were (front/left).

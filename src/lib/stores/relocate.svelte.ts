@@ -22,7 +22,7 @@ import { workspacesStore } from '$lib/stores/workspaces.svelte';
 import { terminalsStore } from '$lib/stores/terminals.svelte';
 import { agentStateStore } from '$lib/stores/agentState.svelte';
 import { setFallback, clearFallback, wantedFolder } from '$lib/stores/relocateFallback';
-import { isServiceTab } from '$lib/workspace/hiddenTabs';
+import { isServiceTab, isStripHidden } from '$lib/workspace/hiddenTabs';
 
 let home: string | null = null;
 async function getHome(): Promise<string> {
@@ -146,13 +146,14 @@ function wakeTabs(ids: string[]) {
     for (const pane of ws.panes) {
       for (const tab of pane.tabs) {
         if (!wake.has(tab.id)) continue;
-        terminalsStore.markPreserveOrderOnWake(tab.id);
+        const preserveOrder = !isStripHidden(tab);
+        if (preserveOrder) terminalsStore.markPreserveOrderOnWake(tab.id);
         const item = {
           workspaceId: ws.id,
           paneId: pane.id,
           tabId: tab.id,
           label: `${ws.name} › ${tab.name || 'Terminal'}`,
-          preserveOrder: true,
+          preserveOrder,
         };
         if (tab.id === pane.active_tab_id) items.unshift(item);
         else items.push(item);
