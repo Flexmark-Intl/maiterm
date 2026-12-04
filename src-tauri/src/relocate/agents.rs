@@ -804,11 +804,17 @@ fn agy_summary_has_raw_summary(db: &rusqlite::Connection) -> rusqlite::Result<bo
     Ok(false)
 }
 
-/// Conversation IDs in `conversation_summaries.db` whose `workspace_uris` array or `raw_summary`
-/// protobuf has an entry under `old`.
-fn agy_summary_ids(db_path: &Path, old: &Path, new: &Path) -> rusqlite::Result<Vec<String>> {
+/// Inspect `conversation_summaries.db` read-only: returns matching conversation IDs (from
+/// `workspace_uris` or `raw_summary`) plus the count of malformed `raw_summary` blobs on rows
+/// belonging to `known_ids` or matching `old`.
+fn agy_summary_scan(
+    db_path: &Path,
+    known_ids: &HashSet<String>,
+    old: &Path,
+    new: &Path,
+) -> rusqlite::Result<(Vec<String>, usize)> {
     if !db_path.is_file() {
-        return Ok(vec![]);
+        return Ok((vec![], 0));
     }
     let db = rusqlite::Connection::open_with_flags(
         db_path,
@@ -823,7 +829,7 @@ fn agy_summary_ids(db_path: &Path, old: &Path, new: &Path) -> rusqlite::Result<V
     };
     let mut st = match db.prepare(sql) {
         Ok(st) => st,
-        Err(e) if is_missing_table_err(&e) => return Ok(vec![]),
+        Err(e) if is_missing_table_err(&e) => return Ok((vec![], 0)),
         Err(e) => return Err(e),
     };
     let rows = st.query_map([], |row| {
@@ -834,30 +840,39 @@ fn agy_summary_ids(db_path: &Path, old: &Path, new: &Path) -> rusqlite::Result<V
         ))
     })?;
     let mut ids = vec![];
+    let mut parse_errors = 0usize;
     for row in rows {
         let (id, raw_uris, raw_blob) = row?;
         let uris_hit = raw_uris
             .as_deref()
             .and_then(|s| rebase_workspace_uris_json(s, old, new))
             .is_some();
-        let blob_hit = raw_blob
-            .as_deref()
-            .filter(|b| !b.is_empty())
-            .and_then(|b| agy_proto::rebase_cascade_summary(b, old, new).ok())
-            .flatten()
-            .is_some();
+        let blob_hit = match raw_blob.as_deref() {
+            Some(b) if !b.is_empty() => match agy_proto::rebase_cascade_summary(b, old, new) {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(()) => {
+                    if uris_hit || known_ids.contains(&id) {
+                        parse_errors += 1;
+                    }
+                    false
+                }
+            },
+            _ => false,
+        };
         if uris_hit || blob_hit {
             ids.push(id);
         }
     }
-    Ok(ids)
+    Ok((ids, parse_errors))
 }
 
 /// Unique Antigravity conversation IDs associated with `old` across `conversation_summaries.db`,
-/// `cache/conversation_metadata.json`, and `cache/last_conversations.json`.
+/// `cache/conversation_metadata.json`, `cache/last_conversations.json`, and `conversations/*.db`.
 fn agy_session_ids(agy: &Path, old: &Path, new: &Path) -> HashSet<String> {
     let mut ids = HashSet::new();
-    if let Ok(db_ids) = agy_summary_ids(&agy.join("conversation_summaries.db"), old, new) {
+    let empty_known = HashSet::new();
+    if let Ok((db_ids, _)) = agy_summary_scan(&agy.join("conversation_summaries.db"), &empty_known, old, new) {
         ids.extend(db_ids);
     }
     if let Some(meta) = read_json(&agy.join("cache/conversation_metadata.json")) {
@@ -888,10 +903,41 @@ fn agy_session_ids(agy: &Path, old: &Path, new: &Path) -> HashSet<String> {
             }
         }
     }
+    // Also probe unlisted `conversations/*.db` read-only with a short timeout so preview counts
+    // match `apply()` without stalling on another project's live session lock.
+    if let Ok(entries) = fs::read_dir(agy.join("conversations")) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if !ft.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("db") {
+                continue;
+            }
+            let Some(conv_id) = path.file_stem().and_then(|s| s.to_str()).map(String::from) else {
+                continue;
+            };
+            if ids.contains(&conv_id) {
+                continue;
+            }
+            if matches!(
+                probe_agy_conv_db_needs_update(&path, old, new, std::time::Duration::from_millis(50)),
+                Ok(Some(true))
+            ) {
+                ids.insert(conv_id);
+            }
+        }
+    }
     ids
 }
 
-fn update_agy_summary_db(db_path: &Path, old: &Path, new: &Path) -> rusqlite::Result<(Vec<String>, usize)> {
+fn update_agy_summary_db(
+    db_path: &Path,
+    known_ids: &HashSet<String>,
+    old: &Path,
+    new: &Path,
+) -> rusqlite::Result<(Vec<String>, usize)> {
     let mut db = rusqlite::Connection::open_with_flags(
         db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -928,7 +974,7 @@ fn update_agy_summary_db(db_path: &Path, old: &Path, new: &Path) -> rusqlite::Re
                 Some(b) if !b.is_empty() => match agy_proto::rebase_cascade_summary(b, old, new) {
                     Ok(opt) => opt,
                     Err(()) => {
-                        if new_uris.is_some() {
+                        if new_uris.is_some() || known_ids.contains(&id) {
                             blob_parse_errors += 1;
                         }
                         None
@@ -1001,12 +1047,17 @@ fn update_agy_conv_db(db_path: &Path, old: &Path, new: &Path) -> rusqlite::Resul
     Ok(ConvBlobOutcome::Updated)
 }
 
-fn probe_agy_conv_db_needs_update(db_path: &Path, old: &Path, new: &Path) -> rusqlite::Result<Option<bool>> {
+fn probe_agy_conv_db_needs_update(
+    db_path: &Path,
+    old: &Path,
+    new: &Path,
+    busy_timeout: std::time::Duration,
+) -> rusqlite::Result<Option<bool>> {
     let db = rusqlite::Connection::open_with_flags(
         db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    db.busy_timeout(std::time::Duration::from_secs(2))?;
+    db.busy_timeout(busy_timeout)?;
     let blob: Option<Vec<u8>> = match db.query_row(
         "SELECT data FROM trajectory_metadata_blob WHERE id = 'main'",
         [],
@@ -1027,13 +1078,6 @@ fn probe_agy_conv_db_needs_update(db_path: &Path, old: &Path, new: &Path) -> rus
     }
 }
 
-fn is_sqlite_busy_or_readonly(e: &rusqlite::Error) -> bool {
-    matches!(
-        e.sqlite_error_code(),
-        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked | rusqlite::ErrorCode::ReadOnly)
-    )
-}
-
 /// Rebase `trajectory_metadata_blob` (`CortexTrajectoryMetadata`) in `conversations/<id>.db`.
 /// Without this, `agy --conversation <id>` keeps the old deleted directory at `workspaces[0]`
 /// (the Command Working Directory) and appends the new path at index 1, breaking `run_command`.
@@ -1045,8 +1089,22 @@ fn update_agy_conversation_dbs(
     moved_ids: &mut HashSet<String>,
     warnings: &mut Vec<String>,
 ) {
-    let Ok(entries) = fs::read_dir(conv_dir) else { return };
-    for entry in entries.flatten() {
+    let entries = match fs::read_dir(conv_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            warnings.push(format!("Antigravity: couldn't read {}: {e}", conv_dir.display()));
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                warnings.push(format!("Antigravity: couldn't read entry in {}: {e}", conv_dir.display()));
+                continue;
+            }
+        };
         let Ok(ft) = entry.file_type() else { continue };
         if !ft.is_file() {
             continue;
@@ -1061,12 +1119,11 @@ fn update_agy_conversation_dbs(
         let is_known = known_ids.contains(&conv_id);
 
         if !is_known {
-            match probe_agy_conv_db_needs_update(&path, old, new) {
+            // Unlisted DBs may belong to live sessions in other projects; skip busy/unreadable
+            // or non-matching DBs silently during read-only probing.
+            match probe_agy_conv_db_needs_update(&path, old, new, std::time::Duration::from_secs(2)) {
                 Ok(Some(true)) => {}
-                Ok(Some(false)) => continue,
-                Ok(None) => continue,
-                Err(e) if is_sqlite_busy_or_readonly(&e) => continue,
-                Err(_) => continue,
+                Ok(Some(false)) | Ok(None) | Err(_) => continue,
             }
         }
 
@@ -1171,9 +1228,16 @@ fn antigravity(h: &Homes, old: &Path, new: &Path, r: &mut AgentReport) {
     //    (`CascadeTrajectorySummary`). The derived FTS5 index (`conversations_fts`) stays untouched.
     let db_path = agy.join("conversation_summaries.db");
     if db_path.is_file() {
-        match agy_summary_ids(&db_path, old, new) {
-            Ok(ids) if ids.is_empty() => {}
-            Ok(_) => match update_agy_summary_db(&db_path, old, new) {
+        match agy_summary_scan(&db_path, &moved_ids, old, new) {
+            Ok((ids, scan_parse_errors)) if ids.is_empty() => {
+                if scan_parse_errors > 0 {
+                    r.warnings.push(format!(
+                        "Antigravity: couldn't parse raw_summary protobuf in {scan_parse_errors} row(s) of {} — left untouched",
+                        db_path.display()
+                    ));
+                }
+            }
+            Ok(_) => match update_agy_summary_db(&db_path, &moved_ids, old, new) {
                 Ok((updated, parse_errors)) => {
                     moved_ids.extend(updated);
                     if parse_errors > 0 {
@@ -1835,6 +1899,9 @@ mod tests {
         let jetbox_bytes = agy_proto::test_util::encode_bytes_field(1, &entry);
         fs::write(agy.join("jetbox_summaries_proto.pb"), &jetbox_bytes).unwrap();
 
+        // Preview count must match apply() including unlisted conversations/*.db.
+        assert_eq!(plan_in(&s.h, old, new).agy_sessions, 3);
+
         let r = apply_in(&s.h, old, new, &[]);
         // Two parse warnings expected: c-bad in conversation_summaries.db and c-bad.db.
         assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
@@ -1882,6 +1949,15 @@ mod tests {
         let jb = fs::read(agy.join("jetbox_summaries_proto.pb")).unwrap();
         assert_ne!(jb, jetbox_bytes);
         assert!(agy_proto::rebase_summaries_state(&jb, old, new).unwrap().is_none());
+
+        // Non-NotFound read_dir error on conversations/ (e.g. a file where a dir is expected) warns.
+        let s2 = scratch();
+        let agy2 = s2.h.gemini.join("antigravity-cli");
+        fs::create_dir_all(&agy2).unwrap();
+        fs::write(agy2.join("conversations"), b"not-a-directory").unwrap();
+        let r2 = apply_in(&s2.h, old, new, &[]);
+        assert_eq!(r2.warnings.len(), 1, "{:?}", r2.warnings);
+        assert!(r2.warnings[0].contains("conversations"), "{:?}", r2.warnings);
     }
 
     #[cfg(unix)]

@@ -155,12 +155,34 @@ fn parse_fields(buf: &[u8]) -> Result<Vec<RawField<'_>>, ()> {
     Ok(fields)
 }
 
-fn dedup_uri_key(uri: &str, fold: bool) -> Option<String> {
-    let trimmed = uri.trim_end_matches('/');
-    if trimmed.is_empty() {
+/// Canonical deduplication key for a workspace URI.
+///
+/// Local `file://` URIs (matching `rebase_file_uri`'s gate) are parsed and re-canonicalized so
+/// equivalent encodings (`file:///c%3A/...` vs `file:///C:/...`, `file://localhost/...` vs
+/// `file:///...`, percent-hex case, trailing slashes) deduplicate reliably, and case-folded ONLY
+/// when *that* path's own volume is case-insensitive. Non-`file://` and remote URIs keep exact
+/// case so distinct remote/cloud paths are never collapsed.
+fn dedup_uri_key(uri: &str) -> Option<String> {
+    if uri.is_empty() {
         return None;
     }
-    Some(if fold { trimmed.to_lowercase() } else { trimmed.to_string() })
+    if let Ok(u) = reqwest::Url::parse(uri) {
+        if u.scheme() == "file" && u.query().is_none() && u.fragment().is_none() {
+            if let Ok(path) = u.to_file_path() {
+                let norm: std::path::PathBuf = path.components().collect();
+                if let Ok(canon) = reqwest::Url::from_file_path(&norm) {
+                    let s = canon.as_str().trim_end_matches('/');
+                    return Some(if case_insensitive(&norm) {
+                        s.to_lowercase()
+                    } else {
+                        s.to_string()
+                    });
+                }
+            }
+        }
+    }
+    let trimmed = uri.trim_end_matches('/');
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// Extract field 1 (`workspace_folder_absolute_uri`) from a `CortexWorkspaceMetadata` message
@@ -180,48 +202,84 @@ fn extract_workspace_folder_uri(buf: &[u8]) -> Result<Option<String>, ()> {
 }
 
 /// Rebase `CortexWorkspaceMetadata` (`workspace_folder_absolute_uri` = 1,
-/// `git_root_absolute_uri` = 2).
+/// `git_root_absolute_uri` = 2) using proto3 last-value-wins semantics for singular fields.
 pub(super) fn rebase_workspace_meta(buf: &[u8], old: &Path, new: &Path) -> Result<Option<Vec<u8>>, ()> {
     let fields = parse_fields(buf)?;
-    let mut out = Vec::with_capacity(buf.len());
-    let mut changed = false;
-    for f in &fields {
+    let mut last_idx_1: Option<usize> = None;
+    let mut last_idx_2: Option<usize> = None;
+    for (idx, f) in fields.iter().enumerate() {
         if f.field_num == 1 || f.field_num == 2 {
             if f.wire_type != WIRE_LEN {
                 return Err(());
             }
-            let s = std::str::from_utf8(f.payload).map_err(|_| ())?;
-            if let Some(rb) = rebase_file_uri(s, old, new).filter(|r| r != s) {
-                write_len_field(&mut out, f.field_num, rb.as_bytes());
-                changed = true;
-                continue;
+            std::str::from_utf8(f.payload).map_err(|_| ())?;
+            if f.field_num == 1 {
+                last_idx_1 = Some(idx);
+            } else {
+                last_idx_2 = Some(idx);
             }
+        }
+    }
+    let rb_1 = last_idx_1.and_then(|idx| {
+        let s = std::str::from_utf8(fields[idx].payload).ok()?;
+        rebase_file_uri(s, old, new).filter(|r| r != s)
+    });
+    let rb_2 = last_idx_2.and_then(|idx| {
+        let s = std::str::from_utf8(fields[idx].payload).ok()?;
+        rebase_file_uri(s, old, new).filter(|r| r != s)
+    });
+    if rb_1.is_none() && rb_2.is_none() {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(buf.len());
+    for (idx, f) in fields.iter().enumerate() {
+        if f.field_num == 1 && rb_1.is_some() {
+            if Some(idx) == last_idx_1 {
+                write_len_field(&mut out, 1, rb_1.as_ref().unwrap().as_bytes());
+            }
+            continue;
+        }
+        if f.field_num == 2 && rb_2.is_some() {
+            if Some(idx) == last_idx_2 {
+                write_len_field(&mut out, 2, rb_2.as_ref().unwrap().as_bytes());
+            }
+            continue;
         }
         out.extend_from_slice(f.raw);
     }
-    Ok(changed.then_some(out))
+    Ok(Some(out))
 }
 
-/// Rebase `SubagentSpec` (`workspace_uri` = 6).
+/// Rebase `SubagentSpec` (`workspace_uri` = 6) using proto3 last-value-wins semantics.
 fn rebase_subagent_spec(buf: &[u8], old: &Path, new: &Path) -> Result<Option<Vec<u8>>, ()> {
     let fields = parse_fields(buf)?;
-    let mut out = Vec::with_capacity(buf.len());
-    let mut changed = false;
-    for f in &fields {
+    let mut last_idx_6: Option<usize> = None;
+    for (idx, f) in fields.iter().enumerate() {
         if f.field_num == 6 {
             if f.wire_type != WIRE_LEN {
                 return Err(());
             }
-            let s = std::str::from_utf8(f.payload).map_err(|_| ())?;
-            if let Some(rb) = rebase_file_uri(s, old, new).filter(|r| r != s) {
-                write_len_field(&mut out, 6, rb.as_bytes());
-                changed = true;
-                continue;
+            std::str::from_utf8(f.payload).map_err(|_| ())?;
+            last_idx_6 = Some(idx);
+        }
+    }
+    let Some(rb_6) = last_idx_6.and_then(|idx| {
+        let s = std::str::from_utf8(fields[idx].payload).ok()?;
+        rebase_file_uri(s, old, new).filter(|r| r != s)
+    }) else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(buf.len());
+    for (idx, f) in fields.iter().enumerate() {
+        if f.field_num == 6 {
+            if Some(idx) == last_idx_6 {
+                write_len_field(&mut out, 6, rb_6.as_bytes());
             }
+            continue;
         }
         out.extend_from_slice(f.raw);
     }
-    Ok(changed.then_some(out))
+    Ok(Some(out))
 }
 
 /// Rebase `CortexTrajectoryMetadata` (`workspaces` = 1, `workspace_uris` = 7, `subagent_spec` = 8).
@@ -281,7 +339,6 @@ pub(super) fn rebase_trajectory_metadata(buf: &[u8], old: &Path, new: &Path) -> 
         return Ok(None);
     }
 
-    let fold = case_insensitive(new);
     let mut seen_ws: HashSet<String> = HashSet::new();
     let mut seen_uris: HashSet<String> = HashSet::new();
     let mut out = Vec::with_capacity(buf.len());
@@ -290,7 +347,7 @@ pub(super) fn rebase_trajectory_metadata(buf: &[u8], old: &Path, new: &Path) -> 
         if f.field_num == 1 && workspaces_changed {
             let payload = e.payload(f.payload);
             if let Some(uri) = extract_workspace_folder_uri(payload)? {
-                if let Some(key) = dedup_uri_key(&uri, fold) {
+                if let Some(key) = dedup_uri_key(&uri) {
                     if !seen_ws.insert(key) {
                         continue;
                     }
@@ -299,7 +356,7 @@ pub(super) fn rebase_trajectory_metadata(buf: &[u8], old: &Path, new: &Path) -> 
         } else if f.field_num == 7 && uris_changed {
             let payload = e.payload(f.payload);
             let s = std::str::from_utf8(payload).map_err(|_| ())?;
-            if let Some(key) = dedup_uri_key(s, fold) {
+            if let Some(key) = dedup_uri_key(s) {
                 if !seen_uris.insert(key) {
                     continue;
                 }
@@ -349,7 +406,6 @@ pub(super) fn rebase_cascade_summary(buf: &[u8], old: &Path, new: &Path) -> Resu
         return Ok(None);
     }
 
-    let fold = case_insensitive(new);
     let mut seen_ws: HashSet<String> = HashSet::new();
     let mut out = Vec::with_capacity(buf.len());
 
@@ -357,7 +413,7 @@ pub(super) fn rebase_cascade_summary(buf: &[u8], old: &Path, new: &Path) -> Resu
         if f.field_num == 9 && workspaces_changed {
             let payload = e.payload(f.payload);
             if let Some(uri) = extract_workspace_folder_uri(payload)? {
-                if let Some(key) = dedup_uri_key(&uri, fold) {
+                if let Some(key) = dedup_uri_key(&uri) {
                     if !seen_ws.insert(key) {
                         continue;
                     }
@@ -594,5 +650,63 @@ mod tests {
         let (meta_ws, _) = decode_workspace_uris(&nested_meta.unwrap());
         assert_eq!(meta_ws[0].0.as_deref(), Some("file:///u/IDE/maiterm"));
         assert_eq!(meta_ws[0].1.as_deref(), Some("file:///u/IDE/maiterm"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dedup_preserves_distinct_remote_uri_case_and_normalizes_equivalent_file_uris() {
+        let (old, new) = (Path::new("/u/IDE/old"), Path::new("/u/IDE/café"));
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&encode_bytes_field(1, &encode_workspace_meta("file:///u/IDE/old", None, None)));
+        // Equivalent file:// URI with localhost host & lowercase percent-encoding -> must dedup!
+        blob.extend_from_slice(&encode_bytes_field(
+            1,
+            &encode_workspace_meta("file://localhost/u/IDE/caf%c3%a9/", None, None),
+        ));
+        // Distinct remote/cloud URIs differing only in case -> must BOTH be preserved!
+        blob.extend_from_slice(&encode_bytes_field(1, &encode_workspace_meta("https://cloud.example/Repo", None, None)));
+        blob.extend_from_slice(&encode_bytes_field(1, &encode_workspace_meta("https://cloud.example/repo", None, None)));
+        blob.extend_from_slice(&encode_string_field(7, "file:///u/IDE/old"));
+        blob.extend_from_slice(&encode_string_field(7, "file://localhost/u/IDE/caf%c3%a9"));
+        blob.extend_from_slice(&encode_string_field(7, "vscode-remote://ssh-remote+box/srv/App"));
+        blob.extend_from_slice(&encode_string_field(7, "vscode-remote://ssh-remote+box/srv/app"));
+
+        let updated = rebase_trajectory_metadata(&blob, old, new).unwrap().expect("should rebase");
+        let (workspaces, flat) = decode_workspace_uris(&updated);
+        let ws_folders: Vec<&str> = workspaces.iter().filter_map(|w| w.0.as_deref()).collect();
+        assert_eq!(
+            ws_folders,
+            vec![
+                "file:///u/IDE/caf%C3%A9",
+                "https://cloud.example/Repo",
+                "https://cloud.example/repo",
+            ]
+        );
+        assert_eq!(
+            flat,
+            vec![
+                "file:///u/IDE/caf%C3%A9",
+                "vscode-remote://ssh-remote+box/srv/App",
+                "vscode-remote://ssh-remote+box/srv/app",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn singular_fields_follow_proto3_last_value_wins() {
+        let (old, new) = (Path::new("/u/old"), Path::new("/u/new"));
+        // Shadowed field 1 ("/u/old") followed by effective field 1 ("/u/other") -> untouched!
+        let mut shadowed = encode_string_field(1, "file:///u/old");
+        shadowed.extend_from_slice(&encode_string_field(1, "file:///u/other"));
+        assert_eq!(rebase_workspace_meta(&shadowed, old, new), Ok(None));
+
+        // Effective last field 1 matches "/u/old" -> rebased cleanly with shadowed earlier value dropped.
+        let mut effective = encode_string_field(1, "file:///u/earlier");
+        effective.extend_from_slice(&encode_string_field(1, "file:///u/old"));
+        let updated = rebase_workspace_meta(&effective, old, new).unwrap().expect("should rebase");
+        let fields = parse_fields(&updated).unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].payload, b"file:///u/new");
     }
 }
