@@ -300,10 +300,10 @@
         const item = list[nextIndex];
         restoreCurrentLabel = item.label;
         try {
-          const exists = workspacesStore.workspaces
-            .find(w => w.id === item.workspaceId)
-            ?.panes.some(p => p.id === item.paneId && p.tabs.some(t => t.id === item.tabId));
-          if (!exists) {
+          const ws = workspacesStore.workspaces.find(w => w.id === item.workspaceId);
+          const canWake = !!ws && !ws.suspended
+            && ws.panes.some(p => p.id === item.paneId && p.tabs.some(t => t.id === item.tabId));
+          if (!canWake) {
             if (item.preserveOrder) terminalsStore.clearPreserveOrderOnWake(item.tabId);
             restoreDone += 1;
             continue;

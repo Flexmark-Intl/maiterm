@@ -146,14 +146,12 @@ function wakeTabs(ids: string[]) {
     for (const pane of ws.panes) {
       for (const tab of pane.tabs) {
         if (!wake.has(tab.id)) continue;
-        const preserveOrder = !isStripHidden(tab);
-        if (preserveOrder) terminalsStore.markPreserveOrderOnWake(tab.id);
         const item = {
           workspaceId: ws.id,
           paneId: pane.id,
           tabId: tab.id,
           label: `${ws.name} › ${tab.name || 'Terminal'}`,
-          preserveOrder,
+          preserveOrder: !isStripHidden(tab),
         };
         if (tab.id === pane.active_tab_id) items.unshift(item);
         else items.push(item);

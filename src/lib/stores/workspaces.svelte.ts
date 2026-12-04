@@ -808,14 +808,12 @@ function createWorkspacesStore() {
         for (const tab of pane.tabs) {
           tab.wake_on_resume = false; // keep local mirror in sync with backend
           if (!wakeSet.has(tab.id)) continue;
-          const preserveOrder = !isStripHidden(tab);
-          if (preserveOrder) terminalsStore.markPreserveOrderOnWake(tab.id);
           const item = {
             workspaceId: ws.id,
             paneId: pane.id,
             tabId: tab.id,
             label: `${ws.name} › ${tab.name || 'Terminal'}`,
-            preserveOrder,
+            preserveOrder: !isStripHidden(tab),
           };
           if (tab.id === pane.active_tab_id) items.unshift(item);
           else items.push(item);
@@ -1229,10 +1227,7 @@ function createWorkspacesStore() {
       // last tab of a split pane closed with Cmd+W (closeTabOrPane) or by its shell exiting.
       const doomed = workspaces.find(w => w.id === workspaceId)?.panes.find(p => p.id === paneId)?.tabs ?? [];
       await commands.deletePane(workspaceId, paneId);
-      for (const t of doomed) {
-        terminalsStore.clearPreserveOrderOnWake(t.id);
-        logDroppedFollowUps(t, 'closed with its pane');
-      }
+      for (const t of doomed) logDroppedFollowUps(t, 'closed with its pane');
       // Reload workspace to get updated split_root from backend
       const data = await commands.getWindowData();
       const freshWsPane = data.workspaces.find(w => w.id === workspaceId);
@@ -1240,6 +1235,9 @@ function createWorkspacesStore() {
         const idx = workspaces.findIndex(w => w.id === workspaceId);
         if (idx >= 0) workspaces[idx] = freshWsPane;
       }
+      // Clear after the pane is removed from `workspaces` so an in-flight driveRestore
+      // step cannot re-mark a doomed tab during the getWindowData() round-trip.
+      for (const t of doomed) terminalsStore.clearPreserveOrderOnWake(t.id);
     },
 
     async renamePane(workspaceId: string, paneId: string, name: string) {
