@@ -108,8 +108,10 @@ installs: `tmp|history/<sha256(path)>`, one-way, so only paths maiTerm's state k
 - `history.jsonl` `"workspace"` fields on matching lines (other lines copied byte for byte).
 - `cache/last_conversations.json` path keys (used by `agy --continue`; an entry already at the new path wins).
 - `cache/conversation_metadata.json` `conversations.<id>.summary.WorkspaceURIs` (`file://` URIs, percent-decoded/re-encoded).
-- `conversation_summaries.db` `conversation_summaries.workspace_uris` JSON array column (updated inside an `IMMEDIATE` transaction).
-- Intentionally untouched: opaque protobuf blobs (`conversation_summaries.raw_summary`, `jetbox_summaries_proto.pb`, and `conversations/<id>.db`'s `trajectory_metadata_blob`) and the derived FTS5 index (`conversations_fts`), since modifying undocumented binary payloads without an `agy` schema guarantee risks corrupting conversation files.
+- `conversation_summaries.db` `conversation_summaries.workspace_uris` JSON array column and `raw_summary` protobuf (`CascadeTrajectorySummary`: `workspaces` field 9 and `trajectory_metadata` field 17), updated inside an `IMMEDIATE` transaction.
+- `conversations/<id>.db` `trajectory_metadata_blob` (`CortexTrajectoryMetadata`: `workspaces` field 1, `workspace_uris` field 7, `subagent_spec.workspace_uri` field 8.6), so `agy --conversation <id>` replaces `workspaces[0]` (the `run_command` working directory) instead of keeping the deleted old path at index 0. Duplicate entries after rebasing are deduplicated preserving index 0; all unknown protobuf fields are copied byte for byte, and malformed blobs fail closed with a warning instead of being overwritten.
+- `jetbox_summaries_proto.pb` (`SummariesState` cache), when present.
+- Intentionally untouched: the derived FTS5 index (`conversations_fts`).
 
 ## 4. A folder that is gone (`relocate/detect.rs`)
 

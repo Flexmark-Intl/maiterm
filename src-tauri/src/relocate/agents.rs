@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+use super::agy_proto;
 use super::rebase;
 use crate::util::json_file::{update_file, update_json};
 
@@ -711,7 +712,7 @@ fn gemini(h: &Homes, old: &Path, new: &Path, known: &[String], r: &mut AgentRepo
 /// Rebase a `file://` workspace URI from `old` onto `new` (percent-decoding the path, matching
 /// component boundaries via `rebase`, and re-encoding as a `file://` URI). Non-`file://` URIs,
 /// remote `file://host/...` URIs, URIs with query/fragment, and paths outside `old` return `None`.
-fn rebase_file_uri(uri: &str, old: &Path, new: &Path) -> Option<String> {
+pub(super) fn rebase_file_uri(uri: &str, old: &Path, new: &Path) -> Option<String> {
     let u = reqwest::Url::parse(uri).ok()?;
     if u.scheme() != "file" || u.query().is_some() || u.fragment().is_some() {
         return None;
@@ -792,7 +793,19 @@ fn is_missing_table_err(e: &rusqlite::Error) -> bool {
     matches!(e, rusqlite::Error::SqliteFailure(_, Some(msg)) if msg.contains("no such table"))
 }
 
-/// Conversation IDs in `conversation_summaries.db` whose `workspace_uris` array has an entry under `old`.
+fn agy_summary_has_raw_summary(db: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    let mut st = db.prepare("PRAGMA table_info(conversation_summaries)")?;
+    let cols = st.query_map([], |row| row.get::<_, String>(1))?;
+    for col in cols {
+        if col?.eq_ignore_ascii_case("raw_summary") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Conversation IDs in `conversation_summaries.db` whose `workspace_uris` array or `raw_summary`
+/// protobuf has an entry under `old`.
 fn agy_summary_ids(db_path: &Path, old: &Path, new: &Path) -> rusqlite::Result<Vec<String>> {
     if !db_path.is_file() {
         return Ok(vec![]);
@@ -802,16 +815,38 @@ fn agy_summary_ids(db_path: &Path, old: &Path, new: &Path) -> rusqlite::Result<V
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     db.busy_timeout(std::time::Duration::from_secs(2))?;
-    let mut st = match db.prepare("SELECT conversation_id, workspace_uris FROM conversation_summaries") {
+    let has_raw = agy_summary_has_raw_summary(&db)?;
+    let sql = if has_raw {
+        "SELECT conversation_id, workspace_uris, raw_summary FROM conversation_summaries"
+    } else {
+        "SELECT conversation_id, workspace_uris, NULL FROM conversation_summaries"
+    };
+    let mut st = match db.prepare(sql) {
         Ok(st) => st,
         Err(e) if is_missing_table_err(&e) => return Ok(vec![]),
         Err(e) => return Err(e),
     };
-    let rows = st.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?;
+    let rows = st.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<Vec<u8>>>(2)?,
+        ))
+    })?;
     let mut ids = vec![];
     for row in rows {
-        let (id, Some(raw)) = row? else { continue };
-        if rebase_workspace_uris_json(&raw, old, new).is_some() {
+        let (id, raw_uris, raw_blob) = row?;
+        let uris_hit = raw_uris
+            .as_deref()
+            .and_then(|s| rebase_workspace_uris_json(s, old, new))
+            .is_some();
+        let blob_hit = raw_blob
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .and_then(|b| agy_proto::rebase_cascade_summary(b, old, new).ok())
+            .flatten()
+            .is_some();
+        if uris_hit || blob_hit {
             ids.push(id);
         }
     }
@@ -856,37 +891,201 @@ fn agy_session_ids(agy: &Path, old: &Path, new: &Path) -> HashSet<String> {
     ids
 }
 
-fn update_agy_summary_db(db_path: &Path, old: &Path, new: &Path) -> rusqlite::Result<Vec<String>> {
+fn update_agy_summary_db(db_path: &Path, old: &Path, new: &Path) -> rusqlite::Result<(Vec<String>, usize)> {
+    let mut db = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    let has_raw = agy_summary_has_raw_summary(&db)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut blob_parse_errors = 0usize;
+    let updates: Vec<(String, Option<String>, Option<Vec<u8>>)> = {
+        let sql = if has_raw {
+            "SELECT conversation_id, workspace_uris, raw_summary FROM conversation_summaries"
+        } else {
+            "SELECT conversation_id, workspace_uris, NULL FROM conversation_summaries"
+        };
+        let mut st = match tx.prepare(sql) {
+            Ok(st) => st,
+            Err(e) if is_missing_table_err(&e) => return Ok((vec![], 0)),
+            Err(e) => return Err(e),
+        };
+        let rows = st.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<Vec<u8>>>(2)?,
+            ))
+        })?;
+        let mut out = vec![];
+        for row in rows {
+            let (id, raw_uris, raw_blob) = row?;
+            let new_uris = raw_uris
+                .as_deref()
+                .and_then(|s| rebase_workspace_uris_json(s, old, new));
+            let new_blob = match raw_blob.as_deref() {
+                Some(b) if !b.is_empty() => match agy_proto::rebase_cascade_summary(b, old, new) {
+                    Ok(opt) => opt,
+                    Err(()) => {
+                        if new_uris.is_some() {
+                            blob_parse_errors += 1;
+                        }
+                        None
+                    }
+                },
+                _ => None,
+            };
+            if new_uris.is_some() || new_blob.is_some() {
+                out.push((id, new_uris, new_blob));
+            }
+        }
+        out
+    };
+    if !updates.is_empty() {
+        let mut upd_uris = tx.prepare("UPDATE conversation_summaries SET workspace_uris = ?1 WHERE conversation_id = ?2")?;
+        let mut upd_blob = if has_raw {
+            Some(tx.prepare("UPDATE conversation_summaries SET raw_summary = ?1 WHERE conversation_id = ?2")?)
+        } else {
+            None
+        };
+        for (id, new_uris, new_blob) in &updates {
+            if let Some(u) = new_uris {
+                upd_uris.execute(rusqlite::params![u, id])?;
+            }
+            if let (Some(st), Some(b)) = (upd_blob.as_mut(), new_blob.as_deref()) {
+                st.execute(rusqlite::params![b, id])?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok((updates.into_iter().map(|(id, _, _)| id).collect(), blob_parse_errors))
+}
+
+enum ConvBlobOutcome {
+    Updated,
+    Unchanged,
+    ParseFailed,
+}
+
+fn update_agy_conv_db(db_path: &Path, old: &Path, new: &Path) -> rusqlite::Result<ConvBlobOutcome> {
     let mut db = rusqlite::Connection::open_with_flags(
         db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let updates: Vec<(String, String)> = {
-        let mut st = match tx.prepare("SELECT conversation_id, workspace_uris FROM conversation_summaries") {
-            Ok(st) => st,
-            Err(e) if is_missing_table_err(&e) => return Ok(vec![]),
-            Err(e) => return Err(e),
+    let blob: Option<Vec<u8>> = match tx.query_row(
+        "SELECT data FROM trajectory_metadata_blob WHERE id = 'main'",
+        [],
+        |r| r.get(0),
+    ) {
+        Ok(b) => b,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(ConvBlobOutcome::Unchanged),
+        Err(e) if is_missing_table_err(&e) => return Ok(ConvBlobOutcome::Unchanged),
+        Err(e) => return Err(e),
+    };
+    let Some(bytes) = blob.filter(|b| !b.is_empty()) else {
+        return Ok(ConvBlobOutcome::Unchanged);
+    };
+    let updated = match agy_proto::rebase_trajectory_metadata(&bytes, old, new) {
+        Ok(Some(u)) => u,
+        Ok(None) => return Ok(ConvBlobOutcome::Unchanged),
+        Err(()) => return Ok(ConvBlobOutcome::ParseFailed),
+    };
+    tx.execute(
+        "UPDATE trajectory_metadata_blob SET data = ?1 WHERE id = 'main'",
+        rusqlite::params![updated],
+    )?;
+    tx.commit()?;
+    Ok(ConvBlobOutcome::Updated)
+}
+
+fn probe_agy_conv_db_needs_update(db_path: &Path, old: &Path, new: &Path) -> rusqlite::Result<Option<bool>> {
+    let db = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(std::time::Duration::from_secs(2))?;
+    let blob: Option<Vec<u8>> = match db.query_row(
+        "SELECT data FROM trajectory_metadata_blob WHERE id = 'main'",
+        [],
+        |r| r.get(0),
+    ) {
+        Ok(b) => b,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(Some(false)),
+        Err(e) if is_missing_table_err(&e) => return Ok(Some(false)),
+        Err(e) => return Err(e),
+    };
+    let Some(bytes) = blob.filter(|b| !b.is_empty()) else {
+        return Ok(Some(false));
+    };
+    match agy_proto::rebase_trajectory_metadata(&bytes, old, new) {
+        Ok(Some(_)) => Ok(Some(true)),
+        Ok(None) => Ok(Some(false)),
+        Err(()) => Ok(None),
+    }
+}
+
+fn is_sqlite_busy_or_readonly(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked | rusqlite::ErrorCode::ReadOnly)
+    )
+}
+
+/// Rebase `trajectory_metadata_blob` (`CortexTrajectoryMetadata`) in `conversations/<id>.db`.
+/// Without this, `agy --conversation <id>` keeps the old deleted directory at `workspaces[0]`
+/// (the Command Working Directory) and appends the new path at index 1, breaking `run_command`.
+fn update_agy_conversation_dbs(
+    conv_dir: &Path,
+    known_ids: &HashSet<String>,
+    old: &Path,
+    new: &Path,
+    moved_ids: &mut HashSet<String>,
+    warnings: &mut Vec<String>,
+) {
+    let Ok(entries) = fs::read_dir(conv_dir) else { return };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("db") {
+            continue;
+        }
+        let Some(conv_id) = path.file_stem().and_then(|s| s.to_str()).map(String::from) else {
+            continue;
         };
-        let rows = st.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?;
-        let mut out = vec![];
-        for row in rows {
-            let (id, Some(raw)) = row? else { continue };
-            if let Some(updated) = rebase_workspace_uris_json(&raw, old, new) {
-                out.push((id, updated));
+        let is_known = known_ids.contains(&conv_id);
+
+        if !is_known {
+            match probe_agy_conv_db_needs_update(&path, old, new) {
+                Ok(Some(true)) => {}
+                Ok(Some(false)) => continue,
+                Ok(None) => continue,
+                Err(e) if is_sqlite_busy_or_readonly(&e) => continue,
+                Err(_) => continue,
             }
         }
-        out
-    };
-    if !updates.is_empty() {
-        let mut upd = tx.prepare("UPDATE conversation_summaries SET workspace_uris = ?1 WHERE conversation_id = ?2")?;
-        for (id, updated) in &updates {
-            upd.execute(rusqlite::params![updated, id])?;
+
+        match update_agy_conv_db(&path, old, new) {
+            Ok(ConvBlobOutcome::Updated) => {
+                moved_ids.insert(conv_id);
+            }
+            Ok(ConvBlobOutcome::Unchanged) => {}
+            Ok(ConvBlobOutcome::ParseFailed) => {
+                warnings.push(format!(
+                    "Antigravity: couldn't parse workspace metadata in {} — left untouched",
+                    path.display()
+                ));
+            }
+            Err(e) => {
+                warnings.push(format!("Antigravity: couldn't update {}: {e}", path.display()));
+            }
         }
     }
-    tx.commit()?;
-    Ok(updates.into_iter().map(|(id, _)| id).collect())
 }
 
 fn antigravity(h: &Homes, old: &Path, new: &Path, r: &mut AgentReport) {
@@ -968,18 +1167,58 @@ fn antigravity(h: &Homes, old: &Path, new: &Path, r: &mut AgentReport) {
         Err(e) => r.warnings.push(format!("Antigravity: couldn't update {}: {e}", meta.display())),
     }
 
-    // 5. `conversation_summaries.db`: `conversation_summaries.workspace_uris` JSON array column.
-    //    Opaque protobuf blobs (`raw_summary`, `conversations/<id>.db`'s `trajectory_metadata_blob`)
-    //    and the derived FTS5 index (`conversations_fts`) are intentionally left untouched.
+    // 5. `conversation_summaries.db`: `workspace_uris` JSON array + `raw_summary` protobuf blob
+    //    (`CascadeTrajectorySummary`). The derived FTS5 index (`conversations_fts`) stays untouched.
     let db_path = agy.join("conversation_summaries.db");
     if db_path.is_file() {
         match agy_summary_ids(&db_path, old, new) {
             Ok(ids) if ids.is_empty() => {}
             Ok(_) => match update_agy_summary_db(&db_path, old, new) {
-                Ok(updated) => moved_ids.extend(updated),
+                Ok((updated, parse_errors)) => {
+                    moved_ids.extend(updated);
+                    if parse_errors > 0 {
+                        r.warnings.push(format!(
+                            "Antigravity: couldn't parse raw_summary protobuf in {parse_errors} row(s) of {} — left untouched",
+                            db_path.display()
+                        ));
+                    }
+                }
                 Err(e) => r.warnings.push(format!("Antigravity: couldn't update {}: {e}", db_path.display())),
             },
             Err(e) => r.warnings.push(format!("Antigravity: couldn't read {}: {e}", db_path.display())),
+        }
+    }
+
+    // 6. `conversations/<id>.db`: `trajectory_metadata_blob` (`CortexTrajectoryMetadata`), which
+    //    holds the conversation's persisted `workspaces` list (index 0 = Command Working Directory
+    //    for `run_command`) and `workspace_uris`.
+    let known_ids = moved_ids.clone();
+    update_agy_conversation_dbs(&agy.join("conversations"), &known_ids, old, new, &mut moved_ids, &mut r.warnings);
+
+    // 7. `jetbox_summaries_proto.pb` (`SummariesState` cache), if present.
+    let jetbox_pb = agy.join("jetbox_summaries_proto.pb");
+    if jetbox_pb.is_file() {
+        let mut parse_failed = false;
+        let res = update_file(&jetbox_pb, |bytes| {
+            parse_failed = false;
+            if bytes.is_empty() {
+                return None;
+            }
+            match agy_proto::rebase_summaries_state(bytes, old, new) {
+                Ok(opt) => opt,
+                Err(()) => {
+                    parse_failed = true;
+                    None
+                }
+            }
+        });
+        if parse_failed {
+            r.warnings.push(format!(
+                "Antigravity: couldn't parse {} — left untouched",
+                jetbox_pb.display()
+            ));
+        } else if let Err(e) = res {
+            r.warnings.push(format!("Antigravity: couldn't update {}: {e}", jetbox_pb.display()));
         }
     }
 
@@ -1427,14 +1666,25 @@ mod tests {
         )
         .unwrap();
 
-        // conversation_summaries.db: c1, c2 (with raw_summary blob that must remain untouched), and sibling.
-        let raw_blob: &[u8] = b"\x0a\x10opaque-protobuf-bytes";
+        // conversation_summaries.db: c1, c2 (with real CascadeTrajectorySummary protobuf blobs), and sibling.
+        let make_summary_blob = |uri: &str| {
+            let ws = agy_proto::test_util::encode_workspace_meta(uri, Some(uri), Some("main"));
+            let traj = agy_proto::test_util::encode_bytes_field(1, &ws);
+            let mut sum = agy_proto::test_util::encode_string_field(1, "Summary");
+            sum.extend_from_slice(&agy_proto::test_util::encode_bytes_field(9, &ws));
+            sum.extend_from_slice(&agy_proto::test_util::encode_bytes_field(17, &traj));
+            sum.extend_from_slice(&agy_proto::test_util::encode_varint_field(99, 777));
+            sum
+        };
+        let b1_orig = make_summary_blob("file:///u/IDE/aiTerm");
+        let b2_orig = make_summary_blob("file:///u/IDE/aiTerm/src");
+        let bsib_orig = make_summary_blob("file:///u/IDE/aiTerm-backup");
         create_agy_summary_db(
             &agy.join("conversation_summaries.db"),
             &[
-                ("c1", r#"["file:///u/IDE/aiTerm"]"#, raw_blob),
-                ("c2", r#"["file:///u/IDE/aiTerm/src","file:///u/other"]"#, raw_blob),
-                ("c-sib", r#"["file:///u/IDE/aiTerm-backup"]"#, raw_blob),
+                ("c1", r#"["file:///u/IDE/aiTerm"]"#, &b1_orig),
+                ("c2", r#"["file:///u/IDE/aiTerm/src","file:///u/other"]"#, &b2_orig),
+                ("c-sib", r#"["file:///u/IDE/aiTerm-backup"]"#, &bsib_orig),
             ],
         );
 
@@ -1485,7 +1735,7 @@ mod tests {
         );
         assert_eq!(meta["conversations"]["c-internal"]["is_internal"], true);
 
-        // conversation_summaries.db: workspace_uris updated, sibling untouched, raw_summary untouched.
+        // conversation_summaries.db: workspace_uris and raw_summary updated; sibling untouched.
         let db = rusqlite::Connection::open(agy.join("conversation_summaries.db")).unwrap();
         let (u1, b1): (String, Vec<u8>) = db
             .query_row("SELECT workspace_uris, raw_summary FROM conversation_summaries WHERE conversation_id='c1'", [], |r| {
@@ -1493,15 +1743,145 @@ mod tests {
             })
             .unwrap();
         assert_eq!(u1, r#"["file:///u/IDE/maiterm"]"#);
-        assert_eq!(b1, raw_blob);
+        let (b1_ws, b1_meta) = agy_proto::test_util::decode_summary_workspaces(&b1);
+        assert_eq!(b1_ws, vec!["file:///u/IDE/maiterm"]);
+        let (b1_meta_ws, _) = agy_proto::test_util::decode_workspace_uris(&b1_meta.unwrap());
+        assert_eq!(b1_meta_ws[0].0.as_deref(), Some("file:///u/IDE/maiterm"));
+        assert_eq!(b1_meta_ws[0].1.as_deref(), Some("file:///u/IDE/maiterm"));
+        assert_eq!(b1_meta_ws[0].2.as_deref(), Some("main"));
         let u2: String = db
             .query_row("SELECT workspace_uris FROM conversation_summaries WHERE conversation_id='c2'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(u2, r#"["file:///u/IDE/maiterm/src","file:///u/other"]"#);
-        let usib: String = db
-            .query_row("SELECT workspace_uris FROM conversation_summaries WHERE conversation_id='c-sib'", [], |r| r.get(0))
+        let (usib, bsib): (String, Vec<u8>) = db
+            .query_row("SELECT workspace_uris, raw_summary FROM conversation_summaries WHERE conversation_id='c-sib'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .unwrap();
         assert_eq!(usib, r#"["file:///u/IDE/aiTerm-backup"]"#);
+        assert_eq!(bsib, bsib_orig);
+    }
+
+    fn create_agy_conv_db(path: &Path, blob: &[u8]) {
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS trajectory_metadata_blob (id TEXT PRIMARY KEY DEFAULT 'main', data BLOB);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?1)",
+            rusqlite::params![blob],
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_conversation_dbs_and_jetbox_pb_rebase_primary_workspace_and_fail_closed() {
+        let s = scratch();
+        let (old, new) = (Path::new("/u/IDE/local/homevid"), Path::new("/u/IDE/maiSoft/maiProtect"));
+        let agy = s.h.gemini.join("antigravity-cli");
+        let convs = agy.join("conversations");
+        fs::create_dir_all(&convs).unwrap();
+
+        // c-main: known in summaries DB, primary workspace at index 0 + already-appended new at index 1.
+        let mut c_main_blob = Vec::new();
+        c_main_blob.extend_from_slice(&agy_proto::test_util::encode_bytes_field(
+            1,
+            &agy_proto::test_util::encode_workspace_meta(
+                "file:///u/IDE/local/homevid",
+                Some("file:///u/IDE/local/homevid"),
+                Some("main"),
+            ),
+        ));
+        c_main_blob.extend_from_slice(&agy_proto::test_util::encode_bytes_field(
+            1,
+            &agy_proto::test_util::encode_workspace_meta("file:///u/IDE/maiSoft/maiProtect", None, None),
+        ));
+        c_main_blob.extend_from_slice(&agy_proto::test_util::encode_string_field(7, "file:///u/IDE/local/homevid"));
+        create_agy_conv_db(&convs.join("c-main.db"), &c_main_blob);
+
+        // c-unlisted: only present as a conversation DB (e.g. brand-new or subagent session).
+        let c_unlisted_blob = agy_proto::test_util::encode_bytes_field(
+            1,
+            &agy_proto::test_util::encode_workspace_meta("file:///u/IDE/local/homevid/sub", None, None),
+        );
+        create_agy_conv_db(&convs.join("c-unlisted.db"), &c_unlisted_blob);
+
+        // c-sib: sibling folder sharing prefix — must remain untouched.
+        let c_sib_blob = agy_proto::test_util::encode_bytes_field(
+            1,
+            &agy_proto::test_util::encode_workspace_meta("file:///u/IDE/local/homevid-old", None, None),
+        );
+        create_agy_conv_db(&convs.join("c-sib.db"), &c_sib_blob);
+
+        // c-bad: known session with corrupt protobuf blob — must warn and stay untouched.
+        let bad_blob = b"\x0a\x10truncated-proto";
+        create_agy_conv_db(&convs.join("c-bad.db"), bad_blob);
+
+        create_agy_summary_db(
+            &agy.join("conversation_summaries.db"),
+            &[
+                ("c-main", r#"["file:///u/IDE/local/homevid"]"#, b""),
+                ("c-bad", r#"["file:///u/IDE/local/homevid"]"#, bad_blob),
+            ],
+        );
+
+        // jetbox_summaries_proto.pb: real SummariesState with c-main.
+        let ws = agy_proto::test_util::encode_workspace_meta("file:///u/IDE/local/homevid", None, None);
+        let summary = agy_proto::test_util::encode_bytes_field(9, &ws);
+        let mut entry = agy_proto::test_util::encode_string_field(1, "c-main");
+        entry.extend_from_slice(&agy_proto::test_util::encode_bytes_field(2, &summary));
+        let jetbox_bytes = agy_proto::test_util::encode_bytes_field(1, &entry);
+        fs::write(agy.join("jetbox_summaries_proto.pb"), &jetbox_bytes).unwrap();
+
+        let r = apply_in(&s.h, old, new, &[]);
+        // Two parse warnings expected: c-bad in conversation_summaries.db and c-bad.db.
+        assert_eq!(r.warnings.len(), 2, "{:?}", r.warnings);
+        assert!(r.warnings.iter().any(|w| w.contains("raw_summary")), "{:?}", r.warnings);
+        assert!(r.warnings.iter().any(|w| w.contains("c-bad.db")), "{:?}", r.warnings);
+        assert!(r.done.iter().any(|d| d.contains("Antigravity: 3 session(s) moved")), "{:?}", r.done);
+
+        // c-main.db: workspaces[0] rebased and duplicate removed.
+        let db_main = rusqlite::Connection::open(convs.join("c-main.db")).unwrap();
+        let main_out: Vec<u8> = db_main
+            .query_row("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'", [], |r| r.get(0))
+            .unwrap();
+        let (ws_out, flat_out) = agy_proto::test_util::decode_workspace_uris(&main_out);
+        assert_eq!(
+            ws_out,
+            vec![(
+                Some("file:///u/IDE/maiSoft/maiProtect".into()),
+                Some("file:///u/IDE/maiSoft/maiProtect".into()),
+                Some("main".into()),
+            )]
+        );
+        assert_eq!(flat_out, vec!["file:///u/IDE/maiSoft/maiProtect"]);
+
+        // c-unlisted.db: found and rebased despite not being in summaries DB.
+        let db_unlisted = rusqlite::Connection::open(convs.join("c-unlisted.db")).unwrap();
+        let unlisted_out: Vec<u8> = db_unlisted
+            .query_row("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'", [], |r| r.get(0))
+            .unwrap();
+        let (unlisted_ws, _) = agy_proto::test_util::decode_workspace_uris(&unlisted_out);
+        assert_eq!(unlisted_ws[0].0.as_deref(), Some("file:///u/IDE/maiSoft/maiProtect/sub"));
+
+        // c-sib.db and c-bad.db: bytes untouched.
+        let db_sib = rusqlite::Connection::open(convs.join("c-sib.db")).unwrap();
+        let sib_out: Vec<u8> = db_sib
+            .query_row("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sib_out, c_sib_blob);
+        let db_bad = rusqlite::Connection::open(convs.join("c-bad.db")).unwrap();
+        let bad_out: Vec<u8> = db_bad
+            .query_row("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bad_out, bad_blob);
+
+        // jetbox_summaries_proto.pb: rebased.
+        let jb = fs::read(agy.join("jetbox_summaries_proto.pb")).unwrap();
+        assert_ne!(jb, jetbox_bytes);
+        assert!(agy_proto::rebase_summaries_state(&jb, old, new).unwrap().is_none());
     }
 
     #[cfg(unix)]

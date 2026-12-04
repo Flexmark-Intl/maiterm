@@ -11,6 +11,7 @@
 //! can be either side (share/mod.rs `tab_place`), so an SSH tab's cwd fields are left alone.
 
 pub mod agents;
+mod agy_proto;
 pub mod detect;
 
 use std::path::{Path, PathBuf};
