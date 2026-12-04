@@ -22,9 +22,9 @@
 //! never overwrite a blob they did not fully understand.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use super::agents::rebase_file_uri;
+use super::agents::{local_file_uri_to_path, rebase_file_uri};
 use super::case_insensitive;
 
 const MAX_FIELD_NUMBER: u64 = (1 << 29) - 1;
@@ -155,34 +155,33 @@ fn parse_fields(buf: &[u8]) -> Result<Vec<RawField<'_>>, ()> {
     Ok(fields)
 }
 
+#[derive(Hash, PartialEq, Eq)]
+enum DedupKey {
+    LocalPath(String),
+    LocalOsPath(PathBuf),
+    OtherUri(String),
+}
+
 /// Canonical deduplication key for a workspace URI.
 ///
-/// Local `file://` URIs (matching `rebase_file_uri`'s gate) are parsed and re-canonicalized so
-/// equivalent encodings (`file:///c%3A/...` vs `file:///C:/...`, `file://localhost/...` vs
-/// `file:///...`, percent-hex case, trailing slashes) deduplicate reliably, and case-folded ONLY
-/// when *that* path's own volume is case-insensitive. Non-`file://` and remote URIs keep exact
-/// case so distinct remote/cloud paths are never collapsed.
-fn dedup_uri_key(uri: &str) -> Option<String> {
+/// Local `file://` URIs (empty host or `localhost`, no query/fragment) are decoded and compared
+/// in filesystem path space so equivalent encodings (`file:///c%3A/...`, `file://localhost/...`,
+/// percent-hex case, trailing slashes) and Unicode case variants on case-insensitive volumes
+/// (`Caf%C3%A9` vs `CAF%C3%89`) match `relocate::strip_root`. Non-`file://` and remote
+/// `file://host/...` URIs keep exact case and never probe the filesystem.
+fn dedup_uri_key(uri: &str) -> Option<DedupKey> {
     if uri.is_empty() {
         return None;
     }
-    if let Ok(u) = reqwest::Url::parse(uri) {
-        if u.scheme() == "file" && u.query().is_none() && u.fragment().is_none() {
-            if let Ok(path) = u.to_file_path() {
-                let norm: std::path::PathBuf = path.components().collect();
-                if let Ok(canon) = reqwest::Url::from_file_path(&norm) {
-                    let s = canon.as_str().trim_end_matches('/');
-                    return Some(if case_insensitive(&norm) {
-                        s.to_lowercase()
-                    } else {
-                        s.to_string()
-                    });
-                }
-            }
-        }
+    if let Some(path) = local_file_uri_to_path(uri) {
+        return Some(match path.to_str() {
+            Some(s) if case_insensitive(&path) => DedupKey::LocalPath(s.to_lowercase()),
+            Some(s) => DedupKey::LocalPath(s.to_string()),
+            None => DedupKey::LocalOsPath(path),
+        });
     }
     let trimmed = uri.trim_end_matches('/');
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    (!trimmed.is_empty()).then(|| DedupKey::OtherUri(trimmed.to_string()))
 }
 
 /// Extract field 1 (`workspace_folder_absolute_uri`) from a `CortexWorkspaceMetadata` message
@@ -339,8 +338,8 @@ pub(super) fn rebase_trajectory_metadata(buf: &[u8], old: &Path, new: &Path) -> 
         return Ok(None);
     }
 
-    let mut seen_ws: HashSet<String> = HashSet::new();
-    let mut seen_uris: HashSet<String> = HashSet::new();
+    let mut seen_ws: HashSet<DedupKey> = HashSet::new();
+    let mut seen_uris: HashSet<DedupKey> = HashSet::new();
     let mut out = Vec::with_capacity(buf.len());
 
     for (f, e) in fields.iter().zip(emitted.iter()) {
@@ -406,7 +405,7 @@ pub(super) fn rebase_cascade_summary(buf: &[u8], old: &Path, new: &Path) -> Resu
         return Ok(None);
     }
 
-    let mut seen_ws: HashSet<String> = HashSet::new();
+    let mut seen_ws: HashSet<DedupKey> = HashSet::new();
     let mut out = Vec::with_capacity(buf.len());
 
     for (f, e) in fields.iter().zip(emitted.iter()) {
@@ -655,19 +654,21 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dedup_preserves_distinct_remote_uri_case_and_normalizes_equivalent_file_uris() {
-        let (old, new) = (Path::new("/u/IDE/old"), Path::new("/u/IDE/café"));
+        let (old, new) = (Path::new("/u/IDE/old"), Path::new("/u/IDE/Café"));
         let mut blob = Vec::new();
         blob.extend_from_slice(&encode_bytes_field(1, &encode_workspace_meta("file:///u/IDE/old", None, None)));
         // Equivalent file:// URI with localhost host & lowercase percent-encoding -> must dedup!
         blob.extend_from_slice(&encode_bytes_field(
             1,
-            &encode_workspace_meta("file://localhost/u/IDE/caf%c3%a9/", None, None),
+            &encode_workspace_meta("file://localhost/u/IDE/Caf%c3%a9/", None, None),
         ));
-        // Distinct remote/cloud URIs differing only in case -> must BOTH be preserved!
+        // Distinct remote/cloud & remote file://host URIs differing only in case -> BOTH kept!
         blob.extend_from_slice(&encode_bytes_field(1, &encode_workspace_meta("https://cloud.example/Repo", None, None)));
         blob.extend_from_slice(&encode_bytes_field(1, &encode_workspace_meta("https://cloud.example/repo", None, None)));
+        blob.extend_from_slice(&encode_bytes_field(1, &encode_workspace_meta("file://linux-nas/share/App", None, None)));
+        blob.extend_from_slice(&encode_bytes_field(1, &encode_workspace_meta("file://linux-nas/share/app", None, None)));
         blob.extend_from_slice(&encode_string_field(7, "file:///u/IDE/old"));
-        blob.extend_from_slice(&encode_string_field(7, "file://localhost/u/IDE/caf%c3%a9"));
+        blob.extend_from_slice(&encode_string_field(7, "file://localhost/u/IDE/Caf%c3%a9"));
         blob.extend_from_slice(&encode_string_field(7, "vscode-remote://ssh-remote+box/srv/App"));
         blob.extend_from_slice(&encode_string_field(7, "vscode-remote://ssh-remote+box/srv/app"));
 
@@ -677,19 +678,32 @@ mod tests {
         assert_eq!(
             ws_folders,
             vec![
-                "file:///u/IDE/caf%C3%A9",
+                "file:///u/IDE/Caf%C3%A9",
                 "https://cloud.example/Repo",
                 "https://cloud.example/repo",
+                "file://linux-nas/share/App",
+                "file://linux-nas/share/app",
             ]
         );
         assert_eq!(
             flat,
             vec![
-                "file:///u/IDE/caf%C3%A9",
+                "file:///u/IDE/Caf%C3%A9",
                 "vscode-remote://ssh-remote+box/srv/App",
                 "vscode-remote://ssh-remote+box/srv/app",
             ]
         );
+        // On case-insensitive volumes (e.g. default macOS APFS), Unicode case variants also dedup
+        // because folding happens in decoded path space before percent-encoding.
+        if case_insensitive(new) {
+            let mut uni = Vec::new();
+            uni.extend_from_slice(&encode_bytes_field(1, &encode_workspace_meta("file:///u/IDE/old", None, None)));
+            uni.extend_from_slice(&encode_bytes_field(1, &encode_workspace_meta("file:///u/IDE/CAF%C3%89", None, None)));
+            let out = rebase_trajectory_metadata(&uni, old, new).unwrap().expect("should rebase");
+            let (ws, _) = decode_workspace_uris(&out);
+            assert_eq!(ws.len(), 1);
+            assert_eq!(ws[0].0.as_deref(), Some("file:///u/IDE/Caf%C3%A9"));
+        }
     }
 
     #[cfg(unix)]

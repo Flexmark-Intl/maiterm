@@ -709,15 +709,28 @@ fn gemini(h: &Homes, old: &Path, new: &Path, known: &[String], r: &mut AgentRepo
 
 // ── Antigravity (agy) ───────────────────────────────────────────────────────────────────────
 
-/// Rebase a `file://` workspace URI from `old` onto `new` (percent-decoding the path, matching
-/// component boundaries via `rebase`, and re-encoding as a `file://` URI). Non-`file://` URIs,
-/// remote `file://host/...` URIs, URIs with query/fragment, and paths outside `old` return `None`.
-pub(super) fn rebase_file_uri(uri: &str, old: &Path, new: &Path) -> Option<String> {
+/// Parse a local `file://` URI (empty host or `localhost`, no query or fragment) into a
+/// normalized local filesystem `PathBuf`. Non-`file://` URIs and remote `file://host/...` URIs
+/// (including Windows UNC `file://server/share/...`) return `None`.
+pub(super) fn local_file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let u = reqwest::Url::parse(uri).ok()?;
-    if u.scheme() != "file" || u.query().is_some() || u.fragment().is_some() {
+    if u.scheme() != "file"
+        || !matches!(u.host_str(), None | Some("localhost"))
+        || u.query().is_some()
+        || u.fragment().is_some()
+    {
         return None;
     }
     let path = u.to_file_path().ok()?;
+    Some(path.components().collect())
+}
+
+/// Rebase a local `file://` workspace URI from `old` onto `new` (percent-decoding the path,
+/// matching component boundaries via `rebase`, and re-encoding as a `file://` URI). Non-`file://`
+/// URIs, remote `file://host/...` URIs, URIs with query/fragment, and paths outside `old` return
+/// `None`.
+pub(super) fn rebase_file_uri(uri: &str, old: &Path, new: &Path) -> Option<String> {
+    let path = local_file_uri_to_path(uri)?;
     let rebased = rebase(path.to_str()?, old, new)?;
     reqwest::Url::from_file_path(&rebased).ok().map(String::from)
 }
