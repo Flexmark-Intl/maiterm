@@ -135,16 +135,25 @@ export function abortSession(sessionId: string): { woken: number } {
 /**
  * Wake suspended tabs through the same serial driver a workspace resume uses (+page.svelte):
  * no navigation, one mount at a time, each pane's active tab first.
+ * `preserveOrder: true` keeps every tab in its original strip slot instead of letting
+ * TerminalTabs' active-group promotion yank them to the end of the active group.
  */
 function wakeTabs(ids: string[]) {
   const wake = new Set(ids);
   if (wake.size === 0) return;
-  const items: { workspaceId: string; paneId: string; tabId: string; label: string }[] = [];
+  const items: { workspaceId: string; paneId: string; tabId: string; label: string; preserveOrder: boolean }[] = [];
   for (const ws of workspacesStore.workspaces) {
     for (const pane of ws.panes) {
       for (const tab of pane.tabs) {
         if (!wake.has(tab.id)) continue;
-        const item = { workspaceId: ws.id, paneId: pane.id, tabId: tab.id, label: `${ws.name} › ${tab.name || 'Terminal'}` };
+        terminalsStore.markPreserveOrderOnWake(tab.id);
+        const item = {
+          workspaceId: ws.id,
+          paneId: pane.id,
+          tabId: tab.id,
+          label: `${ws.name} › ${tab.name || 'Terminal'}`,
+          preserveOrder: true,
+        };
         if (tab.id === pane.active_tab_id) items.unshift(item);
         else items.push(item);
       }

@@ -802,16 +802,18 @@ function createWorkspacesStore() {
       // Build the wake list — the previously-live tabs, each pane's active tab
       // first so the view the user lands on comes back fastest.
       const wakeSet = new Set(wakeTabIds);
-      const items: { workspaceId: string; paneId: string; tabId: string; label: string }[] = [];
+      const items: { workspaceId: string; paneId: string; tabId: string; label: string; preserveOrder: boolean }[] = [];
       for (const pane of ws.panes) {
         for (const tab of pane.tabs) {
           tab.wake_on_resume = false; // keep local mirror in sync with backend
           if (!wakeSet.has(tab.id)) continue;
+          terminalsStore.markPreserveOrderOnWake(tab.id);
           const item = {
             workspaceId: ws.id,
             paneId: pane.id,
             tabId: tab.id,
             label: `${ws.name} › ${tab.name || 'Terminal'}`,
+            preserveOrder: true,
           };
           if (tab.id === pane.active_tab_id) items.unshift(item);
           else items.push(item);
@@ -1459,6 +1461,7 @@ function createWorkspacesStore() {
         }
       }
       await commands.deleteTab(workspaceId, paneId, tabId);
+      terminalsStore.clearPreserveOrderOnWake(tabId);
       const wsForDelete = workspaces.find(w => w.id === workspaceId);
       const paneForDelete = wsForDelete?.panes.find(p => p.id === paneId);
       if (paneForDelete) {
@@ -1682,6 +1685,7 @@ function createWorkspacesStore() {
       };
 
       // Update local state
+      terminalsStore.clearPreserveOrderOnWake(tabId);
       if (!ws) return;
       ws.archived_tabs.push(archivedTab);
       const archivePane = ws.panes.find(p => p.id === paneId);

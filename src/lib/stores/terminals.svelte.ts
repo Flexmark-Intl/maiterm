@@ -97,6 +97,11 @@ function createTerminalsStore() {
   // on their first live transition. One-shot: consumed the first time the tab
   // goes live (unlike suspend→resume, which should still be promoted).
   const restoredFromArchive = new Set<string>();
+  // Tabs woken programmatically whose existing strip position must stay put
+  // (Move project's suspend→wake cycle, workspace resume). One-shot: consumed
+  // when the tab goes live, cleared on teardown if it never mounted a tab strip,
+  // and cleared if a restore batch is cancelled before activating the tab.
+  const preserveOrderOnWake = new Set<string>();
   // Resolvers parked by waitForRegister(), fired the moment the tab registers.
   const registerWaiters = new Map<string, Set<() => void>>();
 
@@ -132,6 +137,9 @@ function createTerminalsStore() {
     isSpawning(tabId: string) { return spawningTabs.has(tabId); },
     markRestoredFromArchive(tabId: string) { restoredFromArchive.add(tabId); },
     consumeRestoredFromArchive(tabId: string): boolean { return restoredFromArchive.delete(tabId); },
+    markPreserveOrderOnWake(tabId: string) { preserveOrderOnWake.add(tabId); },
+    consumePreserveOrderOnWake(tabId: string): boolean { return preserveOrderOnWake.delete(tabId); },
+    clearPreserveOrderOnWake(tabId: string) { preserveOrderOnWake.delete(tabId); },
     canvasRendererLoaded(tabId: string) { canvasTabs = new Set(canvasTabs).add(tabId); },
     canvasRendererUnloaded(tabId: string) { const s = new Set(canvasTabs); s.delete(tabId); canvasTabs = s; },
 
@@ -256,9 +264,19 @@ function createTerminalsStore() {
     },
 
     unregister(tabId: string) {
-      instances = new Map(instances);
-      instances.delete(tabId);
+      const next = new Map(instances);
+      const wasRegistered = next.delete(tabId);
+      instances = next;
       lastOutputAt.delete(tabId);
+      if (wasRegistered) {
+        // A tab woken in a background workspace whose TerminalTabs never mounted
+        // would otherwise carry its one-shot wake marker into a later manual
+        // suspend→resume cycle. Only clear when a live instance is actually
+        // tearing down so a redundant onDestroy after suspendTab cannot wipe a
+        // freshly queued wake marker.
+        restoredFromArchive.delete(tabId);
+        preserveOrderOnWake.delete(tabId);
+      }
       instanceVersion++;
     },
 
@@ -284,6 +302,7 @@ function createTerminalsStore() {
         canvas_renderer_tabs: canvasTabs.size,
         spawning_tabs: spawningTabs.size,
         restored_from_archive: restoredFromArchive.size,
+        preserve_order_on_wake: preserveOrderOnWake.size,
         split_contexts: splitContexts.size,
         preserved_pty_ids: preservedPtyIds.size,
         osc_listeners: oscListeners.size,

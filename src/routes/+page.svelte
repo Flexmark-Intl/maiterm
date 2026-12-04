@@ -215,6 +215,8 @@
     paneId: string;
     tabId: string;
     label: string;
+    /** Programmatic wake of tabs whose strip order must stay put (Move project, workspace resume). */
+    preserveOrder?: boolean;
   }
 
   // The ordered list of terminal tabs to bring back live. After the one-time boot
@@ -291,11 +293,14 @@
     restoreCurrentLabel = list[0].label;
     restoreActive = list.length >= RESTORE_MODAL_THRESHOLD;
 
+    let nextIndex = 0;
     try {
-      for (const item of list) {
+      for (; nextIndex < list.length; nextIndex++) {
         if (restoreCancelled) break;
+        const item = list[nextIndex];
         restoreCurrentLabel = item.label;
         try {
+          if (item.preserveOrder) terminalsStore.markPreserveOrderOnWake(item.tabId);
           // A woken tab shouldn't sit behind its pane's resume-on-click gate.
           pendingResumePanes.delete(item.paneId);
           activatedWorkspaceIds.add(item.workspaceId);
@@ -307,6 +312,19 @@
         restoreDone += 1;
       }
     } finally {
+      // If cancelled mid-drain, un-started tabs remain suspended — drop their
+      // preserve-order markers unless something else already started waking them.
+      for (let i = nextIndex; i < list.length; i++) {
+        const item = list[i];
+        if (
+          item.preserveOrder &&
+          !terminalsStore.get(item.tabId) &&
+          !terminalsStore.isSpawning(item.tabId) &&
+          !activatedTabIds.has(item.tabId)
+        ) {
+          terminalsStore.clearPreserveOrderOnWake(item.tabId);
+        }
+      }
       restoreActive = false;
       restoreCancelling = false;
       restoreCurrentLabel = '';
@@ -419,6 +437,9 @@
     function handleWorkspaceResumeTabs(e: Event) {
       const items = (e as CustomEvent<RestoreItem[]>).detail;
       if (!items?.length) return;
+      for (const item of items) {
+        if (item.preserveOrder) terminalsStore.markPreserveOrderOnWake(item.tabId);
+      }
       restoreGate += 1;
       queueRestore(items).finally(() => { restoreGate -= 1; });
     }

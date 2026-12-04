@@ -35,6 +35,7 @@
   import { error as logError } from '@tauri-apps/plugin-log';
   import { fileTreeStore } from '$lib/stores/fileTree.svelte';
   import { observeResizeNextFrame } from '$lib/utils/frameResize';
+  import { collectTabsToPromote, type PromotionState } from '$lib/utils/tabPromotion';
   import { isServiceTab, isStripHidden } from '$lib/workspace/hiddenTabs';
 
   interface Props {
@@ -218,23 +219,25 @@
   // `everLive` distinguishes a real resume (was live, suspended, now live) from
   // the initial lazy-spawn on app load and from brand-new tabs (createTab keeps
   // its own placement next to the active tab) — neither should be promoted.
-  const everLive = new Set<string>();
-  let prevLive = new Set<string>();
-  let liveSeeded = false;
+  const promotionState: PromotionState = {
+    everLive: new Set<string>(),
+    prevLive: new Set<string>(),
+    liveSeeded: false,
+    // Tabs the user explicitly unsuspended by clicking. The `everLive` gate skips
+    // a tab's first live transition (so the passive lazy-spawn on app load isn't
+    // reordered), but a deliberate click IS a resume and must promote even the
+    // first time — otherwise re-suspending it drops it back to its old slot.
+    userResumedIds: new Set<string>(),
+    // For click-driven unsuspends, the tab the user was on at click time. The
+    // promotion below places the resumed tab right after this anchor (when the
+    // anchor is still in the active group) instead of at the end of the group.
+    resumeAnchorIds: new Map<string, string>(),
+  };
   // A suspended tab activated under active-grouping gets reordered into the
   // active group once its PTY registers (below). The pre-promotion scroll is
   // deferred until then via this guard so we scroll to the final slot, not the
   // tab's old suspended-group position. Set in handleTabClick, consumed here.
   let pendingPromoteScrollId: string | null = null;
-  // Tabs the user explicitly unsuspended by clicking. The `everLive` gate skips
-  // a tab's first live transition (so the passive lazy-spawn on app load isn't
-  // reordered), but a deliberate click IS a resume and must promote even the
-  // first time — otherwise re-suspending it drops it back to its old slot.
-  const userResumedIds = new Set<string>();
-  // For click-driven unsuspends, the tab the user was on at click time. The
-  // promotion below places the resumed tab right after this anchor (when the
-  // anchor is still in the active group) instead of at the end of the group.
-  const resumeAnchorIds = new Map<string, string>();
   $effect(() => {
     void terminalsStore.instanceVersion;
     const grouping = preferencesStore.groupActiveTabs;
@@ -246,27 +249,14 @@
           .filter(t => isTerminal(t) && (terminalsStore.get(t.id) || terminalsStore.isSpawning(t.id)))
           .map(t => t.id)
       );
-      const resumed: { id: string; anchor: string | null }[] = [];
-      for (const t of visibleTabs) {
-        // Only tabs that just went live this tick are candidates.
-        if (!isTerminal(t) || !liveNow.has(t.id) || prevLive.has(t.id)) continue;
-        // Consume the archive-restore marker on this first live transition
-        // (whether or not grouping is on), so it never leaks into a later
-        // suspend→resume cycle of the same tab. A restored tab keeps the
-        // placement restoreArchivedTab gave it — don't promote it.
-        const justRestored = terminalsStore.consumeRestoredFromArchive(t.id);
-        // Promote on a real resume: either the tab was live before this session
-        // (everLive), or the user just clicked it to unsuspend (userResumed).
-        const userResumed = userResumedIds.delete(t.id);
-        const anchor = resumeAnchorIds.get(t.id) ?? null;
-        resumeAnchorIds.delete(t.id);
-        if (liveSeeded && grouping && (everLive.has(t.id) || userResumed) && !justRestored) {
-          resumed.push({ id: t.id, anchor });
-        }
-      }
-      for (const id of liveNow) everLive.add(id);
-      prevLive = liveNow;
-      liveSeeded = true;
+      const resumed = collectTabsToPromote({
+        visibleTabs,
+        liveNow,
+        grouping,
+        state: promotionState,
+        consumeRestoredFromArchive: (id) => terminalsStore.consumeRestoredFromArchive(id),
+        consumePreserveOrderOnWake: (id) => terminalsStore.consumePreserveOrderOnWake(id),
+      });
       for (const { id, anchor } of resumed) workspacesStore.promoteResumedTab(workspaceId, pane.id, id, anchor);
       // Once the just-activated tab is live (and any promotion reorder above has
       // landed), scroll it into view — handleTabClick deferred this scroll. Skip
@@ -534,11 +524,11 @@
     const isLive = !!(terminalsStore.get(tabId) || terminalsStore.isSpawning(tabId));
     if (isTerm && !isLive && preferencesStore.groupActiveTabs) {
       pendingPromoteScrollId = tabId;
-      userResumedIds.add(tabId); // a deliberate unsuspend must promote even on its first live
+      promotionState.userResumedIds.add(tabId); // a deliberate unsuspend must promote even on its first live
       // Remember where the user came from so the resumed tab lands right next
       // to it (promoteResumedTab validates the anchor is still active-group).
-      if (prevActive && prevActive !== tabId) resumeAnchorIds.set(tabId, prevActive);
-      else resumeAnchorIds.delete(tabId);
+      if (prevActive && prevActive !== tabId) promotionState.resumeAnchorIds.set(tabId, prevActive);
+      else promotionState.resumeAnchorIds.delete(tabId);
     } else {
       scrollTabIntoView(tabId);
     }
