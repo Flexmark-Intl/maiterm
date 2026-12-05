@@ -1,5 +1,15 @@
 # Changelog
 
+## v3.22.1
+
+SSH tabs come back reliably after a restart, and moving a project keeps your tabs in order and your Antigravity conversations working.
+
+### Fixes
+
+- **SSH tabs no longer drop after a restart.** When maiTerm reopened many SSH tabs at once, each one set its host up over its own connection, and a busy server could refuse the flood and drop your open sessions. Each host is now set up once per login, with at most three setup connections at a time, so a restart with a hundred SSH tabs makes a small fraction of the connections it used to.
+- **Tabs keep their order when they wake.** Moving a project, or resuming a suspended workspace, brings its tabs back in the same places in the tab strip instead of regrouping them.
+- **Antigravity conversations follow a moved project.** After Move project, resuming an Antigravity conversation runs its commands in the new folder rather than the old, deleted one.
+
 ## v3.22.0
 
 Claude Code can no longer quietly bill your shell's API key, accounts warn you before a login runs out, notes keep up with an agent's edits, and the Tasks panel shows where in the flow the agent is.
