@@ -1066,20 +1066,20 @@ async function enableBridgeInner(tabId: string, sshArgs: string, ptyId?: string,
       const skillScripts = await commands.getMaitermSkillScripts();
       const setupScript = buildSetupScript(
         tunnelInfo.remote_port, authToken, tabId, skillScripts, isSharedHost(hostKey, tabId));
-      setupPromises.push(commands.sshRunSetup(sshArgs, setupScript));
+      setupPromises.push(commands.sshRunSetup(sshArgs, setupScript, 'claude'));
     }
     if (codexOn) {
       // No-ops on a remote without the codex CLI. Reuses the local CodexRegistrar's
       // renderers (config.toml + hooks.json + shim + prompt), pointed at the tunnel port.
       const codexScript = await commands.buildCodexSetupScript(
         tunnelInfo.remote_port, authToken, tabId, preferencesStore.codexHooks);
-      setupPromises.push(commands.sshRunSetup(sshArgs, codexScript));
+      setupPromises.push(commands.sshRunSetup(sshArgs, codexScript, 'codex'));
     }
     if (geminiOn) {
       // No-ops on a remote without the `agy` CLI. Instance-independent: reads $MAITERM_PORT,
       // $MAITERM_AUTH, and $MAITERM_TAB_ID from the shell env (with ~/.aiterm fallback).
       const agyScript = await commands.buildAgySetupScript(preferencesStore.geminiHooks);
-      setupPromises.push(commands.sshRunSetup(sshArgs, agyScript));
+      setupPromises.push(commands.sshRunSetup(sshArgs, agyScript, 'agy'));
     }
 
     const settled = Promise.allSettled(setupPromises);
@@ -1094,7 +1094,7 @@ async function enableBridgeInner(tabId: string, sshArgs: string, ptyId?: string,
       if ((await settled).some((r) => r.status === 'rejected')) return;
       try {
         const script = await commands.buildDeshittifySetupScript();
-        if (script.trim()) await commands.sshRunSetup(sshArgs, script);
+        if (script.trim()) await commands.sshRunSetup(sshArgs, script, 'deshittify');
       } catch (e) {
         logError("SSH MCP bridge: deshittification setup failed: " + e);
       }
@@ -1110,7 +1110,7 @@ async function enableBridgeInner(tabId: string, sshArgs: string, ptyId?: string,
       await deshittified;
       try {
         const script = await commands.buildAgentDefaultsSetupScript();
-        if (script.trim()) await commands.sshRunSetup(sshArgs, script);
+        if (script.trim()) await commands.sshRunSetup(sshArgs, script, 'agent_defaults');
       } catch (e) {
         logError("SSH MCP bridge: Agent Defaults setup failed: " + e);
       }

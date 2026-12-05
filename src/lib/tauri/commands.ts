@@ -2506,8 +2506,17 @@ export async function getRemoteBridgeEnv(hostKey: string): Promise<{ port: numbe
   return invoke('get_remote_bridge_env', { hostKey: sshArgsOf(hostKey) });
 }
 
-export async function sshRunSetup(sshArgs: string, setupScript: string): Promise<void> {
-  return invoke('ssh_run_setup', { sshArgs, setupScript });
+/** The kinds of setup a connect runs on a host, each one script per login. */
+export type SshSetupKind = 'claude' | 'codex' | 'agy' | 'deshittify' | 'agent_defaults';
+
+/**
+ * `onceKind`: a connect's setup. Rust runs it once per tunnel to that login while it is the last
+ * script of its kind there — every other tab joins that run or skips it — so a restart that
+ * reopens 60 tabs on one host makes one connection per script, not 60. Leave it unset for a
+ * refresh: that runs because something changed.
+ */
+export async function sshRunSetup(sshArgs: string, setupScript: string, onceKind?: SshSetupKind): Promise<void> {
+  return invoke('ssh_run_setup', { sshArgs, setupScript, onceKind: onceKind ?? null });
 }
 
 /** Does this host take an ssh connection right now? A background connection of its own; a host

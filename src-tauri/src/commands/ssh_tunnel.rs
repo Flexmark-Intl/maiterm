@@ -966,6 +966,7 @@ pub async fn start_ssh_tunnel(
                 if exit_ok { "cleanly" } else { "with an error" }
             );
             cleanup_cm_socket(&hk);
+            forget_setup_runs(&hk);
             let tab_ids: Vec<String> = {
                 let mut tunnels = state_clone.ssh_tunnels.write();
                 if let Some(tunnel) = tunnels.remove(&hk) {
@@ -1678,18 +1679,133 @@ pub fn build_agy_proxy_refresh_script() -> String {
     .join("\n")
 }
 
+// ── Bounding maiTerm's own short-lived ssh connections per host ─────────────────────────────
+//
+// A restart reopens every ssh tab at once, and each bridged tab used to run its five setup
+// scripts (Claude, Codex, Antigravity, Deshittify, Agent Defaults) on its own connection. With
+// 60 tabs on one login that was ~300 connections in two minutes to one server, which reset them
+// at key exchange; the resets killed the interactive tabs, whose reconnects sent more
+// (2026-12-05, ~720 connections to one host). Two rules stop it:
+//
+// 1. At most `HOST_SSH_CONCURRENCY` of these connections run at once per login (`host_permit`).
+//    The setup's own 30 s deadline starts only once it holds a permit.
+// 2. A connect's setup script is run once per tunnel: tabs on one login get the same script
+//    (it carries the tunnel's port, never the tab, except a sole tab's `~/.aiterm` line), so
+//    every tab after the first joins the run in flight or, once it ran cleanly, skips it.
+//    Only the LAST script of each kind (claude, codex, …) on a login counts as done: a
+//    different one since — a preference flipped, a sole tab's `~/.aiterm` variant — has
+//    rewritten the same remote files, so going back to an earlier script runs it again. The
+//    records are dropped when that login's tunnel goes down (`forget_setup_runs`), so a
+//    reconnect sets the host up again once.
+
+const HOST_SSH_CONCURRENCY: usize = 3;
+
+fn host_key_of(ssh_args: &str) -> String {
+    ssh_args.trim().trim_start_matches("ssh ").trim().to_string()
+}
+
+static HOST_PERMITS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Wait for a turn to open one of maiTerm's own short-lived ssh connections to this login.
+pub(crate) async fn host_permit(ssh_args: &str) -> tokio::sync::OwnedSemaphorePermit {
+    let sem = HOST_PERMITS
+        .lock()
+        .entry(host_key_of(ssh_args))
+        .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(HOST_SSH_CONCURRENCY)))
+        .clone();
+    // Never closed, so acquiring can't fail.
+    sem.acquire_owned().await.expect("host permit semaphore is never closed")
+}
+
+/// `Ok(true)`: the script ran and exited 0. `Ok(false)`: ssh itself failed (255) — kept as
+/// success for the bridge, as before, but never recorded as done.
+type SetupOutcome = Result<bool, String>;
+
+type SetupCell = Arc<tokio::sync::OnceCell<SetupOutcome>>;
+
+/// (login, kind) → the last script of that kind started there (its hash) and its run.
+static SETUP_RUNS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<(String, String), (u64, SetupCell)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn script_hash(script: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    script.hash(&mut h);
+    h.finish()
+}
+
+/// The login's tunnel went down: its next connect runs its setup again.
+pub(crate) fn forget_setup_runs(host_key: &str) {
+    let key = host_key_of(host_key);
+    SETUP_RUNS.lock().retain(|(h, _), _| *h != key);
+}
+
 /// Run setup commands on a remote host via a separate background SSH connection.
 /// This avoids injecting commands into the user's interactive PTY.
 /// Spawns `ssh {ssh_args} 'sh -s'` and feeds `setup_script` on stdin so the script always runs
 /// under POSIX `sh` regardless of whether the remote user's login shell is zsh, bash, fish, or csh.
+///
+/// `once_kind`: a connect's setup, named by its kind (`claude`, `codex`, `agy`, `deshittify`,
+/// `agent_defaults`) — run once per tunnel while it is the last script of that kind (see
+/// above). Refreshes leave it unset: they run because something changed.
 #[tauri::command]
 pub async fn ssh_run_setup(
     ssh_args: String,
     setup_script: String,
+    once_kind: Option<String>,
 ) -> Result<(), String> {
     if let Some(why) = ssh_bridge_refusal() {
         return Err(why);
     }
+    let Some(kind) = once_kind else {
+        return run_setup_now(&ssh_args, &setup_script).await.map(|_| ());
+    };
+    once_per_connection_run(
+        (host_key_of(&ssh_args), kind),
+        script_hash(&setup_script),
+        || run_setup_now(&ssh_args, &setup_script),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Join the run of this script in flight, skip it if it was the last of its kind to run
+/// cleanly on this connection, or start it with `run`.
+async fn once_per_connection_run<F, Fut>(key: (String, String), hash: u64, run: F) -> SetupOutcome
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = SetupOutcome>,
+{
+    let cell = {
+        let mut runs = SETUP_RUNS.lock();
+        match runs.get(&key) {
+            Some((h, cell)) if *h == hash => cell.clone(),
+            // None yet, or another script of this kind since: this one runs (again).
+            _ => {
+                let cell = SetupCell::default();
+                runs.insert(key.clone(), (hash, cell.clone()));
+                cell
+            }
+        }
+    };
+    let outcome = cell.get_or_init(run).await.clone();
+    if !matches!(outcome, Ok(true)) {
+        // Not done: the next tab tries again. Only this run's own entry is removed.
+        let mut runs = SETUP_RUNS.lock();
+        if runs.get(&key).is_some_and(|(_, c)| Arc::ptr_eq(c, &cell)) {
+            runs.remove(&key);
+        }
+    }
+    outcome
+}
+
+async fn run_setup_now(ssh_args: &str, setup_script: &str) -> SetupOutcome {
+    let _permit = host_permit(ssh_args).await;
+    let setup_script = setup_script.to_string();
+    let ssh_args = ssh_args.to_string();
     log::info!("SSH setup: ssh {} sh -s <script>", ssh_args);
     let cmd_args = setup_argv(&ssh_args);
 
@@ -1745,7 +1861,7 @@ pub async fn ssh_run_setup(
     }
 
     log::info!("SSH setup completed for {}", ssh_args);
-    Ok(())
+    Ok(output.status.success())
 }
 
 /// `ssh_run_setup`'s argv: a fully independent connection (never the user's ControlMaster —
@@ -1915,6 +2031,105 @@ fn kill_process(pid: u32) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// 60 tabs on one login connecting at once: one run, the rest join it; a later tab skips
+    /// it; after the tunnel drops, the next connect runs it once more.
+    #[tokio::test]
+    async fn identical_setup_runs_once_per_connection() {
+        let host = "-x -C dedupe-test@example";
+        let key = (host_key_of(host), "claude".to_string());
+        let hash = script_hash("script");
+        let runs = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let mut joins = Vec::new();
+        for _ in 0..60 {
+            let (runs, gate, key) = (runs.clone(), gate.clone(), key.clone());
+            joins.push(tokio::spawn(async move {
+                once_per_connection_run(key, hash, || async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    gate.notified().await;
+                    Ok(true)
+                })
+                .await
+            }));
+        }
+        // Wait until the one run has started, then let it finish.
+        while runs.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        gate.notify_one();
+        for j in joins {
+            assert_eq!(j.await.unwrap(), Ok(true));
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        let run = |hash: u64| {
+            let (r, key) = (runs.clone(), key.clone());
+            async move {
+                once_per_connection_run(key, hash, || async move { r.fetch_add(1, Ordering::SeqCst); Ok(true) })
+                    .await
+                    .unwrap();
+            }
+        };
+        run(hash).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "a later tab skips a clean run");
+
+        forget_setup_runs(host);
+        run(hash).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "a reconnect sets the host up again");
+
+        // A preference flipped and back (or a sole tab's ~/.aiterm variant in between): the
+        // other script rewrote the same files, so returning to the first runs it again.
+        run(script_hash("other")).await;
+        run(hash).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 4, "going back to an earlier script runs it");
+        run(hash).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 4);
+
+        // Another kind on the same login is its own record.
+        let r = runs.clone();
+        once_per_connection_run((host_key_of(host), "codex".into()), hash, || async move {
+            r.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        })
+        .await
+        .unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 5);
+    }
+
+    /// A run ssh itself failed (exit 255) or that errored is not recorded: the next tab retries.
+    #[tokio::test]
+    async fn failed_setup_is_retried() {
+        let key = (host_key_of("ssh fail-test@example"), "claude".to_string());
+        let runs = Arc::new(AtomicUsize::new(0));
+        for outcome in [Ok(false), Err("boom".to_string()), Ok(true), Ok(true)] {
+            let r = runs.clone();
+            let _ = once_per_connection_run(key.clone(), script_hash("s"), || async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                outcome
+            })
+            .await;
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn host_permits_cap_concurrent_connections_per_login() {
+        let host = "-x -C permit-test@example";
+        let mut held = Vec::new();
+        for _ in 0..HOST_SSH_CONCURRENCY {
+            held.push(host_permit(host).await);
+        }
+        // The login is full (the same login spelled with `ssh `): none left to take.
+        let sem = HOST_PERMITS.lock().get(&host_key_of("ssh -x -C permit-test@example")).cloned().unwrap();
+        assert_eq!(sem.available_permits(), 0);
+        // Another login is unaffected.
+        drop(host_permit("other@example").await);
+        held.pop();
+        assert_eq!(sem.available_permits(), 1);
+    }
     use std::io::Write;
     use std::process::{Command, Stdio};
 
