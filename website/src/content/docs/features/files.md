@@ -69,7 +69,7 @@ Each agent tab working in the folder gets a chip above the tree, with whether it
 | View | Shows |
 |------|-------|
 | **All** | The whole folder |
-| **Changed** | Files git reports as changed |
+| **Changed** | Files git reports as changed; clicking one opens its diff against HEAD |
 | **Turn** | What the agents changed this turn |
 | **Session** | What the agents changed this session |
 
@@ -84,6 +84,8 @@ These need **Turn Baselines** in **Preferences → Files** (on by default): befo
 ## Opening files
 
 Click a file and it opens in a **preview tab**, shown in italics, that the next click reuses — so browsing a folder doesn't leave a trail of tabs. Edit the file, or double-click its tab (or the file in the tree), and the tab stays. Turn **Preview Tabs** off in **Preferences → Files** to have every click open a tab of its own.
+
+In the **Changed** view, a click opens the file's **Git diff against HEAD** instead, and it behaves like a preview: the next click replaces it, and `Enter` or a double-click keeps it. Clicking a file whose diff is already open redoes that diff rather than opening a second one. An image, or another file git can't compare as text, opens as the file. **Open to the Side** and the menu's **Open** still open the file itself.
 
 `Space` previews the focused file without leaving the tree, `Enter` opens it, and `Cmd+Enter` opens it to the side. A file that's already open in an editor tab is brought forward rather than opened twice.
 

@@ -523,7 +523,9 @@ const EVERYTHING = [
         Turn Baselines, LOCAL files only, up to 2 MB, in memory — don't claim it for ssh hosts.
       - Only the human opens, closes or resizes the column (workspacesStore.setFileTreeOpen).
       - ssh roots run a python3 helper on the host; without python3 they are read-only.
-      - Dropping paths onto a terminal inserts, never submits (utils/insertPaths.ts). */}
+      - Dropping paths onto a terminal inserts, never submits (utils/insertPaths.ts).
+      - v3.23.0: a Changed-lens click opens the file's diff against HEAD (compareWithHead); images
+        and binaries open as the file, so "its diff" is for text files. */}
   <section class="ln-band ln-band--raised" id="files">
     <div class="ln-inner">
       <p class="ln-eyebrow">Files</p>
@@ -558,7 +560,7 @@ const EVERYTHING = [
         <div class="ln-card">
           <h3>A real file tree</h3>
           <p>
-            Git colours and the branch, fuzzy find, preview tabs, rename, move and copy with
+            Git colours and the branch, a Changed view whose files open as their diff, fuzzy find, preview tabs, rename, move and copy with
             undo, delete to the trash. Drag a file onto an agent's terminal and its path lands on the line, never sent.
           </p>
         </div>
@@ -1212,6 +1214,9 @@ const EVERYTHING = [
   </section>
 
   {/* ---------------------------------------------------------------- Mesh */}
+  {/* v3.23.0: mesh links are explicit PAIRS and non-transitive (A-B + B-C does not join A and C;
+      docs/mesh-workspace.md §17, stores/meshTopology.ts). Never say linked meshes are "one team",
+      "one roster" or "one set of topics" across a chain. */}
   <section class="ln-band" id="mesh">
     <div class="ln-inner ln-stack">
       <div>
@@ -1229,9 +1234,10 @@ const EVERYTHING = [
           duplicating each other's worlds.
         </p>
         <p class="ln-lead">
-          Keep each repository in a workspace of its own and <strong>link their meshes</strong>:
-          the agents work as one team — one roster, one set of topics — while the sidebar stays
-          sorted by project.
+          Keep each repository in a workspace of its own and <strong>link their meshes</strong>,
+          pair by pair: linked workspaces' agents message each other across projects while the
+          sidebar stays sorted by project. Links don't chain, so you choose exactly which
+          projects talk.
         </p>
         <a class="ln-cta-link" href="/features/mesh-workspace/">How mesh works</a>
       </div>

@@ -221,7 +221,7 @@ An agent's way to pick work back up later without you having to remember it — 
 | `moveTab` | Move a tab into another workspace, in this window or another — at once, unless it changes the tab's mesh |
 | `moveWorkspace` | Move a whole workspace to another window — at once, unless it's a mesh linked with another in its window, which the move would break |
 | `setMesh` | Make a workspace a Mesh Workspace, or stop it being one — **asks you** |
-| `linkMeshes` / `unlinkMesh` | Link two mesh workspaces into one mesh, or take one back out — **asks you** |
+| `linkMeshes` / `unlinkMesh` | Link two workspaces directly so their agents can message each other (pairwise: a link doesn't reach a linked workspace's other links), or remove a link — **asks you** |
 | `createTab` | Open a new Claude Code, Codex or Antigravity tab in a workspace, in a local folder or in a folder on an SSH host, optionally named — **asks you** |
 | `bridgeWith` | Bridge this agent 1:1 with another agent's tab in the same window, or fork that agent into a new tab and bridge with the copy — **asks you** |
 | `disconnectBridge` | Close this agent's [Agent Bridge](/features/agent-bridge/) — **asks you** |
