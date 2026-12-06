@@ -616,19 +616,28 @@ function createFileTreeStore() {
     // What was clicked is read now: a queued call that finds the tree or the pane changed
     // under it (the tree followed another tab) is dropped rather than read against the new one.
     const at = { sub: subId, pane: workspacesStore.activePane?.id ?? null };
-    compareChain = compareChain.then(() => {
-      if (subId !== at.sub || (workspacesStore.activePane?.id ?? null) !== at.pane) return;
-      return compareOnce(rel, mode, orOpen);
-    });
+    compareChain = compareChain
+      .then(() => {
+        if (subId !== at.sub || (workspacesStore.activePane?.id ?? null) !== at.pane) return;
+        return compareOnce(rel, mode, orOpen);
+      })
+      // One failed open must not stop every later one.
+      .catch((e) => logError(`[files] compare ${rel}: ${e}`));
     return compareChain;
   }
 
+  /** The click's tree, pane and place are taken here, before the first await, and nothing
+   *  after an await reads them again from the store: the tree can follow another tab (a new
+   *  root, another host) and the human can switch panes while git and an ssh read run. */
   async function compareOnce(rel: string, mode: 'preview' | 'pin', orOpen: boolean) {
     const abs = absOf(rel);
     const sub = subId;
     const ws = workspacesStore.activeWorkspace;
     const pane = workspacesStore.activePane;
     if (!abs || sub === null || !ws || !pane) return;
+    const remote = remoteOf();
+    const read = (a: string) => (remote ? commands.scpReadFile(remote.sshCommand, a) : commands.readFile(a));
+    const stillHere = () => subId === sub && workspacesStore.activePane?.id === pane.id;
     const name = gitDiffTabName(rel, 'HEAD');
     const same = pane.tabs.find(
       (t) => t.tab_type === 'diff' && !t.diff_context?.request_id && t.diff_context?.file_path === abs && t.diff_context?.tab_name === name,
@@ -647,10 +656,13 @@ function createFileTreeStore() {
     const asPreview = usePreview && (!same || isPreviewTab(same.id));
     let tab: { id: string };
     try {
-      tab = await openGitDiff({ subId: sub, abs, read: readNow }, rel, 'HEAD', replace);
+      tab = await openGitDiff({ subId: sub, abs, read }, rel, 'HEAD', replace);
     } catch (e) {
       const why = e instanceof Error ? e.message : String(e);
       if (orOpen) {
+        // openFile reads the tree and the active pane afresh: only while they are still the
+        // click's, or it opens the same path under another root, or in another pane.
+        if (!stillHere()) return;
         logInfo(`[files] ${rel} opens as a file: ${why}`);
         await openFile(rel, mode, mode === 'preview');
       } else {
@@ -661,8 +673,11 @@ function createFileTreeStore() {
     pinPreview(replace ?? '');
     // The diff was read across awaits (two ssh round trips on a remote root): a preview typed
     // into meanwhile is kept, as a normal tab, rather than closed with its edits.
-    const typedInto = !!replace && workspacesStore._locateTab(replace)?.tab.tab_type === 'editor' && isEditorDirty(replace);
-    if (replace && !typedInto) await workspacesStore.deleteTab(ws.id, pane.id, replace);
+    // Closed or moved to another pane meanwhile: leave it (deleteTab with a tab not in the
+    // pane would splice out the pane's last tab, the new diff).
+    const loc = replace ? workspacesStore._locateTab(replace) : null;
+    const typedInto = loc?.tab.tab_type === 'editor' && isEditorDirty(replace!);
+    if (replace && loc?.paneId === pane.id && !typedInto) await workspacesStore.deleteTab(ws.id, pane.id, replace);
     if (asPreview) previewTabs.set(pane.id, tab.id);
     if (usePreview) focusPending = true;
   }
