@@ -607,14 +607,23 @@ function createFileTreeStore() {
    *  rather than opened twice. Otherwise a 'preview' takes the pane's preview slot like a
    *  file preview does (§10.5), so clicking down the Changed list leaves one tab, not one
    *  per file; 'pin' keeps the tab. One at a time: a double-click's second call, or a fast
-   *  run down the list, must see the tab the call before it made, or each opens its own. */
+   *  run down the list, must see the tab the call before it made, or each opens its own.
+   *  `orOpen` (the Changed lens): a file git can't compare as text (an image, a binary, one
+   *  too large) opens as the file instead, as it did before the lens opened diffs. The
+   *  menu's "Compare with HEAD" asked for a diff, so it says why there isn't one. */
   let compareChain: Promise<void> = Promise.resolve();
-  function compareWithHead(rel: string, mode: 'preview' | 'pin' = 'pin'): Promise<void> {
-    compareChain = compareChain.then(() => compareOnce(rel, mode));
+  function compareWithHead(rel: string, mode: 'preview' | 'pin' = 'pin', orOpen = false): Promise<void> {
+    // What was clicked is read now: a queued call that finds the tree or the pane changed
+    // under it (the tree followed another tab) is dropped rather than read against the new one.
+    const at = { sub: subId, pane: workspacesStore.activePane?.id ?? null };
+    compareChain = compareChain.then(() => {
+      if (subId !== at.sub || (workspacesStore.activePane?.id ?? null) !== at.pane) return;
+      return compareOnce(rel, mode, orOpen);
+    });
     return compareChain;
   }
 
-  async function compareOnce(rel: string, mode: 'preview' | 'pin') {
+  async function compareOnce(rel: string, mode: 'preview' | 'pin', orOpen: boolean) {
     const abs = absOf(rel);
     const sub = subId;
     const ws = workspacesStore.activeWorkspace;
@@ -636,16 +645,25 @@ function createFileTreeStore() {
     }
     // A redone diff stays a preview only if it was one and this open is a preview too.
     const asPreview = usePreview && (!same || isPreviewTab(same.id));
+    let tab: { id: string };
     try {
-      const tab = await openGitDiff({ subId: sub, abs, read: readNow }, rel, 'HEAD', replace);
-      if (replace) {
-        pinPreview(replace);
-        await workspacesStore.deleteTab(ws.id, pane.id, replace);
-      }
-      if (asPreview) previewTabs.set(pane.id, tab.id);
+      tab = await openGitDiff({ subId: sub, abs, read: readNow }, rel, 'HEAD', replace);
     } catch (e) {
-      toastStore.addToast('Couldn’t compare with HEAD', e instanceof Error ? e.message : String(e), 'error');
+      const why = e instanceof Error ? e.message : String(e);
+      if (orOpen) {
+        logInfo(`[files] ${rel} opens as a file: ${why}`);
+        await openFile(rel, mode, mode === 'preview');
+      } else {
+        toastStore.addToast('Couldn’t compare with HEAD', why, 'error');
+      }
+      return;
     }
+    pinPreview(replace ?? '');
+    // The diff was read across awaits (two ssh round trips on a remote root): a preview typed
+    // into meanwhile is kept, as a normal tab, rather than closed with its edits.
+    const typedInto = !!replace && workspacesStore._locateTab(replace)?.tab.tab_type === 'editor' && isEditorDirty(replace);
+    if (replace && !typedInto) await workspacesStore.deleteTab(ws.id, pane.id, replace);
+    if (asPreview) previewTabs.set(pane.id, tab.id);
     if (usePreview) focusPending = true;
   }
 

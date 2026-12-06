@@ -153,7 +153,9 @@
 >   (a diff, or a clean file preview), Enter or a double-click keeps it, and a file clicked in
 >   the tree replaces a diff preview. A diff of the same file already open in the pane is redone
 >   in its place, never opened twice (the menu's "Compare with HEAD" too). Calls run one at a
->   time, or a double-click's second call can't see the tab the first made.
+>   time, or a double-click's second call can't see the tab the first made; one still queued
+>   when the tree or pane changed is dropped. A file git can't compare as text (an image, a
+>   binary, one too large) opens as the file instead; the menu's "Compare with HEAD" says why.
 > - **`file_tree_git`** (§16, default on) is a Preferences toggle and applies to open trees at
 >   once: off clears every view's decorations.
 > - **Budgets measured** (release, this machine): a keystroke over 100k generated paths, worst of
