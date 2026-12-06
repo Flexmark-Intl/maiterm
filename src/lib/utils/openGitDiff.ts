@@ -27,7 +27,7 @@ export interface ReadOnlyDiffArgs {
 }
 
 /** Open a diff tab nobody answers: the old side against the new, read-only. */
-export async function openReadOnlyDiff(a: ReadOnlyDiffArgs): Promise<void> {
+export async function openReadOnlyDiff(a: ReadOnlyDiffArgs): Promise<{ id: string }> {
   const diffContext: DiffContext = {
     request_id: '', // Empty = read-only, non-blocking
     file_path: a.filePath,
@@ -35,7 +35,7 @@ export async function openReadOnlyDiff(a: ReadOnlyDiffArgs): Promise<void> {
     new_content: a.newContent,
     tab_name: a.tabName,
   };
-  await workspacesStore.createDiffTab(a.workspaceId, a.paneId, a.tabName, diffContext, a.afterTabId ?? null);
+  return workspacesStore.createDiffTab(a.workspaceId, a.paneId, a.tabName, diffContext, a.afterTabId ?? null);
 }
 
 export interface BaselineDiffArgs {
@@ -107,7 +107,8 @@ export async function openGitDiff(
   target: { subId: number; abs: string; read?: (abs: string) => Promise<{ content: string }> },
   rel: string,
   ref: 'HEAD' | 'index' = 'HEAD',
-): Promise<void> {
+  afterTabId?: string | null,
+): Promise<{ id: string }> {
   const ws = workspacesStore.activeWorkspace;
   const pane = workspacesStore.activePane;
   if (!ws || !pane) throw new Error('No active pane');
@@ -122,13 +123,13 @@ export async function openGitDiff(
     const exists = await commands.ftStat(target.subId, rel).then(() => true, () => false);
     if (exists) throw new Error(readFailure(String(e)));
   }
-  await openReadOnlyDiff({
+  return openReadOnlyDiff({
     filePath: target.abs,
     oldContent: base ?? '',
     newContent: current,
     tabName: gitDiffTabName(rel, ref),
     workspaceId: ws.id,
     paneId: pane.id,
-    afterTabId: pane.active_tab_id,
+    afterTabId: afterTabId ?? pane.active_tab_id,
   });
 }

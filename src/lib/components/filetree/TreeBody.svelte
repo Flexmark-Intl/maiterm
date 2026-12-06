@@ -221,8 +221,9 @@
       if (mode !== 'side' && isExpandable(r)) fileTreeStore.toggle(r.key);
       return;
     }
+    // The Changed lens is about what changed: a file there opens as its diff against HEAD.
     if (opensGitDiff && mode !== 'side') {
-      void fileTreeStore.compareWithHead(r.key);
+      void fileTreeStore.compareWithHead(r.key, mode);
       return;
     }
     void fileTreeStore.openFile(r.key, mode, mode === 'preview');
@@ -331,7 +332,10 @@
     if (r.kind === 'm') return;
     if (isFolderKind(r.kind)) {
       if (isExpandable(r)) fileTreeStore.toggle(r.key);
-    } else if (!opensGitDiff) {
+    } else if (opensGitDiff) {
+      // The click already opened the diff as a preview; this keeps it.
+      void fileTreeStore.compareWithHead(r.key, 'pin');
+    } else {
       void fileTreeStore.openFile(r.key, 'pin');
     }
   }

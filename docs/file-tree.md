@@ -147,6 +147,13 @@
 >   lenses (phase 4). `openGitDiff({subId, abs}, rel, ref)` takes the subscription rather than a
 >   place, and `ref` may be `'index'`; `openReadOnlyDiff` is the read-only flow it shares with
 >   the agent's `showDiff`.
+> - **A file in the Changed lens opens as its diff against HEAD** (PR #5, 2026-12-06): click,
+>   Enter and Space open `compareWithHead`; "Open to the Side" and the menu's Open still open
+>   the file. The diff uses the pane's preview slot (§10.5): a click replaces the last preview
+>   (a diff, or a clean file preview), Enter or a double-click keeps it, and a file clicked in
+>   the tree replaces a diff preview. A diff of the same file already open in the pane is redone
+>   in its place, never opened twice (the menu's "Compare with HEAD" too). Calls run one at a
+>   time, or a double-click's second call can't see the tab the first made.
 > - **`file_tree_git`** (§16, default on) is a Preferences toggle and applies to open trees at
 >   once: off clears every view's decorations.
 > - **Budgets measured** (release, this machine): a keystroke over 100k generated paths, worst of

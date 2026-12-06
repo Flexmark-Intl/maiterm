@@ -40,7 +40,7 @@ import type { DropTarget } from '$lib/filetree/dnd';
 import { relocateStore } from '$lib/stores/relocate.svelte';
 import { attachToComposer } from '$lib/components/terminal/ComposerDock.svelte';
 import { isMac, isWindows } from '$lib/utils/platform';
-import { openGitDiff } from '$lib/utils/openGitDiff';
+import { gitDiffTabName, openGitDiff } from '$lib/utils/openGitDiff';
 import { relToAbs, lastSegment, tildePath } from '$lib/filetree/paths';
 import { activeFileOf, lookupIn, settleActiveFile, type ActiveFileTarget } from '$lib/filetree/activeFile';
 import { ledgerPathIs, onAnotherHost, remoteWithin, sameSshHost } from '$lib/filetree/remote';
@@ -602,15 +602,56 @@ function createFileTreeStore() {
     return remote ? commands.scpReadFile(remote.sshCommand, abs) : commands.readFile(abs);
   }
 
-  async function compareWithHead(rel: string) {
+  /** "Compare with HEAD", and what a file in the Changed lens opens. A diff of this file
+   *  already open in the pane is redone in its place (the file may have changed since)
+   *  rather than opened twice. Otherwise a 'preview' takes the pane's preview slot like a
+   *  file preview does (§10.5), so clicking down the Changed list leaves one tab, not one
+   *  per file; 'pin' keeps the tab. One at a time: a double-click's second call, or a fast
+   *  run down the list, must see the tab the call before it made, or each opens its own. */
+  let compareChain: Promise<void> = Promise.resolve();
+  function compareWithHead(rel: string, mode: 'preview' | 'pin' = 'pin'): Promise<void> {
+    compareChain = compareChain.then(() => compareOnce(rel, mode));
+    return compareChain;
+  }
+
+  async function compareOnce(rel: string, mode: 'preview' | 'pin') {
     const abs = absOf(rel);
     const sub = subId;
-    if (!abs || sub === null) return;
+    const ws = workspacesStore.activeWorkspace;
+    const pane = workspacesStore.activePane;
+    if (!abs || sub === null || !ws || !pane) return;
+    const name = gitDiffTabName(rel, 'HEAD');
+    const same = pane.tabs.find(
+      (t) => t.tab_type === 'diff' && !t.diff_context?.request_id && t.diff_context?.file_path === abs && t.diff_context?.tab_name === name,
+    );
+    const usePreview = mode === 'preview' && preferencesStore.fileTreePreviewTabs;
+    let replace: string | null = same?.id ?? null;
+    if (!same && usePreview) {
+      const prev = previewTabs.get(pane.id);
+      const loc = prev ? workspacesStore._locateTab(prev) : null;
+      const replaceable = !!loc && loc.paneId === pane.id
+        && (loc.tab.tab_type === 'diff' || (loc.tab.tab_type === 'editor' && !isEditorDirty(prev!)));
+      if (replaceable) replace = prev!;
+      else previewTabs.delete(pane.id);
+    }
+    // A redone diff stays a preview only if it was one and this open is a preview too.
+    const asPreview = usePreview && (!same || isPreviewTab(same.id));
     try {
-      await openGitDiff({ subId: sub, abs, read: readNow }, rel, 'HEAD');
+      const tab = await openGitDiff({ subId: sub, abs, read: readNow }, rel, 'HEAD', replace);
+      if (replace) {
+        pinPreview(replace);
+        await workspacesStore.deleteTab(ws.id, pane.id, replace);
+      }
+      if (asPreview) previewTabs.set(pane.id, tab.id);
     } catch (e) {
       toastStore.addToast('Couldn’t compare with HEAD', e instanceof Error ? e.message : String(e), 'error');
     }
+    if (usePreview) focusPending = true;
+  }
+
+  function isPreviewTab(tabId: string): boolean {
+    for (const t of previewTabs.values()) if (t === tabId) return true;
+    return false;
   }
 
   function announce(text: string) {
@@ -1297,13 +1338,21 @@ function createFileTreeStore() {
       }
       const usePreview = mode === 'preview' && preferencesStore.fileTreePreviewTabs;
       let replaceTabId: string | null = null;
+      // A diff preview (the Changed lens) can't take a file; the file opens beside it and
+      // the diff goes.
+      let diffPreview: string | null = null;
       if (usePreview) {
         const prev = previewTabs.get(pane.id);
         const loc = prev ? workspacesStore._locateTab(prev) : null;
         if (prev && loc && loc.paneId === pane.id && loc.tab.tab_type === 'editor' && !isEditorDirty(prev)) replaceTabId = prev;
+        else if (prev && loc && loc.paneId === pane.id && loc.tab.tab_type === 'diff') diffPreview = prev;
         else previewTabs.delete(pane.id);
       }
-      const res = await openInEditor({ abs, remote, workspaceId: ws.id, paneId: pane.id, replaceTabId });
+      const res = await openInEditor({ abs, remote, workspaceId: ws.id, paneId: pane.id, replaceTabId, afterTabId: diffPreview ?? undefined });
+      if (diffPreview && res.tabId !== diffPreview) {
+        pinPreview(diffPreview);
+        await workspacesStore.deleteTab(ws.id, pane.id, diffPreview);
+      }
       if (usePreview) {
         if (!res.existing) previewTabs.set(pane.id, res.tabId);
       } else {
@@ -2822,10 +2871,7 @@ function createFileTreeStore() {
     openFile,
     pinPreview,
     settlePreviews,
-    isPreviewTab(tabId: string): boolean {
-      for (const t of previewTabs.values()) if (t === tabId) return true;
-      return false;
-    },
+    isPreviewTab,
     revealPath,
     revealTabFolder,
     syncActiveFile,
