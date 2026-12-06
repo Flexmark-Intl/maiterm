@@ -363,3 +363,55 @@ describe('topic lifecycle (sweep / delete / clear)', () => {
     expect(router.clearCompleted()).toEqual([]); // idempotent on an already-clean registry
   });
 });
+
+describe('shared topicStore across overlapping pairwise neighborhoods', () => {
+  it('keeps turn counts and completion in lockstep across linked routers while isolating unlinked ones', () => {
+    const pool = new Map<string, { topic: import('$lib/tauri/types').MeshTopic; home: string }>();
+    let seq = 0;
+    const makeScoped = (wsId: string, peers: MeshMember[], visibleHomes: Set<string>) =>
+      createMeshRouter({
+        members: () => peers,
+        now: () => '2026-01-01T00:00:00.000Z',
+        mintId: () => `topic-${++seq}`,
+        topicStore: {
+          all: () => [...pool.values()].filter((e) => visibleHomes.has(e.home)).map((e) => e.topic),
+          add: (topic) => { pool.set(topic.id, { topic, home: wsId }); },
+          remove: (id) => {
+            const e = pool.get(id);
+            if (!e) return null;
+            pool.delete(id);
+            return e.topic;
+          },
+        },
+      });
+
+    const soft = member('t-soft', 'maiSoft/Arch');
+    const term = member('t-term', 'maiTerm/Bug');
+    const link = member('t-link', 'maiLink/App');
+
+    const rTerm = makeScoped('term', [term, soft], new Set(['term', 'soft']));
+    const rSoft = makeScoped('soft', [soft, term, link], new Set(['soft', 'term', 'link']));
+    const rLink = makeScoped('link', [link, soft], new Set(['link', 'soft']));
+
+    // maiTerm starts a topic with maiSoft
+    const t = rTerm.resolveTopicForSend('t-term', 'release');
+    expect(t.ok).toBe(true);
+    if (!t.ok) throw new Error('setup');
+    rTerm.bumpTurn(t.topic.id);
+    rTerm.recordParticipant(t.topic.id, 't-soft');
+
+    // maiSoft sees the exact live topic and bumps turn
+    const reply = rSoft.resolveTopicForSend('t-soft', t.topic.id);
+    expect(reply.ok).toBe(true);
+    rSoft.bumpTurn(t.topic.id);
+    expect(rTerm.get(t.topic.id)?.turn).toBe(2);
+
+    // maiLink cannot see maiTerm's topic or address maiTerm
+    expect(rLink.get(t.topic.id)).toBeNull();
+    expect(rLink.resolveRecipient('t-link', 'maiTerm/Bug').ok).toBe(false);
+
+    // Completing on maiTerm is immediately visible on maiSoft
+    expect(rTerm.completeTopic('t-term', t.topic.id, false).ok).toBe(true);
+    expect(rSoft.resolveTopicForSend('t-soft', t.topic.id).ok).toBe(false);
+  });
+});

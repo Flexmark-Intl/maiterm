@@ -33,12 +33,13 @@ and "for organization and read operations it doesn't require the prompt".
 may talk (docs/mesh-workspace.md §17; the maiterm-tab mod refuses Claude's own cross-session
 messages for the same reason). Any move that changes a tab's mesh is a mesh change:
 - **A tab moved within a window:** it needs approval when the source and destination resolve to
-  different meshes (`meshKey`: none, the workspace itself, or its group).
+  different reachable workspace sets (`meshOf`: empty for a plain workspace, or the workspace
+  plus its directly linked mesh peers).
 - **A tab moved across windows:** it needs approval when either side is a mesh, because a mesh
   never spans windows.
-- **A workspace moved:** it needs approval when it is a mesh with a `mesh_group`. The move breaks
-  the link in this window, and the workspace rejoins any workspace holding that group in the
-  target window.
+- **A workspace moved:** it needs approval when it is a mesh with active direct `mesh_links` in
+  this window (which the move breaks) or matching saved `mesh_links` in the target window (which
+  the move would rejoin).
 
 **A 1:1 Agent Bridge is asked like a mesh change** (`bridgeWith` / `disconnectBridge`, added
 2026-10-12 on Darryl's ask). A bridge is the other way two agents come to message each other, and

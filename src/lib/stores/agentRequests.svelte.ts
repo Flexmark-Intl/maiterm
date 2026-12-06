@@ -23,6 +23,7 @@ import type { AgentRequest, MoveTargetWindow, Tab, Workspace } from '$lib/tauri/
 import { workspacesStore } from '$lib/stores/workspaces.svelte';
 import { terminalsStore } from '$lib/stores/terminals.svelte';
 import { agentMeshStore } from '$lib/stores/agentMesh.svelte';
+import { areWorkspacesMeshLinked, directLinkedWorkspaces, meshNeighborhood } from '$lib/stores/meshTopology';
 import { agentBridgeStore } from '$lib/stores/agentBridge.svelte';
 import { claudeStateStore } from '$lib/stores/agentState.svelte';
 import { getAdapter } from '$lib/agents/adapter';
@@ -71,17 +72,14 @@ const agentTabs = (ws: Workspace) => ws.panes.flatMap((p) => p.tabs).filter((t) 
 const names = (xs: { name: string }[]) => xs.map((x) => `“${x.name}”`).join(', ');
 const count = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
 
-/** The mesh a workspace in THIS window puts its tabs in: null when it isn't one. Linked
- *  workspaces share a group (docs/mesh-workspace.md §17), so they share a key. */
-function meshKey(ws: { id: string; bridge_all?: boolean; mesh_group?: string | null }): string | null {
-  if (!ws.bridge_all) return null;
-  return ws.mesh_group ? `group:${ws.mesh_group}` : ws.id;
+/** The workspaces whose agents are directly reachable from `ws` in this window (itself included).
+ *  Empty when `ws` is not a mesh. */
+function meshOf(ws: Workspace): Workspace[] {
+  return ws.bridge_all ? meshNeighborhood(ws, workspacesStore.workspaces) : [];
 }
 
-/** The workspaces sharing one mesh with `ws` in this window, itself included. */
-function meshOf(ws: Workspace): Workspace[] {
-  const key = meshKey(ws);
-  return key ? workspacesStore.workspaces.filter((w) => meshKey(w) === key) : [ws];
+function sameSortedIds(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((x, i) => x === b[i]);
 }
 
 async function moveTargets(): Promise<MoveTargetWindow[]> {
@@ -156,34 +154,41 @@ async function moveTab(a: { tabId?: string; tab_id?: string; to_workspace_id?: s
   if (!dest) return { error: 'Workspace not found (the Overlord workspace takes no tabs).' };
   if (wsById(dest.ws.id)?.hive) return { error: "A tab can't be moved into a Hive." };
   const here = getCurrentWindow().label;
-  const before = meshKey(at.ws);
-  const after = meshKey(dest.ws);
-  // A mesh is per window: across windows, being in a mesh on either side is a change.
-  const changes = dest.w.label === here ? before !== after : before !== null || after !== null;
   const destHere = dest.w.label === here ? wsById(dest.ws.id) : undefined;
+  const beforeMesh = meshOf(at.ws);
+  const afterMesh = destHere ? meshOf(destHere) : [];
+  // A mesh is per window: within one window, approval is needed whenever the tab's reachable
+  // workspace set changes; across windows, being in a mesh on either side is a change.
+  const changes = dest.w.label === here
+    ? !sameSortedIds(beforeMesh.map((w) => w.id).sort(), afterMesh.map((w) => w.id).sort())
+    : beforeMesh.length > 0 || dest.ws.bridge_all;
   const args = {
     tab_id: a.tab_id,
     from_workspace_id: at.ws.id,
     to_window: dest.w.label,
     to_workspace_id: dest.ws.id,
-    from_mesh: snapshot(meshOf(at.ws)),
-    to_mesh: destHere ? snapshot(meshOf(destHere)) : null,
+    from_mesh: snapshot(beforeMesh),
+    to_mesh: destHere ? snapshot(afterMesh) : null,
   };
   if (!changes) {
     const err = await moveTabToWindow(at.ws.id, at.paneId, a.tab_id, dest.w.label, dest.ws.id, true);
     return err ? { error: err } : { moved: true, tab_id: a.tab_id, workspace: dest.ws.name };
   }
   const effects: string[] = [];
-  if (before) {
-    const peers = meshOf(at.ws).flatMap(agentTabs).filter((t) => t.id !== a.tab_id);
-    effects.push(`It leaves the mesh of ${names(meshOf(at.ws))}: ${count(peers.length, 'agent')} there can no longer message it.`);
+  const lost = dest.w.label === here
+    ? beforeMesh.filter((w) => !afterMesh.some((b) => b.id === w.id))
+    : beforeMesh;
+  const gained = dest.w.label === here
+    ? afterMesh.filter((w) => !beforeMesh.some((b) => b.id === w.id))
+    : [];
+  if (lost.length) {
+    const peers = lost.flatMap(agentTabs).filter((t) => t.id !== a.tab_id);
+    effects.push(`It leaves the mesh of ${names(lost)}: ${count(peers.length, 'agent')} there can no longer message it.`);
   }
-  if (after) {
-    effects.push(
-      dest.w.label === here
-        ? `It joins the mesh of ${names(meshOf(wsById(dest.ws.id)!))}: ${count(meshOf(wsById(dest.ws.id)!).flatMap(agentTabs).length, 'agent')} there can message it, and it them.`
-        : `It joins the mesh of “${dest.ws.name}” in another window: every agent there can message it, and it them.`,
-    );
+  if (dest.w.label === here && gained.length) {
+    effects.push(`It joins the mesh of ${names(gained)}: ${count(gained.flatMap(agentTabs).length, 'agent')} there can message it, and it them.`);
+  } else if (dest.w.label !== here && dest.ws.bridge_all) {
+    effects.push(`It joins the mesh of “${dest.ws.name}” in another window: every agent there can message it, and it them.`);
   }
   return file(a.tabId, 'tab_move', args, `Move “${at.tab.name}” from “${at.ws.name}” to “${dest.ws.name}”`, effects, a.reason);
 }
@@ -197,19 +202,31 @@ async function moveWorkspace(a: { tabId?: string; workspace_id?: string; to_wind
   const target = (await moveTargets()).find((w) => w.id === a.to_window_id || w.label === a.to_window_id);
   if (!target) return { error: 'Window not found (listWindows gives their ids).' };
   if (target.is_current) return { error: 'The workspace is already in that window.' };
-  // A grouped mesh breaks its link here, and rejoins any workspace sharing its group there.
-  if (!ws.bridge_all || !ws.mesh_group) {
+  // Moving a linked mesh breaks its active links here and rejoins any mutual links in the target window.
+  const linked = ws.bridge_all ? directLinkedWorkspaces(ws, workspacesStore.workspaces) : [];
+  const rejoins = ws.bridge_all
+    ? target.workspaces.filter((tw) => areWorkspacesMeshLinked(ws, tw))
+    : [];
+  if (linked.length === 0 && rejoins.length === 0) {
     const err = await moveWorkspaceToWindow(ws.id, target.label, true);
     return err ? { error: err } : { moved: true, workspace_id: ws.id, window: target.name ?? target.label };
   }
-  const linked = meshOf(ws).filter((w) => w.id !== ws.id);
-  const effects = [
-    linked.length
-      ? `It is unlinked from ${names(linked)}: their agents and its ${count(agentTabs(ws).length, 'agent')} can no longer message each other.`
-      : 'It carries a mesh link with it, and rejoins any workspace sharing that link in the other window.',
-  ];
+  const effects: string[] = [];
+  if (linked.length) {
+    effects.push(`It is unlinked from ${names(linked)}: their agents and its ${count(agentTabs(ws).length, 'agent')} can no longer message each other.`);
+  }
+  if (rejoins.length) {
+    effects.push(`In the destination window it rejoins its saved link with ${names(rejoins)}.`);
+  }
   const where = target.name ? `“${target.name}”` : 'another window';
-  return file(a.tabId, 'workspace_move', { workspace_id: ws.id, to_window: target.label, mesh: snapshot(meshOf(ws)) }, `Move workspace “${ws.name}” to ${where}`, effects, a.reason);
+  return file(
+    a.tabId,
+    'workspace_move',
+    { workspace_id: ws.id, to_window: target.label, mesh: snapshot(meshOf(ws)), rejoins: rejoins.map((w) => w.id).sort() },
+    `Move workspace “${ws.name}” to ${where}`,
+    effects,
+    a.reason,
+  );
 }
 
 async function setMesh(a: { tabId?: string; workspace_id?: string; enabled?: boolean; reason?: string }): Promise<ToolResult> {
@@ -244,32 +261,53 @@ async function linkMeshes(a: { tabId?: string; workspace_id?: string; with_works
   if (x.id === y.id) return { error: 'A workspace cannot link with itself.' };
   if (x.overlord || y.overlord) return { error: 'The Overlord workspace cannot join a mesh.' };
   if (x.hive || y.hive) return { error: 'A Hive is never a mesh: its agents talk to their coordinator.' };
-  const sideX = meshOf(x);
-  const sideY = meshOf(y);
-  if (sideX.some((w) => w.id === y.id)) return { unchanged: true, note: 'They are already one mesh.' };
+  if (areWorkspacesMeshLinked(x, y)) return { unchanged: true, note: 'They are already linked.' };
   const effects = [
-    `The ${count(sideX.flatMap(agentTabs).length, 'agent')} in ${names(sideX)} and the ${count(sideY.flatMap(agentTabs).length, 'agent')} in ${names(sideY)} can message each other.`,
-    ...[...sideX, ...sideY].filter((w) => !w.bridge_all).map((w) => `“${w.name}” becomes a mesh workspace.`),
+    `The ${count(agentTabs(x).length, 'agent')} in “${x.name}” and the ${count(agentTabs(y).length, 'agent')} in “${y.name}” can message each other directly (other linked meshes are not bridged).`,
+    ...[x, y].filter((w) => !w.bridge_all).map((w) => `“${w.name}” becomes a mesh workspace.`),
   ];
   return file(
     a.tabId,
     'mesh_link',
-    { workspace_id: x.id, with_workspace_id: y.id, side: snapshot(sideX), with_side: snapshot(sideY) },
-    `Link ${names(sideX)} with ${names(sideY)} into one mesh`,
+    { workspace_id: x.id, with_workspace_id: y.id, side: snapshot([x]), with_side: snapshot([y]) },
+    `Link “${x.name}” with “${y.name}”`,
     effects,
     a.reason,
   );
 }
 
-async function unlinkMesh(a: { tabId?: string; workspace_id?: string; reason?: string }): Promise<ToolResult> {
+async function unlinkMesh(a: { tabId?: string; workspace_id?: string; with_workspace_id?: string; reason?: string }): Promise<ToolResult> {
   if (!a.tabId) return { error: 'No tab identity: run /maiterm init.' };
   const ws = a.workspace_id ? wsById(a.workspace_id) : undefined;
   if (!ws) return { error: 'Workspace not found.' };
-  const rest = meshOf(ws).filter((w) => w.id !== ws.id);
-  if (!ws.mesh_group || rest.length === 0) return { unchanged: true, note: 'It is not linked with any mesh in this window.' };
-  return file(a.tabId, 'mesh_unlink', { workspace_id: ws.id, mesh: snapshot(meshOf(ws)) }, `Unlink “${ws.name}” from ${names(rest)}`, [
-    `Its ${count(agentTabs(ws).length, 'agent')} and the ${count(rest.flatMap(agentTabs).length, 'agent')} in ${names(rest)} can no longer message each other. It stays a mesh on its own.`,
-  ], a.reason);
+  const linked = ws.bridge_all ? directLinkedWorkspaces(ws, workspacesStore.workspaces) : [];
+  if (a.with_workspace_id) {
+    const target = wsById(a.with_workspace_id);
+    if (!target || !linked.some((w) => w.id === target.id)) {
+      return { unchanged: true, note: 'Those workspaces are not linked in this window.' };
+    }
+    return file(
+      a.tabId,
+      'mesh_unlink',
+      { workspace_id: ws.id, with_workspace_id: target.id, mesh: snapshot([ws, target]) },
+      `Unlink “${ws.name}” from “${target.name}”`,
+      [
+        `The ${count(agentTabs(ws).length, 'agent')} in “${ws.name}” and the ${count(agentTabs(target).length, 'agent')} in “${target.name}” can no longer message each other. Both stay meshes (and keep any other links).`,
+      ],
+      a.reason,
+    );
+  }
+  if (linked.length === 0) return { unchanged: true, note: 'It is not linked with any mesh in this window.' };
+  return file(
+    a.tabId,
+    'mesh_unlink',
+    { workspace_id: ws.id, mesh: snapshot(meshOf(ws)) },
+    `Unlink “${ws.name}” from ${names(linked)}`,
+    [
+      `Its ${count(agentTabs(ws).length, 'agent')} and the ${count(linked.flatMap(agentTabs).length, 'agent')} in ${names(linked)} can no longer message each other. It stays a mesh on its own.`,
+    ],
+    a.reason,
+  );
 }
 
 const RUNTIMES: AgentRuntime[] = ['claude', 'codex', 'gemini'];
@@ -301,7 +339,7 @@ async function createTab(a: { tabId?: string; workspace_id?: string; cwd?: strin
   const name = a.name?.trim().slice(0, MAX_TAB_NAME) || null;
   const agent = getDescriptor(runtime).displayName;
   // Only a NAMED agent tab is a mesh member (agentMesh `isAgentMember`).
-  const joins = !!name && !!meshKey(ws);
+  const joins = !!name && !!ws.bridge_all;
   const effects = [
     ssh
       ? `A new ${agent} session starts on a remote host, through \`${commands.sshCommandLine(ssh)}\`, in ${cwd} there, with its own context and the access that login has there.`
@@ -662,7 +700,7 @@ async function execute(r: AgentRequest): Promise<string> {
       const x = wsById(s('workspace_id'));
       const y = wsById(s('with_workspace_id'));
       if (!x || !y) throw new Error('a workspace is gone');
-      if (!sameSnapshot(r.args.side, meshOf(x)) || !sameSnapshot(r.args.with_side, meshOf(y))) throw new Error(CHANGED);
+      if (!sameSnapshot(r.args.side, [x]) || !sameSnapshot(r.args.with_side, [y])) throw new Error(CHANGED);
       const res = await agentMeshStore.linkMeshes(x.id, y.id);
       if ('error' in res) throw new Error(res.error);
       return 'linked';
@@ -670,6 +708,13 @@ async function execute(r: AgentRequest): Promise<string> {
     case 'mesh_unlink': {
       const ws = wsById(s('workspace_id'));
       if (!ws) throw new Error('the workspace is gone');
+      const withId = typeof r.args.with_workspace_id === 'string' && r.args.with_workspace_id ? r.args.with_workspace_id : undefined;
+      if (withId) {
+        const target = wsById(withId);
+        if (!target || !sameSnapshot(r.args.mesh, [ws, target])) throw new Error(CHANGED);
+        await agentMeshStore.unlinkMesh(ws.id, target.id);
+        return `“${ws.name}” is unlinked from “${target.name}”`;
+      }
       if (!sameSnapshot(r.args.mesh, meshOf(ws))) throw new Error(CHANGED);
       await agentMeshStore.unlinkMesh(ws.id);
       return `“${ws.name}” is unlinked`;
@@ -690,6 +735,13 @@ async function execute(r: AgentRequest): Promise<string> {
       const ws = wsById(s('workspace_id'));
       if (!ws) throw new Error('the workspace is gone');
       if (!sameSnapshot(r.args.mesh, meshOf(ws))) throw new Error(CHANGED);
+      if (Array.isArray(r.args.rejoins)) {
+        const target = (await moveTargets()).find((w) => w.label === s('to_window'));
+        const nowRejoins = target && ws.bridge_all
+          ? target.workspaces.filter((tw) => areWorkspacesMeshLinked(ws, tw)).map((w) => w.id).sort()
+          : [];
+        if (!sameSortedIds(r.args.rejoins.map(String), nowRejoins)) throw new Error(CHANGED);
+      }
       const err = await moveWorkspaceToWindow(ws.id, s('to_window'), true);
       if (err) throw new Error(err);
       return 'moved';
@@ -700,7 +752,7 @@ async function execute(r: AgentRequest): Promise<string> {
       if (ws.suspended) throw new Error(`“${ws.name}” was suspended after it was asked; nothing was opened`);
       const name = (r.args.name as string | null) ?? null;
       // The card said whether it joins a mesh, and whose; either having changed is a different question.
-      const joins = !!name && !!meshKey(ws);
+      const joins = !!name && !!ws.bridge_all;
       if (joins !== !!r.args.mesh || (joins && !sameSnapshot(r.args.mesh, meshOf(ws)))) throw new Error(CHANGED);
       const ssh = (r.args.ssh as string | null) ?? null;
       if (!ssh && !(await commands.isDirectory(s('cwd')).catch(() => false))) throw new Error(`${s('cwd')} is no longer a folder`);

@@ -1521,8 +1521,17 @@ export async function setWorkspaceBridgeAll(workspaceId: string, enabled: boolea
   return invoke('set_workspace_bridge_all', { workspaceId, enabled });
 }
 
-export async function setWorkspaceMeshGroup(workspaceId: string, group: string | null): Promise<void> {
-  return invoke('set_workspace_mesh_group', { workspaceId, group });
+export interface WorkspaceMeshLinkState {
+  workspace_id: string;
+  bridge_all: boolean;
+  mesh_links: string[];
+}
+
+export async function setWorkspaceMeshLinks(
+  workspaceId: string,
+  linkedIds: string[],
+): Promise<WorkspaceMeshLinkState[]> {
+  return invoke('set_workspace_mesh_links', { workspaceId, linkedIds });
 }
 
 // maiLink companion commands (docs/mailink-protocol.md)

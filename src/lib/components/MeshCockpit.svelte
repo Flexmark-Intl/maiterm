@@ -48,10 +48,10 @@
     void agentMeshStore.version;
     return ws ? agentMeshStore.linkedWorkspaces(ws.id).filter((w) => w.id !== ws.id) : [];
   });
-  async function unlink() {
+  async function unlink(peerId?: string) {
     if (!ws) return;
     busy = true;
-    try { await agentMeshStore.unlinkMesh(ws.id); } finally { busy = false; }
+    try { await agentMeshStore.unlinkMesh(ws.id, peerId); } finally { busy = false; }
   }
   const roleOf = $derived((tabId: string) => board.find((b) => b.tabId === tabId)?.role ?? tabId.slice(0, 6));
 
@@ -188,17 +188,33 @@
           <button class="mini" onclick={toggleStage}>{stageActive ? 'Exit stage view' : 'Stage view'}</button>
           <button class="mini ghost" onclick={recheck}>Re-check</button>
           {#if linkedWith.length > 0}
-            <Tooltip text="Take this workspace out of the linked mesh — it stays a mesh of its own">
-              <button class="mini ghost" disabled={busy} onclick={unlink}>Unlink</button>
+            <Tooltip text={linkedWith.length === 1 ? `Unlink from ${linkedWith[0].name} — this workspace stays a mesh of its own` : 'Remove all mesh links from this workspace — it stays a mesh of its own'}>
+              <button class="mini ghost" disabled={busy} onclick={() => unlink()}>{linkedWith.length === 1 ? 'Unlink' : 'Unlink all'}</button>
             </Tooltip>
           {/if}
           <button class="mini ghost danger" disabled={busy} onclick={disableMesh}>Disable Mesh</button>
         </div>
         {#if linkedWith.length > 0}
-          <p class="linked-note">
-            Linked with <strong>{linkedWith.map((w) => w.name).join(', ')}</strong> — one mesh across
-            {linkedWith.length + 1} workspaces. Stage view shows this workspace's agents only.
-          </p>
+          <div class="linked-note">
+            <div class="linked-chips">
+              <span class="linked-label">Linked with:</span>
+              {#each linkedWith as peer (peer.id)}
+                <span class="linked-chip">
+                  <span>{peer.name}</span>
+                  <Tooltip text={`Unlink from ${peer.name}`}>
+                    <button
+                      type="button"
+                      class="chip-x"
+                      disabled={busy}
+                      aria-label={`Unlink from ${peer.name}`}
+                      onclick={() => unlink(peer.id)}
+                    >×</button>
+                  </Tooltip>
+                </span>
+              {/each}
+            </div>
+            <p class="linked-hint">Direct links only (not transitive). Stage view shows this workspace's agents only.</p>
+          </div>
         {/if}
 
         {#if paused.length > 0}
@@ -355,6 +371,41 @@
     font-size: 11px;
     color: var(--fg-dim);
     overflow-wrap: anywhere;
+  }
+  .linked-chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+  }
+  .linked-label {
+    color: var(--fg-dim);
+  }
+  .linked-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--bg-dark);
+    border: 1px solid var(--bg-light);
+    color: var(--fg);
+    font-weight: 500;
+  }
+  .chip-x {
+    background: none;
+    border: none;
+    padding: 0 1px;
+    color: var(--fg-dim);
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+  }
+  .chip-x:hover:not(:disabled) { color: var(--fg); }
+  .chip-x:disabled { opacity: 0.4; cursor: default; }
+  .linked-hint {
+    margin: 5px 0 0;
+    color: var(--fg-dim);
   }
   .ws-group {
     margin: 10px 0 4px;

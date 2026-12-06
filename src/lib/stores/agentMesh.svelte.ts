@@ -13,6 +13,13 @@ import {
   isDeliveryHandshakePending,
 } from '$lib/stores/agentDeliveryLive';
 import { createMeshRouter, roleName, MESH_ONBOARDED_VAR, MESH_FORMER_ROLES_VAR, type MeshMember, type MeshRouter } from '$lib/stores/meshRouting';
+import {
+  areWorkspacesMeshLinked,
+  directLinkedWorkspaces,
+  meshNeighborhood,
+  isTopicVisibleToWorkspace,
+  diffMeshLinks,
+} from '$lib/stores/meshTopology';
 import { performMeshSend, type MeshEdge, type MeshSendResult } from '$lib/stores/meshSend';
 import { createLoopController, type LoopReason } from '$lib/stores/meshLoopControl';
 import { getVariables, setVariable, replayAutoResume } from '$lib/stores/triggers.svelte';
@@ -39,11 +46,12 @@ import { error as logError, info as logInfo } from '@tauri-apps/plugin-log';
  * `bridge_all` workspace. Closing the tab removes it; renaming it changes only the display
  * label, never the routing key (the tabId).
  *
- * LINKED meshes (§17): mesh workspaces in this window sharing `Workspace.mesh_group` are ONE
- * mesh — the roster, the router and the topic registry span all of them (`meshWorkspacesOf`).
- * The stage view stays per workspace. A router is cached with the workspaces it was built
- * from and rebuilt when that set changes; each topic is persisted on its owner's workspace,
- * so an unlink splits the registry with nothing to migrate.
+ * LINKED meshes (§17): explicit, symmetric, NON-TRANSITIVE pairwise links stored in
+ * `Workspace.mesh_links`. A link between A and B is active only when both are meshes
+ * (`bridge_all`) in this window and list each other. Each workspace sees its own direct
+ * neighborhood (`meshWorkspacesOf`), while a shared per-window `topicPool` keeps canonical
+ * live `MeshTopic` objects (each persisted on its owner's workspace) so overlapping
+ * neighborhoods never drift on turn counts or completion. The stage view stays per workspace.
  */
 
 const EDGE_RING_MAX = 300;
@@ -63,18 +71,17 @@ const TOPIC_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 const MESH_FORMER_ROLES_MAX = 5;
 
 function createAgentMeshStore() {
-  // One router per MESH (each scopes its roster + owns its topic registry), keyed by
-  // `meshKeyOf` and remembering which workspaces it was built from — a link, an unlink, or a
-  // workspace deleted/moved away changes that set, and the next `routerFor` rebuilds.
-  interface RouterEntry { router: MeshRouter; wsIds: string[] }
-  const routers = new Map<string, RouterEntry>();
-  // Which workspace persists each topic (its owner's, at creation). Seeded on every rebuild
-  // from where the topic was loaded; a topic without one is homed on first persist.
-  const topicHome = new Map<string, string>();
-  // A rebuild's seed: the newest in-memory copy of every topic any router held. A send's turn
-  // bump isn't persisted on its own, so seeding from the mirror alone would roll turn counts
-  // (and the loop cap riding on them) back on every link/unlink.
-  const lastKnown = new Map<string, MeshTopic>();
+  // Canonical per-window live topic pool for all `bridge_all` workspaces in this window.
+  // Because pairwise linked neighborhoods overlap (e.g. maiTerm — maiSoft — maiLink), sharing
+  // one live MeshTopic object per topic id guarantees turn counts, participants and completion
+  // stay in lockstep across every workspace that can see a topic. Each topic is persisted on
+  // its `homeWsId` workspace (`Workspace.mesh_topics`).
+  interface TopicEntry { topic: MeshTopic; homeWsId: string }
+  const topicPool = new Map<string, TopicEntry>();
+  const hydratedWorkspaces = new Set<string>();
+  // One lightweight router per workspace id, delegating `members()` to `membersOf(ws)` and
+  // `topicStore` to the subset of `topicPool` visible to `ws`.
+  const routers = new Map<string, MeshRouter>();
   // Members already primed this session (opener injected) — keyed by tabId, idempotent.
   const primed = new Set<string>();
   // Stage-view UI state per mesh workspace (T7): which two members are on the stage, and
@@ -127,24 +134,27 @@ function createAgentMeshStore() {
     return workspacesStore.workspaces.find((w) => w.panes.some((p) => p.tabs.some((t) => t.id === tabId))) ?? null;
   }
 
-  /** The workspaces whose agents make up this workspace's mesh, in sidebar order: every mesh
-   *  workspace IN THIS WINDOW sharing its `mesh_group`, or just itself when it has none. A
-   *  workspace that isn't a mesh counts as its own (for code that inspects one before it's
-   *  enabled). Other windows are never part of it — a linked workspace moved to another
-   *  window meshes there with whatever shares its group, and rejoins if it moves back. */
+  /** The workspaces whose agents are directly reachable from `ws` in this window (sidebar
+   *  order): `ws` itself plus every `bridge_all` workspace directly linked with it via symmetric
+   *  `mesh_links` (non-transitive, §17). A workspace that isn't a mesh counts as its own (for
+   *  code that inspects one before it's enabled). Other windows are never part of it — a linked
+   *  workspace moved to another window meshes only with linked peers present there, and rejoins
+   *  if moved back. */
   function meshWorkspacesOf(ws: Workspace): Workspace[] {
-    if (!ws.bridge_all || !ws.mesh_group) return [ws];
-    const g = ws.mesh_group;
-    return workspacesStore.workspaces.filter((w) => w.bridge_all && w.mesh_group === g);
+    return meshNeighborhood(ws, workspacesStore.workspaces);
   }
 
-  function meshKeyOf(ws: Workspace): string {
-    return ws.bridge_all && ws.mesh_group ? `group:${ws.mesh_group}` : ws.id;
+  function directPeersOf(ws: Workspace): Workspace[] {
+    return directLinkedWorkspaces(ws, workspacesStore.workspaces);
   }
 
-  /** Is this workspace's mesh linked with another workspace in this window? */
+  /** Is this workspace's mesh directly linked with another workspace in this window? */
   function isLinked(ws: Workspace): boolean {
-    return meshWorkspacesOf(ws).length > 1;
+    return directPeersOf(ws).length > 0;
+  }
+
+  function wsIdOfTab(tabId: string): string | null {
+    return workspaceOfTab(tabId)?.id ?? null;
   }
 
   function formerRolesOf(tabId: string): string[] {
@@ -311,34 +321,55 @@ function createAgentMeshStore() {
     await bracketedPasteSubmit(ptyId, '/maiterm init');
   }
 
-  /** The router of this workspace's mesh. Safe inside a $derived read: a rebuild touches only
-   *  plain maps, never $state. */
+  /** Keep `topicPool` in sync with the current window's `bridge_all` workspaces. Safe inside a
+   *  `$derived` read: touches only plain Maps/Sets, never `$state` or `workspacesStore`. */
+  function syncTopicPool() {
+    const liveMeshIds = new Set<string>();
+    for (const w of workspacesStore.workspaces) {
+      if (!w.bridge_all) continue;
+      liveMeshIds.add(w.id);
+      if (hydratedWorkspaces.has(w.id)) continue;
+      hydratedWorkspaces.add(w.id);
+      for (const t of w.mesh_topics ?? []) {
+        const existing = topicPool.get(t.id);
+        const existingNewer = existing
+          && (existing.topic.updated_at > t.updated_at
+            || (existing.topic.updated_at === t.updated_at && existing.topic.turn > t.turn));
+        if (!existingNewer) {
+          topicPool.set(t.id, { topic: { ...t, participants: [...(t.participants ?? [])] }, homeWsId: w.id });
+        } else {
+          existing.homeWsId = w.id;
+        }
+      }
+    }
+    for (const wsId of [...hydratedWorkspaces]) {
+      if (liveMeshIds.has(wsId)) continue;
+      hydratedWorkspaces.delete(wsId);
+      routers.delete(wsId);
+      for (const [tid, entry] of topicPool) {
+        if (entry.homeWsId === wsId) topicPool.delete(tid);
+      }
+    }
+  }
+
+  function topicVisibleTo(ws: Workspace, entry: TopicEntry): boolean {
+    return isTopicVisibleToWorkspace(
+      ws,
+      workspacesStore.workspaces,
+      entry.homeWsId,
+      entry.topic.participants,
+      wsIdOfTab,
+    );
+  }
+
+  /** The router of this workspace's mesh neighborhood. Safe inside a `$derived` read: touches
+   *  only plain maps, never `$state`. */
   function routerFor(wsId: string): MeshRouter | null {
     const ws = getWorkspace(wsId);
     if (!ws || !ws.bridge_all) return null;
-    const key = meshKeyOf(ws);
-    const mesh = meshWorkspacesOf(ws);
-    const wsIds = mesh.map((w) => w.id);
-    const cached = routers.get(key);
-    if (cached && cached.wsIds.length === wsIds.length && cached.wsIds.every((id, i) => id === wsIds[i])) return cached.router;
-    // New, or its workspaces changed. Keep every live topic's counters before any router goes.
-    for (const e of routers.values()) {
-      for (const t of e.router.all()) lastKnown.set(t.id, { ...t, participants: [...t.participants] });
-    }
-    // A router built over any of these workspaces is superseded (e.g. a workspace's own
-    // router once it joins a group); its topics are in the mirror and `lastKnown`.
-    for (const [k, e] of routers) if (k !== key && e.wsIds.some((id) => wsIds.includes(id))) routers.delete(k);
-    const seed: MeshTopic[] = [];
-    for (const w of mesh) {
-      for (const t of w.mesh_topics ?? []) {
-        topicHome.set(t.id, w.id);
-        // The newer copy wins (every router mutation stamps updated_at): `lastKnown` can be
-        // older than the mirror — a router dropped by a disable was flushed, not harvested —
-        // and preferring it blindly would reopen a topic completed since.
-        const live = lastKnown.get(t.id);
-        seed.push(live && (live.updated_at > t.updated_at || (live.updated_at === t.updated_at && live.turn > t.turn)) ? live : t);
-      }
-    }
+    syncTopicPool();
+    const cached = routers.get(wsId);
+    if (cached) return cached;
     const router = createMeshRouter({
       members: () => {
         const w = getWorkspace(wsId);
@@ -346,31 +377,54 @@ function createAgentMeshStore() {
       },
       now: () => new Date().toISOString(),
       mintId: () => crypto.randomUUID(),
+      topicStore: {
+        all: () => {
+          syncTopicPool();
+          const w = getWorkspace(wsId);
+          if (!w || !w.bridge_all) return [];
+          const out: MeshTopic[] = [];
+          for (const entry of topicPool.values()) {
+            if (topicVisibleTo(w, entry)) out.push(entry.topic);
+          }
+          return out;
+        },
+        add: (topic) => {
+          const ownerWs = workspaceOfTab(topic.owner_tab_id);
+          const homeWsId = ownerWs?.bridge_all ? ownerWs.id : wsId;
+          topicPool.set(topic.id, { topic, homeWsId });
+        },
+        remove: (topicId) => {
+          const entry = topicPool.get(topicId);
+          if (!entry) return null;
+          topicPool.delete(topicId);
+          return entry.topic;
+        },
+      },
     });
-    router.load(seed);
-    routers.set(key, { router, wsIds });
+    routers.set(wsId, router);
     return router;
   }
 
-  /** Flush this workspace's mesh registry: each topic to its home workspace (its owner's,
-   *  once chosen), every workspace whose list changed. Updates the mirror too — a rebuild
-   *  seeds from it. Not for $derived reads (it writes the mirror). */
-  function persistTopics(wsId: string) {
-    const ws = getWorkspace(wsId);
-    const router = routerFor(wsId);
-    if (!ws || !router) return;
-    const mesh = meshWorkspacesOf(ws);
-    const byWs = new Map<string, MeshTopic[]>(mesh.map((w) => [w.id, []]));
-    for (const t of router.snapshot()) {
-      let home = topicHome.get(t.id);
-      if (!home || !byWs.has(home)) {
-        const owner = workspaceOfTab(t.owner_tab_id);
-        home = owner && byWs.has(owner.id) ? owner.id : ws.id;
-        topicHome.set(t.id, home);
+  /** Flush every changed `bridge_all` workspace's owned topics to the backend and mirror.
+   *  Not for `$derived` reads (writes the mirror). */
+  function persistTopics() {
+    syncTopicPool();
+    const meshWorkspaces = workspacesStore.workspaces.filter((w) => w.bridge_all);
+    const byWs = new Map<string, MeshTopic[]>(meshWorkspaces.map((w) => [w.id, []]));
+    for (const entry of topicPool.values()) {
+      let home = entry.homeWsId;
+      if (!byWs.has(home)) {
+        const owner = workspaceOfTab(entry.topic.owner_tab_id);
+        if (owner && byWs.has(owner.id)) {
+          home = owner.id;
+          entry.homeWsId = home;
+        } else {
+          continue;
+        }
       }
-      byWs.get(home)!.push(t);
+      byWs.get(home)!.push({ ...entry.topic, participants: [...entry.topic.participants] });
     }
-    for (const w of mesh) {
+    for (const w of meshWorkspaces) {
       const list = byWs.get(w.id)!;
       if (JSON.stringify(list) === JSON.stringify(w.mesh_topics ?? [])) continue;
       w.mesh_topics = list;
@@ -380,36 +434,32 @@ function createAgentMeshStore() {
     }
   }
 
-  /** One workspace per mesh in this window — for passes that visit each registry once. */
-  function meshRepresentatives(): string[] {
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const ws of workspacesStore.workspaces) {
-      if (!ws.bridge_all) continue;
-      const key = meshKeyOf(ws);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push(ws.id);
+  /** Run the lifecycle sweep across all mesh workspaces' topics (see TOPIC_* constants).
+   *  NOT safe inside a `$derived` read (bumps version) — call from rehydrate / hourly timer. */
+  function sweepAllTopics() {
+    syncTopicPool();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    let autoCompleted = 0;
+    let expired = 0;
+    for (const [id, entry] of [...topicPool]) {
+      const t = entry.topic;
+      const idleMs = nowMs - (Date.parse(t.updated_at) || nowMs);
+      if (t.state === 'open' && idleMs > TOPIC_STALE_OPEN_MS) {
+        t.state = 'complete';
+        t.updated_at = nowIso;
+        loopCtl.clear(id);
+        autoCompleted++;
+      } else if (t.state === 'complete' && idleMs > TOPIC_COMPLETED_RETENTION_MS) {
+        topicPool.delete(id);
+        loopCtl.clear(id);
+        expired++;
+      }
     }
-    return out;
-  }
-
-  /** Run the lifecycle sweep on one mesh's registry (see the TOPIC_* constants).
-   *  NOT safe inside a $derived read (it bumps version) — call from rehydrate / the
-   *  hourly interval, never from routerFor. */
-  function sweepTopics(wsId: string) {
-    const router = routerFor(wsId);
-    if (!router) return;
-    const { autoCompleted, expired } = router.sweep(Date.now(), {
-      staleOpenMs: TOPIC_STALE_OPEN_MS,
-      completedRetentionMs: TOPIC_COMPLETED_RETENTION_MS,
-    });
-    if (!autoCompleted.length && !expired.length) return;
-    for (const t of autoCompleted) loopCtl.clear(t.id);
-    for (const id of expired) loopCtl.clear(id);
-    persistTopics(wsId);
+    if (!autoCompleted && !expired) return;
+    persistTopics();
     bump();
-    logInfo(`agentMesh: topic sweep for ws ${wsId.slice(0, 8)} — auto-completed ${autoCompleted.length} stale open, expired ${expired.length} completed`);
+    logInfo(`agentMesh: topic sweep — auto-completed ${autoCompleted} stale open, expired ${expired} completed`);
   }
 
   // ─── Envelope (identity + topic stamped by maiTerm) ─────────────────────────
@@ -452,8 +502,10 @@ function createAgentMeshStore() {
 
   function buildLinkNotice(workspaces: string[], newPeers: MeshMember[]): string {
     const names = workspaces.map((n) => `"${n}"`).join(', ');
+    const noun = workspaces.length === 1 ? 'workspace' : 'workspaces';
+    const pron = workspaces.length === 1 ? 'its' : 'their';
     return (
-      `⟦MESH⟧ Your human linked this mesh with workspace ${names}: its agents are now peers you can reach, like any other.\n` +
+      `⟦MESH⟧ Your human linked this mesh with ${noun} ${names}: ${pron} agents are now peers you can reach, like any other.\n` +
       (newPeers.length ? `New peers:\n${rosterBlock(newPeers, '')}\n` : `(no agents there yet — they appear as they join; call listBridgedPeers anytime)\n`) +
       `Nothing to do now. Don't announce this to anyone — reach them only when your work needs to.`
     );
@@ -461,9 +513,10 @@ function createAgentMeshStore() {
 
   function buildUnlinkNotice(workspaces: string[], gone: MeshMember[]): string {
     const names = workspaces.map((n) => `"${n}"`).join(', ');
+    const noun = workspaces.length === 1 ? 'workspace' : 'workspaces';
     const who = gone.length ? `: ${gone.map((p) => `"${p.role}"`).join(', ')} can no longer be reached` : '';
     return (
-      `⟦MESH⟧ Your human unlinked workspace ${names} from this mesh${who}. ` +
+      `⟦MESH⟧ Your human unlinked ${noun} ${names} from this mesh${who}. ` +
       `Don't try to message them; threads you shared with them are closed to them. Don't announce this — just carry on.`
     );
   }
@@ -585,15 +638,14 @@ function createAgentMeshStore() {
     return v.ok ? { paused: false, turn: topic.turn, cap: 0 } : { paused: true, reason: v.reason, turn: v.turn, cap: v.cap };
   }
 
-  /** Find a topic (and its workspace) by id across all mesh workspaces. */
-  function findTopicById(topicId: string): { ws: Workspace; topic: MeshTopic } | null {
-    for (const ws of workspacesStore.workspaces) {
-      if (!ws.bridge_all) continue;
-      const router = routerFor(ws.id);
-      const topic = router?.get(topicId);
-      if (topic) return { ws, topic };
-    }
-    return null;
+  /** Find a topic (and its home workspace) by id across all mesh workspaces. */
+  function findTopicById(topicId: string): { ws: Workspace; topic: MeshTopic; homeWsId: string } | null {
+    syncTopicPool();
+    const entry = topicPool.get(topicId);
+    if (!entry) return null;
+    const ws = getWorkspace(entry.homeWsId);
+    if (!ws || !ws.bridge_all) return null;
+    return { ws, topic: entry.topic, homeWsId: entry.homeWsId };
   }
 
   // ─── Enable / link / unlink ─────────────────────────────────────────────────
@@ -601,22 +653,36 @@ function createAgentMeshStore() {
   async function setMeshEnabled(wsId: string, enabled: boolean) {
     const ws = getWorkspace(wsId);
     if (!ws) return;
-    if (!enabled && ws.mesh_group) await unlinkMesh(wsId);
-    if (!enabled) persistTopics(wsId); // flush live turn counts before the registry goes dormant
+    const prevPeers = !enabled && ws.bridge_all ? directPeersOf(ws) : [];
+    const mineBefore = !enabled && ws.bridge_all ? localMembersOf(ws) : [];
+    if (!enabled) persistTopics(); // flush live turn counts before the registry goes dormant
     await commands.setWorkspaceBridgeAll(wsId, enabled);
     ws.bridge_all = enabled;
     if (enabled) {
       const router = routerFor(wsId);
-      if (router) for (const m of membersOf(ws)) { ensureMember(m.tabId); void tryPrime(m.tabId); }
+      if (router) for (const m of localMembersOf(ws)) { ensureMember(m.tabId); void tryPrime(m.tabId); }
     } else {
+      // Rust already cleared ws.mesh_links and removed wsId from every peer in this window.
+      ws.mesh_links = [];
+      for (const other of workspacesStore.workspaces) {
+        if (other.id !== wsId && other.mesh_links?.includes(wsId)) {
+          other.mesh_links = other.mesh_links.filter((id) => id !== wsId);
+        }
+      }
+      // Tell previously linked peers that this workspace left their mesh.
+      if (prevPeers.length) {
+        for (const peer of prevPeers) {
+          notifyMembers(localMembersOf(peer), buildUnlinkNotice([ws.name], mineBefore));
+        }
+      }
       // Leaving mesh mode: drop delivery entries for this ws's members (topics persist).
-      for (const m of localMembersOf(ws)) {
+      for (const m of mineBefore) {
         removeMember(m.tabId);
         primed.delete(m.tabId);
         void setVariable(m.tabId, MESH_ONBOARDED_VAR, null); // re-enabling should re-onboard
         void setVariable(m.tabId, MESH_FORMER_ROLES_VAR, null); // …under its current name only
       }
-      routers.delete(meshKeyOf(ws));
+      syncTopicPool();
     }
     bump();
     logInfo(`agentMesh: workspace ${wsId.slice(0, 8)} mesh ${enabled ? 'enabled' : 'disabled'}`);
@@ -634,71 +700,147 @@ function createAgentMeshStore() {
     }
   }
 
-  /** Link the meshes of two workspaces in this window into one (§17). Either side may be a
-   *  mesh already — linked or not — or a plain workspace, which becomes a mesh. Two groups
-   *  merge into one (in this window; a workspace of the absorbed group sitting in another
-   *  window keeps the old id). Each side's onboarded agents are told who they can now reach. */
+  /** Atomically set `wsId`'s explicit direct mesh links in this window to `targetIds` (§17).
+   *  Links are symmetric and non-transitive: adding B links A↔B only (never A with B's other
+   *  links); removing B unlinks A↔B only (leaving B's other links intact). Any plain workspace
+   *  on an added link becomes a mesh and gets primed with the full new roster; already-onboarded
+   *  agents receive one combined link/unlink notice per affected workspace. */
+  async function setMeshLinks(
+    wsId: string,
+    targetIds: string[],
+  ): Promise<{ ok: true; added: string[]; removed: string[] } | { error: string }> {
+    const ws = getWorkspace(wsId);
+    if (!ws) return { error: 'Workspace not found.' };
+    if (ws.overlord) return { error: 'The Overlord workspace cannot join a mesh.' };
+    if (ws.hive) return { error: 'A Hive is never a mesh: its agents talk to their coordinator.' };
+
+    const deduped: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of targetIds) {
+      const id = raw.trim();
+      if (!id) continue;
+      if (id === wsId) return { error: 'A workspace cannot link with itself.' };
+      if (seen.has(id)) continue;
+      const target = getWorkspace(id);
+      if (!target) return { error: 'Both workspaces must be in the same window.' };
+      if (target.overlord) return { error: 'The Overlord workspace cannot join a mesh.' };
+      if (target.hive) return { error: 'A Hive is never a mesh: its agents talk to their coordinator.' };
+      seen.add(id);
+      deduped.push(id);
+    }
+
+    const prevPeers = ws.bridge_all ? directPeersOf(ws) : [];
+    const { added, removed, unchanged } = diffMeshLinks(prevPeers.map((w) => w.id), deduped);
+    if (unchanged) return { ok: true, added: [], removed: [] };
+
+    const wasMesh = new Set(workspacesStore.workspaces.filter((w) => w.bridge_all).map((w) => w.id));
+    const wsMembersBefore = ws.bridge_all ? localMembersOf(ws) : [];
+    const removedBefore = new Map<string, { name: string; members: MeshMember[] }>();
+    for (const id of removed) {
+      const peer = getWorkspace(id);
+      if (peer) removedBefore.set(id, { name: peer.name, members: localMembersOf(peer) });
+    }
+    const addedBeforeMembers = new Map<string, MeshMember[]>();
+    for (const id of added) {
+      const peer = getWorkspace(id);
+      if (peer && wasMesh.has(id)) addedBeforeMembers.set(id, localMembersOf(peer));
+    }
+
+    persistTopics();
+    let updated: commands.WorkspaceMeshLinkState[];
+    try {
+      updated = await commands.setWorkspaceMeshLinks(wsId, deduped);
+    } catch (e) {
+      return { error: String(e) };
+    }
+    const byId = new Map(updated.map((u) => [u.workspace_id, u]));
+    for (const w of workspacesStore.workspaces) {
+      const next = byId.get(w.id);
+      if (!next) continue;
+      w.bridge_all = next.bridge_all;
+      w.mesh_links = next.mesh_links;
+    }
+
+    // Prime any workspaces that JUST became a mesh (after all bridge_all + mesh_links updates
+    // are in place so every opener carries the exact new roster).
+    for (const w of workspacesStore.workspaces) {
+      if (!wasMesh.has(w.id) && w.bridge_all) {
+        for (const m of localMembersOf(w)) { ensureMember(m.tabId); void tryPrime(m.tabId); }
+        logInfo(`agentMesh: workspace ${w.id.slice(0, 8)} mesh enabled (by link)`);
+      }
+    }
+
+    const wsCurrentMembers = ws.bridge_all ? localMembersOf(ws) : [];
+    const asCurrentOf = (w: Workspace, prev: MeshMember[]) => {
+      const now = localMembersOf(w);
+      return now.filter((m) => prev.some((p) => p.tabId === m.tabId));
+    };
+
+    if (added.length > 0) {
+      const addedWs = added.map((id) => getWorkspace(id)).filter((w): w is Workspace => !!w);
+      if (wasMesh.has(wsId)) {
+        const newPeers = addedWs.flatMap((w) => localMembersOf(w));
+        notifyMembers(asCurrentOf(ws, wsMembersBefore), buildLinkNotice(addedWs.map((w) => w.name), newPeers));
+      }
+      for (const peer of addedWs) {
+        const prevPeerMembers = addedBeforeMembers.get(peer.id);
+        if (prevPeerMembers) {
+          notifyMembers(asCurrentOf(peer, prevPeerMembers), buildLinkNotice([ws.name], wsCurrentMembers));
+        }
+      }
+    }
+
+    if (removed.length > 0) {
+      const removedEntries = removed
+        .map((id) => ({ id, info: removedBefore.get(id) }))
+        .filter((x): x is { id: string; info: { name: string; members: MeshMember[] } } => !!x.info);
+      if (wasMesh.has(wsId) && removedEntries.length) {
+        notifyMembers(
+          asCurrentOf(ws, wsMembersBefore),
+          buildUnlinkNotice(removedEntries.map((x) => x.info.name), removedEntries.flatMap((x) => x.info.members)),
+        );
+      }
+      for (const { id, info } of removedEntries) {
+        const peer = getWorkspace(id);
+        if (peer && peer.bridge_all) {
+          notifyMembers(localMembersOf(peer), buildUnlinkNotice([ws.name], wsMembersBefore));
+        }
+      }
+    }
+
+    syncTopicPool();
+    bump();
+    logInfo(
+      `agentMesh: updated links for "${ws.name}" (+${added.length}, -${removed.length}; now ${directPeersOf(ws).map((w) => w.name).join(', ') || 'none'})`,
+    );
+    return { ok: true, added, removed };
+  }
+
+  /** Link two workspaces in this window directly (non-transitive, §17). */
   async function linkMeshes(aId: string, bId: string): Promise<{ ok: true } | { error: string }> {
     const a = getWorkspace(aId);
     const b = getWorkspace(bId);
     if (!a || !b) return { error: 'Workspace not found.' };
     if (a.id === b.id) return { error: 'A workspace cannot link with itself.' };
     if (a.overlord || b.overlord) return { error: 'The Overlord workspace cannot join a mesh.' };
-    const sideA = meshWorkspacesOf(a);
-    const sideB = meshWorkspacesOf(b);
-    if (sideA.some((w) => w.id === b.id)) return { error: 'These workspaces are already one mesh.' };
-    const membersA = sideA.filter((w) => w.bridge_all).flatMap(localMembersOf);
-    const membersB = sideB.filter((w) => w.bridge_all).flatMap(localMembersOf);
-    for (const w of [...sideA, ...sideB]) if (w.bridge_all) persistTopics(w.id);
-    const group = (a.bridge_all && a.mesh_group) || (b.bridge_all && b.mesh_group) || crypto.randomUUID();
-    for (const w of [...sideA, ...sideB]) {
-      if (w.mesh_group === group) continue;
-      await commands.setWorkspaceMeshGroup(w.id, group);
-      w.mesh_group = group;
-    }
-    // Enable the plain sides only after the link, and EVERY one of them before priming any
-    // agent: an opener is built the moment it is primed, and a side primed while the other
-    // was still plain would be introduced to a roster of itself — and, being outside both
-    // notice lists below, never hear of the rest.
-    const plain = [...sideA, ...sideB].filter((w) => !w.bridge_all);
-    for (const w of plain) {
-      await commands.setWorkspaceBridgeAll(w.id, true);
-      w.bridge_all = true;
-    }
-    for (const w of plain) {
-      for (const m of localMembersOf(w)) { ensureMember(m.tabId); void tryPrime(m.tabId); }
-      logInfo(`agentMesh: workspace ${w.id.slice(0, 8)} mesh enabled (by link)`);
-    }
-    // The other side's members as the mesh now sees them (workspace-tagged).
-    const joined = membersOf(a);
-    const asJoined = (ms: MeshMember[]) => joined.filter((j) => ms.some((m) => m.tabId === j.tabId));
-    const bAll = joined.filter((j) => sideB.some((w) => w.panes.some((p) => p.tabs.some((t) => t.id === j.tabId))));
-    const aAll = joined.filter((j) => sideA.some((w) => w.panes.some((p) => p.tabs.some((t) => t.id === j.tabId))));
-    notifyMembers(asJoined(membersA), buildLinkNotice(sideB.map((w) => w.name), bAll));
-    notifyMembers(asJoined(membersB), buildLinkNotice(sideA.map((w) => w.name), aAll));
-    bump();
-    logInfo(`agentMesh: linked ${sideA.map((w) => w.name).join('+')} with ${sideB.map((w) => w.name).join('+')} (group ${group.slice(0, 8)})`);
-    return { ok: true };
+    if (a.hive || b.hive) return { error: 'A Hive is never a mesh: its agents talk to their coordinator.' };
+    if (areWorkspacesMeshLinked(a, b)) return { error: 'These workspaces are already linked.' };
+    const current = a.bridge_all ? directPeersOf(a).map((w) => w.id) : [];
+    const res = await setMeshLinks(aId, [...current, bId]);
+    return 'error' in res ? res : { ok: true };
   }
 
-  /** Take one workspace out of its linked mesh; it stays a mesh of its own. Its topics stay
-   *  with it, the rest keep theirs (each topic lives on its owner's workspace). Both sides'
-   *  onboarded agents are told who they lost. */
-  async function unlinkMesh(wsId: string): Promise<void> {
+  /** Remove direct link(s) from `wsId` in this window; it stays a mesh of its own.
+   *  Pass `withWsId` to unlink a single pair, or omit to unlink from all linked workspaces. */
+  async function unlinkMesh(wsId: string, withWsId?: string): Promise<void> {
     const ws = getWorkspace(wsId);
-    if (!ws?.mesh_group) return;
-    const rest = meshWorkspacesOf(ws).filter((w) => w.id !== ws.id);
-    const mine = ws.bridge_all ? localMembersOf(ws) : [];
-    const theirs = rest.flatMap(localMembersOf);
-    if (ws.bridge_all) persistTopics(wsId);
-    await commands.setWorkspaceMeshGroup(wsId, null);
-    ws.mesh_group = null;
-    if (ws.bridge_all && rest.length) {
-      notifyMembers(mine, buildUnlinkNotice(rest.map((w) => w.name), theirs));
-      notifyMembers(theirs, buildUnlinkNotice([ws.name], mine));
-    }
-    bump();
-    logInfo(`agentMesh: unlinked ${ws.name} from ${rest.map((w) => w.name).join('+') || '(no workspace in this window)'}`);
+    if (!ws || !ws.bridge_all) return;
+    const current = directPeersOf(ws).map((w) => w.id);
+    if (current.length === 0) return;
+    const next = withWsId ? current.filter((id) => id !== withWsId) : [];
+    if (next.length === current.length) return;
+    const res = await setMeshLinks(wsId, next);
+    if ('error' in res) throw new Error(res.error);
   }
 
   // ─── Public API ─────────────────────────────────────────────────────────────
@@ -809,18 +951,23 @@ function createAgentMeshStore() {
       return ws?.bridge_all ? meshWorkspacesOf(ws).map((w) => ({ id: w.id, name: w.name })) : [];
     },
 
-    /** Workspaces this one could link its mesh with: any other non-Overlord workspace in this
-     *  window not already on the same mesh. A non-mesh pick becomes a mesh by linking. */
-    linkCandidates(wsId: string): { id: string; name: string; mesh: boolean }[] {
+    /** Workspaces this one can link with in this window (every other non-Overlord, non-Hive
+     *  workspace), tagged with whether it is currently directly linked and whether it is a mesh. */
+    linkCandidates(wsId: string): { id: string; name: string; mesh: boolean; linked: boolean }[] {
       void version;
       const ws = getWorkspace(wsId);
-      if (!ws || ws.overlord) return [];
-      const same = new Set(ws.bridge_all ? meshWorkspacesOf(ws).map((w) => w.id) : [ws.id]);
+      if (!ws || ws.overlord || ws.hive) return [];
       return workspacesStore.workspaces
-        .filter((w) => !same.has(w.id) && !w.overlord)
-        .map((w) => ({ id: w.id, name: w.name, mesh: !!w.bridge_all }));
+        .filter((w) => w.id !== ws.id && !w.overlord && !w.hive)
+        .map((w) => ({
+          id: w.id,
+          name: w.name,
+          mesh: !!w.bridge_all,
+          linked: !!ws.bridge_all && areWorkspacesMeshLinked(ws, w),
+        }));
     },
 
+    setMeshLinks,
     linkMeshes,
     unlinkMesh,
 
@@ -972,7 +1119,7 @@ function createAgentMeshStore() {
       if (a === b) return false;
       const wa = meshWorkspaceForTab(a);
       const wb = meshWorkspaceForTab(b);
-      if (!wa || !wb || meshKeyOf(wa) !== meshKeyOf(wb)) return false;
+      if (!wa || !wb || (wa.id !== wb.id && !areWorkspacesMeshLinked(wa, wb))) return false;
       // Only b must be a member: like the roster and the router, a needs only to sit in the
       // mesh (an unnamed tab there can still send, so it can still file a card for a peer).
       const tb = wb.panes.flatMap((p) => p.tabs).find((t) => t.id === b);
@@ -1008,7 +1155,8 @@ function createAgentMeshStore() {
       if (!ws) return { error: 'You are not in a mesh workspace.' };
       const router = routerFor(ws.id);
       const roster = membersOf(ws);
-      const roleOf = (id: string) => roster.find((m) => m.tabId === id)?.role ?? id.slice(0, 8);
+      const rosterMap = new Map(roster.map((m) => [m.tabId, m.role]));
+      const roleOf = (id: string) => rosterMap.get(id) ?? id.slice(0, 8);
       const topics = (router ? router.all() : []).map((t) => {
         const pause = pauseInfo(t);
         return {
@@ -1017,7 +1165,7 @@ function createAgentMeshStore() {
           state: t.state,
           owner: roleOf(t.owner_tab_id),
           ownerHandle: t.owner_tab_id,
-          participants: t.participants.map(roleOf),
+          participants: t.participants.filter((id) => rosterMap.has(id)).map(roleOf),
           turn: t.turn,
           ...(pause.paused ? { paused: true, pauseReason: pause.reason } : {}),
         };
@@ -1033,30 +1181,36 @@ function createAgentMeshStore() {
       if (!router) return { error: 'Mesh router unavailable.' };
       const r = router.startTopic(tabId, label);
       if (!r.ok) return { error: r.error };
-      if (r.created) { persistTopics(ws.id); bump(); }
+      if (r.created) { persistTopics(); bump(); }
       return { success: true, created: r.created, topic: { id: r.topic.id, label: r.topic.label, state: r.topic.state } };
     },
 
     // ─── MCP tool: completeTopic (owner or human) ─────────────────────────────
     completeTopic(byTabId: string | null, topicId: string, isHuman = false) {
-      // Find the workspace owning this topic.
-      let owningWs: Workspace | null = null;
-      for (const ws of workspacesStore.workspaces) {
-        if (!ws.bridge_all) continue;
-        const router = routerFor(ws.id);
-        if (router?.get(topicId)) { owningWs = ws; break; }
+      const ctx = findTopicById(topicId);
+      if (!ctx) return { error: `Topic not found: ${topicId}` };
+      if (!isHuman) {
+        const callerWs = byTabId ? meshWorkspaceForTab(byTabId) : null;
+        const entry = topicPool.get(topicId);
+        if (!callerWs || !entry || !topicVisibleTo(callerWs, entry)) {
+          return { error: `Topic not found: ${topicId}` };
+        }
       }
-      if (!owningWs) return { error: `Topic not found: ${topicId}` };
-      const router = routerFor(owningWs.id)!;
+      const router = routerFor(ctx.homeWsId);
+      if (!router) return { error: `Topic not found: ${topicId}` };
       const r = router.completeTopic(byTabId, topicId, isHuman);
       if (!r.ok) return { error: r.error };
       if (!r.alreadyComplete) {
         loopCtl.clear(topicId);
-        persistTopics(owningWs.id);
-        // Control-plane signal: notify every participant (exempt from no-broadcast, §4.1).
+        persistTopics();
+        // Control-plane signal: notify every participant still connected to this topic
+        // (exempt from no-broadcast, §4.1).
         const notice = buildTopicCompleteNotice(r.topic);
+        const entry = topicPool.get(topicId);
         for (const p of r.participants) {
           if (p === byTabId) continue;
+          const pWs = meshWorkspaceForTab(p);
+          if (!pWs || (entry && !topicVisibleTo(pWs, entry))) continue;
           ensureMember(p);
           void deliveryCtl.deliver(p, notice);
         }
@@ -1073,22 +1227,22 @@ function createAgentMeshStore() {
     deleteTopic(topicId: string): { success: true } | { error: string } {
       const ctx = findTopicById(topicId);
       if (!ctx) return { error: `Topic not found: ${topicId}` };
-      routerFor(ctx.ws.id)?.remove(topicId);
+      topicPool.delete(topicId);
       loopCtl.clear(topicId);
-      persistTopics(ctx.ws.id);
+      persistTopics();
       bump();
       logInfo(`agentMesh: topic ${topicId.slice(0, 8)} "${ctx.topic.label}" deleted by human`);
       return { success: true };
     },
 
-    /** Human clears every completed topic of a workspace in one click. */
+    /** Human clears every completed topic visible in a workspace in one click. */
     clearCompletedTopics(wsId: string): number {
       const router = routerFor(wsId);
       if (!router) return 0;
       const removed = router.clearCompleted();
       if (removed.length) {
         for (const id of removed) loopCtl.clear(id);
-        persistTopics(wsId);
+        persistTopics();
         bump();
         logInfo(`agentMesh: cleared ${removed.length} completed topic(s) for ws ${wsId.slice(0, 8)}`);
       }
@@ -1145,7 +1299,7 @@ function createAgentMeshStore() {
           deliver: (recipientTabId, text) => { ensureMember(recipientTabId); return deliveryCtl.deliver(recipientTabId, text); },
           buildEnvelope,
           emitEdge,
-          persistTopics: () => persistTopics(ws.id),
+          persistTopics: () => persistTopics(),
           isLive: (tabId) => !!claudeStateStore.getState(tabId),
           now: () => Date.now(),
           gate: (topic, nextTurn) =>
@@ -1261,18 +1415,19 @@ function createAgentMeshStore() {
 
       // Hourly topic-lifecycle sweep for long-running sessions (rehydrate covers app start).
       const sweepInterval = setInterval(() => {
-        for (const wsId of meshRepresentatives()) sweepTopics(wsId);
+        sweepAllTopics();
       }, TOPIC_SWEEP_INTERVAL_MS);
       unlisteners.push(() => clearInterval(sweepInterval));
     },
 
-    /** Rebuild routers (and their topic registries) from persisted state after load. */
+    /** Rebuild routers (and their topic registries) from persisted state after load or window move. */
     rehydrate() {
+      hydratedWorkspaces.clear();
+      syncTopicPool();
       let count = 0;
-      for (const wsId of meshRepresentatives()) {
-        const ws = getWorkspace(wsId);
-        if (!ws || !routerFor(wsId)) continue;
-        for (const m of membersOf(ws)) {
+      for (const ws of workspacesStore.workspaces) {
+        if (!ws.bridge_all || !routerFor(ws.id)) continue;
+        for (const m of localMembersOf(ws)) {
           if (claudeStateStore.getState(m.tabId) && !isDeliveryHandshakePending(m.tabId)) {
             deliveryCtl.markReadyOrCreate(m.tabId, OWNER);
             void tryPrime(m.tabId);
@@ -1280,10 +1435,15 @@ function createAgentMeshStore() {
             ensureMember(m.tabId);
           }
         }
-        sweepTopics(wsId);
         count++;
       }
-      if (count) { bump(); logInfo(`agentMesh: rehydrated ${count} mesh workspace(s)`); }
+      if (count) {
+        sweepAllTopics();
+        bump();
+        logInfo(`agentMesh: rehydrated ${count} mesh workspace(s)`);
+      } else {
+        bump();
+      }
     },
 
     destroy() {
@@ -1292,8 +1452,8 @@ function createAgentMeshStore() {
       // The shared delivery controller is torn down once by +layout, not per store.
       loopCtl.reset();
       routers.clear();
-      topicHome.clear();
-      lastKnown.clear();
+      topicPool.clear();
+      hydratedWorkspaces.clear();
       primed.clear();
       stage.clear();
       autoRechecked.clear();

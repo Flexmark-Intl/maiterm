@@ -131,6 +131,7 @@ export async function moveWorkspaceToWindow(workspaceId: string, targetLabel: st
   forgetTabs(tabs);
   navHistoryStore.removeWorkspace(workspaceId);
   void tasksStore.rehydrate();
+  agentMeshStore.rehydrate();
 
   const payload: MoveInPayload = { kind: 'workspace', workspaceId, tabIds: [...movingIds], ...released, stackRows };
   await emitTo(targetLabel, MOVE_IN_EVENT, payload);

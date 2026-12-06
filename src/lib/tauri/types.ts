@@ -514,8 +514,9 @@ export interface Workspace {
   /** Topic threads (empty for normal workspaces). On a linked mesh each topic lives on its
    *  owner's workspace. */
   mesh_topics?: MeshTopic[];
-  /** Linked meshes: mesh workspaces in one window sharing this id act as one mesh. */
-  mesh_group?: string | null;
+  /** Explicitly linked mesh workspaces (docs/mesh-workspace.md §17): workspace IDs in this
+   *  window whose agents can message this workspace's agents directly (non-transitive, symmetric). */
+  mesh_links?: string[];
   /** This workspace's task list (docs/tasks.md). Order is the array order. */
   tasks?: Task[];
   /** Named task groups — one per distinct job in this workspace. */
@@ -2115,7 +2116,7 @@ export interface MoveTargetWindow {
   is_current: boolean;
   /** Never the Overlord workspace. */
   /** `hive`: it is a Hive's workspace (the media setup sheet's "Hive workspaces only" scope). */
-  workspaces: { id: string; name: string; bridge_all: boolean; mesh_group: string | null; hive: boolean }[];
+  workspaces: { id: string; name: string; bridge_all: boolean; mesh_links: string[]; hive: boolean }[];
 }
 
 /** An agent's request only the human can approve (src-tauri/src/agent_requests.rs). */

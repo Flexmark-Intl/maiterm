@@ -33,6 +33,7 @@
   import WorkspaceDeleteConfirm from './WorkspaceDeleteConfirm.svelte';
   import { stackStore } from '$lib/stores/stack.svelte';
   import { agentMeshStore } from '$lib/stores/agentMesh.svelte';
+  import { diffMeshLinks } from '$lib/stores/meshTopology';
   import { error as logError } from '@tauri-apps/plugin-log';
   import type { MoveTargetWindow, Workspace } from '$lib/tauri/types';
   import { workspaceMoveItem } from '$lib/stores/windowMove';
@@ -697,17 +698,21 @@
         { label: 'Import from project…', action: () => addToStack(workspaceId, 'import') },
         { label: 'Save to repo…', disabled: services.filter((s) => !s.shared_from).length === 0, action: () => addToStack(workspaceId, 'export') },
       ] },
-      { label: 'Mesh', action: () => {}, submenu: [
-        ws?.bridge_all
-          ? { label: 'Disable mesh', action: () => run('disable mesh', agentMeshStore.setMeshEnabled(workspaceId, false)) }
-          : { label: 'Enable mesh…', action: async () => {
-              // The setup modal opens the cockpit on success, and the cockpit shows the ACTIVE
-              // workspace — so switch first, as the mesh glyph does.
-              if (workspaceId !== workspacesStore.activeWorkspaceId) await handleItemClick(workspaceId);
-              window.dispatchEvent(new CustomEvent('open-mesh-setup', { detail: workspaceId }));
-            } },
-        ...meshLinkItems(workspaceId),
-      ] },
+      ...(!ws?.hive ? [{
+        label: 'Mesh',
+        action: () => {},
+        submenu: [
+          ws?.bridge_all
+            ? { label: 'Disable mesh', action: () => run('disable mesh', agentMeshStore.setMeshEnabled(workspaceId, false)) }
+            : { label: 'Enable mesh…', action: async () => {
+                // The setup modal opens the cockpit on success, and the cockpit shows the ACTIVE
+                // workspace — so switch first, as the mesh glyph does.
+                if (workspaceId !== workspacesStore.activeWorkspaceId) await handleItemClick(workspaceId);
+                window.dispatchEvent(new CustomEvent('open-mesh-setup', { detail: workspaceId }));
+              } },
+          ...meshLinkItems(workspaceId),
+        ],
+      }] : []),
       sep,
       workspaceMoveItem(moveTargets, workspaceId),
       { label: 'Share workspace…', action: () => { shareExportFor = workspaceId; } },
@@ -770,34 +775,67 @@
     deleteFor = { workspaceId, anchor: row.getBoundingClientRect() };
   }
 
-  /** Linked meshes (docs/mesh-workspace.md §17): "Link mesh with ›" any other workspace in
-   *  this window (a plain one becomes a mesh), and "Unlink mesh" while this one is linked. */
+  /** Staged multi-select checkboxes for "Link mesh with ›" while the workspace context menu is open. */
+  let meshLinkDraft = $state<{ workspaceId: string; selected: Set<string> } | null>(null);
+
+  /** Linked meshes (docs/mesh-workspace.md §17): explicit pairwise non-transitive links.
+   *  "Link mesh with ›" opens a multi-select checklist of every other eligible workspace in this
+   *  window (a plain one becomes a mesh when applied), with an Apply footer that commits the exact
+   *  diff in one call. Quick "Unlink" sits below when already linked. */
   function meshLinkItems(workspaceId: string) {
     const ws = workspacesStore.workspaces.find((w) => w.id === workspaceId);
-    if (!ws || ws.overlord) return [];
+    if (!ws || ws.overlord || ws.hive) return [];
     const fail = async (what: string, why: string) => {
       logError(`mesh: ${what}: ${why}`);
       const { dispatch } = await import('$lib/stores/notificationDispatch');
       dispatch(`Couldn't ${what}`, why, 'error');
     };
     const candidates = agentMeshStore.linkCandidates(workspaceId);
+    const currentIds = candidates.filter((c) => c.linked).map((c) => c.id);
+    const selected = meshLinkDraft?.workspaceId === workspaceId
+      ? meshLinkDraft.selected
+      : new Set(currentIds);
+    const diff = diffMeshLinks(currentIds, [...selected]);
+    const toggle = (id: string) => {
+      const next = new Set(meshLinkDraft?.workspaceId === workspaceId ? meshLinkDraft.selected : currentIds);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      meshLinkDraft = { workspaceId, selected: next };
+    };
+    const apply = () => {
+      const targetIds = [...(meshLinkDraft?.workspaceId === workspaceId ? meshLinkDraft.selected : currentIds)];
+      meshLinkDraft = null;
+      agentMeshStore.setMeshLinks(workspaceId, targetIds)
+        .then((r) => { if ('error' in r) void fail('update mesh links', r.error); })
+        .catch((e) => void fail('update mesh links', String(e)));
+    };
+    const changeParts: string[] = [];
+    if (diff.added.length) changeParts.push(`+${diff.added.length}`);
+    if (diff.removed.length) changeParts.push(`-${diff.removed.length}`);
+    const applyLabel = diff.unchanged ? 'Apply' : `Apply (${changeParts.join(', ')})`;
+
     const items: MenuItem[] = [{
-      label: 'Link mesh with',
+      label: currentIds.length > 0 ? `Link mesh with (${currentIds.length})` : 'Link mesh with',
       disabled: candidates.length === 0,
       action: () => {},
       submenu: candidates.map((c) => ({
         label: c.mesh ? c.name : `${c.name} (becomes a mesh)`,
-        action: () => {
-          agentMeshStore.linkMeshes(workspaceId, c.id)
-            .then((r) => { if ('error' in r) void fail('link the meshes', r.error); })
-            .catch((e) => void fail('link the meshes', String(e)));
-        },
+        checked: selected.has(c.id),
+        action: () => toggle(c.id),
       })),
+      submenuFooter: [{
+        label: applyLabel,
+        primary: true,
+        disabled: diff.unchanged,
+        action: apply,
+      }],
     }];
-    if (ws.bridge_all && ws.mesh_group) {
-      const others = agentMeshStore.linkedWorkspaces(workspaceId).filter((w) => w.id !== workspaceId);
+    if (currentIds.length > 0) {
+      const others = candidates.filter((c) => c.linked);
       items.push({
-        label: others.length ? `Unlink mesh from ${others.map((w) => w.name).join(', ')}` : 'Unlink mesh',
+        label: others.length === 1
+          ? `Unlink from ${others[0].name}`
+          : `Unlink all (${others.length})`,
         action: () => { agentMeshStore.unlinkMesh(workspaceId).catch((e) => void fail('unlink the mesh', String(e))); },
       });
     }
@@ -812,6 +850,7 @@
   }
   function openWorkspaceMenuAt(x: number, y: number, workspaceId: string) {
     moveTargets = null;
+    meshLinkDraft = null;
     commands.listMoveTargets().then((t) => { moveTargets = t; }).catch((err) => logError(`listMoveTargets: ${err}`));
     workspaceMenu = { x, y, workspaceId };
   }
@@ -1117,8 +1156,9 @@
                 <span class="ws-glyph hive"><Icon name="hive" size={12} /></span>
               </Tooltip>
             {:else if workspace.bridge_all}
-              {@const linked = agentMeshStore.isLinkedMesh(workspace.id)}
-              <Tooltip text={`${linked ? 'Linked mesh' : 'Mesh workspace'}: open the cockpit (${modSymbol}⇧M)`}>
+              {@const linkedPeers = agentMeshStore.linkedWorkspaces(workspace.id).filter((w) => w.id !== workspace.id)}
+              {@const linked = linkedPeers.length > 0}
+              <Tooltip text={linked ? `Linked with ${linkedPeers.map((w) => w.name).join(', ')} — open the cockpit (${modSymbol}⇧M)` : `Mesh workspace: open the cockpit (${modSymbol}⇧M)`}>
                 <button
                   type="button"
                   class="ws-glyph mesh"
@@ -1214,7 +1254,7 @@
     {/if}
   {/if}
   {#if workspaceMenu}
-    <ContextMenu items={workspaceMenuItems(workspaceMenu.workspaceId)} x={workspaceMenu.x} y={workspaceMenu.y} onclose={() => (workspaceMenu = null)} />
+    <ContextMenu items={workspaceMenuItems(workspaceMenu.workspaceId)} x={workspaceMenu.x} y={workspaceMenu.y} onclose={() => { workspaceMenu = null; meshLinkDraft = null; }} />
   {/if}
   {#if shareExportFor}
     <ShareExportModal workspaceId={shareExportFor} onclose={() => (shareExportFor = null)} />

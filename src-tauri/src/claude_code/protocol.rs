@@ -1247,13 +1247,13 @@ pub fn tool_list_response(gates: ToolGates) -> Value {
         },
         {
             "name": "linkMeshes",
-            "description": format!("Link two Mesh Workspaces in the same window into one mesh, so their agents can message each other.{AWAITS}"),
+            "description": format!("Link two workspaces in the same window directly so their agents can message each other. Links are explicit and non-transitive (linking A with B does not link A with B's other linked workspaces); a plain workspace becomes a mesh.{AWAITS}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tabId": { "type": "string", "description": "Your own tab (auto-injected)" },
-                    "workspace_id": { "type": "string", "description": "A mesh workspace" },
-                    "with_workspace_id": { "type": "string", "description": "The mesh workspace to link it with (same window)" },
+                    "workspace_id": { "type": "string", "description": "First workspace" },
+                    "with_workspace_id": { "type": "string", "description": "Second workspace to link it directly with (same window)" },
                     "reason": { "type": "string", "description": "One line: why, shown to the human" }
                 },
                 "required": ["workspace_id", "with_workspace_id", "reason"]
@@ -1261,12 +1261,13 @@ pub fn tool_list_response(gates: ToolGates) -> Value {
         },
         {
             "name": "unlinkMesh",
-            "description": format!("Take a mesh workspace out of the meshes it is linked with; it stays a mesh on its own.{AWAITS}"),
+            "description": format!("Remove direct mesh link(s) from a workspace in this window; it stays a mesh on its own. Pass with_workspace_id to unlink a single pair, or omit it to unlink from all linked workspaces.{AWAITS}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tabId": { "type": "string", "description": "Your own tab (auto-injected)" },
                     "workspace_id": { "type": "string", "description": "The linked mesh workspace" },
+                    "with_workspace_id": { "type": "string", "description": "Optional: unlink only from this specific workspace (same window). Omit to unlink from all." },
                     "reason": { "type": "string", "description": "One line: why, shown to the human" }
                 },
                 "required": ["workspace_id", "reason"]

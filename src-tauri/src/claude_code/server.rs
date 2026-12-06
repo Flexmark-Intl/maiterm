@@ -1458,8 +1458,9 @@ fn preference_meta() -> Vec<(&'static str, PrefMeta)> {
 /// Returns Some(result) if handled, None if the tool should be forwarded to the frontend.
 /// Async for the comms tools (outbound HTTP); lock guards must never be held across an await.
 /// `getMeshLayout`: every window's workspaces as meshes see them — which are meshes, which are
-/// linked (one `mesh_group` within a window is one mesh, docs/mesh-workspace.md §17), and the agent
-/// tabs in each. Read-only; the ids are what moveTab / moveWorkspace / setMesh / linkMeshes take.
+/// directly linked (non-transitive pairwise `mesh_links` within a window, docs/mesh-workspace.md
+/// §17), and the agent tabs in each. Read-only; the ids are what moveTab / moveWorkspace /
+/// setMesh / linkMeshes / unlinkMesh take.
 fn mesh_layout(state: &Arc<AppState>) -> Value {
     let app_data = state.app_data.read();
     let windows: Vec<Value> = app_data
@@ -1478,18 +1479,16 @@ fn mesh_layout(state: &Arc<AppState>) -> Value {
                         .filter(|t| (t.runtime.is_some() || t.hive_role.is_some()) && !t.is_service_tab())
                         .map(mesh_layout_agent)
                         .collect();
-                    // The other workspaces in this window that share its group.
-                    let linked: Vec<&str> = ws
-                        .mesh_group
-                        .as_deref()
-                        .map(|g| {
-                            w.workspaces
-                                .iter()
-                                .filter(|o| o.id != ws.id && o.bridge_all && o.mesh_group.as_deref() == Some(g))
-                                .map(|o| o.id.as_str())
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    // The other mesh workspaces in this window directly linked with `ws`.
+                    let linked: Vec<&str> = if ws.bridge_all {
+                        w.workspaces
+                            .iter()
+                            .filter(|o| ws.is_mesh_linked_with(o))
+                            .map(|o| o.id.as_str())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     let mut entry = serde_json::json!({
                         "workspace_id": ws.id,
                         "name": ws.name,
@@ -1508,7 +1507,7 @@ fn mesh_layout(state: &Arc<AppState>) -> Value {
         })
         .collect();
     let mut note = String::from(
-        "Agents in a mesh workspace (and in workspaces linked with it) can message each other. Changing that needs the human's approval: setMesh, linkMeshes, unlinkMesh, and a moveTab that changes a tab's mesh file a request instead of acting.",
+        "Agents in a mesh workspace can message peers in the same workspace and in workspaces directly listed in its linked_with (links are direct and non-transitive). Changing that needs the human's approval: setMesh, linkMeshes, unlinkMesh, and a moveTab that changes a tab's mesh file a request instead of acting.",
     );
     if app_data.windows.iter().flat_map(|w| w.workspaces.iter()).any(|ws| ws.hive.is_some()) {
         note.push_str(" A workspace marked hive is a Hive: its agents (hive_member) talk only to their coordinator, and are never meshed, bridged or moved. The one exception: its coordinator may be bridged (bridgeWith, never a fork) to one running agent outside any Hive.");
@@ -1563,7 +1562,7 @@ fn same_mesh(state: &AppState, a: &str, b: &str) -> bool {
         if !(wa.bridge_all && wb.bridge_all) {
             return false;
         }
-        return wa.id == wb.id || (wa.mesh_group.is_some() && wa.mesh_group == wb.mesh_group);
+        return wa.id == wb.id || wa.is_mesh_linked_with(wb);
     }
     false
 }
@@ -8172,6 +8171,45 @@ mod tests {
 
         state.app_data.write().windows[0].workspaces.remove(0);
         assert!(!super::mesh_layout(&state)["note"].as_str().unwrap().contains("Hive"), "no Hive, no mention");
+    }
+
+    #[test]
+    fn mesh_layout_and_same_mesh_are_direct_and_non_transitive() {
+        use std::sync::Arc;
+        let state = Arc::new(crate::state::AppState::new());
+        let (t_soft, t_term, t_link, soft_id, term_id, link_id) = {
+            let mut data = state.app_data.write();
+            let mut w = crate::state::WindowData::new("win".into());
+            let mut soft = crate::state::Workspace::new("maiSoft".into());
+            let mut term = crate::state::Workspace::new("maiTerm".into());
+            let mut link = crate::state::Workspace::new("maiLink".into());
+            soft.bridge_all = true;
+            term.bridge_all = true;
+            link.bridge_all = true;
+            soft.mesh_links = vec![term.id.clone(), link.id.clone()];
+            term.mesh_links = vec![soft.id.clone()];
+            link.mesh_links = vec![soft.id.clone()];
+            let res = (
+                soft.panes[0].tabs[0].id.clone(),
+                term.panes[0].tabs[0].id.clone(),
+                link.panes[0].tabs[0].id.clone(),
+                soft.id.clone(),
+                term.id.clone(),
+                link.id.clone(),
+            );
+            w.workspaces.extend([soft, term, link]);
+            data.windows.push(w);
+            res
+        };
+        assert!(super::same_mesh(&state, &t_soft, &t_term));
+        assert!(super::same_mesh(&state, &t_soft, &t_link));
+        assert!(!super::same_mesh(&state, &t_term, &t_link), "spokes must not inherit hub links");
+
+        let layout = super::mesh_layout(&state);
+        let wss = layout["windows"][0]["workspaces"].as_array().unwrap();
+        assert_eq!(wss[0]["linked_with"], serde_json::json!([term_id, link_id]));
+        assert_eq!(wss[1]["linked_with"], serde_json::json!([soft_id]));
+        assert_eq!(wss[2]["linked_with"], serde_json::json!([soft_id]));
     }
 
     fn norm_codex(name: &str, ev: serde_json::Value) -> HookPhase {

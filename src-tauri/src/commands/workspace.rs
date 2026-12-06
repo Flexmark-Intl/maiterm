@@ -195,6 +195,12 @@ pub fn delete_workspace(window: tauri::Window, state: State<'_, Arc<AppState>>, 
             .collect();
         let old_index = win.workspaces.iter().position(|w| w.id == workspace_id).unwrap_or(0);
         win.workspaces.retain(|w| w.id != workspace_id);
+        for w in &mut app_data.windows {
+            for ws in &mut w.workspaces {
+                ws.mesh_links.retain(|id| id != &workspace_id);
+            }
+        }
+        let win = app_data.window_mut(&label).ok_or("Window not found")?;
         if win.active_workspace_id.as_ref() == Some(&workspace_id) {
             // Activate adjacent: prefer previous, fall back to next
             let adjacent = old_index.min(win.workspaces.len().saturating_sub(1));
@@ -2201,6 +2207,7 @@ pub fn duplicate_workspace(
         let (mut cloned, tab_id_map) = clone_workspace_with_id_mapping(&source, &tab_contexts);
         // Same window as its source: staying linked would put every role on the mesh twice.
         cloned.mesh_group = None;
+        cloned.mesh_links.clear();
 
         // Move scrollback from cloned tabs into SQLite
         for pane in &mut cloned.panes {
@@ -2597,37 +2604,143 @@ pub fn set_workspace_bridge_all(
             .iter_mut()
             .find(|w| w.id == workspace_id)
             .ok_or("Workspace not found")?;
+        if enabled {
+            if workspace.overlord {
+                return Err("The Overlord workspace cannot be a mesh.".to_string());
+            }
+            if workspace.hive.is_some() {
+                return Err("A Hive is never a mesh: its agents talk to their coordinator.".to_string());
+            }
+        }
         workspace.bridge_all = enabled;
+        if !enabled {
+            workspace.mesh_links.clear();
+            for other in &mut win.workspaces {
+                if other.id != workspace_id {
+                    other.mesh_links.retain(|id| id != &workspace_id);
+                }
+            }
+        }
         app_data.clone()
     };
     save_state(&data_clone)?;
     Ok(())
 }
 
-/// Link (Some) or unlink (None) a workspace's mesh — workspaces in this window sharing a
-/// `mesh_group` id act as one mesh (docs/mesh-workspace.md §17). The frontend writes every
-/// member of a link/merge/unlink, one call each; topics are not touched here.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct WorkspaceMeshLinkState {
+    pub workspace_id: String,
+    pub bridge_all: bool,
+    pub mesh_links: Vec<String>,
+}
+
+/// Atomically set `workspace_id`'s explicit pairwise mesh links within `workspaces` (one window).
+/// Links are symmetric and non-transitive (docs/mesh-workspace.md §17):
+/// - Every workspace in `linked_ids` gets paired symmetrically with `workspace_id` and enabled as a
+///   mesh (`bridge_all = true`), along with `workspace_id` itself when `linked_ids` is non-empty.
+/// - Any workspace in this window omitted from `linked_ids` has its link with `workspace_id`
+///   removed from both sides; its links to OTHER workspaces are untouched.
+/// - Existing `mesh_links` entries pointing to workspaces outside this window are preserved so a
+///   workspace temporarily moved to another window still rejoins if moved back.
+pub(crate) fn apply_window_mesh_links(
+    workspaces: &mut [Workspace],
+    workspace_id: &str,
+    linked_ids: &[String],
+) -> Result<Vec<WorkspaceMeshLinkState>, String> {
+    let Some(ws) = workspaces.iter().find(|w| w.id == workspace_id) else {
+        return Err("Workspace not found".to_string());
+    };
+    if ws.overlord {
+        return Err("The Overlord workspace cannot join a mesh.".to_string());
+    }
+    if ws.hive.is_some() {
+        return Err("A Hive is never a mesh: its agents talk to their coordinator.".to_string());
+    }
+
+    let mut target_list: Vec<String> = Vec::new();
+    let mut target_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for raw in linked_ids {
+        let id = raw.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if id == workspace_id {
+            return Err("A workspace cannot link with itself.".to_string());
+        }
+        if target_set.insert(id.to_string()) {
+            target_list.push(id.to_string());
+        }
+    }
+
+    for tid in &target_list {
+        let Some(target) = workspaces.iter().find(|w| &w.id == tid) else {
+            return Err("Both workspaces must be in the same window.".to_string());
+        };
+        if target.overlord {
+            return Err("The Overlord workspace cannot join a mesh.".to_string());
+        }
+        if target.hive.is_some() {
+            return Err("A Hive is never a mesh: its agents talk to their coordinator.".to_string());
+        }
+    }
+
+    let in_window: std::collections::HashSet<String> =
+        workspaces.iter().map(|w| w.id.clone()).collect();
+
+    for w in workspaces.iter_mut() {
+        if w.id == workspace_id {
+            if !target_list.is_empty() {
+                w.bridge_all = true;
+            }
+            let mut next: Vec<String> = w
+                .mesh_links
+                .iter()
+                .filter(|id| !in_window.contains(id.as_str()))
+                .cloned()
+                .collect();
+            for tid in &target_list {
+                if !next.iter().any(|x| x == tid) {
+                    next.push(tid.clone());
+                }
+            }
+            w.mesh_links = next;
+        } else if target_set.contains(&w.id) {
+            w.bridge_all = true;
+            if !w.mesh_links.iter().any(|x| x == workspace_id) {
+                w.mesh_links.push(workspace_id.to_string());
+            }
+        } else {
+            w.mesh_links.retain(|id| id != workspace_id);
+        }
+    }
+
+    Ok(workspaces
+        .iter()
+        .map(|w| WorkspaceMeshLinkState {
+            workspace_id: w.id.clone(),
+            bridge_all: w.bridge_all,
+            mesh_links: w.mesh_links.clone(),
+        })
+        .collect())
+}
+
+/// Atomically set a workspace's explicit pairwise mesh links in this window (docs/mesh-workspace.md §17).
 #[tauri::command]
-pub fn set_workspace_mesh_group(
+pub fn set_workspace_mesh_links(
     window: tauri::Window,
     state: State<'_, Arc<AppState>>,
     workspace_id: String,
-    group: Option<String>,
-) -> Result<(), String> {
+    linked_ids: Vec<String>,
+) -> Result<Vec<WorkspaceMeshLinkState>, String> {
     let label = window.label().to_string();
-    let data_clone = {
+    let (data_clone, updated) = {
         let mut app_data = state.app_data.write();
         let win = app_data.window_mut(&label).ok_or("Window not found")?;
-        let workspace = win
-            .workspaces
-            .iter_mut()
-            .find(|w| w.id == workspace_id)
-            .ok_or("Workspace not found")?;
-        workspace.mesh_group = group.filter(|g| !g.trim().is_empty());
-        app_data.clone()
+        let updated = apply_window_mesh_links(&mut win.workspaces, &workspace_id, &linked_ids)?;
+        (app_data.clone(), updated)
     };
     save_state(&data_clone)?;
-    Ok(())
+    Ok(updated)
 }
 
 /// Toggle a single tab's maiLink-native designation (whether it appears as a chat in the
@@ -4451,5 +4564,52 @@ mod service_copy_binding_tests {
         );
         assert!(tab.auto_resume_enabled);
         assert!(tab.auto_resume_pinned);
+    }
+
+    #[test]
+    fn apply_window_mesh_links_is_pairwise_symmetric_and_non_transitive() {
+        let mut ws: Vec<Workspace> = ["maiSoft", "maiTerm", "maiLink", "plain"]
+            .iter()
+            .map(|n| Workspace::new((*n).to_string()))
+            .collect();
+        let (soft, term, link, plain) = (
+            ws[0].id.clone(),
+            ws[1].id.clone(),
+            ws[2].id.clone(),
+            ws[3].id.clone(),
+        );
+        // Simulate a dormant cross-window peer on maiSoft.
+        ws[0].mesh_links.push("other-win-ws".to_string());
+
+        // Link maiSoft with maiTerm and maiLink; plain workspaces auto-enable bridge_all.
+        super::apply_window_mesh_links(&mut ws, &soft, &[term.clone(), link.clone()]).unwrap();
+        assert!(ws[0].bridge_all && ws[1].bridge_all && ws[2].bridge_all);
+        assert!(!ws[3].bridge_all, "unselected plain workspace stays plain");
+        assert!(ws[0].is_mesh_linked_with(&ws[1]));
+        assert!(ws[1].is_mesh_linked_with(&ws[0]));
+        assert!(ws[0].is_mesh_linked_with(&ws[2]));
+        assert!(ws[2].is_mesh_linked_with(&ws[0]));
+        assert!(!ws[1].is_mesh_linked_with(&ws[2]), "links must NOT be transitive");
+        assert!(ws[0].mesh_links.contains(&"other-win-ws".to_string()), "cross-window link preserved");
+
+        // Now link maiTerm with plain while keeping maiSoft: maiSoft <-> maiLink untouched.
+        super::apply_window_mesh_links(&mut ws, &term, &[soft.clone(), plain.clone()]).unwrap();
+        assert!(ws[1].is_mesh_linked_with(&ws[3]));
+        assert!(ws[3].bridge_all);
+        assert!(ws[0].is_mesh_linked_with(&ws[2]), "unrelated link stays intact");
+        assert!(!ws[0].is_mesh_linked_with(&ws[3]), "maiSoft does not inherit maiTerm's new link");
+
+        // Unlink maiSoft from maiTerm only: maiSoft <-> maiLink and maiTerm <-> plain stay.
+        super::apply_window_mesh_links(&mut ws, &soft, &[link.clone()]).unwrap();
+        assert!(!ws[0].is_mesh_linked_with(&ws[1]));
+        assert!(!ws[1].is_mesh_linked_with(&ws[0]));
+        assert!(ws[0].is_mesh_linked_with(&ws[2]));
+        assert!(ws[1].is_mesh_linked_with(&ws[3]));
+
+        // Validation guards.
+        assert!(super::apply_window_mesh_links(&mut ws, &soft, &[soft.clone()]).is_err());
+        assert!(super::apply_window_mesh_links(&mut ws, &soft, &["missing".to_string()]).is_err());
+        ws[3].overlord = true;
+        assert!(super::apply_window_mesh_links(&mut ws, &soft, &[plain.clone()]).is_err());
     }
 }

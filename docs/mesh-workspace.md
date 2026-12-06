@@ -566,48 +566,55 @@ topic tools) → run after T1 and T2 land. C follows once the tool/contract shap
 are fixed. T7 (view) is a separate later phase after the spike. **Conflict flag:** T1 and T3
 both touch the delivery/store layer — keep them in the same lane (sequential), not parallel.
 
-## 17. Linked meshes (2026-10-08)
+## 17. Linked meshes (2026-10-08; explicit pairwise 2026-12-05)
 
 Sometimes the human wants workspaces apart for **organization** (one per project, one per
-repo) while their agents still work as **one mesh**. Linking does that: the right-click menu
-on a workspace offers **Link mesh with ›** (any other non-Overlord workspace in this window; a
-plain workspace becomes a mesh by being picked) and, while linked, **Unlink mesh**. The
-sidebar badge reads `MESH ⇄` on a linked workspace.
+repo) while specific pairs of workspaces can message each other. Linking does that: the
+right-click menu on a workspace offers **Mesh › Link mesh with ›**, a multi-select checklist
+of every other non-Overlord, non-Hive workspace in this window (a plain workspace becomes a
+mesh when checked and applied), with a pinned **Apply** button that commits the exact diff in
+one atomic step. While linked, a quick **Unlink from …** / **Unlink all** item sits below it,
+and the cockpit shows per-peer unlink chips. The sidebar badge reads `MESH ⇄` on a linked
+workspace (hovering lists its linked peers).
 
-**Model.** `Workspace.mesh_group: Option<String>` — mesh workspaces *in one window* sharing the
-id are one mesh. Links compose: linking A↔B then B↔C makes one mesh of three; linking two
-groups merges them (the absorbed group's workspaces in THIS window take the surviving id).
-Unlink takes one workspace out; it stays a mesh of its own. Disabling Mesh on a linked
-workspace unlinks it first.
+**Model.** `Workspace.mesh_links: Vec<String>` — explicit, symmetric, **non-transitive**
+pairwise links (migrated automatically on load from legacy `mesh_group`). A link between A and
+B is active only when both workspaces are meshes (`bridge_all`) in the same window and mutually
+list each other in `mesh_links`. Linking A↔B and B↔C lets B's agents talk to both A and C,
+while A and C remain isolated unless explicitly linked (a hub workspace like `maiSoft` never
+bridges its spokes into one mesh by accident). Unlinking removes only the chosen pair (or all
+links on that workspace) and leaves every other workspace's links untouched. Disabling Mesh on
+a linked workspace clears its links and removes it from its peers' `mesh_links`.
 
 **Same window only.** Each window is its own webview with its own stores, and delivery is a
 per-window controller, so a mesh never spans windows. A linked workspace moved to another
-window keeps its `mesh_group` and meshes there with whatever shares it (usually nothing),
-and rejoins if moved back. Duplicating a WINDOW re-mints the ids, one per source group (the
-copies link to each other, never to their sources — so moving a copy back can't double every
-role on the source's mesh); duplicating a WORKSPACE clears it — the copy beside its source would put
-every role on the mesh twice. A share file never carries it (allowlist).
+window keeps its `mesh_links` and links there only with peers present in that window (rejoining
+if moved back). Duplicating a WINDOW remaps `mesh_links` through the copied workspace id map
+(copies stay linked to each other, never to their sources); duplicating a WORKSPACE clears
+`mesh_links` — the copy beside its source would put every role on the mesh twice. Deleting a
+workspace cleans its id from other workspaces' `mesh_links`. A share file never carries it
+(allowlist).
 
-**What spans the link** (`agentMesh.svelte.ts`, `meshWorkspacesOf`):
-- the roster (`membersOf`). On a linked mesh every member is NAMED `Workspace/Tab`
-  (2026-10-11): tab names repeat across workspaces ("Backend" in two of them), and the name an
-  agent reads in `listBridgedPeers`, the opener, an envelope's "from" or a topic's owner must be
-  one it can type back. A mesh inside one workspace keeps bare tab names. Resolution
-  (`meshRouting.ts`, in order): handle → full name → the BARE tab name while no other workspace
-  has a tab by it (agents linked earlier carry bare names; ambiguity is an error naming both full
-  names; so is a full name that is also another peer's bare tab name, e.g. a tab literally named
-  `A/Backend`) → a former name, bare or `Workspace/old`. Nothing past that: a stale `Workspace/`
-  prefix is NOT matched by the tab name at the end — "W was renamed" and "W left the mesh" read
-  the same, and in the second case the only `…/Backend` left is a different agent (review of
-  a68c53e4). After a workspace rename the old full name gets an error listing the current names:
-  one turn spent, nothing misdelivered. A bare former name is dropped once any tab on the mesh
-  claims it; its full form `W/old` only once a tab in W does. Former names are stored bare; renames are
-  compared bare. `meshKnowsName` is the same matcher for the 1:1 bridge's dispatch, so the two
-  can't disagree about a name. The cockpit board, already grouped by workspace, shows bare names,
-  its graph full ones;
-- the topic registry and loop control — one router per mesh (`meshKeyOf`: `group:<id>`, or
-  the workspace id when unlinked);
-- the cockpit — status board grouped by workspace, graph, topics, an Unlink button.
+**What spans the link** (`agentMesh.svelte.ts`, `meshTopology.ts`, `meshWorkspacesOf`):
+- the roster (`membersOf`): this workspace plus its directly linked peers in this window. On a
+  linked mesh every member is NAMED `Workspace/Tab` (2026-10-11): tab names repeat across
+  workspaces ("Backend" in two of them), and the name an agent reads in `listBridgedPeers`, the
+  opener, an envelope's "from" or a topic's owner must be one it can type back. A mesh inside
+  one workspace keeps bare tab names. Resolution (`meshRouting.ts`, in order): handle → full
+  name → the BARE tab name while no other workspace in this neighborhood has a tab by it → a
+  former name, bare or `Workspace/old`. Nothing past that: a stale `Workspace/` prefix is NOT
+  matched by the tab name at the end. `meshKnowsName` is the same matcher for the 1:1 bridge's
+  dispatch, so the two can't disagree about a name. The cockpit board, already grouped by
+  workspace, shows bare names, its graph full ones;
+- the topic registry and loop control — one canonical per-window `topicPool` in memory so
+  overlapping pairwise neighborhoods share a single live `MeshTopic` object (turn counts,
+  participants and completion stay in lockstep), filtered per workspace by
+  `isTopicVisibleToWorkspace` (own topics always visible; a linked neighbor's topic visible if
+  it includes a local participant or has no participants outside this neighborhood; a 2-hop
+  bridged topic visible only while a local tab participates and the shared hub remains linked
+  to both sides);
+- the cockpit — status board grouped by workspace, graph, visible topics, per-peer unlink chips
+  and an Unlink / Unlink all button.
 
 **The mesh is the only way across.** Claude Code's own `SendMessage` reaches any Claude
 session on the machine, linked or not; maiTerm's mod refuses those sends in its tabs (own
@@ -617,20 +624,16 @@ CLAUDE.md, "Messages to other Claude sessions".
 **What stays per workspace:** the stage view and its filmstrip (`localMembersOf`), the
 readiness re-check / setup modal, maiLink's mesh-init, and the phone's `mesh` flag.
 
-**Topics.** Each topic is persisted on its **owner's** workspace (`topicHome`, set at first
-persist), so an unlink splits the registry with nothing to migrate: each side keeps the
-threads its own agents started. A reply on a thread that went to the other side is refused at
-the send boundary like any unknown topic. A router is cached with the workspace ids it was
-built from and rebuilt when that list changes (link, unlink, a workspace deleted, moved or
-toggled), seeded from the mirror — but a send's turn bump isn't persisted by itself, so the
-rebuild takes each topic's newest in-memory copy (`lastKnown`) over the mirror's, or the soft
-cap would reset on every link. `persistTopics` writes every workspace of the mesh whose list
-changed, and the mirror with it.
+**Topics.** Each topic is persisted on its **owner's** workspace (`Workspace.mesh_topics`), so
+an unlink splits visibility with nothing to migrate: each side keeps the threads its own agents
+started, and a late reply on an unlinked workspace's thread is refused at the send boundary.
+`persistTopics` writes every `bridge_all` workspace in the window whose owned list changed.
 
 **Telling the agents.** Already-onboarded members are told once, queued if busy: on link, who
-they can now reach (workspace-tagged); on unlink, who they lost. A member whose opener is being typed at
-that moment (primed, not yet marked onboarded) is told too — its opener predates the change. A member not yet onboarded
-gets the opener, which already carries the whole linked roster.
+they can now reach (workspace-tagged; a multi-select Apply sends one combined notice per
+affected workspace); on unlink, who they lost. A member whose opener is being typed at that
+moment (primed, not yet marked onboarded) is told too — its opener predates the change. A
+member not yet onboarded gets the opener, which already carries its full direct roster.
 
 ## GSTACK REVIEW REPORT
 

@@ -1034,13 +1034,18 @@ pub struct Workspace {
     /// workspace_notes (a persisted Vec).
     #[serde(default)]
     pub mesh_topics: Vec<MeshTopic>,
-    /// Linked meshes (docs/mesh-workspace.md §17): mesh workspaces IN ONE WINDOW that share
-    /// this id act as one mesh — one roster, one topic registry. None = this workspace's
-    /// mesh stands alone. Each topic stays persisted on its owner's workspace, so unlinking
-    /// splits the registry without a migration. A workspace that moves to another window
-    /// keeps the id and meshes only with linked workspaces there.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Legacy group-based linked meshes; deserialize-only and drained into `mesh_links` by
+    /// `migrate_app_data` (docs/mesh-workspace.md §17).
+    #[serde(default, skip_serializing)]
     pub mesh_group: Option<String>,
+    /// Explicitly linked mesh workspaces (docs/mesh-workspace.md §17): workspace IDs whose
+    /// agents can message this workspace's agents directly. Non-transitive and symmetric — a
+    /// link is active only when both workspaces are meshes (`bridge_all`) in the same window
+    /// and list each other. Each topic stays persisted on its owner's workspace, so unlinking
+    /// splits visibility without migration. A workspace moved to another window keeps its ids
+    /// and only links with peers present there (rejoining if moved back).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mesh_links: Vec<String>,
     /// This workspace's task list (docs/tasks.md). Ordering is the Vec order — there is
     /// no rank field; reordering rewrites the vector.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2914,6 +2919,7 @@ impl Workspace {
             mailink_native: false,
             mesh_topics: Vec::new(),
             mesh_group: None,
+            mesh_links: Vec::new(),
             tasks: Vec::new(),
             workstreams: Vec::new(),
             stack: Vec::new(),
@@ -2928,6 +2934,17 @@ impl Workspace {
             suspended: false,
             pane_sizes: None,
         }
+    }
+
+    /// Whether two workspaces in the same window are directly linked as mesh peers.
+    /// Non-transitive and symmetric: both must be meshes (`bridge_all`) and mutually list
+    /// each other in `mesh_links`.
+    pub fn is_mesh_linked_with(&self, other: &Workspace) -> bool {
+        self.id != other.id
+            && self.bridge_all
+            && other.bridge_all
+            && self.mesh_links.iter().any(|id| id == &other.id)
+            && other.mesh_links.iter().any(|id| id == &self.id)
     }
 }
 

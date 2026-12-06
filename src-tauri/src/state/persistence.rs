@@ -665,6 +665,9 @@ pub fn migrate_app_data(data: &mut AppData) {
         }
     }
 
+    // Legacy `mesh_group` -> explicit pairwise `mesh_links` (docs/mesh-workspace.md §17).
+    migrate_mesh_groups(data);
+
     let direction = match data.layout.as_ref() {
         Some(Layout::Vertical) => SplitDirection::Vertical,
         _ => SplitDirection::Horizontal,
@@ -950,6 +953,56 @@ fn write_state(data: &AppData, seq: u64) -> Result<(), String> {
     SAVE_LAST_BYTES.store(json.len() as u64, Ordering::Relaxed);
 
     Ok(())
+}
+
+/// Migrate legacy group-based `mesh_group` links into explicit symmetric pairwise `mesh_links`
+/// (docs/mesh-workspace.md §17). Runs across all windows so a workspace temporarily moved to
+/// another window keeps its peer IDs and rejoins if moved back. Always clears `mesh_group` and
+/// deduplicates / removes self-links from `mesh_links`.
+pub(crate) fn migrate_mesh_groups(data: &mut AppData) {
+    let mut groups: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    for win in &data.windows {
+        for ws in &win.workspaces {
+            if !ws.bridge_all || ws.overlord || ws.hive.is_some() {
+                continue;
+            }
+            if let Some(g) = ws.mesh_group.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+                groups.entry(g.to_string()).or_default().push(ws.id.clone());
+            }
+        }
+    }
+
+    let mut migrated_workspaces = 0u32;
+    for win in &mut data.windows {
+        for ws in &mut win.workspaces {
+            if let Some(raw_group) = ws.mesh_group.take() {
+                let g = raw_group.trim();
+                if ws.bridge_all && !ws.overlord && ws.hive.is_none() {
+                    if let Some(members) = groups.get(g) {
+                        if members.len() > 1 {
+                            for other_id in members {
+                                if other_id != &ws.id && !ws.mesh_links.iter().any(|x| x == other_id) {
+                                    ws.mesh_links.push(other_id.clone());
+                                }
+                            }
+                            migrated_workspaces += 1;
+                        }
+                    }
+                }
+            }
+            // Sanitize: drop empty, self, and duplicate entries while preserving order.
+            let mut seen = std::collections::HashSet::new();
+            let ws_id = ws.id.clone();
+            ws.mesh_links.retain(|id| !id.trim().is_empty() && id != &ws_id && seen.insert(id.clone()));
+        }
+    }
+
+    if migrated_workspaces > 0 {
+        log::info!(
+            "Migration: converted legacy mesh_group to pairwise mesh_links on {} workspace(s)",
+            migrated_workspaces
+        );
+    }
 }
 
 /// Migrate scrollback data from JSON state to SQLite on first load.
@@ -1409,6 +1462,49 @@ mod migration_tests {
         assert_eq!(arch.auto_resume_ssh_command.as_deref(), Some("-x -C ews@nova"));
         assert_eq!(arch.restore_ssh_command.as_deref(), Some("-x -C ews@nova"));
         assert!(!arch.auto_resume_enabled, "archived tab auto_resume_enabled stays false");
+    }
+
+    #[test]
+    fn legacy_mesh_group_migrates_to_symmetric_pairwise_mesh_links() {
+        let mut data = AppData::default();
+        let mut a = Workspace::new("maiSoft".to_string());
+        a.bridge_all = true;
+        a.mesh_group = Some("grp-1".to_string());
+        let mut b = Workspace::new("maiTerm".to_string());
+        b.bridge_all = true;
+        b.mesh_group = Some("grp-1".to_string());
+        let mut c = Workspace::new("maiLink".to_string());
+        c.bridge_all = true;
+        c.mesh_group = Some("grp-1".to_string());
+        let mut solo = Workspace::new("solo".to_string());
+        solo.bridge_all = true;
+        solo.mesh_group = Some("grp-solo".to_string());
+        let mut plain = Workspace::new("plain".to_string());
+        plain.bridge_all = false;
+        plain.mesh_group = Some("grp-1".to_string());
+
+        let (aid, bid, cid) = (a.id.clone(), b.id.clone(), c.id.clone());
+        let mut win = WindowData::new("main".to_string());
+        win.workspaces = vec![a, b, c, solo, plain];
+        data.windows.push(win);
+
+        migrate_app_data(&mut data);
+
+        let ws = &data.windows[0].workspaces;
+        assert!(ws.iter().all(|w| w.mesh_group.is_none()), "legacy mesh_group always cleared");
+        assert_eq!(ws[0].mesh_links, vec![bid.clone(), cid.clone()]);
+        assert_eq!(ws[1].mesh_links, vec![aid.clone(), cid.clone()]);
+        assert_eq!(ws[2].mesh_links, vec![aid.clone(), bid.clone()]);
+        assert!(ws[3].mesh_links.is_empty(), "singleton group leaves no links");
+        assert!(ws[4].mesh_links.is_empty(), "non-mesh workspace is not linked");
+        assert!(ws[0].is_mesh_linked_with(&ws[1]));
+        assert!(ws[1].is_mesh_linked_with(&ws[0]));
+
+        // Idempotent and mesh_group is never serialized back out.
+        migrate_app_data(&mut data);
+        let json = serde_json::to_string(&data.windows[0].workspaces[0]).unwrap();
+        assert!(!json.contains("mesh_group"), "legacy mesh_group must not serialize");
+        assert!(json.contains("mesh_links"), "migrated mesh_links must serialize");
     }
 }
 

@@ -7,9 +7,18 @@
     separator?: boolean;
     /** Shown in red: the item destroys something (it should still ask before it does). */
     danger?: boolean;
+    /** Shown in accent color (e.g. a multi-select submenu's Apply button). */
+    primary?: boolean;
+    /** Checkbox item: renders a check indicator and keeps the menu open on click so several
+     *  items can be toggled in one visit. */
+    checked?: boolean;
+    /** Keep the menu open after `action` runs (defaults to true when `checked` is set). */
+    keepOpen?: boolean;
     /** Opens a flyout on hover instead of acting; `action` is not called. An empty list
      *  shows the item disabled. */
     submenu?: MenuItem[];
+    /** Pinned footer items rendered below the scrollable list of a submenu flyout. */
+    submenuFooter?: MenuItem[];
   }
 
   /** How long the rest of a double-click is waited for after an item acts. */
@@ -61,9 +70,11 @@
     flipX?: number;
     /** Set on a submenu flyout: the pointer reached it, so the parent drops a pending switch. */
     onpointerin?: () => void;
+    /** Optional footer items pinned below the scrollable menu items (e.g. Apply on multi-select). */
+    footer?: MenuItem[];
   }
 
-  let { items, x, y, onclose, anchor = null, flipX, onpointerin }: Props = $props();
+  let { items, x, y, onclose, anchor = null, flipX, onpointerin, footer }: Props = $props();
   const nested = $derived(flipX !== undefined);
 
   let menuEl = $state<HTMLDivElement | null>(null);
@@ -147,6 +158,10 @@
       showSub(item, index, el);
       return;
     }
+    if (item.keepOpen ?? item.checked !== undefined) {
+      item.action();
+      return;
+    }
     swallowRestOfGesture();
     item.action();
     onclose();
@@ -188,6 +203,7 @@
 
 <div
   class="context-menu"
+  class:has-footer={!!footer?.length}
   bind:this={menuEl}
   style="left: {layout.left}px; top: {layout.top}px; max-height: {layout.maxHeight}px"
   role="menu"
@@ -195,46 +211,69 @@
   onmouseenter={() => onpointerin?.()}
   onmouseleave={() => clearTimeout(hoverTimer)}
 >
-    {#each items as item, i}
-      {#if item.separator}
-        <div class="separator"></div>
-      {:else}
-        {@const emptySub = !!item.submenu && item.submenu.length === 0}
-        <button
-          class="menu-item"
-          class:disabled={item.disabled || emptySub}
-          class:danger={item.danger}
-          class:open={openSub?.index === i}
-          onclick={(e) => handleItemClick(item, i, e.currentTarget)}
-          onmouseenter={(e) => hoverItem(item, i, e.currentTarget)}
-          role="menuitem"
-          aria-haspopup={item.submenu ? 'menu' : undefined}
-          aria-expanded={item.submenu ? openSub?.index === i : undefined}
-          disabled={item.disabled || emptySub}
-        >
-          <span class="menu-label">{item.label}</span>
-          {#if item.shortcut}
-            <span class="menu-shortcut">{item.shortcut}</span>
-          {/if}
-          {#if item.submenu}
-            <span class="menu-chevron" aria-hidden="true">›</span>
-          {/if}
-        </button>
-      {/if}
-    {/each}
-    {#if openSub && items[openSub.index]?.submenu}
-      {#key openSub.index}
-        <ContextMenu
-          items={items[openSub.index].submenu ?? []}
-          x={openSub.x}
-          y={openSub.y}
-          flipX={openSub.flipX}
-          onpointerin={() => clearTimeout(hoverTimer)}
-          {onclose}
-        />
-      {/key}
+  {#snippet renderItem(item: MenuItem, i: number)}
+    {#if item.separator}
+      <div class="separator"></div>
+    {:else}
+      {@const emptySub = !!item.submenu && item.submenu.length === 0}
+      <button
+        class="menu-item"
+        class:disabled={item.disabled || emptySub}
+        class:danger={item.danger}
+        class:primary={item.primary}
+        class:open={openSub?.index === i}
+        onclick={(e) => handleItemClick(item, i, e.currentTarget)}
+        onmouseenter={(e) => hoverItem(item, i, e.currentTarget)}
+        role={item.checked !== undefined ? 'menuitemcheckbox' : 'menuitem'}
+        aria-checked={item.checked !== undefined ? item.checked : undefined}
+        aria-haspopup={item.submenu ? 'menu' : undefined}
+        aria-expanded={item.submenu ? openSub?.index === i : undefined}
+        disabled={item.disabled || emptySub}
+      >
+        {#if item.checked !== undefined}
+          <span class="menu-check" class:checked={item.checked} aria-hidden="true">{#if item.checked}✓{/if}</span>
+        {/if}
+        <span class="menu-label">{item.label}</span>
+        {#if item.shortcut}
+          <span class="menu-shortcut">{item.shortcut}</span>
+        {/if}
+        {#if item.submenu}
+          <span class="menu-chevron" aria-hidden="true">›</span>
+        {/if}
+      </button>
     {/if}
-  </div>
+  {/snippet}
+
+  {#if footer?.length}
+    <div class="menu-scroll">
+      {#each items as item, i}
+        {@render renderItem(item, i)}
+      {/each}
+    </div>
+    <div class="menu-footer">
+      {#each footer as item, i}
+        {@render renderItem(item, items.length + i)}
+      {/each}
+    </div>
+  {:else}
+    {#each items as item, i}
+      {@render renderItem(item, i)}
+    {/each}
+  {/if}
+  {#if openSub && items[openSub.index]?.submenu}
+    {#key openSub.index}
+      <ContextMenu
+        items={items[openSub.index].submenu ?? []}
+        footer={items[openSub.index].submenuFooter}
+        x={openSub.x}
+        y={openSub.y}
+        flipX={openSub.flipX}
+        onpointerin={() => clearTimeout(hoverTimer)}
+        {onclose}
+      />
+    {/key}
+  {/if}
+</div>
 
 <style>
   .context-menu {
@@ -275,9 +314,59 @@
     flex: 1;
   }
 
+  .context-menu.has-footer {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .menu-scroll {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  .menu-footer {
+    flex-shrink: 0;
+    border-top: 1px solid var(--bg-light);
+    margin-top: 4px;
+    padding-top: 4px;
+  }
+
+  .menu-check {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    margin-right: 8px;
+    flex-shrink: 0;
+    border-radius: 3px;
+    border: 1px solid var(--fg-dim);
+    background: var(--bg-dark);
+    font-size: 0.769rem;
+    line-height: 1;
+    color: transparent;
+  }
+
+  .menu-check.checked {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--bg-dark);
+    font-weight: 700;
+  }
+
   .menu-item.danger:not(:disabled) { color: var(--red); }
   .menu-item.danger:hover:not(:disabled) {
     background: color-mix(in srgb, var(--red) 18%, transparent);
+  }
+
+  .menu-item.primary:not(:disabled) {
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .menu-item.primary:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
   }
 
   .menu-item.open:not(:disabled) {

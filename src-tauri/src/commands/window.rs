@@ -153,7 +153,7 @@ pub fn duplicate_window(
             ws_ids.insert(ws.id.clone(), cloned.id.clone());
             new_win.workspaces.push(cloned);
         }
-        remint_mesh_groups(&mut new_win.workspaces);
+        remap_mesh_links(&mut new_win.workspaces, &ws_ids);
         remap_parents(&mut new_win.workspaces, &ws_ids);
 
         // Set active workspace to the cloned version of the source's active
@@ -278,7 +278,7 @@ pub struct MoveTargetWorkspace {
     /// Its mesh, for deciding whether moving a tab in changes who can message it
     /// (agent_requests.rs): a window cannot see another window's workspaces otherwise.
     pub bridge_all: bool,
-    pub mesh_group: Option<String>,
+    pub mesh_links: Vec<String>,
     /// It is a Hive's workspace: the media setup sheet scopes an MCP server to "Hive workspaces
     /// only" from Preferences (docs/hive-media.md §6), across every window.
     pub hive: bool,
@@ -305,7 +305,7 @@ pub fn list_move_targets(window: tauri::Window, state: State<'_, Arc<AppState>>)
                     id: ws.id.clone(),
                     name: ws.name.clone(),
                     bridge_all: ws.bridge_all,
-                    mesh_group: ws.mesh_group.clone(),
+                    mesh_links: ws.mesh_links.clone(),
                     hive: ws.hive.is_some(),
                 })
                 .collect(),
@@ -1246,15 +1246,19 @@ fn build_window_sync(app: &tauri::AppHandle, label: &str) -> Result<(), String> 
     Ok(())
 }
 
-/// A duplicated window's linked meshes get FRESH group ids, one per source group, so the
-/// copies link to each other but never to their sources — moving a copy back into the source
-/// window would otherwise rejoin it and put every role on that mesh twice.
-fn remint_mesh_groups(workspaces: &mut [Workspace]) {
-    let mut fresh: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+/// A duplicated window's linked meshes follow its copies: each linked peer that was copied is
+/// named by its new id; one that wasn't (a Hive or a workspace in another window) is dropped,
+/// so copies link only to each other and never to the source window.
+fn remap_mesh_links(workspaces: &mut [Workspace], ws_ids: &std::collections::HashMap<String, String>) {
     for ws in workspaces {
-        ws.mesh_group = ws.mesh_group.take().map(|g| {
-            fresh.entry(g).or_insert_with(|| uuid::Uuid::new_v4().to_string()).clone()
-        });
+        ws.mesh_group = None;
+        let mut seen = std::collections::HashSet::new();
+        ws.mesh_links = ws
+            .mesh_links
+            .iter()
+            .filter_map(|id| ws_ids.get(id).cloned())
+            .filter(|id| id != &ws.id && seen.insert(id.clone()))
+            .collect();
     }
 }
 
@@ -1470,10 +1474,11 @@ pub(crate) fn clone_workspace_with_id_mapping(
         bridge_all: ws.bridge_all,
         mailink_native: ws.mailink_native,
         mesh_topics: Vec::new(),
-        // Kept here; each caller decides. `duplicate_window` re-mints it per source group (its
-        // copies stay linked to each other, never to their sources); `duplicate_workspace`
-        // clears it, since a copy beside its source would put every role on the mesh twice.
-        mesh_group: ws.mesh_group.clone(),
+        // Kept here; each caller decides. `duplicate_window` remaps it through `ws_ids` (copies
+        // stay linked to each other, never to their sources); `duplicate_workspace` clears it,
+        // since a copy beside its source would put every role on the mesh twice.
+        mesh_group: None,
+        mesh_links: ws.mesh_links.clone(),
         // Kept: a duplicated workspace sits beside its source, under the same parent. A whole
         // duplicated window remaps it (`remap_parents`).
         parent_id: ws.parent_id.clone(),
@@ -1591,17 +1596,21 @@ mod clone_ids_tests {
     }
 
     #[test]
-    fn a_duplicated_window_remints_mesh_groups_per_source_group() {
+    fn a_duplicated_window_remaps_mesh_links_and_drops_uncopied() {
         let mut ws: Vec<Workspace> = (0..4).map(|i| Workspace::new(format!("w{i}"))).collect();
-        ws[0].mesh_group = Some("g1".to_string());
-        ws[1].mesh_group = Some("g1".to_string());
-        ws[2].mesh_group = Some("g2".to_string());
-        super::remint_mesh_groups(&mut ws);
-        let g = |i: usize| ws[i].mesh_group.clone();
-        assert!(g(0).is_some() && g(0) != Some("g1".to_string()), "never the source's group");
-        assert_eq!(g(0), g(1), "copies of one group stay linked to each other");
-        assert!(g(2).is_some() && g(2) != Some("g2".to_string()) && g(2) != g(0));
-        assert_eq!(g(3), None, "an unlinked workspace stays unlinked");
+        ws[0].mesh_links = vec!["old-1".to_string(), "old-left-behind".to_string()];
+        ws[1].mesh_links = vec!["old-0".to_string(), "old-2".to_string()];
+        ws[2].mesh_links = vec!["old-1".to_string()];
+        let ids = std::collections::HashMap::from([
+            ("old-0".to_string(), ws[0].id.clone()),
+            ("old-1".to_string(), ws[1].id.clone()),
+            ("old-2".to_string(), ws[2].id.clone()),
+        ]);
+        super::remap_mesh_links(&mut ws, &ids);
+        assert_eq!(ws[0].mesh_links, vec![ws[1].id.clone()], "copied peer remapped; uncopied dropped");
+        assert_eq!(ws[1].mesh_links, vec![ws[0].id.clone(), ws[2].id.clone()], "pairwise links preserved");
+        assert_eq!(ws[2].mesh_links, vec![ws[1].id.clone()]);
+        assert!(ws[3].mesh_links.is_empty(), "an unlinked workspace stays unlinked");
     }
 
     #[test]

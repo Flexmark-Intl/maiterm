@@ -63,6 +63,13 @@ export const MESH_ONBOARDED_VAR = 'meshOnboarded';
 export const MESH_FORMER_ROLES_VAR = 'meshFormerRoles';
 export const MESH_IDENTITY_VARS: readonly string[] = [MESH_ONBOARDED_VAR, MESH_FORMER_ROLES_VAR];
 
+export interface MeshTopicStore {
+  all(): MeshTopic[];
+  add(topic: MeshTopic): void;
+  remove(topicId: string): MeshTopic | null;
+  replace?(topics: MeshTopic[]): void;
+}
+
 export interface MeshRouterDeps {
   /** Current roster (the store derives this from workspace membership). */
   members(): MeshMember[];
@@ -70,6 +77,9 @@ export interface MeshRouterDeps {
   now(): string;
   /** Mint a stable topic id (injected for deterministic tests). */
   mintId(): string;
+  /** Optional shared topic store backing (used by agentMeshStore so overlapping pairwise
+   *  linked neighborhoods share one live MeshTopic object per topic id). */
+  topicStore?: MeshTopicStore;
 }
 
 export type RecipientResolution =
@@ -118,8 +128,18 @@ export function meshKnowsName(members: MeshMember[], name: string): boolean {
 }
 
 export function createMeshRouter(deps: MeshRouterDeps) {
-  // In-memory authoritative registry (seeded from persisted state via load()).
-  let topics: MeshTopic[] = [];
+  // In-memory authoritative registry (array-backed when standalone, or a shared pool view when
+  // `deps.topicStore` is provided by agentMeshStore).
+  let localTopics: MeshTopic[] = [];
+  const store: MeshTopicStore = deps.topicStore ?? {
+    all: () => localTopics,
+    add: (t) => { localTopics.push(t); },
+    remove: (id) => {
+      const i = localTopics.findIndex((t) => t.id === id);
+      return i === -1 ? null : localTopics.splice(i, 1)[0];
+    },
+    replace: (next) => { localTopics = next; },
+  };
 
   function rosterHint(): string {
     const names = deps.members().map((m) => `"${m.role}"`).join(', ');
@@ -223,7 +243,7 @@ export function createMeshRouter(deps: MeshRouterDeps) {
     if (!arg) {
       return { ok: false, error: 'topic is required: pass an existing topic id (see listTopics) or a short new label to start a thread.' };
     }
-    const byId = topics.find((t) => t.id === arg);
+    const byId = store.all().find((t) => t.id === arg);
     if (byId) {
       if (byId.state === 'complete') {
         return { ok: false, error: `Topic "${byId.label}" is complete — start a new topic to continue this line of work.` };
@@ -237,10 +257,10 @@ export function createMeshRouter(deps: MeshRouterDeps) {
     }
     const norm = normalizeLabel(arg);
     if (!norm) return { ok: false, error: 'topic label is empty after normalization.' };
-    const existing = topics.find((t) => t.state === 'open' && t.normalized_label === norm);
+    const existing = store.all().find((t) => t.state === 'open' && t.normalized_label === norm);
     if (existing) return { ok: true, topic: existing, created: false };
     const topic = makeTopic(arg, norm, senderTabId);
-    topics.push(topic);
+    store.add(topic);
     return { ok: true, topic, created: true };
   }
 
@@ -250,16 +270,16 @@ export function createMeshRouter(deps: MeshRouterDeps) {
     if (!arg) return { ok: false, error: 'label is required to start a topic.' };
     const norm = normalizeLabel(arg);
     if (!norm) return { ok: false, error: 'label is empty after normalization.' };
-    const existing = topics.find((t) => t.state === 'open' && t.normalized_label === norm);
+    const existing = store.all().find((t) => t.state === 'open' && t.normalized_label === norm);
     if (existing) return { ok: true, topic: existing, created: false };
     const topic = makeTopic(arg, norm, ownerTabId);
-    topics.push(topic);
+    store.add(topic);
     return { ok: true, topic, created: true };
   }
 
   /** Owner-or-human completes a topic. Idempotent. Returns participants to signal. */
   function completeTopic(byTabId: string | null, topicId: string, isHuman: boolean): CompleteResolution {
-    const topic = topics.find((t) => t.id === topicId);
+    const topic = store.all().find((t) => t.id === topicId);
     if (!topic) return { ok: false, error: `Topic not found: ${topicId}` };
     if (!isHuman && topic.owner_tab_id !== byTabId) {
       return { ok: false, error: `Only the topic owner — or the human — can complete "${topic.label}".` };
@@ -274,7 +294,7 @@ export function createMeshRouter(deps: MeshRouterDeps) {
 
   /** Add a tab to a topic's participant set. Returns true if it was newly added. */
   function recordParticipant(topicId: string, tabId: string): boolean {
-    const topic = topics.find((t) => t.id === topicId);
+    const topic = store.all().find((t) => t.id === topicId);
     if (!topic) return false;
     if (topic.participants.includes(tabId)) return false;
     topic.participants.push(tabId);
@@ -284,7 +304,7 @@ export function createMeshRouter(deps: MeshRouterDeps) {
 
   /** Increment a topic's turn counter (drives the soft cap + the map edge weight). */
   function bumpTurn(topicId: string): number {
-    const topic = topics.find((t) => t.id === topicId);
+    const topic = store.all().find((t) => t.id === topicId);
     if (!topic) return 0;
     topic.turn += 1;
     topic.updated_at = deps.now();
@@ -299,41 +319,42 @@ export function createMeshRouter(deps: MeshRouterDeps) {
   function sweep(nowMs: number, opts: { staleOpenMs: number; completedRetentionMs: number }): { autoCompleted: MeshTopic[]; expired: string[] } {
     const autoCompleted: MeshTopic[] = [];
     const expired: string[] = [];
-    const keep: MeshTopic[] = [];
-    for (const t of topics) {
+    for (const t of [...store.all()]) {
       const idleMs = nowMs - (Date.parse(t.updated_at) || nowMs);
       if (t.state === 'open' && idleMs > opts.staleOpenMs) {
         t.state = 'complete';
         t.updated_at = deps.now();
         autoCompleted.push(t);
-        keep.push(t);
       } else if (t.state === 'complete' && idleMs > opts.completedRetentionMs) {
-        expired.push(t.id);
-      } else {
-        keep.push(t);
+        if (store.remove(t.id)) expired.push(t.id);
       }
     }
-    topics = keep;
     return { autoCompleted, expired };
   }
 
   return {
     /** Seed the registry from persisted workspace state. */
     load(persisted: MeshTopic[]) {
-      topics = (persisted ?? []).map((t) => ({ ...t, participants: [...(t.participants ?? [])] }));
+      const next = (persisted ?? []).map((t) => ({ ...t, participants: [...(t.participants ?? [])] }));
+      if (store.replace) {
+        store.replace(next);
+      } else {
+        for (const t of [...store.all()]) store.remove(t.id);
+        for (const t of next) store.add(t);
+      }
     },
     /** Snapshot for persistence (caller flushes to the backend). */
     snapshot(): MeshTopic[] {
-      return topics.map((t) => ({ ...t, participants: [...t.participants] }));
+      return store.all().map((t) => ({ ...t, participants: [...t.participants] }));
     },
     all(): MeshTopic[] {
-      return topics;
+      return store.all();
     },
     open(): MeshTopic[] {
-      return topics.filter((t) => t.state === 'open');
+      return store.all().filter((t) => t.state === 'open');
     },
     get(id: string): MeshTopic | null {
-      return topics.find((t) => t.id === id) ?? null;
+      return store.all().find((t) => t.id === id) ?? null;
     },
     resolveRecipient,
     resolveTopicForSend,
@@ -344,21 +365,22 @@ export function createMeshRouter(deps: MeshRouterDeps) {
     sweep,
     /** Hard-delete a topic (human ✕ in the cockpit). Returns the removed topic, or null. */
     remove(topicId: string): MeshTopic | null {
-      const i = topics.findIndex((t) => t.id === topicId);
-      return i === -1 ? null : topics.splice(i, 1)[0];
+      return store.remove(topicId);
     },
     /** Hard-delete every completed topic (human "Clear done"). Returns the removed ids. */
     clearCompleted(): string[] {
-      const removed = topics.filter((t) => t.state === 'complete').map((t) => t.id);
-      if (removed.length) topics = topics.filter((t) => t.state !== 'complete');
+      const removed = store.all().filter((t) => t.state === 'complete').map((t) => t.id);
+      for (const id of removed) store.remove(id);
       return removed;
     },
     /** Drop topics owned by / participated in by tabs that no longer exist, keeping the
      *  registry from accreting dead threads. `liveTabIds` is the current member set. */
     pruneFor(liveTabIds: Set<string>) {
-      const before = topics.length;
-      topics = topics.filter((t) => liveTabIds.has(t.owner_tab_id) || t.participants.some((p) => liveTabIds.has(p)));
-      return before - topics.length;
+      const drop = store.all()
+        .filter((t) => !liveTabIds.has(t.owner_tab_id) && !t.participants.some((p) => liveTabIds.has(p)))
+        .map((t) => t.id);
+      for (const id of drop) store.remove(id);
+      return drop.length;
     },
   };
 }
