@@ -4,9 +4,10 @@
  *
  * `openReadOnlyDiff` is the agent's `showDiff` flow lifted out of `claudeCode.svelte.ts`: a
  * diff tab with an empty `request_id`, which no one answers and nothing blocks on.
- * `openGitDiff` feeds it from the Files tree: the base comes from `ftDiffBase` (Rust runs
- * `git cat-file` against the tree's root, so a root inside a larger repo and Windows paths
- * just work), the other side is the file as it is on disk now.
+ * `readGitDiff` reads what the Files tree feeds it, and opens nothing: the base comes from
+ * `ftDiffBase` (Rust runs `git cat-file` against the tree's root, so a root inside a larger
+ * repo and Windows paths just work), the other side is the working copy as it is now, read
+ * where it lives (on the ssh host for a remote root).
  */
 import type { DiffContext } from '$lib/tauri/types';
 import * as commands from '$lib/tauri/commands';
