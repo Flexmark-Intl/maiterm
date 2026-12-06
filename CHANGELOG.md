@@ -1,5 +1,18 @@
 # Changelog
 
+## v3.23.0
+
+The Files column's Changed view opens each file as its diff, and linked meshes now connect exactly the workspaces you pair.
+
+### Files column
+
+- **Clicking a file in the Changed view opens its Git diff against HEAD** (contributed by Bhushan Kumar). The diff acts like a file preview: a click replaces it, Enter or a double-click keeps it, and clicking a file whose diff is already open refreshes that diff instead of opening a second one. Images and other files Git can't compare as text open as the file. **Open to the Side** and the menu's **Open** still open the file itself.
+
+### Mesh workspaces
+
+- **Links are now between pairs of workspaces.** Linking A with B and B with C lets B's agents reach both, while A and C stay apart unless you link them too. Meshes you had already linked keep talking to each other exactly as before.
+- **Link several at once.** Right-click a workspace and choose **Mesh › Link mesh with ›** to tick every workspace it should reach, then **Apply**. An **Unlink** item sits just below it, the mesh cockpit has an unlink chip for each linked workspace, and hovering a linked workspace's icon in the sidebar lists what it's linked to.
+
 ## v3.22.1
 
 SSH tabs come back reliably after a restart, and moving a project keeps your tabs in order and your Antigravity conversations working.
