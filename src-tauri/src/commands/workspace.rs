@@ -2615,9 +2615,11 @@ pub fn set_workspace_bridge_all(
         workspace.bridge_all = enabled;
         if !enabled {
             workspace.mesh_links.clear();
-            for other in &mut win.workspaces {
-                if other.id != workspace_id {
-                    other.mesh_links.retain(|id| id != &workspace_id);
+            for w in &mut app_data.windows {
+                for other in &mut w.workspaces {
+                    if other.id != workspace_id {
+                        other.mesh_links.retain(|id| id != &workspace_id);
+                    }
                 }
             }
         }

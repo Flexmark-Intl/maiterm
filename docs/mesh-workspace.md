@@ -574,7 +574,7 @@ right-click menu on a workspace offers **Mesh › Link mesh with ›**, a multi-
 of every other non-Overlord, non-Hive workspace in this window (a plain workspace becomes a
 mesh when checked and applied), with a pinned **Apply** button that commits the exact diff in
 one atomic step. While linked, a quick **Unlink from …** / **Unlink all** item sits below it,
-and the cockpit shows per-peer unlink chips. The sidebar badge reads `MESH ⇄` on a linked
+and the cockpit shows per-peer unlink chips. The sidebar shows a linked-mesh icon on a linked
 workspace (hovering lists its linked peers).
 
 **Model.** `Workspace.mesh_links: Vec<String>` — explicit, symmetric, **non-transitive**
@@ -610,9 +610,9 @@ workspace cleans its id from other workspaces' `mesh_links`. A share file never 
   overlapping pairwise neighborhoods share a single live `MeshTopic` object (turn counts,
   participants and completion stay in lockstep), filtered per workspace by
   `isTopicVisibleToWorkspace` (own topics always visible; a linked neighbor's topic visible if
-  it includes a local participant or has no participants outside this neighborhood; a 2-hop
-  bridged topic visible only while a local tab participates and the shared hub remains linked
-  to both sides);
+  it includes a local participant or has no participants outside this neighborhood; a multi-hop
+  forwarded topic visible only while a local tab participates and a live chain of directly
+  linked participating workspaces connects it to the topic's home workspace);
 - the cockpit — status board grouped by workspace, graph, visible topics, per-peer unlink chips
   and an Unlink / Unlink all button.
 

@@ -90,9 +90,10 @@ async function moveTargets(): Promise<MoveTargetWindow[]> {
  *  them, sorted. Stored with the request and compared before it is carried out, so an approval
  *  covers exactly the agents the card named — an agent could otherwise move more tabs into a
  *  workspace (an ungated move) between the card and the click (review of ffb76a7f). */
-function snapshot(wss: Workspace[]): { workspaces: string[]; agents: string[] } {
+function snapshot(wss: Workspace[]): { workspaces: string[]; meshes: string[]; agents: string[] } {
   return {
     workspaces: wss.map((w) => w.id).sort(),
+    meshes: wss.filter((w) => w.bridge_all).map((w) => w.id).sort(),
     agents: wss.flatMap(agentTabs).map((t) => t.id).sort(),
   };
 }
@@ -101,10 +102,10 @@ function snapshot(wss: Workspace[]): { workspaces: string[]; agents: string[] } 
  *  come back with their keys sorted, so the two objects never stringify alike (review of
  *  02a18021). The arrays themselves were sorted when taken. */
 function sameSnapshot(stored: unknown, wss: Workspace[]): boolean {
-  const s = stored as { workspaces?: unknown; agents?: unknown } | null;
+  const s = stored as { workspaces?: unknown; meshes?: unknown; agents?: unknown } | null;
   const now = snapshot(wss);
   const same = (a: unknown, b: string[]) => Array.isArray(a) && a.length === b.length && a.every((x, i) => x === b[i]);
-  return !!s && same(s.workspaces, now.workspaces) && same(s.agents, now.agents);
+  return !!s && same(s.workspaces, now.workspaces) && same(s.meshes, now.meshes) && same(s.agents, now.agents);
 }
 
 const CHANGED = 'the meshes changed after it was asked (workspaces or agents moved); nothing was done, ask again';
@@ -711,7 +712,7 @@ async function execute(r: AgentRequest): Promise<string> {
       const withId = typeof r.args.with_workspace_id === 'string' && r.args.with_workspace_id ? r.args.with_workspace_id : undefined;
       if (withId) {
         const target = wsById(withId);
-        if (!target || !sameSnapshot(r.args.mesh, [ws, target])) throw new Error(CHANGED);
+        if (!target || !areWorkspacesMeshLinked(ws, target) || !sameSnapshot(r.args.mesh, [ws, target])) throw new Error(CHANGED);
         await agentMeshStore.unlinkMesh(ws.id, target.id);
         return `“${ws.name}” is unlinked from “${target.name}”`;
       }

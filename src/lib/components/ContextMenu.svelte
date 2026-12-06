@@ -260,7 +260,7 @@
       {@render renderItem(item, i)}
     {/each}
   {/if}
-  {#if openSub && items[openSub.index]?.submenu}
+  {#if openSub && items[openSub.index]?.submenu?.length && !items[openSub.index]?.disabled}
     {#key openSub.index}
       <ContextMenu
         items={items[openSub.index].submenu ?? []}

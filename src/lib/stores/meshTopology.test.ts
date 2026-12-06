@@ -77,6 +77,34 @@ describe('meshTopology (explicit pairwise non-transitive links)', () => {
     expect(isTopicVisibleToWorkspace(unlinkedAll[2], unlinkedAll, 'term', ['t-term', 't-soft', 't-link'], wsOf)).toBe(false);
   });
 
+  it('supports multi-hop participant chains (A — B — C — D) and ignores uninvolved cycle bridges', () => {
+    // 3-hop chain: A — B — C — D, with an uninvolved workspace E bridging A and D in a cycle.
+    const a = ws('a', true, ['b', 'e']);
+    const b = ws('b', true, ['a', 'c']);
+    const c = ws('c', true, ['b', 'd']);
+    const d = ws('d', true, ['c', 'e']);
+    const e = ws('e', true, ['a', 'd']);
+    const all = [a, b, c, d, e];
+    const wsOf = (tid: string) => ({ ta: 'a', tb: 'b', tc: 'c', td: 'd', te: 'e' }[tid] ?? null);
+
+    // A -> B -> C -> D: D can see and reply on A's topic while the participating chain is live.
+    expect(isTopicVisibleToWorkspace(d, all, 'a', ['ta', 'tb', 'tc', 'td'], wsOf)).toBe(true);
+    // Uninvolved workspace E does NOT see A's private topic with B/C/D.
+    expect(isTopicVisibleToWorkspace(e, all, 'a', ['ta', 'tb', 'tc', 'td'], wsOf)).toBe(false);
+
+    // If B unlinks from C, the participating chain A—B | C—D breaks: D must NOT remain visible
+    // through uninvolved workspace E.
+    const broken = [
+      ws('a', true, ['b', 'e']),
+      ws('b', true, ['a']),
+      ws('c', true, ['d']),
+      ws('d', true, ['c', 'e']),
+      ws('e', true, ['a', 'd']),
+    ];
+    expect(isTopicVisibleToWorkspace(broken[3], broken, 'a', ['ta', 'tb', 'tc', 'td'], wsOf)).toBe(false);
+    expect(isTopicVisibleToWorkspace(broken[2], broken, 'a', ['ta', 'tb', 'tc', 'td'], wsOf)).toBe(false);
+  });
+
   it('diffs mesh link selections accurately', () => {
     expect(diffMeshLinks(['a', 'b'], ['b', 'a'])).toEqual({ added: [], removed: [], unchanged: true });
     expect(diffMeshLinks(['a', 'b'], ['b', 'c', 'd'])).toEqual({

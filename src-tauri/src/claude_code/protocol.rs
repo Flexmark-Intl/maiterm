@@ -1205,7 +1205,7 @@ pub fn tool_list_response(gates: ToolGates) -> Value {
         },
         {
             "name": "moveTab",
-            "description": "Move a tab into another workspace, in this window or another. Organisation only, so it happens at once — unless it changes the tab's mesh (into, out of, or between meshes that aren't linked), which changes which agents can message it: then it files a request for the human instead." ,
+            "description": "Move a tab into another workspace, in this window or another. Organisation only, so it happens at once — unless it changes which agents can message the tab (into, out of, or between workspaces with different linked meshes): then it files a request for the human instead." ,
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -791,19 +791,23 @@
       dispatch(`Couldn't ${what}`, why, 'error');
     };
     const candidates = agentMeshStore.linkCandidates(workspaceId);
+    const candidateIds = new Set(candidates.map((c) => c.id));
     const currentIds = candidates.filter((c) => c.linked).map((c) => c.id);
-    const selected = meshLinkDraft?.workspaceId === workspaceId
+    const rawSelected = meshLinkDraft?.workspaceId === workspaceId
       ? meshLinkDraft.selected
       : new Set(currentIds);
+    // Intersect with live candidates so a workspace deleted, moved away or converted to a Hive
+    // while the menu is open cannot skew the Apply badge or fail the atomic update.
+    const selected = new Set([...rawSelected].filter((id) => candidateIds.has(id)));
     const diff = diffMeshLinks(currentIds, [...selected]);
     const toggle = (id: string) => {
-      const next = new Set(meshLinkDraft?.workspaceId === workspaceId ? meshLinkDraft.selected : currentIds);
+      const next = new Set(selected);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       meshLinkDraft = { workspaceId, selected: next };
     };
     const apply = () => {
-      const targetIds = [...(meshLinkDraft?.workspaceId === workspaceId ? meshLinkDraft.selected : currentIds)];
+      const targetIds = [...selected];
       meshLinkDraft = null;
       agentMeshStore.setMeshLinks(workspaceId, targetIds)
         .then((r) => { if ('error' in r) void fail('update mesh links', r.error); })

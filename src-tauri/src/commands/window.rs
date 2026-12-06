@@ -246,10 +246,21 @@ pub fn close_window(window: tauri::Window, state: State<'_, Arc<AppState>>) -> R
                 })
             })
             .collect();
+        let closed_ws_ids: std::collections::HashSet<String> = app_data.windows.iter()
+            .filter(|w| w.label == label)
+            .flat_map(|w| w.workspaces.iter().map(|ws| ws.id.clone()))
+            .collect();
         if let Some(win) = app_data.window(&label) {
             log_follow_ups_dropped(&win.workspaces, "closed with its window");
         }
         app_data.windows.retain(|w| w.label != label);
+        if !closed_ws_ids.is_empty() {
+            for w in &mut app_data.windows {
+                for ws in &mut w.workspaces {
+                    ws.mesh_links.retain(|id| !closed_ws_ids.contains(id));
+                }
+            }
+        }
         (app_data.clone(), orphan_ids)
     };
     let _ = state.scrollback_db.delete_many(&orphan_ids);

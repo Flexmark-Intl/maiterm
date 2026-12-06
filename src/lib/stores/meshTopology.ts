@@ -40,9 +40,10 @@ export function directLinkedWorkspaces<W extends MeshWorkspaceNode>(ws: W, all: 
  *    every participant lives inside `ws`'s direct neighborhood (e.g. a freshly started topic
  *    on the hub before narrowing to a third workspace). Private threads between the neighbor
  *    and a third workspace not linked to `ws` stay hidden from `ws`.
- *  - A 2-hop bridged topic (owned by `H`, bridged through a shared linked hub `B` that added
- *    a tab of `ws` as a participant) stays visible while `ws` has a participant AND some
- *    workspace directly linked to `ws` is still directly linked to `H`. */
+ *  - A multi-hop forwarded topic (owned by `homeWsId`, forwarded through one or more linked
+ *    intermediary workspaces that participate in the thread) stays visible to `ws` while `ws`
+ *    has a participant AND there is a live chain of directly linked participating workspaces
+ *    connecting `ws` to `homeWsId`. */
 export function isTopicVisibleToWorkspace<W extends MeshWorkspaceNode>(
   ws: W,
   all: readonly W[],
@@ -52,23 +53,40 @@ export function isTopicVisibleToWorkspace<W extends MeshWorkspaceNode>(
 ): boolean {
   if (!ws.bridge_all) return false;
   if (homeWsId === ws.id) return true;
-  const home = all.find((w) => w.id === homeWsId);
+  const byId = new Map(all.map((w) => [w.id, w]));
+  const home = byId.get(homeWsId);
   if (!home || !home.bridge_all) return false;
 
-  const neighborhood = meshNeighborhood(ws, all);
-  const neighborhoodIds = new Set(neighborhood.map((w) => w.id));
-  const hasLocalParticipant = participants.some((tid) => workspaceIdOfTab(tid) === ws.id);
+  const participantWsIds = new Set<string>();
+  for (const tid of participants) {
+    const pWs = workspaceIdOfTab(tid);
+    if (pWs) participantWsIds.add(pWs);
+  }
+  const hasLocalParticipant = participantWsIds.has(ws.id);
 
   if (areWorkspacesMeshLinked(ws, home)) {
     if (hasLocalParticipant) return true;
-    return participants.every((tid) => {
-      const pWs = workspaceIdOfTab(tid);
-      return pWs === null || neighborhoodIds.has(pWs);
-    });
+    const neighborhoodIds = new Set(meshNeighborhood(ws, all).map((w) => w.id));
+    return [...participantWsIds].every((pWs) => neighborhoodIds.has(pWs));
   }
 
   if (!hasLocalParticipant) return false;
-  return neighborhood.some((bridge) => bridge.id !== ws.id && areWorkspacesMeshLinked(bridge, home));
+  // BFS from `ws` to `home` stepping only through directly linked participating workspaces
+  // (so an uninvolved workspace in a cycle cannot keep a broken chain visible).
+  const visited = new Set<string>([ws.id]);
+  const queue: W[] = [ws];
+  while (queue.length > 0) {
+    const curr = queue.shift()!;
+    for (const next of all) {
+      if (visited.has(next.id)) continue;
+      if (!areWorkspacesMeshLinked(curr, next)) continue;
+      if (next.id === homeWsId) return true;
+      if (!participantWsIds.has(next.id)) continue;
+      visited.add(next.id);
+      queue.push(next);
+    }
+  }
+  return false;
 }
 
 /** Compute the added/removed workspace IDs when replacing `currentLinkedIds` with `nextIds`. */

@@ -343,12 +343,13 @@ function createAgentMeshStore() {
       }
     }
     for (const wsId of [...hydratedWorkspaces]) {
-      if (liveMeshIds.has(wsId)) continue;
-      hydratedWorkspaces.delete(wsId);
-      routers.delete(wsId);
-      for (const [tid, entry] of topicPool) {
-        if (entry.homeWsId === wsId) topicPool.delete(tid);
-      }
+      if (!liveMeshIds.has(wsId)) hydratedWorkspaces.delete(wsId);
+    }
+    for (const wsId of [...routers.keys()]) {
+      if (!liveMeshIds.has(wsId)) routers.delete(wsId);
+    }
+    for (const [tid, entry] of [...topicPool]) {
+      if (!liveMeshIds.has(entry.homeWsId)) topicPool.delete(tid);
     }
   }
 
