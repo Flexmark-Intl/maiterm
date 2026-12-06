@@ -102,16 +102,15 @@ function readFailure(raw: string): string {
  * one against empty on the right. Throws with git's reason (binary, too large, no repo), or
  * with the reason a file still on disk couldn't be read. `read` reads the working copy where
  * it is (a root on an ssh host reads it there); this computer's disk by default.
+ *
+ * It only READS, and opens nothing: the reads can be ssh round trips, so the caller checks
+ * the human hasn't moved on before it opens the result with `openReadOnlyDiff`.
  */
-export async function openGitDiff(
+export async function readGitDiff(
   target: { subId: number; abs: string; read?: (abs: string) => Promise<{ content: string }> },
   rel: string,
   ref: 'HEAD' | 'index' = 'HEAD',
-  afterTabId?: string | null,
-): Promise<{ id: string }> {
-  const ws = workspacesStore.activeWorkspace;
-  const pane = workspacesStore.activePane;
-  if (!ws || !pane) throw new Error('No active pane');
+): Promise<{ oldContent: string; newContent: string }> {
   const base = await commands.ftDiffBase(target.subId, rel, ref);
   let current = '';
   try {
@@ -123,13 +122,5 @@ export async function openGitDiff(
     const exists = await commands.ftStat(target.subId, rel).then(() => true, () => false);
     if (exists) throw new Error(readFailure(String(e)));
   }
-  return openReadOnlyDiff({
-    filePath: target.abs,
-    oldContent: base ?? '',
-    newContent: current,
-    tabName: gitDiffTabName(rel, ref),
-    workspaceId: ws.id,
-    paneId: pane.id,
-    afterTabId: afterTabId ?? pane.active_tab_id,
-  });
+  return { oldContent: base ?? '', newContent: current };
 }

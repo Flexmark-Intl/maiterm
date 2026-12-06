@@ -144,18 +144,27 @@
 >   hidden files off, a path with a dot segment is left out of them. The best hit takes focus
 >   (not selection); Enter opens it pinned.
 > - **The Changed lens** is toggled from the branch row only: the Lens bar arrives with the agent
->   lenses (phase 4). `openGitDiff({subId, abs}, rel, ref)` takes the subscription rather than a
->   place, and `ref` may be `'index'`; `openReadOnlyDiff` is the read-only flow it shares with
->   the agent's `showDiff`.
+>   lenses (phase 4). `readGitDiff({subId, abs, read}, rel, ref)` takes the subscription rather
+>   than a place, and `ref` may be `'index'`; it only reads (it was `openGitDiff` until
+>   2026-12-06), and `openReadOnlyDiff` opens the result, the read-only flow it shares with the
+>   agent's `showDiff`.
 > - **A file in the Changed lens opens as its diff against HEAD** (PR #5, 2026-12-06): click,
 >   Enter and Space open `compareWithHead`; "Open to the Side" and the menu's Open still open
 >   the file. The diff uses the pane's preview slot (§10.5): a click replaces the last preview
 >   (a diff, or a clean file preview), Enter or a double-click keeps it, and a file clicked in
 >   the tree replaces a diff preview. A diff of the same file already open in the pane is redone
 >   in its place, never opened twice (the menu's "Compare with HEAD" too). Calls run one at a
->   time, or a double-click's second call can't see the tab the first made; one still queued
->   when the tree or pane changed is dropped. A file git can't compare as text (an image, a
->   binary, one too large) opens as the file instead; the menu's "Compare with HEAD" says why.
+>   time, or a double-click's second call can't see the tab the first made. A file git can't
+>   compare as text (an image, a binary, one too large) opens as the file instead; the menu's
+>   "Compare with HEAD" says why.
+> - **Read, check, then act** (`compareOnce`): the click's tree, place and pane are taken at the
+>   click; both sides are read opening nothing; then one check that the click still holds; only
+>   then is the tab to replace chosen, from the pane as it is now, and the diff opened. A
+>   Changed-lens click the human moved on from (another pane, or the tree followed another tab)
+>   is dropped whole: no tab, no preview replaced, no focus taken. The menu's Compare with HEAD
+>   still opens in the pane it was asked from, or toasts if the tree moved. Three review rounds
+>   each found one more state read after an await before this shape: keep reads and actions
+>   apart.
 > - **`file_tree_git`** (§16, default on) is a Preferences toggle and applies to open trees at
 >   once: off clears every view's decorations.
 > - **Budgets measured** (release, this machine): a keystroke over 100k generated paths, worst of

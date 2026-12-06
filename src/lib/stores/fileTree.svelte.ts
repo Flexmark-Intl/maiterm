@@ -40,7 +40,8 @@ import type { DropTarget } from '$lib/filetree/dnd';
 import { relocateStore } from '$lib/stores/relocate.svelte';
 import { attachToComposer } from '$lib/components/terminal/ComposerDock.svelte';
 import { isMac, isWindows } from '$lib/utils/platform';
-import { gitDiffTabName, openGitDiff } from '$lib/utils/openGitDiff';
+import { gitDiffTabName, readGitDiff } from '$lib/utils/openGitDiff';
+import type { Pane, Workspace } from '$lib/tauri/types';
 import { relToAbs, lastSegment, tildePath } from '$lib/filetree/paths';
 import { activeFileOf, lookupIn, settleActiveFile, type ActiveFileTarget } from '$lib/filetree/activeFile';
 import { ledgerPathIs, onAnotherHost, remoteWithin, sameSshHost } from '$lib/filetree/remote';
@@ -613,31 +614,70 @@ function createFileTreeStore() {
    *  menu's "Compare with HEAD" asked for a diff, so it says why there isn't one. */
   let compareChain: Promise<void> = Promise.resolve();
   function compareWithHead(rel: string, mode: 'preview' | 'pin' = 'pin', orOpen = false): Promise<void> {
-    // What was clicked is read now: a queued call that finds the tree or the pane changed
-    // under it (the tree followed another tab) is dropped rather than read against the new one.
-    const at = { sub: subId, pane: workspacesStore.activePane?.id ?? null };
+    // The click's tree, place, workspace and pane, taken now (§ the docs note on the Changed
+    // lens): nothing after an await reads them from the store again, since the tree can
+    // follow another tab (a new root, another host) and the human can switch panes while git
+    // and an ssh read run.
+    const click: Click = {
+      rel, mode, orOpen,
+      abs: absOf(rel),
+      sub: subId,
+      remote: remoteOf(),
+      ws: workspacesStore.activeWorkspace,
+      pane: workspacesStore.activePane,
+    };
     compareChain = compareChain
-      .then(() => {
-        if (subId !== at.sub || (workspacesStore.activePane?.id ?? null) !== at.pane) return;
-        return compareOnce(rel, mode, orOpen);
-      })
+      .then(() => compareOnce(click))
       // One failed open must not stop every later one.
       .catch((e) => logError(`[files] compare ${rel}: ${e}`));
     return compareChain;
   }
 
-  /** The click's tree, pane and place are taken here, before the first await, and nothing
-   *  after an await reads them again from the store: the tree can follow another tab (a new
-   *  root, another host) and the human can switch panes while git and an ssh read run. */
-  async function compareOnce(rel: string, mode: 'preview' | 'pin', orOpen: boolean) {
-    const abs = absOf(rel);
-    const sub = subId;
-    const ws = workspacesStore.activeWorkspace;
-    const pane = workspacesStore.activePane;
+  interface Click {
+    rel: string;
+    mode: 'preview' | 'pin';
+    orOpen: boolean;
+    abs: string | null;
+    sub: number | null;
+    remote: { sshCommand: string } | null;
+    ws: Workspace | null;
+    pane: Pane | null;
+  }
+
+  /** Read first, opening nothing; then check once that the click still holds; then decide
+   *  and act on what is there NOW, with no slow await left (creating a tab is a local IPC
+   *  call). A Changed-lens click the human moved on from (another pane, or the tree followed
+   *  another tab) is dropped whole: no tab, no preview replaced, no focus taken. The menu's
+   *  Compare with HEAD was asked for, so it still opens in the pane it was asked from, or
+   *  says why not. A closed subscription can make the read itself wrong (its stat fails,
+   *  which reads as "file gone"), which is why a changed tree drops even a finished read. */
+  async function compareOnce(c: Click) {
+    const { rel, mode, orOpen, abs, sub, remote, ws, pane } = c;
     if (!abs || sub === null || !ws || !pane) return;
-    const remote = remoteOf();
+    const treeHeld = () => subId === sub;
+    const clickHeld = () => treeHeld() && (!orOpen || workspacesStore.activePane?.id === pane.id);
+    const moved = () => {
+      if (!orOpen) toastStore.addToast('Couldn’t compare with HEAD', 'The Files tree moved to another folder before the diff was read.', 'error');
+    };
+    if (!clickHeld()) return moved();
     const read = (a: string) => (remote ? commands.scpReadFile(remote.sshCommand, a) : commands.readFile(a));
-    const stillHere = () => subId === sub && workspacesStore.activePane?.id === pane.id;
+    let sides: { oldContent: string; newContent: string };
+    try {
+      sides = await readGitDiff({ subId: sub, abs, read }, rel, 'HEAD');
+    } catch (e) {
+      const why = e instanceof Error ? e.message : String(e);
+      if (!orOpen) {
+        toastStore.addToast('Couldn’t compare with HEAD', why, 'error');
+      } else if (clickHeld()) {
+        // openFile reads the tree and the active pane afresh, so only while they're the click's.
+        logInfo(`[files] ${rel} opens as a file: ${why}`);
+        await openFile(rel, mode, mode === 'preview');
+      }
+      return;
+    }
+    if (!clickHeld()) return moved();
+    // Decided only now, from the pane as it is after the read: the human may have closed,
+    // kept (double-clicked) or typed into a tab meanwhile.
     const name = gitDiffTabName(rel, 'HEAD');
     const same = pane.tabs.find(
       (t) => t.tab_type === 'diff' && !t.diff_context?.request_id && t.diff_context?.file_path === abs && t.diff_context?.tab_name === name,
@@ -654,27 +694,18 @@ function createFileTreeStore() {
     }
     // A redone diff stays a preview only if it was one and this open is a preview too.
     const asPreview = usePreview && (!same || isPreviewTab(same.id));
-    let tab: { id: string };
-    try {
-      tab = await openGitDiff({ subId: sub, abs, read }, rel, 'HEAD', replace);
-    } catch (e) {
-      const why = e instanceof Error ? e.message : String(e);
-      if (orOpen) {
-        // openFile reads the tree and the active pane afresh: only while they are still the
-        // click's, or it opens the same path under another root, or in another pane.
-        if (!stillHere()) return;
-        logInfo(`[files] ${rel} opens as a file: ${why}`);
-        await openFile(rel, mode, mode === 'preview');
-      } else {
-        toastStore.addToast('Couldn’t compare with HEAD', why, 'error');
-      }
-      return;
-    }
+    const tab = await openReadOnlyDiff({
+      filePath: abs,
+      ...sides,
+      tabName: name,
+      workspaceId: ws.id,
+      paneId: pane.id,
+      afterTabId: replace ?? pane.active_tab_id,
+    });
     pinPreview(replace ?? '');
-    // The diff was read across awaits (two ssh round trips on a remote root): a preview typed
-    // into meanwhile is kept, as a normal tab, rather than closed with its edits.
-    // Closed or moved to another pane meanwhile: leave it (deleteTab with a tab not in the
-    // pane would splice out the pane's last tab, the new diff).
+    // Looked up again across the tab-creating call: one typed into is kept as a normal tab
+    // rather than closed with its edits, and one closed or moved to another pane is left
+    // (deleteTab with a tab not in the pane would splice out the pane's last tab, the new diff).
     const loc = replace ? workspacesStore._locateTab(replace) : null;
     const typedInto = loc?.tab.tab_type === 'editor' && isEditorDirty(replace!);
     if (replace && loc?.paneId === pane.id && !typedInto) await workspacesStore.deleteTab(ws.id, pane.id, replace);
