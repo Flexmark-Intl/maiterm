@@ -46,6 +46,15 @@ pub const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
 pub const CLAUDE_RETENTION_DEFAULT_DAYS: u64 = 30;
 pub const RETENTION_SEED_DAYS: u64 = 500;
 const RETENTION_MAX_DAYS: u64 = 36_500;
+/// Claude's `autoCompactWindow`: how big the context may grow before Claude compacts it itself.
+/// Absent, Claude Code 2.1.335+ compacts a 1M-window model near 400k (measured 2026-12-06: the
+/// statusline's `used_percentage` is out of 400k, and 33 of 70 automatic compactions in three
+/// days fired at 360–379k). maiTerm's own default (seeded once, `seed_compact_window`) is the
+/// whole window, so the Overlord's checkpoint rules, not Claude's early cut, decide when.
+/// Claude caps it at the model's window and refuses less than 100k (its `OLt` bounds).
+pub const COMPACT_WINDOW_SEED: u64 = 1_000_000;
+const COMPACT_WINDOW_MIN: u64 = 100_000;
+const COMPACT_WINDOW_MAX: u64 = 10_000_000;
 
 /// Bypasses the server feature flag the advisor sits behind, which Claude doesn't fetch while
 /// telemetry is off (`DISABLE_TELEMETRY`, set by Deshittify). Written with `advisorModel` and
@@ -208,6 +217,18 @@ pub struct ClaudePart {
     pub model: Option<String>,
     pub effort: Vec<EffortRow>,
     pub retention_days: Option<String>,
+    /// Top-level `autoCompactWindow`, in tokens (None: Claude's own, ~400k on a 1M model).
+    pub compact_window: Option<String>,
+    /// `modelSettings.<model>.autoCompactWindow` entries (`/autocompact` saves there): each
+    /// replaces the top-level value for its model. Shown read-only.
+    pub compact_overrides: Vec<CompactOverride>,
+}
+
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+pub struct CompactOverride {
+    pub model_id: String,
+    /// Tokens, or "auto" (Claude's own window for that model).
+    pub value: String,
 }
 
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
@@ -304,7 +325,15 @@ fn claude_status(path: &Path) -> ClaudePart {
     part.flags_off = flags_off(&s);
     part.model = shown(s.get("model"));
     part.retention_days = shown(s.get("cleanupPeriodDays"));
+    part.compact_window = shown(s.get("autoCompactWindow"));
     let table = s.get("modelSettings").and_then(Value::as_object);
+    if let Some(t) = table {
+        for (id, entry) in t {
+            if let Some(v) = shown(entry.get("autoCompactWindow")) {
+                part.compact_overrides.push(CompactOverride { model_id: id.clone(), value: v });
+            }
+        }
+    }
     let level = |id: &str| table.and_then(|t| t.get(id)).and_then(|e| shown(e.get("effortLevel")));
     for (id, label) in CLAUDE_EFFORT_MODELS {
         part.effort.push(EffortRow { model_id: id.to_string(), label: Some(label.to_string()), level: level(id) });
@@ -430,7 +459,7 @@ fn one_of(value: &str, allowed: &[&str], what: &str) -> Result<(), String> {
 /// against what maiTerm offers. None: "the agent's default", the key absent. An unknown key is
 /// an error either way.
 ///
-/// Keys: Claude `advisor`, `model`, `effort:<model id>`, `retention`; Codex `model`, `effort`,
+/// Keys: Claude `advisor`, `model`, `effort:<model id>`, `retention`, `compact_window`; Codex `model`, `effort`,
 /// `reviewer`, `fullscreen`; Antigravity `agent_mode`, `show_thinking`, `queued_messages`.
 pub fn typed(runtime: Runtime, key: &str, value: Option<&str>) -> Result<Option<Value>, String> {
     match (runtime, key) {
@@ -444,6 +473,18 @@ pub fn typed(runtime: Runtime, key: &str, value: Option<&str>) -> Result<Option<
                     .filter(|d| (1..=RETENTION_MAX_DAYS).contains(d))
                     .map(|d| json!(d))
                     .ok_or_else(|| format!("Keep transcripts takes a whole number of days from 1 to {RETENTION_MAX_DAYS}"))
+            })
+            .transpose(),
+        (Runtime::Claude, "compact_window") => value
+            .map(|v| {
+                v.trim()
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|t| (COMPACT_WINDOW_MIN..=COMPACT_WINDOW_MAX).contains(t))
+                    .map(|t| json!(t))
+                    .ok_or_else(|| {
+                        format!("The compaction window takes a whole number of tokens from {COMPACT_WINDOW_MIN} to {COMPACT_WINDOW_MAX}")
+                    })
             })
             .transpose(),
         (Runtime::Claude, k) if k.starts_with("effort:") => {
@@ -486,6 +527,7 @@ fn claude_path(key: &str) -> Result<Vec<&str>, String> {
         "advisor" => vec!["advisorModel"],
         "model" => vec!["model"],
         "retention" => vec!["cleanupPeriodDays"],
+        "compact_window" => vec!["autoCompactWindow"],
         k => match k.strip_prefix("effort:") {
             Some(id) => vec!["modelSettings", id, "effortLevel"],
             None => return Err(format!("Unknown Claude setting {key:?}")),
@@ -674,6 +716,41 @@ pub fn seed_retention(p: &Paths) {
     }
 }
 
+fn seed_compact_id(claude: &Path) -> String {
+    format!("claude_compact_window {}", claude.display())
+}
+
+/// Let Claude's context grow to the model's whole window (`COMPACT_WINDOW_SEED`) instead of the
+/// ~400k Claude Code 2.1.335+ compacts at by default, once per settings file, only where nothing
+/// sets the top-level `autoCompactWindow` (Darryl, 2026-12-06: the Overlord's checkpoints
+/// compacted far better than Claude's forced cut). Settled as `seed_retention` is: a value
+/// already there is the user's, and once settled a change either way sticks. Local only: it
+/// ticks nothing, so hosts keep Claude's default until the human ticks the row, and the
+/// Overlord measures their sessions against the window they actually compact at.
+pub fn seed_compact_window(p: &Paths) {
+    let id = seed_compact_id(&p.claude);
+    if seeded(&p.seeded).contains(&id) || !dir_exists(&p.claude) {
+        return;
+    }
+    let result = edit_json(&p.claude, |s| {
+        if s.get("autoCompactWindow").is_some() {
+            return Ok(false);
+        }
+        Ok(put(s, "autoCompactWindow", Some(json!(COMPACT_WINDOW_SEED))))
+    });
+    match result {
+        Ok(wrote) => {
+            if wrote {
+                log::info!("Agent Defaults: Claude compacts at its whole window ({COMPACT_WINDOW_SEED} tokens) rather than its ~400k default");
+            }
+            if let Err(e) = mark_seeded(&p.seeded, &id) {
+                log::warn!("Agent Defaults: could not record the compaction window default as settled: {e}");
+            }
+        }
+        Err(e) => log::warn!("Agent Defaults: compaction window default not applied: {e}"),
+    }
+}
+
 // ─── Which settings maiTerm manages (and carries to SSH hosts) ──────────
 
 /// The human's choice of which settings maiTerm sets, here and on every bridged SSH host
@@ -773,6 +850,7 @@ fn local_value(p: &Paths, runtime: Runtime, key: &str) -> Result<Option<Value>, 
 fn carriable(runtime: Runtime, key: &str, v: &Value) -> bool {
     match (runtime, key) {
         (Runtime::Claude, "retention") => v.as_u64().is_some_and(|d| (1..=RETENTION_MAX_DAYS).contains(&d)),
+        (Runtime::Claude, "compact_window") => v.as_u64().is_some_and(|t| (COMPACT_WINDOW_MIN..=COMPACT_WINDOW_MAX).contains(&t)),
         (Runtime::Agy, "show_thinking") | (Runtime::Codex, "fullscreen") => v.is_boolean(),
         (Runtime::Codex, "reviewer") => v.as_str().is_some_and(|s| CODEX_REVIEWERS.contains(&s)),
         (Runtime::Codex, "model") => v.as_str().is_some_and(valid_codex_model),
@@ -1366,6 +1444,37 @@ mod tests {
         set(&q, Runtime::Claude, "retention", None).unwrap();
         seed_retention(&q);
         assert!(json_at(&q.claude).get("cleanupPeriodDays").is_none());
+    }
+
+    #[test]
+    fn the_compaction_window_is_seeded_to_the_whole_window_once() {
+        let (_h, p) = scratch();
+        write(&p.claude, r#"{"autoCompactWindow":400000}"#);
+        seed_compact_window(&p);
+        assert_eq!(json_at(&p.claude)["autoCompactWindow"], 400000, "the user's own value stays");
+
+        let (_h2, q) = scratch();
+        write(&q.claude, r#"{"model":"opus","modelSettings":{"claude-opus-5-5":{"autoCompactWindow":"auto"}}}"#);
+        seed_compact_window(&q);
+        assert_eq!(json_at(&q.claude)["autoCompactWindow"], COMPACT_WINDOW_SEED);
+        let part = claude_status(&q.claude);
+        assert_eq!(part.compact_window.as_deref(), Some("1000000"));
+        assert_eq!(part.compact_overrides, vec![CompactOverride { model_id: "claude-opus-5-5".into(), value: "auto".into() }]);
+        // Seeding retention is settled separately, and clearing the window back sticks.
+        seed_retention(&q);
+        set(&q, Runtime::Claude, "compact_window", None).unwrap();
+        seed_compact_window(&q);
+        assert!(json_at(&q.claude).get("autoCompactWindow").is_none());
+    }
+
+    #[test]
+    fn the_compaction_window_takes_whole_tokens_in_claudes_range() {
+        assert_eq!(typed(Runtime::Claude, "compact_window", Some("400000")).unwrap(), Some(json!(400000)));
+        for bad in ["99999", "auto", "1m", "-1", "10000001"] {
+            assert!(typed(Runtime::Claude, "compact_window", Some(bad)).is_err(), "{bad}");
+        }
+        assert!(carriable(Runtime::Claude, "compact_window", &json!(1_000_000)));
+        assert!(!carriable(Runtime::Claude, "compact_window", &json!("auto")));
     }
 
     // ─── Managed settings and SSH hosts ───

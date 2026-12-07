@@ -2640,6 +2640,10 @@ export interface AgentDefaultsClaude {
   model: string | null;
   effort: AgentDefaultsEffortRow[];
   retention_days: string | null;
+  /** Top-level `autoCompactWindow` in tokens; null: Claude's own (~400k on a 1M model). */
+  compact_window: string | null;
+  /** `modelSettings.<model>.autoCompactWindow` entries, which win for their model (read-only). */
+  compact_overrides: { model_id: string; value: string }[];
 }
 
 export interface AgentDefaultsCodex {

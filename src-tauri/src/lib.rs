@@ -464,13 +464,15 @@ pub fn run() {
             // state-loaded gate.
             if instance::global_write_refusal().is_none() {
                 commands::deshittify::seed_default_rules();
-                // Agent Defaults' one default of its own: Claude keeps transcripts 500 days.
+                // Agent Defaults' defaults of its own: Claude keeps transcripts 500 days, and
+                // compacts at its whole window rather than ~400k.
                 // No state-loaded gate: a first launch has no state file and must be seeded
                 // too, and the seed is settled per FILE, so a launch that picks the wrong one
                 // (state unreadable, accounts unknown) leaves the right one for the next.
                 let paths = agent_defaults::Paths::real(&app_state.app_data.read().preferences);
                 if let Some(p) = paths {
                     agent_defaults::seed_retention(&p);
+                    agent_defaults::seed_compact_window(&p);
                 }
             }
 

@@ -34,6 +34,15 @@
     { value: 'haiku', label: 'Haiku' },
   ];
   const CLAUDE_EFFORTS: Option[] = ['low', 'medium', 'high', 'xhigh'].map((v) => ({ value: v, label: v }));
+  /** Claude's `autoCompactWindow`, in tokens. Absent, Claude Code 2.1.335+ compacts a 1M model
+   *  near 400k; maiTerm sets the whole window once where nothing is set (agent_defaults.rs). */
+  const CLAUDE_COMPACT_WINDOWS: Option[] = [
+    { value: '1000000', label: 'Whole window (1M)' },
+    { value: '800000', label: '800k' },
+    { value: '600000', label: '600k' },
+    { value: '400000', label: '400k' },
+    { value: '200000', label: '200k' },
+  ];
   const CODEX_EFFORTS: Option[] = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((v) => ({ value: v, label: v }));
   const CODEX_REVIEWERS: Option[] = [
     { value: 'user', label: 'You (user)' },
@@ -396,6 +405,27 @@
                 {/if}
               {/each}
             </div>
+          </div>
+
+          <div class="row">
+            {@render tick('claude', 'compact_window', 'when Claude compacts on its own', c.error)}
+            <div class="text">
+              <span class="label">Compaction window</span>
+              <p class="hint">
+                How big a chat may grow before Claude compacts it itself. Unset, Claude compacts a
+                1M-context model near 400k. maiTerm sets the whole window once on this machine
+                where nothing is set, so the Overlord's checkpoints decide when to compact. With a
+                smaller window the Overlord checkpoints earlier to match.
+              </p>
+              {#if c.compact_overrides.length > 0}
+                <p class="hint">
+                  Set per model with <code>/autocompact</code>, which wins for that model:
+                  {c.compact_overrides.map((o) => `${o.model_id} ${o.value}`).join(', ')}.
+                </p>
+              {/if}
+              {@render drifted('claude', 'compact_window', c.compact_window, c.error)}
+            </div>
+            {@render choice('claude', 'compact_window', c.compact_window, CLAUDE_COMPACT_WINDOWS, locked('claude', 'compact_window', c.error), 'Claude compaction window')}
           </div>
 
           <div class="row">
