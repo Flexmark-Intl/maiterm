@@ -716,39 +716,54 @@ pub fn seed_retention(p: &Paths) {
     }
 }
 
-fn seed_compact_id(claude: &Path) -> String {
-    format!("claude_compact_window {}", claude.display())
-}
+/// Claude's advisor maiTerm turns on where none is set: the most capable one, since Claude refuses
+/// an advisor less capable than the main model.
+pub const ADVISOR_SEED: &str = "fable";
 
-/// Let Claude's context grow to the model's whole window (`COMPACT_WINDOW_SEED`) instead of the
-/// ~400k Claude Code 2.1.335+ compacts at by default, once per settings file, only where nothing
-/// sets the top-level `autoCompactWindow` (Darryl, 2026-12-06: the Overlord's checkpoints
-/// compacted far better than Claude's forced cut). Settled as `seed_retention` is: a value
-/// already there is the user's, and once settled a change either way sticks. Local only: it
-/// ticks nothing, so hosts keep Claude's default until the human ticks the row, and the
-/// Overlord measures their sessions against the window they actually compact at.
-pub fn seed_compact_window(p: &Paths) {
-    let id = seed_compact_id(&p.claude);
+/// Set one Claude setting to maiTerm's default once per settings file, only where the file has no
+/// `json_key` at all (any value there, even an empty one, is the user's), and TICK it, so every
+/// bridged SSH host gets it too (Darryl, 2026-12-07: the defaults he chose should be on, not merely
+/// offered). Settled as `seed_retention` is: once seeded or a value seen, never again, so an
+/// untick or a change either way sticks. An unreadable file is skipped and tried next launch.
+fn seed_ticked(p: &Paths, key: &str, json_key: &str, value: &str, what: &str) {
+    let id = format!("claude_{key} {}", p.claude.display());
     if seeded(&p.seeded).contains(&id) || !dir_exists(&p.claude) {
         return;
     }
-    let result = edit_json(&p.claude, |s| {
-        if s.get("autoCompactWindow").is_some() {
-            return Ok(false);
+    let absent = match read_json(&p.claude) {
+        Ok(s) => s.get(json_key).is_none(),
+        Err(e) => return log::warn!("Agent Defaults: {what} default not applied: {e}"),
+    };
+    if absent {
+        if let Err(e) = set(p, Runtime::Claude, key, Some(value)) {
+            return log::warn!("Agent Defaults: {what} default not applied: {e}");
         }
-        Ok(put(s, "autoCompactWindow", Some(json!(COMPACT_WINDOW_SEED))))
-    });
-    match result {
-        Ok(wrote) => {
-            if wrote {
-                log::info!("Agent Defaults: Claude compacts at its whole window ({COMPACT_WINDOW_SEED} tokens) rather than its ~400k default");
-            }
-            if let Err(e) = mark_seeded(&p.seeded, &id) {
-                log::warn!("Agent Defaults: could not record the compaction window default as settled: {e}");
-            }
+        log::info!("Agent Defaults: Claude {what} set to {value}");
+        let tick = managed_id(Runtime::Claude, key);
+        let v = typed(Runtime::Claude, key, Some(value)).ok().flatten().unwrap_or_else(|| json!(value));
+        if let Err(e) = edit_managed(&p.managed, |m| {
+            m.keys.entry(tick.clone()).or_insert_with(|| v.clone());
+        }) {
+            // Not fatal: the value is set here; only the hosts wait for the human's tick.
+            log::warn!("Agent Defaults: {what} set here but not ticked for SSH hosts: {e}");
         }
-        Err(e) => log::warn!("Agent Defaults: compaction window default not applied: {e}"),
     }
+    if let Err(e) = mark_seeded(&p.seeded, &id) {
+        log::warn!("Agent Defaults: could not record the {what} default as settled: {e}");
+    }
+}
+
+/// Let Claude's context grow to the model's whole window (`COMPACT_WINDOW_SEED`) instead of the
+/// ~400k Claude Code 2.1.335+ compacts at by default (Darryl, 2026-12-06: the Overlord's
+/// checkpoints compacted far better than Claude's forced cut). Only the top-level
+/// `autoCompactWindow` counts as set: a per-model `/autocompact` value still wins over it.
+pub fn seed_compact_window(p: &Paths) {
+    seed_ticked(p, "compact_window", "autoCompactWindow", &COMPACT_WINDOW_SEED.to_string(), "compaction window");
+}
+
+/// Turn Claude's advisor on (`ADVISOR_SEED`), with the flag bypass `set` writes beside it.
+pub fn seed_advisor(p: &Paths) {
+    seed_ticked(p, "advisor", "advisorModel", ADVISOR_SEED, "advisor");
 }
 
 // ─── Which settings maiTerm manages (and carries to SSH hosts) ──────────
@@ -1452,11 +1467,17 @@ mod tests {
         write(&p.claude, r#"{"autoCompactWindow":400000}"#);
         seed_compact_window(&p);
         assert_eq!(json_at(&p.claude)["autoCompactWindow"], 400000, "the user's own value stays");
+        assert!(load_managed(&p.managed).unwrap().keys.is_empty(), "and is not ticked for hosts");
 
         let (_h2, q) = scratch();
         write(&q.claude, r#"{"model":"opus","modelSettings":{"claude-opus-5-5":{"autoCompactWindow":"auto"}}}"#);
+        write(&q.managed, r#"{"enabled":true,"keys":{"claude.advisor":"fable"}}"#);
         seed_compact_window(&q);
         assert_eq!(json_at(&q.claude)["autoCompactWindow"], COMPACT_WINDOW_SEED);
+        let m = load_managed(&q.managed).unwrap();
+        assert_eq!(m.keys["claude.compact_window"], json!(COMPACT_WINDOW_SEED), "seeded = ticked, so hosts get it");
+        assert_eq!(m.keys["claude.advisor"], json!("fable"), "other ticks kept");
+        assert!(remote_script(&q).contains("autoCompactWindow"), "carried to hosts");
         let part = claude_status(&q.claude);
         assert_eq!(part.compact_window.as_deref(), Some("1000000"));
         assert_eq!(part.compact_overrides, vec![CompactOverride { model_id: "claude-opus-5-5".into(), value: "auto".into() }]);
@@ -1465,6 +1486,28 @@ mod tests {
         set(&q, Runtime::Claude, "compact_window", None).unwrap();
         seed_compact_window(&q);
         assert!(json_at(&q.claude).get("autoCompactWindow").is_none());
+    }
+
+    #[test]
+    fn the_advisor_is_turned_on_and_ticked_once_where_none_is_set() {
+        let (_h, p) = scratch();
+        write(&p.claude, r#"{"advisorModel":"opus"}"#);
+        seed_advisor(&p);
+        assert_eq!(json_at(&p.claude)["advisorModel"], "opus", "the user's own advisor stays");
+        assert!(load_managed(&p.managed).unwrap().keys.is_empty(), "and is not ticked");
+
+        let (_h2, q) = scratch();
+        write(&q.claude, "{}");
+        seed_advisor(&q);
+        let s = json_at(&q.claude);
+        assert_eq!(s["advisorModel"], ADVISOR_SEED);
+        assert_eq!(s["env"][ADVISOR_TOOL_ENV], "1", "with its flag bypass");
+        assert_eq!(load_managed(&q.managed).unwrap().keys["claude.advisor"], json!(ADVISOR_SEED));
+        assert!(remote_script(&q).contains("advisorModel"), "carried to hosts");
+        // Turned off by the human: stays off.
+        set(&q, Runtime::Claude, "advisor", None).unwrap();
+        seed_advisor(&q);
+        assert!(json_at(&q.claude).get("advisorModel").is_none());
     }
 
     #[test]

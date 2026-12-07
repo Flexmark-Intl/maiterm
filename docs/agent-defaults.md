@@ -146,18 +146,22 @@ CLIs, and a wrong key is silently ignored.
 
 ## 4. Defaults maiTerm applies itself
 
-**Compaction window: 1,000,000 tokens** (Darryl, 2026-12-06), seeded exactly as retention below
-(`seed_compact_window`, marker `claude_compact_window <path>`): only where the top-level
-`autoCompactWindow` is absent, once per file, local only. Hosts keep Claude's ~400k until the
-human ticks the row, and the Overlord measures their sessions against it.
+**Compaction window: 1,000,000 tokens** (Darryl, 2026-12-06) and **advisor: Fable** (2026-12-07,
+the most capable, since Claude refuses an advisor weaker than the main model; written with its flag
+bypass). Both go through `seed_ticked` (`seed_compact_window`, `seed_advisor`; markers
+`claude_compact_window <path>`, `claude_advisor <path>`): once per file, only where the key
+(top-level `autoCompactWindow`, `advisorModel`) is ABSENT, and **the row is TICKED** with that
+value, so every bridged SSH host gets it too (Darryl: "I wanted the agent default to be 1M", the
+row having come up unticked). A value the user set is neither changed nor ticked; once settled an
+untick or a change sticks.
 
 **Keep transcripts: 500 days**, applied once per Claude settings FILE (marker lines in
 `~/.maiterm/agent-defaults-seeded`, `claude_retention <path>`), at every launch until settled,
 first launch included: only when `cleanupPeriodDays` is ABSENT. A value the user already set
 (Darryl's 548) is a choice and is left alone; once seeded, a change in either direction sticks. An
 unreadable file, a link to a missing file, or no Claude folder yet leaves it unsettled, to be tried
-next launch. Nothing else in this section is applied without the human choosing it. The seed
-is local only: it ticks nothing, so it never reaches a host.
+next launch. Nothing else in this section is applied without the human choosing it. The
+retention seed is local only: it ticks nothing, so it never reaches a host.
 
 ## 5. UI
 
@@ -166,7 +170,7 @@ Antigravity. A part whose CLI isn't installed is shown collapsed with "not insta
 values can still be set (they wait in the file). Each control shows the on-disk value, with
 "Agent's default" for absent. Each row has a tick (§2): unticked, its control is read-only.
 One section switch, "maiTerm sets the ticked settings"; off, maiTerm sets none of them (the
-one-time retention seed of §4 is not a ticked setting and runs either way). A line under the
+one-time seeds of §4 still write locally either way). A line under the
 section says a change reaches connected SSH hosts straight away (§2.1) and an agent already
 running picks it up when it restarts.
 

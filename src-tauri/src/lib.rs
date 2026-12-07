@@ -473,6 +473,7 @@ pub fn run() {
                 if let Some(p) = paths {
                     agent_defaults::seed_retention(&p);
                     agent_defaults::seed_compact_window(&p);
+                    agent_defaults::seed_advisor(&p);
                 }
             }
 
