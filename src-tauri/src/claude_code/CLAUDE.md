@@ -488,9 +488,13 @@ the session id and the subagent's `agent_id` (gate.rs keys on both). PreModelSwi
 is returned as the mod's own result, and so is PreCompact's block: an `auto` compaction is sent
 with `&prepare=1`, and when its window takes it over as Claude's idle compaction (`prepare_before_idle_compaction`,
 docs/overlord.md §7) the reply becomes `{ block }`. Anything else lets the compaction go ahead. The mod's Stop also carries `maiterm_context: { model,
-window }` from `$.session.usage()`: the only source of a Claude session's context window since
-2.1.311 dropped `[1m]` from model ids (`transcript::record_claude_window`, read by the phone's
-and the Overlord's context gauges while the transcript names that model). A Claude Code too old for mods ignores the variable, so
+window, compact_window }`: `window` from `$.session.usage()`, the only source of a Claude
+session's context window since 2.1.311 dropped `[1m]` from model ids
+(`transcript::record_claude_window`, read by the phone's and the Overlord's context gauges while
+the transcript names that model), and `compact_window` from `$.settings.read()` + the env var,
+where Claude compacts on its own (tokens, or `"auto"`: Claude's ~400k), which the Overlord
+measures against (docs/overlord.md §4.05). SessionStart carries the same object, so a resumed
+idle session is measured right (`transcript::record_mod_context` reads both). A Claude Code too old for mods ignores the variable, so
 its tabs run on the settings hooks exactly as before. That fallback is why both paths exist.
 Verified end to end against a dev instance: one event per hook, each naming its tab, every
 anonymous copy dropped, and the priming delivered once.

@@ -578,6 +578,21 @@ receives Claude's status line at all, so there is nothing to reconcile with it a
 dependency on the user having configured one — advice framed as "status line normally,
 transcript on compaction" doesn't apply here; the transcript is the only source.
 
+**The denominator is where Claude compacts, not the model window (2026-12-06).** Claude Code
+2.1.335+ compacts a 1M-context session at its auto-compact window, ~400k unless
+`autoCompactWindow` (or `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, or a per-model `/autocompact`) says
+otherwise, and its status line's `used_percentage` is out of that window. Measured against 1M,
+the 55% rule (550k) never fired and the 35% one (350k) fired ~15k before Claude's own cut. So
+the maiterm-tab mod reports the configured window with `maiterm_context` (`compact_window`: tokens
+or `"auto"`, read as Claude resolves it, at SessionStart and every Stop), and
+`overlord_tab_facts` divides by `Compaction::ceiling` (`transcript.rs`): the configured size
+capped at the model window, or `CLAUDE_DEFAULT_COMPACT_WINDOW` (400k) for "auto". `context_limit`
+on the Overlord's facts is that ceiling; the phone's gauge (`build_meta`) keeps the model window.
+No report (no mod, an older Claude, before the first SessionStart after a maiTerm restart) keeps
+the model window. Agent Defaults sets `autoCompactWindow` to the whole window once per machine
+(docs/agent-defaults.md §4), so on the human's own sessions the rules fire as the table below
+says; a host left on Claude's default is measured against 400k (35% = 140k, 55% = 220k).
+
 Two readings, newest wins, which the reverse scan gives for free:
 
 - an assistant turn's `message.usage` (`input_tokens + cache_read + cache_creation`);
@@ -911,7 +926,8 @@ wrote 24, and `/compact` went from 359,037 to 5,320.
 | `checkpoint_busy_agent` | busy or idle | 55% and 130k tokens | 130k | 137.5k | 550k |
 
 - **The floor** is why a percentage isn't enough. Claude auto-compacts at about 167k on a
-  small window (p10 167,041, p90 175,563) and about 1M on a 1M one, so 130k leaves room for
+  small window (p10 167,041, p90 175,563) and about 1M on a 1M one whose compaction window is
+  the whole window (§4.05: Claude's own default is ~400k, and the percentages follow it), so 130k leaves room for
   the prep turn, about 37k. 35% is a judgment call rather than a computed optimum: a smaller
   context costs less per call, but the model leaves out rework after a compaction.
 - **`min_tokens` is a field, not a new condition.** A new serde variant makes an older build

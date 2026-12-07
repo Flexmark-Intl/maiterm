@@ -725,6 +725,12 @@ pub struct SessionMeta {
     /// (`model_context_window`); a Claude session has it once its mod has reported it for the
     /// model the transcript names. `None` otherwise — the caller derives it from the model id.
     pub context_window: Option<u64>,
+    /// Where Claude compacts this session on its own, as its maiterm-tab mod read the settings
+    /// (`record_mod_context`). Not the model window: since Claude Code 2.1.335 a 1M session
+    /// compacts near 400k unless `autoCompactWindow` says otherwise, and the Overlord's
+    /// checkpoints must come before that. `None`: not reported (another runtime, no mod, an
+    /// older Claude), and the model window is the ceiling.
+    pub compaction: Option<Compaction>,
     /// Reasoning-effort level from the last assistant turn (Claude: low/medium/high/xhigh/max —
     /// a top-level `effort` field on each JSONL entry). `None` for a model with no effort param,
     /// an older transcript that predates the field, or a non-Claude runtime.
@@ -754,7 +760,66 @@ fn session_meta(session_id: &str) -> Option<SessionMeta> {
     let path = locate_jsonl(session_id)?;
     let mut meta = tail_facts(&path, claude_tail_facts).meta?;
     meta.context_window = meta.model_id.as_deref().and_then(|m| reported_window(session_id, m));
+    meta.compaction = REPORTED_COMPACTION.get().and_then(|m| m.lock().ok()?.get(session_id).copied());
     Some(meta)
+}
+
+/// Where a Claude session compacts itself (`SessionMeta::compaction`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compaction {
+    /// `autoCompactWindow` (or its env var) names a size, in tokens. Claude caps it at the model
+    /// window.
+    Tokens(u64),
+    /// Nothing sets one, or it says "auto": Claude's own size for the model.
+    ClaudeDefault,
+}
+
+/// Claude Code 2.1.335+'s own auto-compact window for a 1M-context model, when nothing sets one
+/// (measured 2026-12-06 on claude-sonnet-5-5: the statusline counts 65k as 16%, and most
+/// automatic compactions in three days of transcripts fired at 360–379k). Claude serves this per
+/// model and may change it; a wrong guess here errs early or late by the difference, so a
+/// session whose settings name a size is never guessed.
+pub const CLAUDE_DEFAULT_COMPACT_WINDOW: u64 = 400_000;
+
+impl Compaction {
+    /// The context size Claude compacts at for a session on a `window`-token model, as the
+    /// statusline's `used_percentage` divides by it.
+    pub fn ceiling(self, window: u64) -> u64 {
+        match self {
+            Compaction::Tokens(t) => t.min(window),
+            Compaction::ClaudeDefault => CLAUDE_DEFAULT_COMPACT_WINDOW.min(window),
+        }
+    }
+}
+
+/// The compaction window each session's mod last reported. In memory: after a restart it is
+/// unknown until the session's `SessionStart` (sent on every resume) or next Stop.
+static REPORTED_COMPACTION: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Compaction>>> =
+    std::sync::OnceLock::new();
+
+/// Record what the maiterm-tab mod's `maiterm_context` says about a session (sent with each Stop
+/// and with SessionStart): the window Claude Code sizes the model at, and where it compacts.
+pub fn record_mod_context(session_id: &str, event: &serde_json::Value) {
+    let Some(ctx) = event.get("maiterm_context") else { return };
+    let model = ctx.get("model").and_then(|v| v.as_str()).unwrap_or("");
+    if let Some(window) = ctx.get("window").and_then(|v| v.as_u64()) {
+        record_claude_window(session_id, model, window);
+    }
+    let compaction = match ctx.get("compact_window") {
+        Some(v) if v.as_str() == Some("auto") => Compaction::ClaudeDefault,
+        Some(v) => match v.as_f64().filter(|t| t.is_finite() && *t > 0.0) {
+            Some(t) => Compaction::Tokens(t.round() as u64),
+            None => return,
+        },
+        None => return,
+    };
+    if session_id.is_empty() {
+        return;
+    }
+    let map = REPORTED_COMPACTION.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(mut m) = map.lock() {
+        m.insert(session_id.to_string(), compaction);
+    }
 }
 
 /// The context window Claude Code reported for each session, with the model it was reported for.
@@ -1321,7 +1386,7 @@ fn claude_meta_from_tail(tail: &str) -> Option<SessionMeta> {
         }
     }
 
-    Some(SessionMeta { model_id, context_tokens: context_tokens?, context_window: None, effort })
+    Some(SessionMeta { model_id, context_tokens: context_tokens?, context_window: None, compaction: None, effort })
 }
 
 /// Extract the most recent valid maiTerm tab id echoed by hook priming (`Your maiTerm tab ID is
@@ -1828,7 +1893,7 @@ fn codex_meta_from_tail(tail: &str) -> Option<SessionMeta> {
     }
     let (context_tokens, context_window) = tokens?;
     // Codex rollouts don't carry a Claude-style effort level; effort stays Claude-only.
-    Some(SessionMeta { model_id, context_tokens, context_window, effort: None })
+    Some(SessionMeta { model_id, context_tokens, context_window, compaction: None, effort: None })
 }
 
 /// Unix-ms timestamp of the last REAL turn in a codex rollout — mirrors
@@ -2269,6 +2334,7 @@ fn agy_meta_from_tail(tail: &str) -> Option<SessionMeta> {
         model_id,
         context_tokens,
         context_window,
+        compaction: None,
         effort,
     })
 }
@@ -3373,6 +3439,30 @@ mod tests {
         // Nothing usable is never recorded.
         record_claude_window("rw-empty", "claude-sonnet-5-5", 0);
         assert_eq!(reported_window("rw-empty", "claude-sonnet-5-5"), None);
+    }
+
+    #[test]
+    fn the_mods_context_says_where_claude_compacts() {
+        let compaction = |sid: &str| REPORTED_COMPACTION.get().and_then(|m| m.lock().ok()?.get(sid).copied());
+        // A session start: no usage yet, only the settings.
+        record_mod_context("cw-a", &serde_json::json!({ "maiterm_context": { "model": "claude-sonnet-5-5", "compact_window": "auto" } }));
+        assert_eq!(compaction("cw-a"), Some(Compaction::ClaudeDefault));
+        assert_eq!(reported_window("cw-a", "claude-sonnet-5-5"), None);
+        // A turn end: the window and a configured size.
+        record_mod_context(
+            "cw-a",
+            &serde_json::json!({ "maiterm_context": { "model": "claude-sonnet-5-5", "window": 1_000_000, "compact_window": 1_000_000 } }),
+        );
+        assert_eq!(compaction("cw-a"), Some(Compaction::Tokens(1_000_000)));
+        assert_eq!(reported_window("cw-a", "claude-sonnet-5-5"), Some(1_000_000));
+        // An older mod sends no compaction: nothing is guessed.
+        record_mod_context("cw-b", &serde_json::json!({ "maiterm_context": { "model": "m", "window": 200_000 } }));
+        assert_eq!(compaction("cw-b"), None);
+
+        assert_eq!(Compaction::ClaudeDefault.ceiling(1_000_000), 400_000);
+        assert_eq!(Compaction::ClaudeDefault.ceiling(200_000), 200_000);
+        assert_eq!(Compaction::Tokens(600_000).ceiling(1_000_000), 600_000);
+        assert_eq!(Compaction::Tokens(2_000_000).ceiling(1_000_000), 1_000_000);
     }
 
     #[test]

@@ -6665,6 +6665,10 @@ async fn hooks_handler(
 
     match normalize_hook_event(runtime, hook_event_name, &event) {
         HookPhase::SessionStart => {
+            // The mod sends where this session compacts at its start too: a resumed session
+            // that sits idle would otherwise be measured against the model window until its
+            // first turn ends.
+            crate::mailink::transcript::record_mod_context(&session_id, &event);
             let tab_id = tab_id_from_param.clone().unwrap_or_default();
             let cwd = event.get("cwd").and_then(|v| v.as_str()).map(String::from);
             let model = event.get("model").and_then(|v| v.as_str()).map(String::from);
@@ -7041,15 +7045,9 @@ async fn hooks_handler(
             .or(tab_id_from_param);
 
             // The maiterm-tab mod's copy says how big Claude Code sizes this session's window
-            // (model ids stopped saying so in 2.1.311); the context gauges read it from here.
-            if let Some(ctx) = event.get("maiterm_context") {
-                if let (Some(model), Some(window)) = (
-                    ctx.get("model").and_then(|v| v.as_str()),
-                    ctx.get("window").and_then(|v| v.as_u64()),
-                ) {
-                    crate::mailink::transcript::record_claude_window(&session_id, model, window);
-                }
-            }
+            // (model ids stopped saying so in 2.1.311) and where it compacts on its own; the
+            // context gauges and the Overlord read them from here.
+            crate::mailink::transcript::record_mod_context(&session_id, &event);
 
             // Update session state to stopped + clear tool
             let mut subagent_gate = false;

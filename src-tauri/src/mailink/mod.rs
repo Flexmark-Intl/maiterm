@@ -6728,9 +6728,14 @@ pub(crate) fn overlord_tab_facts(app: &AppState, tab_id: &str) -> Option<Value> 
     });
     if let Some(meta) = transcript::meta_for(rt, &sid) {
         let model_id = meta.model_id.as_deref().unwrap_or("");
-        let limit = meta
+        let window = meta
             .context_window
             .unwrap_or_else(|| context_limit_for(model_id, meta.context_tokens));
+        // The Overlord measures against where Claude compacts on its own, not the model window:
+        // a 1M session compacts near 400k by default (Claude Code 2.1.335+), and a 55% rule
+        // read against 1M would never fire before it. The phone's gauge (`build_meta`) keeps
+        // the model window.
+        let limit = meta.compaction.map_or(window, |c| c.ceiling(window));
         let pct = ((meta.context_tokens as f64 / limit as f64) * 100.0)
             .round()
             .clamp(0.0, 100.0) as u64;

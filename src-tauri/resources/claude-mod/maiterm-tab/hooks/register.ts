@@ -265,17 +265,68 @@ async function authEnvCheck($: EngineInterface): Promise<Record<string, unknown>
   }
 }
 
-// `{ maiterm_context: { model, window } }` for the session's current model, or nothing when Claude
-// can't say. The model rides along so maiTerm applies the window only while the transcript still
-// names that model: a `/model` switch otherwise leaves the old window on the new one until a turn ends.
+// `{ maiterm_context: { model, window?, compact_window? } }` for the session's current model, or
+// nothing when Claude can't say. The model rides along so maiTerm applies the window only while
+// the transcript still names that model: a `/model` switch otherwise leaves the old window on the
+// new one until a turn ends.
+//
+// `window` is the MODEL's window (1M), which is not where Claude compacts: since 2.1.335 Claude
+// compacts at its auto-compact window (~400k on a 1M model unless set), and the Overlord's
+// checkpoint rules must measure against that one. Claude's mod API doesn't expose it, so
+// `compact_window` is what the settings configure, read as Claude resolves it: the env var, then
+// the model's `modelSettings` entry (where `/autocompact` saves), then the top-level setting.
+// A number is tokens; "auto" is Claude's own size, which maiTerm fills in. Sent at session start
+// too, so a resumed session that sits idle is measured right before its first turn ends.
 async function contextOf($: EngineInterface): Promise<Record<string, unknown>> {
+  let model: unknown
   try {
-    const [model, usage] = await Promise.all([$.session.model(), $.session.usage()])
-    const window = usage?.context?.window
-    if (typeof model !== 'string' || !model || typeof window !== 'number' || window <= 0) return {}
-    return { maiterm_context: { model, window } }
+    model = await $.session.model()
   } catch {
     return {}
+  }
+  if (typeof model !== 'string' || !model) return {}
+  const ctx: Record<string, unknown> = { model }
+  try {
+    const window = (await $.session.usage())?.context?.window
+    if (typeof window === 'number' && window > 0) ctx.window = window
+  } catch {
+    // No usage yet (a session start): the compaction window still says something.
+  }
+  const compact = await compactWindowOf($, model)
+  if (compact !== undefined) ctx.compact_window = compact
+  return ctx.window === undefined && ctx.compact_window === undefined ? {} : { maiterm_context: ctx }
+}
+
+// Claude's own reading of CLAUDE_CODE_AUTO_COMPACT_WINDOW: "400000", "400k", "1m"; under its
+// 100k minimum it uses 100k; anything else it ignores.
+function envWindow(raw: string | undefined): number | undefined {
+  const m = /^\s*(\d+(?:\.\d+)?)\s*([kKmM])?\s*$/.exec(raw ?? '')
+  if (!m) return undefined
+  const n = Number.parseFloat(m[1]) * (m[2] ? (m[2].toLowerCase() === 'k' ? 1_000 : 1_000_000) : 1)
+  return Number.isFinite(n) && n > 0 ? Math.max(100_000, Math.round(n)) : undefined
+}
+
+function settingWindow(v: unknown): number | 'auto' | undefined {
+  if (v === 'auto') return 'auto'
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : undefined
+}
+
+// Undefined when the settings can't be read (an older Claude): maiTerm then keeps the model window.
+async function compactWindowOf($: EngineInterface, model: string): Promise<number | 'auto' | undefined> {
+  try {
+    const env = envWindow(await $.env.get('CLAUDE_CODE_AUTO_COMPACT_WINDOW'))
+    if (env !== undefined) return env
+    const settings = (await $.settings.read()) as Record<string, unknown> | undefined
+    if (!settings || typeof settings !== 'object') return undefined
+    // Keyed by the canonical model name, which also matches its `[1m]` spelling.
+    const bare = model.replace('[1m]', '')
+    const perModel = settings.modelSettings as Record<string, Record<string, unknown> | undefined> | undefined
+    const entry = perModel?.[model] ?? perModel?.[bare]
+    const own = settingWindow(entry?.autoCompactWindow)
+    if (own !== undefined) return own
+    return settingWindow(settings.autoCompactWindow) ?? 'auto'
+  } catch {
+    return undefined
   }
 }
 
@@ -323,7 +374,7 @@ export const register: Register = on => {
     if (inboxRunning) await $.env.set('MAITERM_MOD_SESSION', e.session_id)
     // The server's reply is the session's standing instructions: the tab and session ids and
     // whatever this tab's features need (the Overlord, tasks, the stack, follow-ups).
-    const priming = await send($, to, { ...e, ...(await authEnvCheck($)) }, '&prime=1')
+    const priming = await send($, to, { ...e, ...(await authEnvCheck($)), ...(await contextOf($)) }, '&prime=1')
     const result = await next(e)
     if (!priming) return result
     return { ...result, additionalContext: [...(result.additionalContext ?? []), priming] }

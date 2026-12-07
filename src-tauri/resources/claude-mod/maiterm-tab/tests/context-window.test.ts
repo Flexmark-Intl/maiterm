@@ -4,8 +4,8 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 // A maiTerm tab whose session Claude Code sizes at `window` (undefined: usage can't say).
-function tab(on: On, posted: Record<string, unknown>[], window: number | undefined) {
-  mock.env(on, { MAITERM_TAB_ID: 'tab-1', MAITERM_PORT: '1', MAITERM_AUTH: 'x' })
+function tab(on: On, posted: Record<string, unknown>[], window: number | undefined, env: Record<string, string> = {}) {
+  mock.env(on, { MAITERM_TAB_ID: 'tab-1', MAITERM_PORT: '1', MAITERM_AUTH: 'x', ...env })
   on('env.set', () => ({ value: undefined }))
   on('session.version', () => ({ value: { version: '2.1.312' } }))
   on('session.id', () => ({ value: 'session-1' }))
@@ -41,4 +41,43 @@ test('a turn end Claude Code can not size is still sent, just without a window',
   const stop = posted.find(p => p.hook_event_name === 'Stop')
   expect(stop).toBeDefined()
   expect(stop?.maiterm_context).toBeUndefined()
+})
+
+// Where Claude compacts on its own: the Overlord measures its checkpoint rules against it.
+function settings(on: On, value: Record<string, unknown>) {
+  on('settings.read', () => ({ value }))
+}
+
+test('a turn end says where Claude compacts: the top-level setting', async ($, on) => {
+  const posted: Record<string, unknown>[] = []
+  tab(on, posted, 1_000_000)
+  settings(on, { autoCompactWindow: 1_000_000 })
+  await $.classic.Stop({})
+  const stop = posted.find(p => p.hook_event_name === 'Stop')
+  expect(stop?.maiterm_context).toEqual({ model: 'claude-sonnet-5-5', window: 1_000_000, compact_window: 1_000_000 })
+})
+
+test("the model's own entry (where /autocompact saves) wins over the top-level setting", async ($, on) => {
+  const posted: Record<string, unknown>[] = []
+  tab(on, posted, 1_000_000)
+  settings(on, { autoCompactWindow: 1_000_000, modelSettings: { 'claude-sonnet-5-5': { autoCompactWindow: 'auto' } } })
+  await $.classic.Stop({})
+  const stop = posted.find(p => p.hook_event_name === 'Stop')
+  expect((stop?.maiterm_context as Record<string, unknown>)?.compact_window).toBe('auto')
+})
+
+test('nothing set is Claude\'s own size', async ($, on) => {
+  const posted: Record<string, unknown>[] = []
+  tab(on, posted, 1_000_000)
+  settings(on, {})
+  await $.classic.Stop({})
+  expect((posted.at(-1)?.maiterm_context as Record<string, unknown>)?.compact_window).toBe('auto')
+})
+
+test('the env var wins over every setting', async ($, on) => {
+  const posted: Record<string, unknown>[] = []
+  tab(on, posted, 1_000_000, { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '600k' })
+  settings(on, { autoCompactWindow: 1_000_000 })
+  await $.classic.Stop({})
+  expect((posted.at(-1)?.maiterm_context as Record<string, unknown>)?.compact_window).toBe(600_000)
 })

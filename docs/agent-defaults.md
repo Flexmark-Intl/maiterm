@@ -123,6 +123,7 @@ CLIs, and a wrong key is silently ignored.
 | Advisor | `advisorModel` (+ `env.CLAUDE_CODE_ENABLE_EXPERIMENTAL_ADVISOR_TOOL`) | Off / opus / sonnet / fable. **The advisor needs Claude's feature flags, and Deshittify's "Disable telemetry" rule (`DISABLE_TELEMETRY`, also `DO_NOT_TRACK`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`) switches flag fetching off**: then `advisorModel` is silently ignored and `/advisor` says "isn't available while DISABLE_TELEMETRY is set". Setting `CLAUDE_CODE_ENABLE_EXPERIMENTAL_ADVISOR_TOOL=1` bypasses the flag (Claude Code 2.1.330, tested 2026-11-22: debug log shows "Server-side tool enabled with claude-fable-5-2" only with it), so the control writes it beside `advisorModel` and removes it with Off. The `/advisor` command itself stays refused; the setting still works. Claude Code refuses an advisor less capable than the main model, so the control warns when the pair won't activate. Some advisor models bill to usage credits: say so beside the control. Takes effect on new sessions, or after `/clear` / `/compact` in a running one. |
 | Default model | `model` | The public aliases (opus, sonnet, fable, haiku) plus "Agent's default". |
 | Effort | `modelSettings.<model id>.effortLevel` | Effort is stored PER MODEL ID, so the section has a row per model: Opus, Sonnet, Fable, Haiku, written under the id each alias resolves to on a first-party login (`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-fable-5-2`, `claude-haiku-5-5`: `CLAUDE_EFFORT_MODELS`, re-check per Claude release). An id key wins over an alias key, which is why the id is written. Other entries in the file are shown read-only. Levels kept from settings: `low`, `medium`, `high`, `xhigh` (`max` is never persisted). The top-level `effortLevel` in user settings is legacy (it applies only to older models) and is left alone. Clearing removes `effortLevel`, and the model's entry only when nothing else is in it. |
+| Compaction window | `autoCompactWindow` | Tokens Claude lets a chat grow to before compacting it itself (Claude Code 2.1.335+; tested 2026-12-06: with 1000000 the statusline counts 66k as 7%, unset 65k is 16%, so Claude's own is 400k on a 1M model). A JSON number, 100,000 to 10,000,000 (Claude caps it at the model window); "Agent's default" removes the key (the top-level key takes no `"auto"`). `modelSettings.<model>.autoCompactWindow` (where `/autocompact` saves, `"auto"` allowed) wins for its model and is shown read-only. maiTerm's default is the **whole window** (§4): the Overlord's checkpoints, measured against wherever Claude compacts (docs/overlord.md §4.05), do better than Claude's early cut. A Hive worker reads no user settings, so it keeps Claude's default. |
 | Keep transcripts | `cleanupPeriodDays` | Claude deletes transcripts after **30 days** by default, and resume, maiLink and the Loom read them. maiTerm's default is **500 days** (§4). Minimum 1. |
 
 ### 3.2 Codex — `~/.codex/config.toml`
@@ -143,7 +144,12 @@ CLIs, and a wrong key is silently ignored.
 | Queued messages | `queuedMessages` | `queue` / `send-immediately`. |
 | Model, effort | **not offered** | `agy` has `--model`/`--effort` flags, but 1.5.14's changelog names no `settings.json` key for them and `/model` doesn't save there (only the Orchestrator's planner/executor, under `"orchestrator"`). |
 
-## 4. One default maiTerm applies itself
+## 4. Defaults maiTerm applies itself
+
+**Compaction window: 1,000,000 tokens** (Darryl, 2026-12-06), seeded exactly as retention below
+(`seed_compact_window`, marker `claude_compact_window <path>`): only where the top-level
+`autoCompactWindow` is absent, once per file, local only. Hosts keep Claude's ~400k until the
+human ticks the row, and the Overlord measures their sessions against it.
 
 **Keep transcripts: 500 days**, applied once per Claude settings FILE (marker lines in
 `~/.maiterm/agent-defaults-seeded`, `claude_retention <path>`), at every launch until settled,
