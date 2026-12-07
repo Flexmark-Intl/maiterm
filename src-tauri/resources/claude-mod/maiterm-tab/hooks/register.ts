@@ -12,6 +12,10 @@ import type { EngineInterface, PermissionRequestDecision, Register } from 'claud
 
 // Tested against 2.1.312; the API is early access and may move between releases.
 const MIN_VERSION = [2, 1, 290]
+// The first Claude Code seen to compact a 1M session at its ~400k auto-compact window when nothing
+// sets one (the installed 2.1.335; up to 2.1.319 the changelog has Sonnet 5 compacting at ~967K).
+// Older, an unset window is the model's, and "auto" would make maiTerm checkpoint at 400k.
+const COMPACT_DEFAULT_400K_VERSION = [2, 1, 335]
 
 type Link = { tab: string; port: string; auth: string }
 
@@ -324,7 +328,11 @@ async function compactWindowOf($: EngineInterface, model: string): Promise<numbe
     const entry = perModel?.[model] ?? perModel?.[bare]
     const own = settingWindow(entry?.autoCompactWindow)
     if (own !== undefined) return own
-    return settingWindow(settings.autoCompactWindow) ?? 'auto'
+    const top = settingWindow(settings.autoCompactWindow)
+    if (top !== undefined) return top
+    const { version } = await $.session.version()
+    // An older Claude compacts an unset window at the model's: say nothing, and maiTerm keeps it.
+    return isAtLeast(version, COMPACT_DEFAULT_400K_VERSION) ? 'auto' : undefined
   } catch {
     return undefined
   }

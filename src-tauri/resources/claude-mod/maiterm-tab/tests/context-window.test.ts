@@ -4,10 +4,10 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 // A maiTerm tab whose session Claude Code sizes at `window` (undefined: usage can't say).
-function tab(on: On, posted: Record<string, unknown>[], window: number | undefined, env: Record<string, string> = {}) {
+function tab(on: On, posted: Record<string, unknown>[], window: number | undefined, env: Record<string, string> = {}, version = '2.1.337') {
   mock.env(on, { MAITERM_TAB_ID: 'tab-1', MAITERM_PORT: '1', MAITERM_AUTH: 'x', ...env })
   on('env.set', () => ({ value: undefined }))
-  on('session.version', () => ({ value: { version: '2.1.312' } }))
+  on('session.version', () => ({ value: { version } }))
   on('session.id', () => ({ value: 'session-1' }))
   on('session.model', () => ({ value: 'claude-sonnet-5-5' }))
   on('session.usage', () => {
@@ -80,4 +80,12 @@ test('the env var wins over every setting', async ($, on) => {
   settings(on, { autoCompactWindow: 1_000_000 })
   await $.classic.Stop({})
   expect((posted.at(-1)?.maiterm_context as Record<string, unknown>)?.compact_window).toBe(600_000)
+})
+
+test('an older Claude, which compacts an unset window at the model window, reports nothing', async ($, on) => {
+  const posted: Record<string, unknown>[] = []
+  tab(on, posted, 1_000_000, {}, '2.1.319')
+  settings(on, {})
+  await $.classic.Stop({})
+  expect(posted.at(-1)?.maiterm_context).toEqual({ model: 'claude-sonnet-5-5', window: 1_000_000 })
 })
