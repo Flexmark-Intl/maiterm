@@ -58,16 +58,18 @@
   const currentLinkIds = $derived(candidates.filter((c) => c.linked).map((c) => c.id));
 
   let editingLinks = $state(false);
-  let linkDraft = $state<{ workspaceId: string; selected: Set<string> } | null>(null);
+  // Delta-based draft (staged adds/removes relative to live currentLinkIds) so external link
+  // additions or workspace deletions while editing never turn into ghost removals.
+  let linkDraft = $state<{ workspaceId: string; added: Set<string>; removed: Set<string> } | null>(null);
   let linkError = $state<string | null>(null);
 
   const selectedLinkIds = $derived.by(() => {
-    const raw = linkDraft && ws && linkDraft.workspaceId === ws.id
-      ? linkDraft.selected
-      : new Set(currentLinkIds);
-    // Intersect with live candidates so a workspace deleted, moved away or converted to a Hive
-    // while editing cannot skew the Apply badge or fail the atomic update.
-    return new Set([...raw].filter((id) => candidateIds.has(id)));
+    const next = new Set(currentLinkIds);
+    if (linkDraft && ws && linkDraft.workspaceId === ws.id) {
+      for (const id of linkDraft.added) if (candidateIds.has(id)) next.add(id);
+      for (const id of linkDraft.removed) next.delete(id);
+    }
+    return next;
   });
   const linkDiff = $derived(diffMeshLinks(currentLinkIds, [...selectedLinkIds]));
   const hasLinkChanges = $derived(!linkDiff.unchanged);
@@ -104,15 +106,29 @@
   }
   function stageToggle(peerId: string) {
     if (!ws) return;
-    const next = new Set(selectedLinkIds);
-    if (next.has(peerId)) next.delete(peerId);
-    else next.add(peerId);
-    linkDraft = { workspaceId: ws.id, selected: next };
+    const isLinkedNow = currentLinkIds.includes(peerId);
+    const wasSelected = selectedLinkIds.has(peerId);
+    const base = linkDraft?.workspaceId === ws.id ? linkDraft : null;
+    const added = new Set([...(base?.added ?? [])].filter((id) => candidateIds.has(id) && !currentLinkIds.includes(id)));
+    const removed = new Set([...(base?.removed ?? [])].filter((id) => currentLinkIds.includes(id)));
+    if (wasSelected) {
+      added.delete(peerId);
+      if (isLinkedNow) removed.add(peerId);
+    } else {
+      removed.delete(peerId);
+      if (!isLinkedNow) added.add(peerId);
+    }
+    linkDraft = added.size === 0 && removed.size === 0
+      ? null
+      : { workspaceId: ws.id, added, removed };
     linkError = null;
   }
   function stageClearAll() {
     if (!ws) return;
-    linkDraft = { workspaceId: ws.id, selected: new Set() };
+    const removed = new Set(currentLinkIds);
+    linkDraft = removed.size === 0
+      ? null
+      : { workspaceId: ws.id, added: new Set(), removed };
     linkError = null;
   }
   function cancelLinkEdit() {
@@ -316,7 +332,7 @@
                 {/each}
               </div>
             {/if}
-            {#if linkError}<p class="link-error">{linkError}</p>{/if}
+            {#if linkError}<p class="link-error selectable">{linkError}</p>{/if}
             <div class="link-editor-footer">
               <span class="link-editor-hint">Direct links only (not transitive).</span>
               <button type="button" class="mini ghost" disabled={busy} onclick={cancelLinkEdit}>Cancel</button>
@@ -329,14 +345,18 @@
               <span class="linked-label">Linked with:</span>
               {#if visibleLinkedPeers.length > 0}
                 {#each visibleLinkedPeers as peer (peer.id)}
-                  <span class="linked-chip">
+                  {@const chipAction = peer.linked
+                    ? `Stage unlink from ${peer.name} (click Apply to save)`
+                    : `Remove staged link to ${peer.name}`}
+                  <span class="linked-chip" class:pending-add={!peer.linked}>
+                    {#if !peer.linked}<span class="chip-plus" aria-hidden="true">+</span>{/if}
                     <span>{peer.name}</span>
-                    <Tooltip text={`Stage unlink from ${peer.name} (click Apply to save)`}>
+                    <Tooltip text={chipAction}>
                       <button
                         type="button"
                         class="chip-x"
                         disabled={busy}
-                        aria-label={`Stage unlink from ${peer.name}`}
+                        aria-label={chipAction}
                         onclick={() => stageToggle(peer.id)}
                       >×</button>
                     </Tooltip>
@@ -346,7 +366,7 @@
                 <span class="linked-pending-none">none (pending)</span>
               {/if}
             </div>
-            {#if linkError}<p class="link-error">{linkError}</p>{/if}
+            {#if linkError}<p class="link-error selectable">{linkError}</p>{/if}
             {#if hasLinkChanges}
               <div class="link-confirm-bar">
                 <button type="button" class="mini ghost" disabled={busy} onclick={cancelLinkEdit}>Cancel</button>
@@ -532,6 +552,14 @@
     color: var(--fg);
     font-weight: 500;
   }
+  .linked-chip.pending-add {
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    background: color-mix(in srgb, var(--accent) 12%, var(--bg-dark));
+  }
+  .chip-plus {
+    color: var(--accent);
+    font-weight: 700;
+  }
   .chip-x {
     background: none;
     border: none;
@@ -615,9 +643,7 @@
   }
   .link-name {
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
   .link-tag {
     margin-left: auto;

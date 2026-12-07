@@ -775,8 +775,8 @@
     deleteFor = { workspaceId, anchor: row.getBoundingClientRect() };
   }
 
-  /** Staged multi-select checkboxes for "Link mesh with ›" while the workspace context menu is open. */
-  let meshLinkDraft = $state<{ workspaceId: string; selected: Set<string> } | null>(null);
+  /** Staged multi-select deltas for "Link mesh with ›" while the workspace context menu is open. */
+  let meshLinkDraft = $state<{ workspaceId: string; added: Set<string>; removed: Set<string> } | null>(null);
 
   /** Linked meshes (docs/mesh-workspace.md §17): explicit pairwise non-transitive links.
    *  "Link mesh with ›" opens a multi-select checklist of every other eligible workspace in this
@@ -793,18 +793,28 @@
     const candidates = agentMeshStore.linkCandidates(workspaceId);
     const candidateIds = new Set(candidates.map((c) => c.id));
     const currentIds = candidates.filter((c) => c.linked).map((c) => c.id);
-    const rawSelected = meshLinkDraft?.workspaceId === workspaceId
-      ? meshLinkDraft.selected
-      : new Set(currentIds);
-    // Intersect with live candidates so a workspace deleted, moved away or converted to a Hive
-    // while the menu is open cannot skew the Apply badge or fail the atomic update.
-    const selected = new Set([...rawSelected].filter((id) => candidateIds.has(id)));
+    const base = meshLinkDraft?.workspaceId === workspaceId ? meshLinkDraft : null;
+    const selected = new Set(currentIds);
+    if (base) {
+      for (const id of base.added) if (candidateIds.has(id)) selected.add(id);
+      for (const id of base.removed) selected.delete(id);
+    }
     const diff = diffMeshLinks(currentIds, [...selected]);
     const toggle = (id: string) => {
-      const next = new Set(selected);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      meshLinkDraft = { workspaceId, selected: next };
+      const isLinkedNow = currentIds.includes(id);
+      const wasSelected = selected.has(id);
+      const added = new Set([...(base?.added ?? [])].filter((x) => candidateIds.has(x) && !currentIds.includes(x)));
+      const removed = new Set([...(base?.removed ?? [])].filter((x) => currentIds.includes(x)));
+      if (wasSelected) {
+        added.delete(id);
+        if (isLinkedNow) removed.add(id);
+      } else {
+        removed.delete(id);
+        if (!isLinkedNow) added.add(id);
+      }
+      meshLinkDraft = added.size === 0 && removed.size === 0
+        ? null
+        : { workspaceId, added, removed };
     };
     const apply = () => {
       const targetIds = [...selected];
