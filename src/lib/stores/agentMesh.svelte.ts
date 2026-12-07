@@ -501,27 +501,6 @@ function createAgentMeshStore() {
     return [live.length ? rosterLines(live) : '', more].filter(Boolean).join('\n');
   }
 
-  function buildLinkNotice(workspaces: string[], newPeers: MeshMember[]): string {
-    const names = workspaces.map((n) => `"${n}"`).join(', ');
-    const noun = workspaces.length === 1 ? 'workspace' : 'workspaces';
-    const pron = workspaces.length === 1 ? 'its' : 'their';
-    return (
-      `⟦MESH⟧ Your human linked this mesh with ${noun} ${names}: ${pron} agents are now peers you can reach, like any other.\n` +
-      (newPeers.length ? `New peers:\n${rosterBlock(newPeers, '')}\n` : `(no agents there yet — they appear as they join; call listBridgedPeers anytime)\n`) +
-      `Nothing to do now. Don't announce this to anyone — reach them only when your work needs to.`
-    );
-  }
-
-  function buildUnlinkNotice(workspaces: string[], gone: MeshMember[]): string {
-    const names = workspaces.map((n) => `"${n}"`).join(', ');
-    const noun = workspaces.length === 1 ? 'workspace' : 'workspaces';
-    const who = gone.length ? `: ${gone.map((p) => `"${p.role}"`).join(', ')} can no longer be reached` : '';
-    return (
-      `⟦MESH⟧ Your human unlinked ${noun} ${names} from this mesh${who}. ` +
-      `Don't try to message them; threads you shared with them are closed to them. Don't announce this — just carry on.`
-    );
-  }
-
   function buildTopicCompleteNotice(topic: MeshTopic): string {
     return (
       `⟦TOPIC COMPLETE⟧ The topic "${topic.label}" has been marked complete. ` +
@@ -654,7 +633,6 @@ function createAgentMeshStore() {
   async function setMeshEnabled(wsId: string, enabled: boolean) {
     const ws = getWorkspace(wsId);
     if (!ws) return;
-    const prevPeers = !enabled && ws.bridge_all ? directPeersOf(ws) : [];
     const mineBefore = !enabled && ws.bridge_all ? localMembersOf(ws) : [];
     if (!enabled) persistTopics(); // flush live turn counts before the registry goes dormant
     await commands.setWorkspaceBridgeAll(wsId, enabled);
@@ -670,13 +648,8 @@ function createAgentMeshStore() {
           other.mesh_links = other.mesh_links.filter((id) => id !== wsId);
         }
       }
-      // Tell previously linked peers that this workspace left their mesh.
-      if (prevPeers.length) {
-        for (const peer of prevPeers) {
-          notifyMembers(localMembersOf(peer), buildUnlinkNotice([ws.name], mineBefore));
-        }
-      }
       // Leaving mesh mode: drop delivery entries for this ws's members (topics persist).
+      // Previously linked peers are not injected with an unlink prompt; listBridgedPeers stays live.
       for (const m of mineBefore) {
         removeMember(m.tabId);
         primed.delete(m.tabId);
@@ -689,23 +662,12 @@ function createAgentMeshStore() {
     logInfo(`agentMesh: workspace ${wsId.slice(0, 8)} mesh ${enabled ? 'enabled' : 'disabled'}`);
   }
 
-  /** Tell each ONBOARDED member of `to` something (queued if busy) — and each one whose opener
-   *  is in flight (`primed`, the onboarded mark not yet written): that opener was built from
-   *  the roster before this change, and the notice queues behind it. Members not yet primed
-   *  get the opener later, which already carries the current roster. */
-  function notifyMembers(to: MeshMember[], text: string) {
-    for (const m of to) {
-      if (!isOnboarded(m.tabId) && !primed.has(m.tabId)) continue;
-      ensureMember(m.tabId);
-      void deliveryCtl.deliver(m.tabId, text);
-    }
-  }
-
   /** Atomically set `wsId`'s explicit direct mesh links in this window to `targetIds` (§17).
    *  Links are symmetric and non-transitive: adding B links A↔B only (never A with B's other
    *  links); removing B unlinks A↔B only (leaving B's other links intact). Any plain workspace
    *  on an added link becomes a mesh and gets primed with the full new roster; already-onboarded
-   *  agents receive one combined link/unlink notice per affected workspace. */
+   *  agents are not injected with link/unlink prompts (listBridgedPeers stays live and sends to
+   *  unlinked peers are rejected at the tool boundary). */
   async function setMeshLinks(
     wsId: string,
     targetIds: string[],
@@ -735,17 +697,6 @@ function createAgentMeshStore() {
     if (unchanged) return { ok: true, added: [], removed: [] };
 
     const wasMesh = new Set(workspacesStore.workspaces.filter((w) => w.bridge_all).map((w) => w.id));
-    const wsMembersBefore = ws.bridge_all ? localMembersOf(ws) : [];
-    const removedBefore = new Map<string, { name: string; members: MeshMember[] }>();
-    for (const id of removed) {
-      const peer = getWorkspace(id);
-      if (peer) removedBefore.set(id, { name: peer.name, members: localMembersOf(peer) });
-    }
-    const addedBeforeMembers = new Map<string, MeshMember[]>();
-    for (const id of added) {
-      const peer = getWorkspace(id);
-      if (peer && wasMesh.has(id)) addedBeforeMembers.set(id, localMembersOf(peer));
-    }
 
     persistTopics();
     let updated: commands.WorkspaceMeshLinkState[];
@@ -768,44 +719,6 @@ function createAgentMeshStore() {
       if (!wasMesh.has(w.id) && w.bridge_all) {
         for (const m of localMembersOf(w)) { ensureMember(m.tabId); void tryPrime(m.tabId); }
         logInfo(`agentMesh: workspace ${w.id.slice(0, 8)} mesh enabled (by link)`);
-      }
-    }
-
-    const wsCurrentMembers = ws.bridge_all ? localMembersOf(ws) : [];
-    const asCurrentOf = (w: Workspace, prev: MeshMember[]) => {
-      const now = localMembersOf(w);
-      return now.filter((m) => prev.some((p) => p.tabId === m.tabId));
-    };
-
-    if (added.length > 0) {
-      const addedWs = added.map((id) => getWorkspace(id)).filter((w): w is Workspace => !!w);
-      if (wasMesh.has(wsId)) {
-        const newPeers = addedWs.flatMap((w) => localMembersOf(w));
-        notifyMembers(asCurrentOf(ws, wsMembersBefore), buildLinkNotice(addedWs.map((w) => w.name), newPeers));
-      }
-      for (const peer of addedWs) {
-        const prevPeerMembers = addedBeforeMembers.get(peer.id);
-        if (prevPeerMembers) {
-          notifyMembers(asCurrentOf(peer, prevPeerMembers), buildLinkNotice([ws.name], wsCurrentMembers));
-        }
-      }
-    }
-
-    if (removed.length > 0) {
-      const removedEntries = removed
-        .map((id) => ({ id, info: removedBefore.get(id) }))
-        .filter((x): x is { id: string; info: { name: string; members: MeshMember[] } } => !!x.info);
-      if (wasMesh.has(wsId) && removedEntries.length) {
-        notifyMembers(
-          asCurrentOf(ws, wsMembersBefore),
-          buildUnlinkNotice(removedEntries.map((x) => x.info.name), removedEntries.flatMap((x) => x.info.members)),
-        );
-      }
-      for (const { id, info } of removedEntries) {
-        const peer = getWorkspace(id);
-        if (peer && peer.bridge_all) {
-          notifyMembers(localMembersOf(peer), buildUnlinkNotice([ws.name], wsMembersBefore));
-        }
       }
     }
 
@@ -935,7 +848,7 @@ function createAgentMeshStore() {
     },
 
     /** Toggle a workspace into / out of mesh mode (persisted). Disabling a linked workspace
-     *  unlinks it first, so its peers are told they lost it. */
+     *  clears its links silently (no unlink prompt is injected into peers). */
     setMeshEnabled,
 
     /** Is this workspace's mesh linked with another workspace in this window? */

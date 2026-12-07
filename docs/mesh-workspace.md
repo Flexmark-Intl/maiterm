@@ -573,9 +573,10 @@ repo) while specific pairs of workspaces can message each other. Linking does th
 right-click menu on a workspace offers **Mesh › Link mesh with ›**, a multi-select checklist
 of every other non-Overlord, non-Hive workspace in this window (a plain workspace becomes a
 mesh when checked and applied), with a pinned **Apply** button that commits the exact diff in
-one atomic step. While linked, a quick **Unlink from …** / **Unlink all** item sits below it,
-and the cockpit shows per-peer unlink chips. The sidebar shows a linked-mesh icon on a linked
-workspace (hovering lists its linked peers).
+one atomic step. While linked, a quick **Unlink from …** / **Unlink all** item sits below it.
+The cockpit sidebar also offers a staged multi-select links editor (**Links (N)** / **Link…**)
+and staged chip removals — changes apply only when confirmed with **Apply**. The sidebar shows a
+linked-mesh icon on a linked workspace (hovering lists its linked peers).
 
 **Model.** `Workspace.mesh_links: Vec<String>` — explicit, symmetric, **non-transitive**
 pairwise links (migrated automatically on load from legacy `mesh_group`). A link between A and
@@ -613,8 +614,8 @@ workspace cleans its id from other workspaces' `mesh_links`. A share file never 
   it includes a local participant or has no participants outside this neighborhood; a multi-hop
   forwarded topic visible only while a local tab participates and a live chain of directly
   linked participating workspaces connects it to the topic's home workspace);
-- the cockpit — status board grouped by workspace, graph, visible topics, per-peer unlink chips
-  and an Unlink / Unlink all button.
+- the cockpit — status board grouped by workspace, graph, visible topics, and staged link
+  editing (**Links (N)** / **Link…** checklist and chip removals confirmed with **Apply**).
 
 **The mesh is the only way across.** Claude Code's own `SendMessage` reaches any Claude
 session on the machine, linked or not; maiTerm's mod refuses those sends in its tabs (own
@@ -629,11 +630,12 @@ an unlink splits visibility with nothing to migrate: each side keeps the threads
 started, and a late reply on an unlinked workspace's thread is refused at the send boundary.
 `persistTopics` writes every `bridge_all` workspace in the window whose owned list changed.
 
-**Telling the agents.** Already-onboarded members are told once, queued if busy: on link, who
-they can now reach (workspace-tagged; a multi-select Apply sends one combined notice per
-affected workspace); on unlink, who they lost. A member whose opener is being typed at that
-moment (primed, not yet marked onboarded) is told too — its opener predates the change. A
-member not yet onboarded gets the opener, which already carries its full direct roster.
+**Telling the agents.** Link and unlink changes are **silent** for already-onboarded agents
+(no link/unlink prompts are injected into agent tabs, avoiding wasted turns when organizing or
+cleaning up links). `listBridgedPeers` is derived live from current direct links, and
+`sendToBridgedAgent` rejects sends to unlinked peers cleanly at the tool boundary. Only a plain
+workspace promoted to mesh mode for the first time primes its agents with the mesh opener (which
+carries the current direct roster).
 
 ## GSTACK REVIEW REPORT
 

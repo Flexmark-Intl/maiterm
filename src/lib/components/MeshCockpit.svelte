@@ -1,6 +1,7 @@
 <script lang="ts">
   import { workspacesStore, navigateToTab } from '$lib/stores/workspaces.svelte';
   import { agentMeshStore } from '$lib/stores/agentMesh.svelte';
+  import { diffMeshLinks } from '$lib/stores/meshTopology';
   import { computeGraph, topicHue } from '$lib/stores/meshGraph';
   import type { MeshMember } from '$lib/stores/meshRouting';
   import StatusDot from '$lib/components/ui/StatusDot.svelte';
@@ -44,14 +45,101 @@
   const pausedIds = $derived(new Set(paused.map((p) => p.id)));
   // A linked mesh (docs/mesh-workspace.md §17) spans several workspaces: the board, graph and
   // topics are the whole mesh; the stage view stays this workspace's.
+  // Edits are staged locally and committed atomically on Apply (matching the sidebar flyout).
   const linkedWith = $derived.by(() => {
     void agentMeshStore.version;
     return ws ? agentMeshStore.linkedWorkspaces(ws.id).filter((w) => w.id !== ws.id) : [];
   });
-  async function unlink(peerId?: string) {
+  const candidates = $derived.by(() => {
+    void agentMeshStore.version;
+    return ws && isMesh ? agentMeshStore.linkCandidates(ws.id) : [];
+  });
+  const candidateIds = $derived(new Set(candidates.map((c) => c.id)));
+  const currentLinkIds = $derived(candidates.filter((c) => c.linked).map((c) => c.id));
+
+  let editingLinks = $state(false);
+  let linkDraft = $state<{ workspaceId: string; selected: Set<string> } | null>(null);
+  let linkError = $state<string | null>(null);
+
+  const selectedLinkIds = $derived.by(() => {
+    const raw = linkDraft && ws && linkDraft.workspaceId === ws.id
+      ? linkDraft.selected
+      : new Set(currentLinkIds);
+    // Intersect with live candidates so a workspace deleted, moved away or converted to a Hive
+    // while editing cannot skew the Apply badge or fail the atomic update.
+    return new Set([...raw].filter((id) => candidateIds.has(id)));
+  });
+  const linkDiff = $derived(diffMeshLinks(currentLinkIds, [...selectedLinkIds]));
+  const hasLinkChanges = $derived(!linkDiff.unchanged);
+  const applyLabel = $derived.by(() => {
+    if (linkDiff.unchanged) return 'Apply';
+    const parts: string[] = [];
+    if (linkDiff.added.length) parts.push(`+${linkDiff.added.length}`);
+    if (linkDiff.removed.length) parts.push(`-${linkDiff.removed.length}`);
+    return `Apply (${parts.join(', ')})`;
+  });
+  const visibleLinkedPeers = $derived(candidates.filter((c) => selectedLinkIds.has(c.id)));
+
+  const activeWsId = $derived(ws?.id ?? null);
+
+  // Clear staged edits when the cockpit closes, mesh is disabled, or active workspace switches.
+  $effect(() => {
+    void open;
+    void activeWsId;
+    void isMesh;
+    editingLinks = false;
+    linkDraft = null;
+    linkError = null;
+  });
+
+  function toggleLinkEditor() {
+    if (editingLinks) {
+      editingLinks = false;
+      linkError = null;
+      if (!hasLinkChanges) linkDraft = null;
+    } else {
+      editingLinks = true;
+      linkError = null;
+    }
+  }
+  function stageToggle(peerId: string) {
     if (!ws) return;
+    const next = new Set(selectedLinkIds);
+    if (next.has(peerId)) next.delete(peerId);
+    else next.add(peerId);
+    linkDraft = { workspaceId: ws.id, selected: next };
+    linkError = null;
+  }
+  function stageClearAll() {
+    if (!ws) return;
+    linkDraft = { workspaceId: ws.id, selected: new Set() };
+    linkError = null;
+  }
+  function cancelLinkEdit() {
+    editingLinks = false;
+    linkDraft = null;
+    linkError = null;
+  }
+  async function applyLinkEdit() {
+    if (!ws || linkDiff.unchanged) return;
+    const wsId = ws.id;
+    const targetIds = [...selectedLinkIds];
     busy = true;
-    try { await agentMeshStore.unlinkMesh(ws.id, peerId); } finally { busy = false; }
+    linkError = null;
+    try {
+      const res = await agentMeshStore.setMeshLinks(wsId, targetIds);
+      if (ws?.id !== wsId) return;
+      if ('error' in res) {
+        linkError = res.error;
+        return;
+      }
+      linkDraft = null;
+      editingLinks = false;
+    } catch (e) {
+      if (ws?.id === wsId) linkError = String(e);
+    } finally {
+      busy = false;
+    }
   }
   const roleOf = $derived((tabId: string) => board.find((b) => b.tabId === tabId)?.role ?? tabId.slice(0, 6));
 
@@ -151,7 +239,11 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') { e.stopPropagation(); onclose(); }
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      if (editingLinks || hasLinkChanges) { cancelLinkEdit(); return; }
+      onclose();
+    }
   }
   function handleBackdrop(e: MouseEvent) {
     if (e.target === e.currentTarget) onclose();
@@ -187,32 +279,80 @@
         <div class="cockpit-actions">
           <button class="mini" onclick={toggleStage}>{stageActive ? 'Exit stage view' : 'Stage view'}</button>
           <button class="mini ghost" onclick={recheck}>Re-check</button>
-          {#if linkedWith.length > 0}
-            <Tooltip text={linkedWith.length === 1 ? `Unlink from ${linkedWith[0].name} — this workspace stays a mesh of its own` : 'Remove all mesh links from this workspace — it stays a mesh of its own'}>
-              <button class="mini ghost" disabled={busy} onclick={() => unlink()}>{linkedWith.length === 1 ? 'Unlink' : 'Unlink all'}</button>
-            </Tooltip>
-          {/if}
+          <Tooltip text={candidates.length === 0 ? 'No other workspaces in this window to link with' : 'Choose which workspaces this mesh links with'}>
+            <button
+              class="mini ghost"
+              class:active-toggle={editingLinks}
+              disabled={busy || candidates.length === 0}
+              onclick={toggleLinkEditor}
+            >{linkedWith.length > 0 ? `Links (${linkedWith.length})` : 'Link…'}</button>
+          </Tooltip>
           <button class="mini ghost danger" disabled={busy} onclick={disableMesh}>Disable Mesh</button>
         </div>
-        {#if linkedWith.length > 0}
+        {#if editingLinks}
+          <div class="link-editor">
+            <div class="link-editor-head">
+              <span class="link-editor-title">Link with workspaces</span>
+              {#if selectedLinkIds.size > 0}
+                <button type="button" class="link-clear" disabled={busy} onclick={stageClearAll}>Clear all</button>
+              {/if}
+            </div>
+            {#if candidates.length === 0}
+              <div class="link-empty">No other eligible workspaces in this window.</div>
+            {:else}
+              <div class="link-list">
+                {#each candidates as c (c.id)}
+                  {@const checked = selectedLinkIds.has(c.id)}
+                  <label class="link-row" class:changed={c.linked !== checked}>
+                    <input
+                      type="checkbox"
+                      {checked}
+                      disabled={busy}
+                      onchange={() => stageToggle(c.id)}
+                    />
+                    <span class="link-name">{c.name}</span>
+                    {#if !c.mesh}<span class="link-tag">becomes a mesh</span>{/if}
+                  </label>
+                {/each}
+              </div>
+            {/if}
+            {#if linkError}<p class="link-error">{linkError}</p>{/if}
+            <div class="link-editor-footer">
+              <span class="link-editor-hint">Direct links only (not transitive).</span>
+              <button type="button" class="mini ghost" disabled={busy} onclick={cancelLinkEdit}>Cancel</button>
+              <button type="button" class="mini" disabled={busy || linkDiff.unchanged} onclick={applyLinkEdit}>{applyLabel}</button>
+            </div>
+          </div>
+        {:else if linkedWith.length > 0 || hasLinkChanges}
           <div class="linked-note">
             <div class="linked-chips">
               <span class="linked-label">Linked with:</span>
-              {#each linkedWith as peer (peer.id)}
-                <span class="linked-chip">
-                  <span>{peer.name}</span>
-                  <Tooltip text={`Unlink from ${peer.name}`}>
-                    <button
-                      type="button"
-                      class="chip-x"
-                      disabled={busy}
-                      aria-label={`Unlink from ${peer.name}`}
-                      onclick={() => unlink(peer.id)}
-                    >×</button>
-                  </Tooltip>
-                </span>
-              {/each}
+              {#if visibleLinkedPeers.length > 0}
+                {#each visibleLinkedPeers as peer (peer.id)}
+                  <span class="linked-chip">
+                    <span>{peer.name}</span>
+                    <Tooltip text={`Stage unlink from ${peer.name} (click Apply to save)`}>
+                      <button
+                        type="button"
+                        class="chip-x"
+                        disabled={busy}
+                        aria-label={`Stage unlink from ${peer.name}`}
+                        onclick={() => stageToggle(peer.id)}
+                      >×</button>
+                    </Tooltip>
+                  </span>
+                {/each}
+              {:else}
+                <span class="linked-pending-none">none (pending)</span>
+              {/if}
             </div>
+            {#if linkError}<p class="link-error">{linkError}</p>{/if}
+            {#if hasLinkChanges}
+              <div class="link-confirm-bar">
+                <button type="button" class="mini ghost" disabled={busy} onclick={cancelLinkEdit}>Cancel</button>
+                <button type="button" class="mini" disabled={busy} onclick={applyLinkEdit}>{applyLabel}</button>
+              </div>
+            {/if}
             <p class="linked-hint">Direct links only (not transitive). Stage view shows this workspace's agents only.</p>
           </div>
         {/if}
@@ -407,6 +547,106 @@
     margin: 5px 0 0;
     color: var(--fg-dim);
   }
+  .linked-pending-none {
+    font-style: italic;
+    color: var(--fg-dim);
+  }
+  .link-confirm-bar {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+    margin-top: 6px;
+  }
+  .link-editor {
+    margin: 8px 12px 0;
+    padding: 8px 10px;
+    background: var(--bg-dark);
+    border: 1px solid var(--bg-light);
+    border-radius: 6px;
+    font-size: 11px;
+  }
+  .link-editor-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 6px;
+  }
+  .link-editor-title {
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--fg-dim);
+  }
+  .link-clear {
+    background: none;
+    border: none;
+    padding: 0;
+    font-size: 11px;
+    color: var(--fg-dim);
+    cursor: pointer;
+  }
+  .link-clear:hover:not(:disabled) { color: var(--fg); }
+  .link-clear:disabled { opacity: 0.45; cursor: default; }
+  .link-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 180px;
+    overflow-y: auto;
+  }
+  .link-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 5px;
+    border-radius: 4px;
+    color: var(--fg);
+    cursor: pointer;
+    user-select: none;
+  }
+  .link-row:hover { background: var(--bg-medium); }
+  .link-row.changed { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+  .link-row input[type='checkbox'] {
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .link-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .link-tag {
+    margin-left: auto;
+    font-size: 10px;
+    color: var(--fg-dim);
+    flex-shrink: 0;
+  }
+  .link-empty {
+    padding: 6px 2px;
+    color: var(--fg-dim);
+  }
+  .link-error {
+    margin: 6px 0 0;
+    color: var(--red);
+    font-size: 11px;
+  }
+  .link-editor-footer {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 8px;
+    padding-top: 7px;
+    border-top: 1px solid var(--bg-light);
+  }
+  .link-editor-hint {
+    margin-right: auto;
+    font-size: 10px;
+    color: var(--fg-dim);
+  }
   .ws-group {
     margin: 10px 0 4px;
     font-size: 10px;
@@ -570,8 +810,10 @@
     border: none; border-radius: 4px; padding: 3px 9px;
     font-size: 11px; font-weight: 600; cursor: pointer;
   }
-  .mini:hover { background: var(--accent-hover); }
+  .mini:hover:not(:disabled) { background: var(--accent-hover); }
+  .mini:disabled { opacity: 0.45; cursor: default; }
   .mini.ghost { background: none; color: var(--fg-dim); border: 1px solid var(--bg-light); }
-  .mini.ghost:hover { color: var(--fg); border-color: var(--fg-dim); }
-  .mini.ghost.danger:hover { color: var(--red); border-color: var(--red); }
+  .mini.ghost:hover:not(:disabled) { color: var(--fg); border-color: var(--fg-dim); }
+  .mini.ghost.active-toggle { color: var(--accent); border-color: var(--accent); }
+  .mini.ghost.danger:hover:not(:disabled) { color: var(--red); border-color: var(--red); }
 </style>
