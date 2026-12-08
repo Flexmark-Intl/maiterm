@@ -124,9 +124,9 @@ pub fn get_window_tasks(
 }
 
 /// Extract every task owned by `tab_id` from `source_ws`, along with the workstreams they
-/// reference. Strips moved task IDs from remaining tasks' `blocked_by`, strips non-moved IDs
-/// from moved tasks' `blocked_by`, and drops source workstreams no longer referenced by any
-/// remaining or archived task in `source_ws`.
+/// reference. Strips moved task IDs from remaining (and archived) tasks' `blocked_by`, strips
+/// non-moved IDs from moved tasks' `blocked_by`, and drops source workstreams no longer
+/// referenced by any remaining or archived task in `source_ws`.
 pub(crate) fn extract_tab_tasks(
     source_ws: &mut crate::state::Workspace,
     tab_id: &str,
@@ -145,6 +145,14 @@ pub(crate) fn extract_tab_tasks(
     }
     for t in kept.iter_mut() {
         t.blocked_by.retain(|dep| !moved_ids.contains(dep));
+    }
+    // Parked tasks on archived tabs also participate in window-wide `parked_ids` checks
+    // (`mailink::board::parked_ids` and `workspacesStore.parkedTaskIds`) and `deleteTasks`
+    // dependent checks, so prune cross-workspace `blocked_by` edges there too.
+    for tab in source_ws.archived_tabs.iter_mut() {
+        for t in tab.archived_tasks.iter_mut() {
+            t.blocked_by.retain(|dep| !moved_ids.contains(dep));
+        }
     }
     let used_streams: std::collections::HashSet<String> = moved
         .iter()
@@ -217,10 +225,56 @@ pub(crate) fn ingest_tab_tasks(
         .extend(moved.into_iter().filter(|t| !existing_task_ids.contains(&t.id)));
 }
 
+/// Retarget unmet `when_task_done` follow-ups that pointed at `moved_task_ids` in
+/// `source_workspace_id` so their `due.workspace_id` follows the tasks to `target_workspace_id`.
+/// Scans live and archived tabs across every window:
+/// - same-window watchers (including the moved tab) keep tracking the moved tasks;
+/// - a tab moved to another window keeps tracking its own moved tasks in the target window;
+/// - watchers left behind in the source window after a cross-window move see `target_workspace_id`
+///   absent from their window and truthfully fire "the workspace it was in was closed, or moved
+///   to another window" instead of falsely reporting "the task was deleted".
+pub(crate) fn retarget_task_follow_ups(
+    app_data: &mut crate::state::AppData,
+    moved_task_ids: &std::collections::HashSet<String>,
+    source_workspace_id: &str,
+    target_workspace_id: &str,
+) {
+    if moved_task_ids.is_empty() || source_workspace_id == target_workspace_id {
+        return;
+    }
+    for win in app_data.windows.iter_mut() {
+        for ws in win.workspaces.iter_mut() {
+            let retarget_tab = |tab: &mut crate::state::Tab| {
+                for f in tab.follow_ups.iter_mut() {
+                    if f.due.kind == "task_done"
+                        && f.due.met_at.is_none()
+                        && f.due.workspace_id.as_deref() == Some(source_workspace_id)
+                        && f.due
+                            .task_id
+                            .as_deref()
+                            .is_some_and(|id| moved_task_ids.contains(id))
+                    {
+                        f.due.workspace_id = Some(target_workspace_id.to_string());
+                    }
+                }
+            };
+            for pane in ws.panes.iter_mut() {
+                for tab in pane.tabs.iter_mut() {
+                    retarget_tab(tab);
+                }
+            }
+            for tab in ws.archived_tabs.iter_mut() {
+                retarget_tab(tab);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{Tab, Workspace};
+    use crate::state::workspace::{FollowUp, FollowUpDue};
+    use crate::state::{AppData, Tab, WindowData, Workspace};
 
     fn mk_task(id: &str, tab_id: Option<&str>, workstream_id: Option<&str>, blocked_by: &[&str]) -> Task {
         Task {
@@ -268,7 +322,7 @@ mod tests {
             mk_stream("s-archived", "Legacy"),
         ];
         let mut archived = Tab::new("Old".to_string());
-        archived.archived_tasks = vec![mk_task("arch1", Some("old-tab"), Some("s-archived"), &[])];
+        archived.archived_tasks = vec![mk_task("arch1", Some("old-tab"), Some("s-archived"), &["t1", "t-stay"])];
         src.archived_tabs.push(archived);
 
         // Target already has a "bug fixes" workstream under a different ID, plus a colliding ID
@@ -295,6 +349,8 @@ mod tests {
         // Source drops s-only, keeps s-shared (still used by t-stay) and s-archived (used by archived tab).
         let src_stream_ids: Vec<&str> = src.workstreams.iter().map(|w| w.id.as_str()).collect();
         assert_eq!(src_stream_ids, vec!["s-shared", "s-archived"]);
+        // Archived task drops moved dep t1 but preserves dep on t-stay in source.
+        assert_eq!(src.archived_tabs[0].archived_tasks[0].blocked_by, vec!["t-stay".to_string()]);
 
         // Target receives t1, t2, t3; internal dep t2 -> t1 survives, cross-ws dep t2 -> t-stay dropped.
         let dst_ids: Vec<&str> = dst.tasks.iter().map(|t| t.id.as_str()).collect();
@@ -311,5 +367,63 @@ mod tests {
         assert!(dst.workstreams.iter().any(|w| w.id == "s-only-moved" && w.name == "Auth flow"));
         assert!(dst.workstreams.iter().any(|w| w.id == "s-archived" && w.name == "Legacy"));
         assert_eq!(dst.workstreams.iter().filter(|w| w.normalized_name == "bug fixes").count(), 1);
+    }
+
+    #[test]
+    fn retarget_task_follow_ups_updates_unmet_watchers_across_windows() {
+        let mk_follow_up = |id: &str, ws_id: &str, task_id: &str, met: bool| FollowUp {
+            id: id.to_string(),
+            text: "check".to_string(),
+            due: FollowUpDue {
+                kind: "task_done".to_string(),
+                workspace_id: Some(ws_id.to_string()),
+                task_id: Some(task_id.to_string()),
+                met_at: met.then(|| "2026-12-08T00:00:00Z".to_string()),
+                ..Default::default()
+            },
+            author: "agent".to_string(),
+            created_at: "2026-12-08T00:00:00Z".to_string(),
+            expires_at: None,
+        };
+
+        let mut src_ws = Workspace::new("Source".to_string());
+        let src_id = src_ws.id.clone();
+        let mut watcher_live = Tab::new("Watcher".to_string());
+        watcher_live.follow_ups = vec![
+            mk_follow_up("f-unmet-moved", &src_id, "t1", false),
+            mk_follow_up("f-met-moved", &src_id, "t1", true),
+            mk_follow_up("f-unmet-stay", &src_id, "t-stay", false),
+        ];
+        src_ws.panes[0].tabs.push(watcher_live);
+        let mut watcher_arch = Tab::new("Archived".to_string());
+        watcher_arch.follow_ups = vec![mk_follow_up("f-arch", &src_id, "t1", false)];
+        src_ws.archived_tabs.push(watcher_arch);
+
+        let mut dst_ws = Workspace::new("Target".to_string());
+        let dst_id = dst_ws.id.clone();
+        let mut moved_tab = Tab::new("Moved".to_string());
+        moved_tab.follow_ups = vec![mk_follow_up("f-self", &src_id, "t1", false)];
+        dst_ws.panes[0].tabs.push(moved_tab);
+
+        let mut win1 = WindowData::new("main".to_string());
+        win1.workspaces = vec![src_ws];
+        let mut win2 = WindowData::new("win-2".to_string());
+        win2.workspaces = vec![dst_ws];
+        let mut app_data = AppData {
+            windows: vec![win1, win2],
+            ..Default::default()
+        };
+
+        let moved_ids: std::collections::HashSet<String> = ["t1".to_string()].into_iter().collect();
+        retarget_task_follow_ups(&mut app_data, &moved_ids, &src_id, &dst_id);
+
+        let live_f = &app_data.windows[0].workspaces[0].panes[0].tabs.last().unwrap().follow_ups;
+        assert_eq!(live_f[0].due.workspace_id.as_deref(), Some(dst_id.as_str()));
+        assert_eq!(live_f[1].due.workspace_id.as_deref(), Some(src_id.as_str()));
+        assert_eq!(live_f[2].due.workspace_id.as_deref(), Some(src_id.as_str()));
+        let arch_f = &app_data.windows[0].workspaces[0].archived_tabs[0].follow_ups;
+        assert_eq!(arch_f[0].due.workspace_id.as_deref(), Some(dst_id.as_str()));
+        let moved_f = &app_data.windows[1].workspaces[0].panes[0].tabs.last().unwrap().follow_ups;
+        assert_eq!(moved_f[0].due.workspace_id.as_deref(), Some(dst_id.as_str()));
     }
 }

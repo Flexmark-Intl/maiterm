@@ -298,8 +298,8 @@ function createFollowUpsStore() {
 
   /** The conditions that ARE levels: a task that has ended (tasks are persisted), and anything a
    *  follow-up waits on that no longer exists — which fires, with the reason, rather than waiting
-   *  a week for nothing (§3). Looked up in the workspace the condition was SET in, not the tab's
-   *  current one: a moved tab's follow-up still points where it pointed. */
+   *  a week for nothing (§3). Services stay in the workspace the condition was set in; `task_done`
+   *  follow-ups retarget their `workspace_id` when the watched task moves with its tab. */
   async function checkConditions(now: number) {
     const seen = new Set<string>();
     for (const { workspaceId, tab, f } of [...waitingOnEvents(now)]) {
@@ -328,10 +328,10 @@ function createFollowUpsStore() {
         outcome = gone ? 'the service was removed from the stack' : null;
       }
       // "Gone" must be seen twice, GONE_CONFIRM_MS apart. Several ordinary moves leave a thing
-      // briefly in neither place this looks: a workspace moved here arrives before its task list
-      // (`receiveMove` rehydrates tasks last), an archive lifts a tab's tasks off the board an IPC
-      // round trip before they land on the archived tab. Met is permanent — the first observation
-      // stands — so a false "deleted" could never be taken back (review of 8344b6f).
+      // briefly in neither place this looks: a workspace moved here lands before its task list
+      // is applied, an archive lifts a tab's tasks off the board an IPC round trip before they
+      // land on the archived tab. Met is permanent — the first observation stands — so a false
+      // "deleted" could never be taken back (review of 8344b6f).
       if (gone) {
         const first = missingSince.get(f.id);
         if (first === undefined) { missingSince.set(f.id, now); continue; }

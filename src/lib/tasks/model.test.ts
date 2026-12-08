@@ -904,6 +904,7 @@ describe('transferTabTasks', () => {
     });
 
     expect(res.movedCount).toBe(3);
+    expect(res.movedIds).toEqual(['t1', 't2', 't3']);
     expect(res.sourceTasks.map((t) => t.id)).toEqual(['t-stay']);
     expect(res.sourceTasks[0].blocked_by).toEqual([]);
     expect(res.sourceStreams.map((w) => w.id)).toEqual(['s-shared', 's-archived']);
@@ -928,6 +929,7 @@ describe('transferTabTasks', () => {
       tabId: 'tab-move',
     });
     expect(res.movedCount).toBe(1);
+    expect(res.movedIds).toEqual(['t1']);
     expect(res.sourceTasks.map((t) => t.id)).toEqual(['t-stay']);
     expect(res.sourceTasks[0].blocked_by).toEqual([]);
     expect(res.sourceStreams).toEqual([]);

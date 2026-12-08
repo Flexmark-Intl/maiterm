@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 use tauri::webview::WebviewWindowBuilder;
 
 use crate::state::{save_state, AppState, Pane, Tab, WindowData, Workspace};
@@ -401,7 +401,7 @@ pub fn move_tab_to_window(
     if source_label == target_label {
         return Err("Same window: use move_tab_to_workspace".to_string());
     }
-    let data_clone = {
+    let (data_clone, target_tasks_update) = {
         let mut app_data = state.app_data.write();
         let target_ws = app_data.window(&target_label)
             .and_then(|w| w.workspaces.iter().find(|ws| ws.id == target_workspace_id))
@@ -425,6 +425,8 @@ pub fn move_tab_to_window(
             source_pane.active_tab_id = super::workspace::pick_active_after_close(&source_pane.tabs, tab_pos);
         }
         let (moved_tasks, carried_streams) = super::tasks::extract_tab_tasks(source_ws, &tab_id);
+        let moved_ids: std::collections::HashSet<String> =
+            moved_tasks.iter().map(|t| t.id.clone()).collect();
 
         let target = app_data.window_mut(&target_label).ok_or("Target window not found")?;
         target.active_workspace_id = Some(target_workspace_id.clone());
@@ -434,9 +436,34 @@ pub fn move_tab_to_window(
         target_pane.active_tab_id = Some(tab.id.clone());
         target_pane.tabs.push(tab);
         super::tasks::ingest_tab_tasks(target_ws, moved_tasks, carried_streams);
-        app_data.clone()
+        let target_update = (!moved_ids.is_empty())
+            .then(|| (target_ws.tasks.clone(), target_ws.workstreams.clone()));
+        if !moved_ids.is_empty() {
+            super::tasks::retarget_task_follow_ups(
+                &mut app_data,
+                &moved_ids,
+                &source_workspace_id,
+                &target_workspace_id,
+            );
+        }
+        (app_data.clone(), target_update)
     };
-    save_state(&data_clone)
+    save_state(&data_clone)?;
+    // Push the updated target workspace task list to the target window immediately — before
+    // this command returns and before the source window runs `settleSourceAfterTabLeft` — so
+    // any concurrent write in the target window never clobbers the moved tasks with a stale list.
+    if let Some((tasks, workstreams)) = target_tasks_update {
+        let _ = window.app_handle().emit_to(
+            &target_label,
+            "mailink-tasks-changed",
+            serde_json::json!({
+                "workspaceId": target_workspace_id,
+                "tasks": tasks,
+                "workstreams": workstreams,
+            }),
+        );
+    }
+    Ok(())
 }
 
 /// Name this window (titlebar centre, maiLink, `listWindows`), or clear the name with `None`

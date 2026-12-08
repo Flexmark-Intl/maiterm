@@ -594,6 +594,8 @@ pub fn move_tab_to_workspace(
         } else {
             (Vec::new(), Vec::new())
         };
+        let moved_ids: std::collections::HashSet<String> =
+            moved_tasks.iter().map(|t| t.id.clone()).collect();
 
         // Insert into target workspace's first pane and make it the active tab
         let target_ws = win.workspaces.iter_mut().find(|w| w.id == target_workspace_id)
@@ -603,6 +605,14 @@ pub fn move_tab_to_workspace(
         target_pane.active_tab_id = Some(tab.id.clone());
         target_pane.tabs.push(tab);
         super::tasks::ingest_tab_tasks(target_ws, moved_tasks, carried_streams);
+        if !moved_ids.is_empty() {
+            super::tasks::retarget_task_follow_ups(
+                &mut app_data,
+                &moved_ids,
+                &source_workspace_id,
+                &target_workspace_id,
+            );
+        }
 
         app_data.clone()
     };
@@ -3283,11 +3293,12 @@ pub fn archive_tab(
 
         workspace.archived_tabs.push(tab);
 
-        // A tab dragged between workspaces leaves rows behind, so its rows can legitimately
-        // span two lists — and only the archiving workspace's are moved above. The rest are
-        // RELEASED (tab_id cleared), which is what the old archive path did for all of them:
-        // leaving them attributed to a tab that is no longer in that workspace makes them
-        // neither `mine` nor `unclaimed` in its panel, so nothing can ever reach them again.
+        // Legacy persisted state (from before tab moves carried their tasks) can still have
+        // rows attributed to this tab in another workspace — and only the archiving workspace's
+        // are moved above. The rest are RELEASED (tab_id cleared), which is what the old archive
+        // path did for all of them: leaving them attributed to a tab that is no longer in that
+        // workspace makes them neither `mine` nor `unclaimed` in its panel, so nothing can ever
+        // reach them again.
         for ws in win.workspaces.iter_mut() {
             if ws.id == workspace_id {
                 continue;

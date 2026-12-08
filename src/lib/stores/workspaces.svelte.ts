@@ -2333,47 +2333,145 @@ function createWorkspacesStore() {
     async moveTabToWorkspace(sourceWsId: string, sourcePaneId: string, sourceTabId: string, targetWsId: string) {
       const sourceWs = workspaces.find(w => w.id === sourceWsId);
       const sourcePane = sourceWs?.panes.find(p => p.id === sourcePaneId);
-      if (!sourceWs || !sourcePane) return;
+      const sourceTab = sourcePane?.tabs.find(t => t.id === sourceTabId);
+      if (!sourceWs || !sourcePane || !sourceTab) return;
+
+      // Pre-validate predictable Rust refusals (`hive::refuse_tab_move`, missing target/panes)
+      // before holding persists or touching any store.
+      const targetWs = workspaces.find(w => w.id === targetWsId);
+      if (!targetWs) throw new Error('Target workspace not found');
+      if (targetWs.panes.length === 0) throw new Error('Target workspace has no panes');
+      if (sourceTab.hive_role) {
+        throw new Error("A Hive's agent can't be moved: it belongs to its Hive");
+      }
+      if (sourceWsId !== targetWsId && targetWs.hive) {
+        throw new Error("A tab can't be moved into a Hive");
+      }
 
       // Snapshot pre-move state so we can re-run the active-tab fallback with
       // groupActiveTabs awareness (backend's tab_pos - 1 pick ignores suspension).
       const movedTabWasActive = sourcePane.active_tab_id === sourceTabId;
       const movedTabIndex = sourcePane.tabs.findIndex(t => t.id === sourceTabId);
 
-      // Mark the PTY as preserved so the old TerminalPane's onDestroy
-      // doesn't kill it when Svelte removes it from the source workspace's keyed each block
-      const termInstance = terminalsStore.get(sourceTabId);
-      if (termInstance) {
-        terminalsStore.preservePty(termInstance.ptyId);
-      }
-
-      // Patch the task mirror synchronously BEFORE invoking Rust (same race-free contract as
-      // archiveTab): Rust moves the tab's tasks and workstreams atomically in move_tab_to_workspace.
-      const archivedStreamIds = new Set<string>();
-      for (const a of sourceWs.archived_tabs) {
-        for (const t of a.archived_tasks ?? []) {
-          if (t.workstream_id) archivedStreamIds.add(t.workstream_id);
-        }
-      }
-      if (sourceWsId !== targetWsId) {
-        tasksStore.applyTabMove(sourceWsId, targetWsId, sourceTabId, archivedStreamIds);
-      }
+      // Hold task persists across the Rust invoke so `tasksStore` and `workspacesStore` stay
+      // 100% consistent while Rust runs, a refused move never corrupts disk, and any concurrent
+      // edits flush with the post-move lists once released.
+      const releasePersist = sourceWsId !== targetWsId
+        ? tasksStore.holdPersist([sourceWsId, targetWsId])
+        : () => {};
 
       // Move the tab (and its tasks) in backend state (preserves PTY, scrollback, everything)
       try {
         await commands.moveTabToWorkspaceCmd(sourceWsId, sourcePaneId, sourceTabId, targetWsId);
       } catch (e) {
-        if (sourceWsId !== targetWsId) await tasksStore.rehydrate();
+        releasePersist();
         throw e;
       }
 
+      // Synchronously update PTY preservation, `tasksStore`, and `workspacesStore` in ONE turn
+      // (zero store-split window during `settleSourceAfterTabLeft`'s cleanup IPCs).
+      const termInstance = terminalsStore.get(sourceTabId);
+      if (termInstance) {
+        terminalsStore.preservePty(termInstance.ptyId);
+      }
+      const liveSourceWs = workspaces.find(w => w.id === sourceWsId);
+      const liveSourcePane = liveSourceWs?.panes.find(p => p.id === sourcePaneId);
+      const liveTargetWs = workspaces.find(w => w.id === targetWsId);
+      const liveTargetPane = liveTargetWs?.panes[0];
+
+      const archivedStreamIds = new Set<string>();
+      for (const a of liveSourceWs?.archived_tabs ?? []) {
+        for (const t of a.archived_tasks ?? []) {
+          if (t.workstream_id) archivedStreamIds.add(t.workstream_id);
+        }
+      }
+      const movedIds = sourceWsId !== targetWsId
+        ? tasksStore.applyTabMove(sourceWsId, targetWsId, sourceTabId, archivedStreamIds)
+        : [];
+
+      if (liveSourcePane && liveTargetPane) {
+        const idx = liveSourcePane.tabs.findIndex(t => t.id === sourceTabId);
+        if (idx >= 0) {
+          const [movedTab] = liveSourcePane.tabs.splice(idx, 1);
+          movedTab.service_id = null;
+          if (liveSourcePane.active_tab_id === sourceTabId) {
+            liveSourcePane.active_tab_id = pickNextActiveTab(liveSourcePane.tabs, idx);
+          }
+          liveTargetPane.tabs.push(movedTab);
+          liveTargetPane.active_tab_id = movedTab.id;
+          terminalsStore.updateTabLocation(sourceTabId, targetWsId, liveTargetPane.id);
+        }
+      }
+      this._syncMovedTaskSideEffects(sourceWsId, targetWsId, movedIds);
+      releasePersist();
+
       await this.settleSourceAfterTabLeft(sourceWsId, sourcePaneId, movedTabWasActive, movedTabIndex);
 
-      // Update the terminal store's workspace/pane references for the moved tab
+      // Re-verify the terminal store's workspace/pane references after Rust refresh
       const finalTargetWs = workspaces.find(w => w.id === targetWsId);
       const finalTargetPane = finalTargetWs?.panes.find(p => p.tabs.some(t => t.id === sourceTabId));
       if (finalTargetPane) {
         terminalsStore.updateTabLocation(sourceTabId, targetWsId, finalTargetPane.id);
+      }
+    },
+
+    /** Synchronously remove a tab that Rust just moved to another window, along with its
+     *  moved-task side effects (archived `blocked_by` pruning and `task_done` follow-up
+     *  retargeting), in the exact same turn as `tasksStore.applyTabMove`. */
+    applyLocalTabDeparture(
+      sourceWsId: string,
+      sourcePaneId: string,
+      tabId: string,
+      movedTaskIds: string[],
+      targetWsId: string,
+    ) {
+      const sourceWs = workspaces.find(w => w.id === sourceWsId);
+      const sourcePane = sourceWs?.panes.find(p => p.id === sourcePaneId);
+      if (sourcePane) {
+        const idx = sourcePane.tabs.findIndex(t => t.id === tabId);
+        if (idx >= 0) {
+          sourcePane.tabs.splice(idx, 1);
+          if (sourcePane.active_tab_id === tabId) {
+            sourcePane.active_tab_id = pickNextActiveTab(sourcePane.tabs, idx);
+          }
+        }
+      }
+      this._syncMovedTaskSideEffects(sourceWsId, targetWsId, movedTaskIds);
+    },
+
+    /** Mirror Rust's `extract_tab_tasks` archived-dep pruning and `retarget_task_follow_ups`
+     *  locally so `followUpsStore` and `parkedTaskIds` agree immediately before `getWindowData`. */
+    _syncMovedTaskSideEffects(sourceWsId: string, targetWsId: string, movedTaskIds: string[]) {
+      if (movedTaskIds.length === 0 || sourceWsId === targetWsId) return;
+      const movedSet = new Set(movedTaskIds);
+      const sourceWs = workspaces.find(w => w.id === sourceWsId);
+      if (sourceWs) {
+        for (const arch of sourceWs.archived_tabs) {
+          for (const t of arch.archived_tasks ?? []) {
+            if (t.blocked_by?.some(dep => movedSet.has(dep))) {
+              t.blocked_by = t.blocked_by.filter(dep => !movedSet.has(dep));
+            }
+          }
+        }
+      }
+      const retarget = (tab: Tab) => {
+        for (const f of tab.follow_ups ?? []) {
+          if (
+            f.due.kind === 'task_done' &&
+            !f.due.met_at &&
+            f.due.workspace_id === sourceWsId &&
+            f.due.task_id &&
+            movedSet.has(f.due.task_id)
+          ) {
+            f.due.workspace_id = targetWsId;
+          }
+        }
+      };
+      for (const ws of workspaces) {
+        for (const pane of ws.panes) {
+          for (const tab of pane.tabs) retarget(tab);
+        }
+        for (const tab of ws.archived_tabs) retarget(tab);
       }
     },
 

@@ -698,7 +698,7 @@
       if (e.clientX >= rect.left && e.clientX <= rect.right &&
           e.clientY >= rect.top && e.clientY <= rect.bottom) {
         const wsId = wsEl.getAttribute('data-workspace-id');
-        if (wsId && wsId !== workspaceId) {
+        if (wsId && wsId !== workspaceId && !workspacesStore.workspaces.find((w) => w.id === wsId)?.hive) {
           foundWsId = wsId;
         }
         break;
@@ -881,9 +881,13 @@
       const isCopy = e.altKey;
       clearDragState();
       if (isCopy) {
-        workspacesStore.copyTabToWorkspace(workspaceId, pane.id, tabId, targetWsId);
+        workspacesStore.copyTabToWorkspace(workspaceId, pane.id, tabId, targetWsId).catch((err) =>
+          logError(`Failed to copy tab to workspace: ${err}`),
+        );
       } else {
-        workspacesStore.moveTabToWorkspace(workspaceId, pane.id, tabId, targetWsId);
+        workspacesStore.moveTabToWorkspace(workspaceId, pane.id, tabId, targetWsId).catch((err) =>
+          logError(`Failed to move tab to workspace: ${err}`),
+        );
       }
       return;
     }

@@ -12,8 +12,9 @@
  *  - Handed across in the event payload: the SSH MCP bridge (so the target does not type
  *    `export MAITERM_TAB_ID=…` into a live session again) and, for a workspace, its stack
  *    runtime (so running services are not filed `crashed` here and `stopped` there).
- *  - Target: mark the PTYs for reattach, mount every moved tab, then rehydrate the stores
- *    that rebuild from Rust (tasks, agent bridge, mesh).
+ *  - Target: mark the PTYs for reattach, mount every moved tab, seed tasks for an arrived
+ *    workspace (tab moves arrive immediately via Rust's `mailink-tasks-changed`), and
+ *    rehydrate agent bridge and mesh.
  *
  * Deliberately NOT carried: the Overlord engine's per-tab memory (escalations, drives) —
  * each window's engine supervises its own tabs and learns a newcomer the way it learns any
@@ -130,7 +131,7 @@ export async function moveWorkspaceToWindow(workspaceId: string, targetLabel: st
   workspacesStore.applyWindowData(await commands.getWindowData());
   forgetTabs(tabs);
   navHistoryStore.removeWorkspace(workspaceId);
-  void tasksStore.rehydrate();
+  tasksStore.forgetWorkspace(workspaceId);
   agentMeshStore.rehydrate();
 
   const payload: MoveInPayload = { kind: 'workspace', workspaceId, tabIds: [...movingIds], ...released, stackRows };
@@ -157,7 +158,12 @@ export async function moveTabToWindow(
   const viewing = workspacesStore.activeWorkspaceId === sourceWsId && sourcePane.active_tab_id === tabId;
   const current = getCurrentWindow().label;
   if (targetLabel === current) {
-    await workspacesStore.moveTabToWorkspace(sourceWsId, sourcePaneId, tabId, targetWsId);
+    try {
+      await workspacesStore.moveTabToWorkspace(sourceWsId, sourcePaneId, tabId, targetWsId);
+    } catch (e) {
+      logError(`windowMove: tab ${tabId} → ${targetWsId}: ${e}`);
+      return refuse(String(e), quiet);
+    }
     // The same-window move reports nothing; whether the tab arrived is the answer.
     const landed = workspacesStore.workspaces.find((w) => w.id === targetWsId)?.panes.some((p) => p.tabs.some((t) => t.id === tabId));
     if (!landed) return 'The tab did not move (see the log).';
@@ -165,11 +171,23 @@ export async function moveTabToWindow(
     return null;
   }
 
+  if (tab.hive_role) return refuse("A Hive's agent can't be moved: it belongs to its Hive.", quiet);
   if (!canMoveTabAcrossWindows(tab)) return refuse('Only terminal and editor tabs can move to another window.', quiet);
   if (dirtyEditor([tab])) return refuse(`“${tab.name}” has unsaved changes. Save it first.`, quiet);
 
   const movedTabWasActive = sourcePane.active_tab_id === tabId;
   const movedTabIndex = sourcePane.tabs.findIndex((t) => t.id === tabId);
+  const releasePersist = tasksStore.holdPersist([sourceWsId]);
+  try {
+    await commands.moveTabToWindow(sourceWsId, sourcePaneId, tabId, targetLabel, targetWsId);
+  } catch (e) {
+    releasePersist();
+    logError(`windowMove: tab ${tabId} → ${targetLabel}/${targetWsId}: ${e}`);
+    return refuse(String(e), quiet);
+  }
+
+  // Synchronously release PTY/bridges, mirror task departure, and remove the tab from
+  // `workspacesStore` in ONE turn (zero store-split window during `settleSourceAfterTabLeft`).
   const sourceWs = workspacesStore.workspaces.find((w) => w.id === sourceWsId);
   const archivedStreamIds = new Set<string>();
   for (const a of sourceWs?.archived_tabs ?? []) {
@@ -177,21 +195,20 @@ export async function moveTabToWindow(
       if (t.workstream_id) archivedStreamIds.add(t.workstream_id);
     }
   }
-  tasksStore.applyTabMove(sourceWsId, null, tabId, archivedStreamIds);
-  try {
-    await commands.moveTabToWindow(sourceWsId, sourcePaneId, tabId, targetLabel, targetWsId);
-  } catch (e) {
-    await tasksStore.rehydrate();
-    logError(`windowMove: tab ${tabId} → ${targetLabel}/${targetWsId}: ${e}`);
-    return refuse(String(e), quiet);
-  }
-
   const released = releaseTabs([tab], new Set([tabId]));
-  await workspacesStore.settleSourceAfterTabLeft(sourceWsId, sourcePaneId, movedTabWasActive, movedTabIndex);
-  forgetTabs([tab]);
+  const movedIds = tasksStore.applyTabMove(sourceWsId, null, tabId, archivedStreamIds);
+  workspacesStore.applyLocalTabDeparture(sourceWsId, sourcePaneId, tabId, movedIds, targetWsId);
+  releasePersist();
 
-  const payload: MoveInPayload = { kind: 'tab', workspaceId: targetWsId, tabIds: [tabId], ...released, stackRows: [], follow: viewing };
-  await emitTo(targetLabel, MOVE_IN_EVENT, payload);
+  try {
+    await workspacesStore.settleSourceAfterTabLeft(sourceWsId, sourcePaneId, movedTabWasActive, movedTabIndex);
+  } catch (e) {
+    logError(`windowMove: settle source after ${tabId} left: ${e}`);
+  } finally {
+    forgetTabs([tab]);
+    const payload: MoveInPayload = { kind: 'tab', workspaceId: targetWsId, tabIds: [tabId], ...released, stackRows: [], follow: viewing };
+    await emitTo(targetLabel, MOVE_IN_EVENT, payload);
+  }
   logInfo(`windowMove: tab ${tabId} → ${targetLabel}/${targetWsId}`);
   return null;
 }
@@ -203,7 +220,6 @@ async function receiveMove(payload: MoveInPayload) {
   const [data, live] = await Promise.all([
     commands.getWindowData(),
     commands.listLivePtys(),
-    tasksStore.rehydrate(),
   ]);
   const liveIds = new Set(live);
   const moving = new Set(payload.tabIds);
@@ -216,6 +232,16 @@ async function receiveMove(payload: MoveInPayload) {
   if (payload.kind === 'workspace') stackStore.holdAutoStart(payload.workspaceId);
 
   workspacesStore.applyWindowData(data);
+  // Seed tasks ONLY for a moved-in workspace (avoiding whole-window `rehydrate()`, which would
+  // overwrite concurrent writes to unrelated workspaces). For a moved tab, Rust's
+  // `move_tab_to_window` already pushed the target workspace's updated list via
+  // `mailink-tasks-changed` immediately after saving.
+  if (payload.kind === 'workspace') {
+    const arrivedWs = data.workspaces.find((w) => w.id === payload.workspaceId);
+    if (arrivedWs) {
+      tasksStore.applyFromBackend(arrivedWs.id, arrivedWs.tasks ?? [], arrivedWs.workstreams ?? []);
+    }
+  }
 
   // Mount every moved live tab, not only the visible one: a tab left unmounted here has a
   // pty_id and no instance, which this window reads as SUSPENDED — and resuming it would
@@ -268,16 +294,18 @@ export function tabMoveItem(targets: MoveTargetWindow[] | null, tab: Tab, worksp
   return {
     label: 'Move to',
     action: () => {},
-    submenu: windows.map(({ w, i }) => ({
-      label: w.is_current ? 'This window' : windowLabel(w, i),
-      action: () => {},
-      submenu: w.workspaces
-        .filter((ws) => !(w.is_current && ws.id === workspaceId))
-        .map((ws) => ({
-          label: ws.name,
-          action: () => void moveTabToWindow(workspaceId, paneId, tab.id, w.label, ws.id),
-        })),
-    })),
+    submenu: windows
+      .map(({ w, i }) => ({
+        label: w.is_current ? 'This window' : windowLabel(w, i),
+        action: () => {},
+        submenu: w.workspaces
+          .filter((ws) => !(w.is_current && ws.id === workspaceId) && !ws.hive)
+          .map((ws) => ({
+            label: ws.name,
+            action: () => void moveTabToWindow(workspaceId, paneId, tab.id, w.label, ws.id),
+          })),
+      }))
+      .filter((item) => item.submenu.length > 0),
   };
 }
 

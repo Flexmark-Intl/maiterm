@@ -153,7 +153,7 @@ async function moveTab(a: { tabId?: string; tab_id?: string; to_workspace_id?: s
   const windows = await moveTargets();
   const dest = windows.flatMap((w) => w.workspaces.map((ws) => ({ w, ws }))).find((x) => x.ws.id === a.to_workspace_id);
   if (!dest) return { error: 'Workspace not found (the Overlord workspace takes no tabs).' };
-  if (wsById(dest.ws.id)?.hive) return { error: "A tab can't be moved into a Hive." };
+  if (dest.ws.hive || wsById(dest.ws.id)?.hive) return { error: "A tab can't be moved into a Hive." };
   const here = getCurrentWindow().label;
   const destHere = dest.w.label === here ? wsById(dest.ws.id) : undefined;
   const beforeMesh = meshOf(at.ws);

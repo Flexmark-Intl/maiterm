@@ -466,8 +466,9 @@ pub struct FollowUpDue {
     /// into a duration, so a machine that slept through it delivers late rather than shifted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
-    /// The workspace the condition was set in. Services and tasks are per workspace and the tab
-    /// can move, so a moved tab's follow-up still looks where it was pointed (§3).
+    /// The workspace the condition points at. Services stay per workspace when a tab moves
+    /// (§3); for `task_done`, moving the task's owning tab retargets this to the destination
+    /// workspace (`commands::tasks::retarget_task_follow_ups`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

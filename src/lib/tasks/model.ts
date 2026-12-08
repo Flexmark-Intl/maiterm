@@ -869,6 +869,7 @@ export interface TransferTabTasksInput {
 
 export interface TransferTabTasksResult {
   movedCount: number;
+  movedIds: string[];
   sourceTasks: Task[];
   sourceStreams: Workstream[];
   targetTasks: Task[] | null;
@@ -889,6 +890,7 @@ export function transferTabTasks(input: TransferTabTasksInput): TransferTabTasks
   if (moved.length === 0) {
     return {
       movedCount: 0,
+      movedIds: [],
       sourceTasks: [...input.sourceTasks],
       sourceStreams: [...input.sourceStreams],
       targetTasks: input.targetTasks ? [...input.targetTasks] : null,
@@ -897,6 +899,7 @@ export function transferTabTasks(input: TransferTabTasksInput): TransferTabTasks
   }
 
   const movedIds = new Set(moved.map((t) => t.id));
+  const movedIdList = [...movedIds];
   const nextKept = kept.map((t) =>
     t.blocked_by?.some((dep) => movedIds.has(dep))
       ? { ...t, blocked_by: t.blocked_by.filter((dep) => !movedIds.has(dep)) }
@@ -916,6 +919,7 @@ export function transferTabTasks(input: TransferTabTasksInput): TransferTabTasks
   if (input.targetTasks === null || input.targetStreams === null) {
     return {
       movedCount: moved.length,
+      movedIds: movedIdList,
       sourceTasks: nextKept,
       sourceStreams: nextSourceStreams,
       targetTasks: null,
@@ -951,6 +955,7 @@ export function transferTabTasks(input: TransferTabTasksInput): TransferTabTasks
 
   return {
     movedCount: moved.length,
+    movedIds: movedIdList,
     sourceTasks: nextKept,
     sourceStreams: nextSourceStreams,
     targetTasks: [...input.targetTasks, ...nextMoved],

@@ -163,8 +163,8 @@ Two mechanisms, and the order matters:
   unassigned can never be closed out). Finished rows stay assigned: a closed-out task
   should not be resurrected and re-owned because a new tab happened to mention it.
 
-`releaseTab` checks every workspace rather than stopping at the first — a tab moved between
-workspaces leaves tasks behind, so its rows legitimately span two lists.
+`releaseTab` checks every workspace rather than stopping at the first — legacy state from before
+tab moves carried their tasks can still have rows attributed to a tab in an older workspace.
 
 This is also the honest model: a task whose assignee is gone belongs to the project, not to
 a ghost.
@@ -199,11 +199,12 @@ Three things follow from "off the list but not gone", each of which was wrong fi
   the tab holding "migrate schema" moved everything waiting on it into To-do and reported it
   to agents as ready work. It now takes a `parked` set (`workspacesStore.parkedTaskIds`);
   unresolvable-and-unknown means gone, unresolvable-but-parked means waiting.
-- **Rows the tab left in another workspace are released, not moved.** A tab dragged between
-  workspaces leaves rows behind, and `archive_tab` only partitions the workspace it is
-  archiving from. The rest have their `tab_id` cleared — as the old archive path did for all
-  of them — because a row attributed to a tab that is not in that workspace is neither `mine`
-  nor `unclaimed` in its panel, and nothing can reach it again.
+- **Legacy rows attributed to the tab in another workspace are released, not moved.** Moving a
+  tab now carries its tasks with it, but persisted state from before that change can still have
+  rows attributed to a tab in another workspace, and `archive_tab` only partitions the workspace
+  it is archiving from. Any remaining rows in other workspaces have their `tab_id` cleared — as
+  the old archive path did for all of them — because a row attributed to a tab that is not in
+  that workspace is neither `mine` nor `unclaimed` in its panel, and nothing can reach it again.
 
 **The mirror is patched synchronously, not rehydrated.** The frontend store persists WHOLE
 lists, so it must not be stale for a single await: any writer in the gap computes its write

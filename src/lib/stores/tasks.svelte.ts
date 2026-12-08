@@ -21,11 +21,20 @@ function createTasksStore() {
   let byWorkspace = $state<Map<string, Task[]>>(new Map());
   let streamsByWorkspace = $state<Map<string, Workstream[]>>(new Map());
   let loaded = $state(false);
+  /** Reference-counted persist holds while a Rust-side structural move is in flight.
+   *  Mutations still land in memory and mark the workspace dirty; releasing flushes any
+   *  dirty workspace AFTER the post-move mirror patch runs. */
+  const persistHolds = new Map<string, number>();
+  const deferredPersists = new Set<string>();
 
   /** Persist one workspace's list. Fire-and-forget: the in-memory copy is authoritative
    *  for the UI, and a failed write is logged rather than rolled back (same contract as
    *  the Overlord ledger and mesh topics). */
   function persist(workspaceId: string) {
+    if ((persistHolds.get(workspaceId) ?? 0) > 0) {
+      deferredPersists.add(workspaceId);
+      return;
+    }
     const list = ($state.snapshot(byWorkspace.get(workspaceId) ?? []) as Task[]);
     const streams = ($state.snapshot(streamsByWorkspace.get(workspaceId) ?? []) as Workstream[]);
     commands.setWorkspaceTasks(workspaceId, list, streams).catch((e) =>
@@ -139,6 +148,44 @@ function createTasksStore() {
       byWorkspace.set(workspaceId, tasks);
       byWorkspace = new Map(byWorkspace);
       streamsByWorkspace.set(workspaceId, workstreams);
+      streamsByWorkspace = new Map(streamsByWorkspace);
+    },
+
+    /** Pause `set_workspace_tasks` IPCs for `workspaceIds` while a Rust-side structural move
+     *  (`move_tab_to_workspace` / `move_tab_to_window`) is in flight. Keeps `tasksStore` and
+     *  `workspacesStore` in sync until Rust succeeds, prevents a refused move from corrupting
+     *  disk via concurrent persists, and flushes any deferred dirty writes once released. */
+    holdPersist(workspaceIds: string[]): () => void {
+      const unique = [...new Set(workspaceIds)];
+      for (const id of unique) {
+        persistHolds.set(id, (persistHolds.get(id) ?? 0) + 1);
+      }
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        for (const id of unique) {
+          const next = (persistHolds.get(id) ?? 1) - 1;
+          if (next <= 0) {
+            persistHolds.delete(id);
+            if (deferredPersists.delete(id)) {
+              persist(id);
+            }
+          } else {
+            persistHolds.set(id, next);
+          }
+        }
+      };
+    },
+
+    /** Drop a workspace that moved out of this window (`moveWorkspaceToWindow`) without
+     *  clobbering unrelated workspaces in this window via whole-window `rehydrate()`. */
+    forgetWorkspace(workspaceId: string) {
+      deferredPersists.delete(workspaceId);
+      if (!byWorkspace.has(workspaceId) && !streamsByWorkspace.has(workspaceId)) return;
+      byWorkspace.delete(workspaceId);
+      byWorkspace = new Map(byWorkspace);
+      streamsByWorkspace.delete(workspaceId);
       streamsByWorkspace = new Map(streamsByWorkspace);
     },
 
@@ -368,9 +415,9 @@ function createTasksStore() {
      *  them reclaimable (`findDuplicate`) and honest: a task whose assignee is gone belongs
      *  to the project, not to a ghost. Finished rows are left alone; the sweep handles them.
      *
-     *  Every workspace is checked, not just the first match: a tab moved between
-     *  workspaces leaves tasks behind in the old one, so its rows legitimately span two
-     *  lists and stopping early would strand half of them on an id that no longer exists —
+     *  Every workspace is checked, not just the first match: legacy persisted state (from
+     *  before tab moves carried their tasks) can still hold rows attributed to this tab in
+     *  another workspace, and stopping early would strand them on an id that no longer exists —
      *  unreachable by the panel, by the importer, and by the dedup. */
     /**
      * Mirror a move Rust has ALREADY made and persisted (tab archive / restore).
@@ -391,10 +438,11 @@ function createTasksStore() {
           byWorkspace.set(wsId, list.filter((t) => t.tab_id !== tabId));
           continue;
         }
-        // Rows this tab left behind in a workspace it was dragged out of are RELEASED by
-        // `archive_tab`, not moved — mirror that here too, or the next whole-list write to
-        // that workspace re-attributes them to a tab it no longer has, where the panel shows
-        // them as neither `mine` nor `unclaimed` and `findDuplicate` will not reclaim them.
+        // Legacy rows attributed to this tab in another workspace (from before tab moves
+        // carried their tasks) are RELEASED by `archive_tab`, not moved — mirror that here too,
+        // or the next whole-list write to that workspace re-attributes them to a tab it no
+        // longer has, where the panel shows them as neither `mine` nor `unclaimed` and
+        // `findDuplicate` will not reclaim them.
         if (!list.some((t) => t.tab_id === tabId && !isRetired(t.status))) continue;
         byWorkspace.set(
           wsId,
@@ -405,17 +453,17 @@ function createTasksStore() {
       return moved;
     },
 
-    /** Mirror a move Rust makes in `move_tab_to_workspace` / `move_tab_to_window`.
-     *  Local only (no `persist()`) and called synchronously BEFORE the invoke so any concurrent
-     *  whole-list writer in the gap commits the post-move state (same contract as `applyTabArchive`).
-     *  Pass `targetWorkspaceId = null` when the tab is leaving for another window. */
+    /** Mirror a move Rust just made in `move_tab_to_workspace` / `move_tab_to_window`.
+     *  Local only (no `persist()`): call inside a `holdPersist` barrier right after Rust
+     *  succeeds, in the same synchronous turn as updating `workspacesStore`. Returns the moved
+     *  task IDs. Pass `targetWorkspaceId = null` when the tab left for another window. */
     applyTabMove(
       sourceWorkspaceId: string,
       targetWorkspaceId: string | null,
       tabId: string,
       sourceArchivedStreamIds?: ReadonlySet<string>,
-    ) {
-      if (targetWorkspaceId === sourceWorkspaceId) return;
+    ): string[] {
+      if (targetWorkspaceId === sourceWorkspaceId) return [];
       const res = transferTabTasks({
         sourceTasks: byWorkspace.get(sourceWorkspaceId) ?? [],
         sourceStreams: streamsByWorkspace.get(sourceWorkspaceId) ?? [],
@@ -424,15 +472,22 @@ function createTasksStore() {
         targetStreams: targetWorkspaceId ? (streamsByWorkspace.get(targetWorkspaceId) ?? []) : null,
         tabId,
       });
-      if (res.movedCount === 0) return;
+      if (res.movedCount === 0) return [];
       byWorkspace.set(sourceWorkspaceId, res.sourceTasks);
       streamsByWorkspace.set(sourceWorkspaceId, res.sourceStreams);
       if (targetWorkspaceId && res.targetTasks && res.targetStreams) {
         byWorkspace.set(targetWorkspaceId, res.targetTasks);
         streamsByWorkspace.set(targetWorkspaceId, res.targetStreams);
+        // If a concurrent edit dirtied `sourceWorkspaceId` while the same-window move was in
+        // flight, the moved tab's edited/new task is now in `targetWorkspaceId` — flush target
+        // too when the hold releases so disk matches memory on both sides.
+        if (deferredPersists.has(sourceWorkspaceId)) {
+          deferredPersists.add(targetWorkspaceId);
+        }
       }
       byWorkspace = new Map(byWorkspace);
       streamsByWorkspace = new Map(streamsByWorkspace);
+      return res.movedIds;
     },
 
     /** The other half: rows that came back with a restored tab. */
