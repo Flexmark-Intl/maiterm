@@ -2347,8 +2347,25 @@ function createWorkspacesStore() {
         terminalsStore.preservePty(termInstance.ptyId);
       }
 
-      // Move the tab in backend state (preserves PTY, scrollback, everything)
-      await commands.moveTabToWorkspaceCmd(sourceWsId, sourcePaneId, sourceTabId, targetWsId);
+      // Patch the task mirror synchronously BEFORE invoking Rust (same race-free contract as
+      // archiveTab): Rust moves the tab's tasks and workstreams atomically in move_tab_to_workspace.
+      const archivedStreamIds = new Set<string>();
+      for (const a of sourceWs.archived_tabs) {
+        for (const t of a.archived_tasks ?? []) {
+          if (t.workstream_id) archivedStreamIds.add(t.workstream_id);
+        }
+      }
+      if (sourceWsId !== targetWsId) {
+        tasksStore.applyTabMove(sourceWsId, targetWsId, sourceTabId, archivedStreamIds);
+      }
+
+      // Move the tab (and its tasks) in backend state (preserves PTY, scrollback, everything)
+      try {
+        await commands.moveTabToWorkspaceCmd(sourceWsId, sourcePaneId, sourceTabId, targetWsId);
+      } catch (e) {
+        if (sourceWsId !== targetWsId) await tasksStore.rehydrate();
+        throw e;
+      }
 
       await this.settleSourceAfterTabLeft(sourceWsId, sourcePaneId, movedTabWasActive, movedTabIndex);
 

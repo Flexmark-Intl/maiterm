@@ -564,10 +564,14 @@ pub fn move_tab_to_workspace(
         {
             let find = |id: &str| win.workspaces.iter().find(|w| w.id == id);
             let source_ws = find(&source_workspace_id).ok_or("Source workspace not found")?;
-            crate::hive::refuse_tab_move(source_ws, &tab_id, find(&target_workspace_id))?;
+            let target_ws = find(&target_workspace_id).ok_or("Target workspace not found")?;
+            if target_ws.panes.is_empty() {
+                return Err("Target workspace has no panes".to_string());
+            }
+            crate::hive::refuse_tab_move(source_ws, &tab_id, Some(target_ws))?;
         }
 
-        // Extract the tab from source pane
+        // Extract the tab (and its tasks, when crossing workspaces) from source workspace
         let source_ws = win.workspaces.iter_mut().find(|w| w.id == source_workspace_id)
             .ok_or("Source workspace not found")?;
         let source_pane = source_ws.panes.iter_mut().find(|p| p.id == source_pane_id)
@@ -585,6 +589,12 @@ pub fn move_tab_to_workspace(
             source_pane.active_tab_id = pick_active_after_close(&source_pane.tabs, tab_pos);
         }
 
+        let (moved_tasks, carried_streams) = if source_workspace_id != target_workspace_id {
+            super::tasks::extract_tab_tasks(source_ws, &tab_id)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
         // Insert into target workspace's first pane and make it the active tab
         let target_ws = win.workspaces.iter_mut().find(|w| w.id == target_workspace_id)
             .ok_or("Target workspace not found")?;
@@ -592,6 +602,7 @@ pub fn move_tab_to_workspace(
             .ok_or("Target workspace has no panes")?;
         target_pane.active_tab_id = Some(tab.id.clone());
         target_pane.tabs.push(tab);
+        super::tasks::ingest_tab_tasks(target_ws, moved_tasks, carried_streams);
 
         app_data.clone()
     };

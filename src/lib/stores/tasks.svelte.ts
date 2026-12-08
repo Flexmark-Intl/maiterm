@@ -13,7 +13,7 @@
 import { error as logError } from '@tauri-apps/plugin-log';
 import * as commands from '$lib/tauri/commands';
 import type { Task, TaskStatus, Workstream } from '$lib/tauri/types';
-import { findDuplicate, findWorkstream, isRetired, makeTask, makeWorkstream, normalizeTitle, settleBlocker, type TaskInput } from '$lib/tasks/model';
+import { findDuplicate, findWorkstream, isRetired, makeTask, makeWorkstream, normalizeTitle, settleBlocker, transferTabTasks, type TaskInput } from '$lib/tasks/model';
 import { moveStream, moveTasks } from '$lib/tasks/runOrder';
 import { settleHumanStatus } from '$lib/tasks/reviewer';
 
@@ -403,6 +403,36 @@ function createTasksStore() {
       }
       byWorkspace = new Map(byWorkspace);
       return moved;
+    },
+
+    /** Mirror a move Rust makes in `move_tab_to_workspace` / `move_tab_to_window`.
+     *  Local only (no `persist()`) and called synchronously BEFORE the invoke so any concurrent
+     *  whole-list writer in the gap commits the post-move state (same contract as `applyTabArchive`).
+     *  Pass `targetWorkspaceId = null` when the tab is leaving for another window. */
+    applyTabMove(
+      sourceWorkspaceId: string,
+      targetWorkspaceId: string | null,
+      tabId: string,
+      sourceArchivedStreamIds?: ReadonlySet<string>,
+    ) {
+      if (targetWorkspaceId === sourceWorkspaceId) return;
+      const res = transferTabTasks({
+        sourceTasks: byWorkspace.get(sourceWorkspaceId) ?? [],
+        sourceStreams: streamsByWorkspace.get(sourceWorkspaceId) ?? [],
+        sourceArchivedStreamIds,
+        targetTasks: targetWorkspaceId ? (byWorkspace.get(targetWorkspaceId) ?? []) : null,
+        targetStreams: targetWorkspaceId ? (streamsByWorkspace.get(targetWorkspaceId) ?? []) : null,
+        tabId,
+      });
+      if (res.movedCount === 0) return;
+      byWorkspace.set(sourceWorkspaceId, res.sourceTasks);
+      streamsByWorkspace.set(sourceWorkspaceId, res.sourceStreams);
+      if (targetWorkspaceId && res.targetTasks && res.targetStreams) {
+        byWorkspace.set(targetWorkspaceId, res.targetTasks);
+        streamsByWorkspace.set(targetWorkspaceId, res.targetStreams);
+      }
+      byWorkspace = new Map(byWorkspace);
+      streamsByWorkspace = new Map(streamsByWorkspace);
     },
 
     /** The other half: rows that came back with a restored tab. */

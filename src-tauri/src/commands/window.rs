@@ -424,6 +424,7 @@ pub fn move_tab_to_window(
         if source_pane.active_tab_id.as_ref() == Some(&tab_id) {
             source_pane.active_tab_id = super::workspace::pick_active_after_close(&source_pane.tabs, tab_pos);
         }
+        let (moved_tasks, carried_streams) = super::tasks::extract_tab_tasks(source_ws, &tab_id);
 
         let target = app_data.window_mut(&target_label).ok_or("Target window not found")?;
         target.active_workspace_id = Some(target_workspace_id.clone());
@@ -432,6 +433,7 @@ pub fn move_tab_to_window(
         let target_pane: &mut Pane = target_ws.panes.first_mut().ok_or("Target workspace has no panes")?;
         target_pane.active_tab_id = Some(tab.id.clone());
         target_pane.tabs.push(tab);
+        super::tasks::ingest_tab_tasks(target_ws, moved_tasks, carried_streams);
         app_data.clone()
     };
     save_state(&data_clone)

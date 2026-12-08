@@ -856,3 +856,104 @@ export function explainBlocked(
 export function laneName(status: TaskStatus): string {
   return status === 'todo' ? 'to-do' : status;
 }
+
+export interface TransferTabTasksInput {
+  sourceTasks: readonly Task[];
+  sourceStreams: readonly Workstream[];
+  sourceArchivedStreamIds?: ReadonlySet<string>;
+  /** Omit (null) when the tab is moving to a workspace in ANOTHER window. */
+  targetTasks: readonly Task[] | null;
+  targetStreams: readonly Workstream[] | null;
+  tabId: string;
+}
+
+export interface TransferTabTasksResult {
+  movedCount: number;
+  sourceTasks: Task[];
+  sourceStreams: Workstream[];
+  targetTasks: Task[] | null;
+  targetStreams: Workstream[] | null;
+}
+
+/** Pure mirror of Rust's `extract_tab_tasks` + `ingest_tab_tasks` (`commands/tasks.rs`).
+ *  Carries every task owned by `tabId` from source to target, remaps workstreams by normalized
+ *  name (deterministic `-moved` suffix on unrelated ID collision), strips cross-workspace
+ *  `blocked_by` edges, and drops source workstreams with no remaining or archived referents. */
+export function transferTabTasks(input: TransferTabTasksInput): TransferTabTasksResult {
+  const moved: Task[] = [];
+  const kept: Task[] = [];
+  for (const t of input.sourceTasks) {
+    if (t.tab_id === input.tabId) moved.push(t);
+    else kept.push(t);
+  }
+  if (moved.length === 0) {
+    return {
+      movedCount: 0,
+      sourceTasks: [...input.sourceTasks],
+      sourceStreams: [...input.sourceStreams],
+      targetTasks: input.targetTasks ? [...input.targetTasks] : null,
+      targetStreams: input.targetStreams ? [...input.targetStreams] : null,
+    };
+  }
+
+  const movedIds = new Set(moved.map((t) => t.id));
+  const nextKept = kept.map((t) =>
+    t.blocked_by?.some((dep) => movedIds.has(dep))
+      ? { ...t, blocked_by: t.blocked_by.filter((dep) => !movedIds.has(dep)) }
+      : t,
+  );
+  const usedStreams = new Set<string>();
+  for (const t of moved) if (t.workstream_id) usedStreams.add(t.workstream_id);
+  const carriedStreams = input.sourceStreams.filter((w) => usedStreams.has(w.id));
+
+  const archivedIds = input.sourceArchivedStreamIds ?? new Set<string>();
+  const keptStreamIds = new Set<string>();
+  for (const t of nextKept) if (t.workstream_id) keptStreamIds.add(t.workstream_id);
+  const nextSourceStreams = input.sourceStreams.filter(
+    (w) => keptStreamIds.has(w.id) || archivedIds.has(w.id),
+  );
+
+  if (input.targetTasks === null || input.targetStreams === null) {
+    return {
+      movedCount: moved.length,
+      sourceTasks: nextKept,
+      sourceStreams: nextSourceStreams,
+      targetTasks: null,
+      targetStreams: null,
+    };
+  }
+
+  const nextTargetStreams = [...input.targetStreams];
+  const idRemap = new Map<string, string>();
+  for (const stream of carriedStreams) {
+    const norm = normalizeTitle(stream.name);
+    const existing = nextTargetStreams.find((w) => normalizeTitle(w.name) === norm);
+    if (existing) {
+      idRemap.set(stream.id, existing.id);
+    } else {
+      let nextId = stream.id;
+      while (nextTargetStreams.some((w) => w.id === nextId)) {
+        nextId += '-moved';
+      }
+      nextTargetStreams.push({ ...stream, id: nextId, normalized_name: norm });
+      idRemap.set(stream.id, nextId);
+    }
+  }
+
+  const existingTargetTaskIds = new Set(input.targetTasks.map((t) => t.id));
+  const nextMoved = moved
+    .filter((t) => !existingTargetTaskIds.has(t.id))
+    .map((t) => ({
+      ...t,
+      blocked_by: t.blocked_by?.filter((dep) => movedIds.has(dep)) ?? [],
+      workstream_id: t.workstream_id ? (idRemap.get(t.workstream_id) ?? null) : null,
+    }));
+
+  return {
+    movedCount: moved.length,
+    sourceTasks: nextKept,
+    sourceStreams: nextSourceStreams,
+    targetTasks: [...input.targetTasks, ...nextMoved],
+    targetStreams: nextTargetStreams,
+  };
+}

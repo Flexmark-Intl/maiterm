@@ -28,6 +28,7 @@ import {
   DISMISSED_NOTE,
   parseBlocker,
   taskTextParts,
+  transferTabTasks,
   settleBlocker,
   agentTaskWriteRefusal,
   agentTaskDeleteRefusal,
@@ -868,5 +869,69 @@ describe('parseBlocker malformed runtime payloads', () => {
     );
     expect(badRunIn.ok).toBe(false);
     if (!badRunIn.ok) expect(badRunIn.detail).toContain('blocker.run_in must be a peer name');
+  });
+});
+
+describe('transferTabTasks', () => {
+  const stream = (id: string, name: string) => ({
+    id,
+    name,
+    normalized_name: normalizeTitle(name),
+    created_at: '2026-12-08T00:00:00Z',
+    updated_at: '2026-12-08T00:00:00Z',
+  });
+
+  it('carries a moved tab’s tasks, remaps workstreams, and prunes cross-workspace deps', () => {
+    const res = transferTabTasks({
+      sourceTasks: [
+        task({ id: 't1', tab_id: 'tab-move', workstream_id: 's-only' }),
+        task({ id: 't2', tab_id: 'tab-move', workstream_id: 's-shared', blocked_by: ['t1', 't-stay'] }),
+        task({ id: 't3', tab_id: 'tab-move', workstream_id: 's-archived' }),
+        task({ id: 't-stay', tab_id: 'tab-stay', workstream_id: 's-shared', blocked_by: ['t1'] }),
+      ],
+      sourceStreams: [
+        stream('s-only', 'Auth flow'),
+        stream('s-shared', 'Bug Fixes'),
+        stream('s-archived', 'Legacy'),
+      ],
+      sourceArchivedStreamIds: new Set(['s-archived']),
+      targetTasks: [],
+      targetStreams: [
+        stream('dst-bugs', 'bug fixes'),
+        stream('s-only', 'Unrelated stream'),
+      ],
+      tabId: 'tab-move',
+    });
+
+    expect(res.movedCount).toBe(3);
+    expect(res.sourceTasks.map((t) => t.id)).toEqual(['t-stay']);
+    expect(res.sourceTasks[0].blocked_by).toEqual([]);
+    expect(res.sourceStreams.map((w) => w.id)).toEqual(['s-shared', 's-archived']);
+
+    expect(res.targetTasks?.map((t) => t.id)).toEqual(['t1', 't2', 't3']);
+    expect(res.targetTasks?.[1].blocked_by).toEqual(['t1']);
+    expect(res.targetTasks?.map((t) => t.workstream_id)).toEqual(['s-only-moved', 'dst-bugs', 's-archived']);
+    expect(res.targetStreams?.some((w) => w.id === 's-only-moved' && w.name === 'Auth flow')).toBe(true);
+    expect(res.targetStreams?.some((w) => w.id === 's-archived' && w.name === 'Legacy')).toBe(true);
+    expect(res.targetStreams?.filter((w) => w.normalized_name === 'bug fixes')).toHaveLength(1);
+  });
+
+  it('extracts from source only when moving to another window (target null)', () => {
+    const res = transferTabTasks({
+      sourceTasks: [
+        task({ id: 't1', tab_id: 'tab-move', workstream_id: 's-only' }),
+        task({ id: 't-stay', tab_id: 'tab-stay', blocked_by: ['t1'] }),
+      ],
+      sourceStreams: [stream('s-only', 'Auth flow')],
+      targetTasks: null,
+      targetStreams: null,
+      tabId: 'tab-move',
+    });
+    expect(res.movedCount).toBe(1);
+    expect(res.sourceTasks.map((t) => t.id)).toEqual(['t-stay']);
+    expect(res.sourceTasks[0].blocked_by).toEqual([]);
+    expect(res.sourceStreams).toEqual([]);
+    expect(res.targetTasks).toBeNull();
+    expect(res.targetStreams).toBeNull();
   });
 });

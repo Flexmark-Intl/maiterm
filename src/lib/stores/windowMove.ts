@@ -170,9 +170,18 @@ export async function moveTabToWindow(
 
   const movedTabWasActive = sourcePane.active_tab_id === tabId;
   const movedTabIndex = sourcePane.tabs.findIndex((t) => t.id === tabId);
+  const sourceWs = workspacesStore.workspaces.find((w) => w.id === sourceWsId);
+  const archivedStreamIds = new Set<string>();
+  for (const a of sourceWs?.archived_tabs ?? []) {
+    for (const t of a.archived_tasks ?? []) {
+      if (t.workstream_id) archivedStreamIds.add(t.workstream_id);
+    }
+  }
+  tasksStore.applyTabMove(sourceWsId, null, tabId, archivedStreamIds);
   try {
     await commands.moveTabToWindow(sourceWsId, sourcePaneId, tabId, targetLabel, targetWsId);
   } catch (e) {
+    await tasksStore.rehydrate();
     logError(`windowMove: tab ${tabId} → ${targetLabel}/${targetWsId}: ${e}`);
     return refuse(String(e), quiet);
   }
@@ -191,7 +200,11 @@ export async function moveTabToWindow(
  *  are in the list (their panes read both on mount), auto-start held before the workspace
  *  turns active, stack rows only once the service tabs have registered. */
 async function receiveMove(payload: MoveInPayload) {
-  const [data, live] = await Promise.all([commands.getWindowData(), commands.listLivePtys()]);
+  const [data, live] = await Promise.all([
+    commands.getWindowData(),
+    commands.listLivePtys(),
+    tasksStore.rehydrate(),
+  ]);
   const liveIds = new Set(live);
   const moving = new Set(payload.tabIds);
   const arrived = data.workspaces.flatMap((w: Workspace) => w.panes.flatMap((p) => p.tabs)).filter((t) => moving.has(t.id));
@@ -213,7 +226,6 @@ async function receiveMove(payload: MoveInPayload) {
   }
   stackStore.adoptRuntime(payload.stackRows);
 
-  void tasksStore.rehydrate();
   agentBridgeStore.rehydrate();
   agentMeshStore.rehydrate();
 

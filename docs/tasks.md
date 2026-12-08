@@ -1129,8 +1129,13 @@ and the pass cannot run twice. Two details that matter:
 3. **Importer collisions.** Resolved: `findDuplicate` (normalized title, scoped to the tab,
    falling back to unclaimed backlog rows) is shared by the importer and `createTasks`, and
    the `origin` rule above decides who may then edit the row.
-4. **A tab moved between workspaces** leaves its tasks behind in the old workspace's list.
-   Not yet handled — `move_tab_to_workspace` would need to carry them across.
+4. **A tab moved between workspaces (or windows).** Resolved: `move_tab_to_workspace` and
+   `move_tab_to_window` carry the moved tab's tasks and referenced workstreams across
+   (`extract_tab_tasks` / `ingest_tab_tasks` in `commands/tasks.rs`), merging workstreams by
+   normalized name, pruning cross-workspace `blocked_by` edges, and keeping source workstreams
+   still referenced by remaining or archived tasks. The frontend mirrors the move synchronously
+   before invoking Rust (`tasksStore.applyTabMove`, rolling back via `rehydrate()` on error) and
+   rehydrates the receiving window's tasks before mounting a cross-window moved tab.
 
 ## 9. Rejected
 
