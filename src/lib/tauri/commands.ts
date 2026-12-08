@@ -1090,7 +1090,7 @@ export async function createWorkspace(name: string): Promise<Workspace> {
   return invoke('create_workspace', { name });
 }
 
-export async function deleteWorkspace(workspaceId: string): Promise<void> {
+export async function deleteWorkspace(workspaceId: string): Promise<WorkspaceTasksSync[]> {
   return invoke('delete_workspace', { workspaceId });
 }
 
@@ -1977,7 +1977,7 @@ export async function listMoveTargets(): Promise<MoveTargetWindow[]> {
   return invoke('list_move_targets');
 }
 
-export async function moveWorkspaceToWindow(workspaceId: string, targetLabel: string): Promise<void> {
+export async function moveWorkspaceToWindow(workspaceId: string, targetLabel: string): Promise<WorkspaceTasksSync[]> {
   return invoke('move_workspace_to_window', { workspaceId, targetLabel });
 }
 

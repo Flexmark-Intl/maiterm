@@ -40,7 +40,7 @@ impl HiveWindow for Win {
         self.st().delivered.push((tab.to_string(), text));
         async { Sent::Delivered }
     }
-    fn tasks_changed(&self, _workspace_id: &str, tasks: &[crate::state::Task], _workstreams: &[crate::state::Workstream]) {
+    fn tasks_changed(&self, _workspace_id: &str, tasks: &[crate::state::Task], _workstreams: &[crate::state::Workstream], _rev: u64) {
         self.st().tasks = tasks.to_vec();
     }
     fn front(&self, _tab: &str) -> impl std::future::Future<Output = Front> + Send {

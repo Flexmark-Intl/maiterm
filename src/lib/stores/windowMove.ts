@@ -118,8 +118,9 @@ export async function moveWorkspaceToWindow(workspaceId: string, targetLabel: st
   const dirty = dirtyEditor(tabs);
   if (dirty) return refuse(`“${dirty.name}” has unsaved changes. Save it first.`, quiet);
 
+  let syncedTasks: commands.WorkspaceTasksSync[] = [];
   try {
-    await commands.moveWorkspaceToWindow(workspaceId, targetLabel);
+    syncedTasks = await commands.moveWorkspaceToWindow(workspaceId, targetLabel);
   } catch (e) {
     logError(`windowMove: workspace ${workspaceId} → ${targetLabel}: ${e}`);
     return refuse(String(e), quiet);
@@ -132,6 +133,9 @@ export async function moveWorkspaceToWindow(workspaceId: string, targetLabel: st
   forgetTabs(tabs);
   navHistoryStore.removeWorkspace(workspaceId);
   tasksStore.forgetWorkspace(workspaceId);
+  for (const u of syncedTasks) {
+    tasksStore.applyFromBackend(u.workspace_id, u.tasks, u.workstreams, u.rev);
+  }
   agentMeshStore.rehydrate();
 
   const payload: MoveInPayload = { kind: 'workspace', workspaceId, tabIds: [...movingIds], ...released, stackRows };

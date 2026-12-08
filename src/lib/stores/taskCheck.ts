@@ -44,6 +44,7 @@ export function looksGood(id: string): CheckResult {
 export async function sendBack(id: string, text: string): Promise<CheckResult> {
   const what = text.trim();
   if (!what) return { ok: false, error: 'Say what needs changing.' };
+  await workspacesStore.whenTabMovesSettled();
   const hit = locate(id);
   if ('error' in hit) return { ok: false, error: hit.error! };
   const { workspaceId, task } = hit;

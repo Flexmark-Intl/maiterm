@@ -2,7 +2,8 @@
   Longer agent-written text about a task as formatted text: lists, code, emphasis, with a task
   named by its id shown by its title (`TaskText` is the one-line sibling). It stays readable in a
   side panel 200px wide, so nothing here sets a width and wide blocks scroll on their own.
-  `of` is the task the text belongs to: the ids are looked up in its project.
+  `of` is kept on the prop surface for callers; ids are looked up across the whole window so
+  mentions of prerequisites moved to another workspace in this window still render by title.
 -->
 <script lang="ts">
   import { tasksStore } from '$lib/stores/tasks.svelte';
@@ -13,12 +14,9 @@
     of: string;
   }
 
-  let { text, of }: Props = $props();
+  let { text }: Props = $props();
 
-  const html = $derived.by(() => {
-    const ws = tasksStore.findAnywhere(of)?.workspaceId;
-    return renderTaskMarkdown(text, ws ? tasksStore.forWorkspace(ws) : []);
-  });
+  const html = $derived(renderTaskMarkdown(text, tasksStore.allInWindow));
 </script>
 
 <div class="task-md">{@html html}</div>

@@ -163,14 +163,15 @@ pub fn crossing_blocker(spent: i64, budget: i64, now: &str) -> TaskBlocker {
 /// one question however many spends cross. A row of that title blocked on anything else (an
 /// agent's) gets maiTerm's question filed over it. The tasks to send the store, or None when
 /// nothing was written.
-pub fn file_crossing(ws: &mut Workspace, coordinator: Option<&str>, spent: i64, budget: i64, now: &str) -> Option<(Vec<Task>, Vec<Workstream>)> {
+pub fn file_crossing(ws: &mut Workspace, coordinator: Option<&str>, spent: i64, budget: i64, now: &str) -> Option<(Vec<Task>, Vec<Workstream>, u64)> {
     if !is_over(spent, budget) || ws.tasks.iter().any(|t| is_budget_row(t, coordinator) && is_open_crossing(t)) {
         return None;
     }
     let b = crossing_blocker(spent, budget, now);
     let note = format!("Needs you: {}", b.question);
     crate::hive::fuses::file_row_blocker(ws, coordinator, BUDGET_TASK_TITLE, b, &note, now);
-    Some((ws.tasks.clone(), ws.workstreams.clone()))
+    ws.task_rev = ws.task_rev.wrapping_add(1);
+    Some((ws.tasks.clone(), ws.workstreams.clone(), ws.task_rev))
 }
 
 /// A raise past the spend answers the crossing: its row is done, which clears the question
@@ -218,12 +219,12 @@ pub(crate) async fn after_spend<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller
         let coordinator = coordinator_of(ws);
         file_crossing(ws, coordinator.as_deref(), spent, budget, &now).map(|rows| (coordinator, budget, rows))
     };
-    let Some((coordinator, budget, (tasks, workstreams))) = filed else { return false };
+    let Some((coordinator, budget, (tasks, workstreams, rev))) = filed else { return false };
     let snapshot = ctx.data.read().clone();
     if let Err(e) = (ctx.save)(&snapshot) {
         log::warn!("hive {}: budget row not saved: {e}", caller.hive.id);
     }
-    ctx.window.tasks_changed(&caller.workspace_id, &tasks, &workstreams);
+    ctx.window.tasks_changed(&caller.workspace_id, &tasks, &workstreams, rev);
     log::info!("hive {}: budget reached, {} of {}: the human is asked", caller.hive.id, usd(spent), usd(budget));
     if let Some(c) = coordinator.filter(|_| !by_coordinator) {
         let sent = ctx.window.deliver(&c, crossing_notice(spent, budget), "Hive budget").await;
@@ -423,8 +424,8 @@ pub fn check_change(hive: &Hive, hive_root: &Path, app_data: Option<&Path>, c: &
 pub struct Applied {
     pub hive: Hive,
     pub coordinator: Option<String>,
-    /// The workspace's rows when a raise closed the budget row.
-    pub closed: Option<(Vec<Task>, Vec<Workstream>)>,
+    /// The workspace's rows and bumped `task_rev` when a raise closed the budget row.
+    pub closed: Option<(Vec<Task>, Vec<Workstream>, u64)>,
     /// The spend was over the budget and no longer is. The coordinator was told to wait for this,
     /// so it hears it whatever became of the row (the human may have answered the card already).
     pub raised: bool,
@@ -444,7 +445,10 @@ pub fn apply_in(data: &mut AppData, label: &str, workspace_id: &str, hive_id: &s
     hive.settings.gallery.generator_hosts = c.generator_hosts;
     let hive = hive.clone();
     let budget = budget_micros(&hive);
-    let closed = close_on_raise(ws, coordinator.as_deref(), spent, budget, now).then(|| (ws.tasks.clone(), ws.workstreams.clone()));
+    let closed = close_on_raise(ws, coordinator.as_deref(), spent, budget, now).then(|| {
+        ws.task_rev = ws.task_rev.wrapping_add(1);
+        (ws.tasks.clone(), ws.workstreams.clone(), ws.task_rev)
+    });
     let raised = closed.is_some() || (was_over && !is_over(spent, budget));
     Ok(Applied { hive, coordinator, closed, raised })
 }
@@ -482,8 +486,8 @@ pub(crate) async fn set_checked<W: HiveWindow>(ctx: &Ctx<'_, W>, label: &str, wo
         hive.settings.gallery.generator_hosts.len()
     );
     ctx.window.hive_changed(workspace_id, &hive);
-    if let Some((tasks, workstreams)) = closed {
-        ctx.window.tasks_changed(workspace_id, &tasks, &workstreams);
+    if let Some((tasks, workstreams, rev)) = closed {
+        ctx.window.tasks_changed(workspace_id, &tasks, &workstreams, rev);
     }
     if let Some(c) = coordinator.filter(|_| raised) {
         let budget = budget_micros(&hive);

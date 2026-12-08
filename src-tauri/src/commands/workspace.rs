@@ -180,12 +180,16 @@ pub fn create_workspace(window: tauri::Window, state: State<'_, Arc<AppState>>, 
 }
 
 #[tauri::command]
-pub fn delete_workspace(window: tauri::Window, state: State<'_, Arc<AppState>>, workspace_id: String) -> Result<(), String> {
+pub fn delete_workspace(
+    window: tauri::Window,
+    state: State<'_, Arc<AppState>>,
+    workspace_id: String,
+) -> Result<Vec<super::tasks::WorkspaceTasksSync>, String> {
     let label = window.label().to_string();
-    let (data_clone, tab_ids) = {
+    let (data_clone, tab_ids, updated_tasks) = {
         let mut app_data = state.app_data.write();
         let win = app_data.window_mut(&label).ok_or("Window not found")?;
-        // Collect all tab IDs (active + archived) before removal for SQLite cleanup
+        // Collect all tab IDs (active + archived) and task IDs (live + archived) before removal.
         let tab_ids: Vec<String> = win.workspaces.iter()
             .filter(|w| w.id == workspace_id)
             .flat_map(|w| {
@@ -193,8 +197,13 @@ pub fn delete_workspace(window: tauri::Window, state: State<'_, Arc<AppState>>, 
                     .chain(w.archived_tabs.iter().map(|t| t.id.clone()))
             })
             .collect();
+        let removed_task_ids: std::collections::HashSet<String> = win.workspaces.iter()
+            .filter(|w| w.id == workspace_id)
+            .flat_map(super::tasks::workspace_task_ids)
+            .collect();
         let old_index = win.workspaces.iter().position(|w| w.id == workspace_id).unwrap_or(0);
         win.workspaces.retain(|w| w.id != workspace_id);
+        let updated_tasks = super::tasks::prune_window_blocked_by(win, &removed_task_ids, "");
         for w in &mut app_data.windows {
             for ws in &mut w.workspaces {
                 ws.mesh_links.retain(|id| id != &workspace_id);
@@ -206,13 +215,14 @@ pub fn delete_workspace(window: tauri::Window, state: State<'_, Arc<AppState>>, 
             let adjacent = old_index.min(win.workspaces.len().saturating_sub(1));
             win.active_workspace_id = win.workspaces.get(adjacent).map(|w| w.id.clone());
         }
-        (app_data.clone(), tab_ids)
+        (app_data.clone(), tab_ids, updated_tasks)
     };
     // Clean up scrollback from SQLite
     for id in &tab_ids {
         let _ = state.scrollback_db.delete(id);
     }
-    save_state(&data_clone)
+    save_state(&data_clone)?;
+    Ok(updated_tasks)
 }
 
 #[tauri::command]

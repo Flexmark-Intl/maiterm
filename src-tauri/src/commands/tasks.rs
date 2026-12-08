@@ -256,9 +256,48 @@ pub(crate) fn extract_tab_tasks(
     (moved, carried_streams)
 }
 
-/// For a cross-window move, prune `moved_ids` from `blocked_by` across any OTHER workspace in
-/// the source window (live and archived tasks) that held a cross-workspace link to a task that
-/// just left the window. Returns sync snapshots for every workspace whose live tasks changed.
+/// All task IDs belonging to a workspace (live + parked on its archived tabs).
+pub(crate) fn workspace_task_ids(ws: &crate::state::Workspace) -> std::collections::HashSet<String> {
+    ws.tasks
+        .iter()
+        .map(|t| t.id.clone())
+        .chain(
+            ws.archived_tabs
+                .iter()
+                .flat_map(|tab| tab.archived_tasks.iter().map(|t| t.id.clone())),
+        )
+        .collect()
+}
+
+/// For a workspace leaving its window (`move_workspace_to_window`), drop any `blocked_by` edges
+/// pointing outside `internal_ids` (tasks staying in the old window that this workspace can no
+/// longer observe), on both live and archived tasks. Bumps `ws.task_rev` if live tasks changed.
+pub(crate) fn prune_workspace_external_blocked_by(
+    ws: &mut crate::state::Workspace,
+    internal_ids: &std::collections::HashSet<String>,
+) {
+    let mut live_changed = false;
+    for t in ws.tasks.iter_mut() {
+        let before = t.blocked_by.len();
+        t.blocked_by.retain(|dep| internal_ids.contains(dep));
+        if t.blocked_by.len() != before {
+            live_changed = true;
+        }
+    }
+    for tab in ws.archived_tabs.iter_mut() {
+        for t in tab.archived_tasks.iter_mut() {
+            t.blocked_by.retain(|dep| internal_ids.contains(dep));
+        }
+    }
+    if live_changed {
+        ws.task_rev = ws.task_rev.wrapping_add(1);
+    }
+}
+
+/// For a cross-window move or workspace deletion, prune `moved_ids` from `blocked_by` across any
+/// OTHER workspace in the source window (live and archived tasks) that held a cross-workspace
+/// link to a task that just left the window or was deleted. Returns sync snapshots for every
+/// workspace whose live tasks changed.
 pub(crate) fn prune_window_blocked_by(
     win: &mut crate::state::WindowData,
     moved_ids: &std::collections::HashSet<String>,
@@ -530,6 +569,41 @@ mod tests {
         assert_eq!(updated[0].rev, 1);
         assert_eq!(updated[0].tasks[0].blocked_by, vec!["o-stay".to_string()]);
         assert_eq!(win.workspaces[1].task_rev, 1);
+    }
+
+    #[test]
+    fn workspace_move_prunes_external_and_source_window_blocked_by_edges() {
+        let mut departing = Workspace::new("Departing".to_string());
+        departing.tasks = vec![
+            mk_task("d-live", Some("tab-d"), None, &["s-live", "d-arch"]),
+        ];
+        let mut d_arch = Tab::new("ArchD".to_string());
+        d_arch.archived_tasks = vec![mk_task("d-arch", Some("arch-d"), None, &["s-live", "d-live"])];
+        departing.archived_tabs = vec![d_arch];
+
+        let mut staying = Workspace::new("Staying".to_string());
+        staying.tasks = vec![mk_task("s-live", Some("tab-s"), None, &["d-live", "d-arch", "s-keep"])];
+        let mut s_arch = Tab::new("ArchS".to_string());
+        s_arch.archived_tasks = vec![mk_task("s-arch", Some("arch-s"), None, &["d-live", "s-keep"])];
+        staying.archived_tabs = vec![s_arch];
+
+        let mut win = WindowData::new("main".to_string());
+        win.workspaces = vec![staying];
+
+        let ws_ids = workspace_task_ids(&departing);
+        prune_workspace_external_blocked_by(&mut departing, &ws_ids);
+        let updated = prune_window_blocked_by(&mut win, &ws_ids, "");
+
+        // Departing workspace keeps internal live+archived links, drops links to staying window.
+        assert_eq!(departing.tasks[0].blocked_by, vec!["d-arch".to_string()]);
+        assert_eq!(departing.archived_tabs[0].archived_tasks[0].blocked_by, vec!["d-live".to_string()]);
+        assert_eq!(departing.task_rev, 1);
+
+        // Staying workspace drops links to departing live+archived tasks, keeps internal links.
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].rev, 1);
+        assert_eq!(updated[0].tasks[0].blocked_by, vec!["s-keep".to_string()]);
+        assert_eq!(win.workspaces[0].archived_tabs[0].archived_tasks[0].blocked_by, vec!["s-keep".to_string()]);
     }
 
     #[test]

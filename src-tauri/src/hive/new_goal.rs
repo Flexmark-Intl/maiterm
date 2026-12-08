@@ -570,7 +570,10 @@ fn save_record<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, edit: impl FnOn
         edit(h);
         let hive = h.clone();
         let closed = super::fuses::close_pause_blocker(ws, coordinator.as_deref(), &now);
-        let tasks = closed.then(|| (ws.tasks.clone(), ws.workstreams.clone()));
+        let tasks = closed.then(|| {
+            ws.task_rev = ws.task_rev.wrapping_add(1);
+            (ws.tasks.clone(), ws.workstreams.clone())
+        });
         // The queen's follow-ups and watch scripts go in this same write (Rust owns them,
         // docs/follow-ups.md; a delivery takes before it types, so a cleared one never goes out):
         // only once the new goal is certain, and after her agent has stopped, so none she made
@@ -587,6 +590,9 @@ fn save_record<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, edit: impl FnOn
                 ws.hive = Some(prev);
                 if change.tasks.is_some() {
                     ws.tasks = prev_tasks;
+                    // Keep `task_rev` monotonic so any frontend that observed the rolled-back
+                    // revision via a rejected persist resyncs cleanly to `prev_tasks`.
+                    ws.task_rev = ws.task_rev.wrapping_add(1);
                 }
                 let queen = change.coordinator.as_deref();
                 if let Some(t) = ws.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()).find(|t| Some(t.id.as_str()) == queen) {
@@ -816,7 +822,7 @@ pub(crate) async fn new_goal<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, s
         ctx.window.follow_ups_changed(&change.workspace_id, &queen, &[]);
     }
     if let Some((tasks, workstreams)) = &change.tasks {
-        ctx.window.tasks_changed(&change.workspace_id, tasks, workstreams);
+        ctx.window.tasks_changed(&change.workspace_id, tasks, workstreams, change.tasks_rev);
     }
     ctx.window.workers_changed(&caller.workspace_id);
     log::info!("hive {}: new goal (chapter {n} archived at {}), {retired} worker(s) retired", hive.id, chapter_dir.display());

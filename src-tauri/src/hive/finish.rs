@@ -391,11 +391,12 @@ async fn ask_criteria<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, hive: &H
     let now = crate::mailink::board::iso_now();
     let blocker = criteria_blocker(&hive.goal, &hive.criteria, &now);
     let note = format!("Needs you: {}", blocker.question);
-    let (task_id, asked_at, tasks, workstreams) = {
+    let (task_id, asked_at, tasks, workstreams, rev) = {
         let mut d = ctx.data.write();
         let ws = super::tools::workspace_mut(&mut d, caller)?;
         let (task_id, asked_at) = super::fuses::file_row_blocker(ws, Some(&coordinator), CRITERIA_TASK_TITLE, blocker.clone(), &note, &now);
-        (task_id, asked_at, ws.tasks.clone(), ws.workstreams.clone())
+        ws.task_rev = ws.task_rev.wrapping_add(1);
+        (task_id, asked_at, ws.tasks.clone(), ws.workstreams.clone(), ws.task_rev)
     };
     let key = super::prompts::blocker_key(&task_id, &asked_at);
     let k = key.clone();
@@ -424,7 +425,7 @@ async fn ask_criteria<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, hive: &H
         Ok(())
     })
     .await;
-    ctx.window.tasks_changed(&caller.workspace_id, &tasks, &workstreams);
+    ctx.window.tasks_changed(&caller.workspace_id, &tasks, &workstreams, rev);
     ctx.window.decisions_changed(&caller.workspace_id);
     Ok(())
 }

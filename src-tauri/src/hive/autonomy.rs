@@ -348,12 +348,13 @@ async fn file_offer<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, hive: &Hiv
         let Ok(ws) = super::tools::workspace_mut(&mut d, caller) else { return false };
         if !open_rows(&ws.tasks, coordinator, waiting).contains(&o.checkpoint) {
             let (task_id, _) = super::fuses::file_row_blocker(ws, Some(coordinator), &title, b.clone(), &format!("Needs you: {}", b.question), &now);
-            Some((task_id, ws.tasks.clone(), ws.workstreams.clone()))
+            ws.task_rev = ws.task_rev.wrapping_add(1);
+            Some((task_id, ws.tasks.clone(), ws.workstreams.clone(), ws.task_rev))
         } else {
             None
         }
     };
-    let Some((task_id, tasks, workstreams)) = written else { return false };
+    let Some((task_id, tasks, workstreams, rev)) = written else { return false };
     let line = offer_line(&hive.id, o, &b, &task_id);
     let paths = caller.paths.clone();
     let _ = blocking(move || {
@@ -364,7 +365,7 @@ async fn file_offer<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, hive: &Hiv
     if let Err(e) = super::tools::save(ctx) {
         log::warn!("hive {}: autonomy offer row not saved: {e}", hive.id);
     }
-    ctx.window.tasks_changed(&caller.workspace_id, &tasks, &workstreams);
+    ctx.window.tasks_changed(&caller.workspace_id, &tasks, &workstreams, rev);
     ctx.window.decisions_changed(&caller.workspace_id);
     log::info!("hive {}: offered {} {} ({})", hive.id, o.checkpoint, o.kind, o.count);
     true

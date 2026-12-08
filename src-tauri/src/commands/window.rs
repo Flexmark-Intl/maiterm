@@ -148,8 +148,15 @@ pub fn duplicate_window(
             log::info!("duplicate_window: skipped {} Hive workspace(s): {}", skipped.len(), skipped.join(", "));
         }
         let mut ws_ids: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        // Pre-mint fresh task IDs across all copied workspaces so cross-workspace `blocked_by`
+        // edges between co-duplicated workspaces remap cleanly instead of being dropped.
+        let window_task_ids: std::collections::HashMap<String, String> = copied
+            .iter()
+            .flat_map(|ws| ws.tasks.iter())
+            .map(|t| (t.id.clone(), uuid::Uuid::new_v4().to_string()))
+            .collect();
         for ws in &copied {
-            let cloned = clone_workspace_with_new_ids(ws, &tab_contexts);
+            let cloned = clone_workspace_with_new_ids(ws, &tab_contexts, Some(&window_task_ids));
             ws_ids.insert(ws.id.clone(), cloned.id.clone());
             new_win.workspaces.push(cloned);
         }
@@ -338,12 +345,12 @@ pub fn move_workspace_to_window(
     state: State<'_, Arc<AppState>>,
     workspace_id: String,
     target_label: String,
-) -> Result<(), String> {
+) -> Result<Vec<super::tasks::WorkspaceTasksSync>, String> {
     let source_label = window.label().to_string();
     if source_label == target_label {
         return Err("Workspace is already in that window".to_string());
     }
-    let data_clone = {
+    let (data_clone, source_updated) = {
         let mut app_data = state.app_data.write();
         // Validate both ends before mutating: extracting first would lose the workspace
         // if the target lookup failed.
@@ -357,7 +364,14 @@ pub fn move_workspace_to_window(
             return Err("The Overlord workspace belongs to its window and cannot move".to_string());
         }
         crate::hive::refuse_workspace_move(&source.workspaces[index])?;
-        let ws = source.workspaces.remove(index);
+        let mut ws = source.workspaces.remove(index);
+
+        // Cross-window workspace move: neither window can observe the other's tasks, so prune
+        // cross-window `blocked_by` edges on the departing workspace (live + archived) and on
+        // all remaining workspaces in the source window.
+        let ws_task_ids = super::tasks::workspace_task_ids(&ws);
+        super::tasks::prune_workspace_external_blocked_by(&mut ws, &ws_task_ids);
+        let source_updated = super::tasks::prune_window_blocked_by(source, &ws_task_ids, "");
 
         if !source.workspaces.iter().any(|w| !w.overlord) {
             let fresh = Workspace::new("Default".to_string());
@@ -376,9 +390,10 @@ pub fn move_workspace_to_window(
         let target = app_data.window_mut(&target_label).ok_or("Target window not found")?;
         target.active_workspace_id = Some(ws.id.clone());
         target.workspaces.push(ws);
-        app_data.clone()
+        (app_data.clone(), source_updated)
     };
-    save_state(&data_clone)
+    save_state(&data_clone)?;
+    Ok(source_updated)
 }
 
 /// Move a tab into a workspace of another window: that workspace's first pane, as its
@@ -1332,8 +1347,12 @@ fn remap_parents(workspaces: &mut [Workspace], ws_ids: &std::collections::HashMa
     }
 }
 
-fn clone_workspace_with_new_ids(ws: &Workspace, tab_contexts: &[TabContext]) -> Workspace {
-    let (cloned, _) = clone_workspace_with_id_mapping(ws, tab_contexts);
+fn clone_workspace_with_new_ids(
+    ws: &Workspace,
+    tab_contexts: &[TabContext],
+    shared_task_ids: Option<&std::collections::HashMap<String, String>>,
+) -> Workspace {
+    let (cloned, _) = clone_workspace_with_id_mapping_inner(ws, tab_contexts, shared_task_ids);
     cloned
 }
 
@@ -1342,6 +1361,14 @@ fn clone_workspace_with_new_ids(ws: &Workspace, tab_contexts: &[TabContext]) -> 
 pub(crate) fn clone_workspace_with_id_mapping(
     ws: &Workspace,
     tab_contexts: &[TabContext],
+) -> (Workspace, std::collections::HashMap<String, String>) {
+    clone_workspace_with_id_mapping_inner(ws, tab_contexts, None)
+}
+
+fn clone_workspace_with_id_mapping_inner(
+    ws: &Workspace,
+    tab_contexts: &[TabContext],
+    shared_task_ids: Option<&std::collections::HashMap<String, String>>,
 ) -> (Workspace, std::collections::HashMap<String, String>) {
     let mut id_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut tab_id_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -1457,12 +1484,21 @@ pub(crate) fn clone_workspace_with_id_mapping(
     // Tasks travel with the workspace — a duplicated workspace is a duplicated project,
     // and its work list is the point. Ids can't travel, though: task ids are minted fresh
     // (a `blocked_by` edge in the copy must point at the copy, not the original), tab
-    // assignees are remapped through the same id_map the panes used.
-    let task_id_map: std::collections::HashMap<String, String> = ws
-        .tasks
-        .iter()
-        .map(|t| (t.id.clone(), uuid::Uuid::new_v4().to_string()))
-        .collect();
+    // assignees are remapped through the same id_map the panes used. When duplicating a
+    // whole window, `shared_task_ids` spans all co-duplicated workspaces so cross-workspace
+    // `blocked_by` edges remap across them.
+    let owned_task_id_map: std::collections::HashMap<String, String>;
+    let task_id_map: &std::collections::HashMap<String, String> = match shared_task_ids {
+        Some(map) => map,
+        None => {
+            owned_task_id_map = ws
+                .tasks
+                .iter()
+                .map(|t| (t.id.clone(), uuid::Uuid::new_v4().to_string()))
+                .collect();
+            &owned_task_id_map
+        }
+    };
     // Workstreams are copied with fresh ids for the same reason task ids are: the copy's
     // grouping must point at the copy.
     let workstream_id_map: std::collections::HashMap<String, String> = ws
@@ -1482,14 +1518,16 @@ pub(crate) fn clone_workspace_with_id_mapping(
         .tasks
         .iter()
         .map(|t| crate::state::Task {
-            id: task_id_map[&t.id].clone(),
+            id: task_id_map
+                .get(&t.id)
+                .cloned()
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             tab_id: t
                 .tab_id
                 .as_ref()
                 .and_then(|id| tab_id_map.get(id))
                 .cloned(),
-            // Drop edges to tasks that aren't in this workspace rather than leaving a
-            // dangling id, which would render as permanently blocked.
+            // Drop edges to tasks outside the copied scope rather than leaving dangling ids.
             blocked_by: t
                 .blocked_by
                 .iter()

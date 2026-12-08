@@ -26,6 +26,10 @@ function createTasksStore() {
    *  move, phone edit, Hive) is refused rather than clobbering disk, and checked monotonically
    *  in `applyFromBackend` so delayed or duplicate events never revert newer state. */
   const revByWorkspace = new Map<string, number>();
+  /** Epochs incremented on `rehydrate()` and `forgetWorkspace(wsId)` so an already-in-flight
+   *  rejected `persist()` can never resurrect a departed or deleted workspace in this window. */
+  let storeEpoch = 0;
+  const epochByWorkspace = new Map<string, number>();
 
   function applyAuthoritative(workspaceId: string, tasks: Task[], workstreams: Workstream[], rev?: number) {
     const cur = revByWorkspace.get(workspaceId);
@@ -44,7 +48,10 @@ function createTasksStore() {
     const list = ($state.snapshot(byWorkspace.get(workspaceId) ?? []) as Task[]);
     const streams = ($state.snapshot(streamsByWorkspace.get(workspaceId) ?? []) as Workstream[]);
     const expectedRev = revByWorkspace.get(workspaceId) ?? 0;
+    const epoch = storeEpoch;
+    const wsEpoch = epochByWorkspace.get(workspaceId) ?? 0;
     commands.setWorkspaceTasks(workspaceId, list, streams, expectedRev).then((res) => {
+      if (storeEpoch !== epoch || (epochByWorkspace.get(workspaceId) ?? 0) !== wsEpoch) return;
       if (!res.accepted && res.rev > (revByWorkspace.get(workspaceId) ?? 0)) {
         applyAuthoritative(workspaceId, res.tasks, res.workstreams, res.rev);
       }
@@ -144,6 +151,7 @@ function createTasksStore() {
     async rehydrate() {
       try {
         const rows = await commands.getWindowTasks();
+        storeEpoch += 1;
         byWorkspace = new Map(rows.map(([wsId, list]) => [wsId, list]));
         streamsByWorkspace = new Map(rows.map(([wsId, , streams]) => [wsId, streams]));
         revByWorkspace.clear();
@@ -168,9 +176,10 @@ function createTasksStore() {
       applyAuthoritative(workspaceId, tasks, workstreams, rev);
     },
 
-    /** Drop a workspace that moved out of this window (`moveWorkspaceToWindow`) without
-     *  clobbering unrelated workspaces in this window via whole-window `rehydrate()`. */
+    /** Drop a workspace that left this window (`moveWorkspaceToWindow`, `deleteWorkspace`)
+     *  without clobbering unrelated workspaces in this window via whole-window `rehydrate()`. */
     forgetWorkspace(workspaceId: string) {
+      epochByWorkspace.set(workspaceId, (epochByWorkspace.get(workspaceId) ?? 0) + 1);
       revByWorkspace.delete(workspaceId);
       if (!byWorkspace.has(workspaceId) && !streamsByWorkspace.has(workspaceId)) return;
       byWorkspace.delete(workspaceId);

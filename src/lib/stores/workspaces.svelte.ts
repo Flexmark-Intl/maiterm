@@ -231,12 +231,26 @@ function createWorkspacesStore() {
   // workspaces un-suspended by load() (full-restore mode). Their pty_id was
   // cleared at suspend time, so buildRestoreList in +page needs this hint.
   const pendingWakeTabIds = new Set<string>();
-  // Lightweight non-blocking barrier for async task callers (`claudeCode`, `autoContinue`):
+  // Lightweight non-blocking barrier for async task callers (`claudeCode`, `autoContinue`,
+  // `overlord`, `taskCheck`) and tab lifecycle task updates (`releaseTab`, `remapTab`):
   // waits for an in-flight tab move IPC + synchronous post-move store update to settle, without
   // blocking or dropping any `tasksStore` writes (Rust's `task_rev` guards stale persists).
   let pendingTabMoves = 0;
   let tabMovesSettled: Promise<void> | null = null;
   let resolveTabMovesSettled: (() => void) | null = null;
+
+  /** Run `fn` synchronously when no tab move IPC is in flight; otherwise defer until every
+   *  in-flight move settles so `releaseTab`/`remapTab` persist against the post-move `task_rev`. */
+  function afterTabMovesSettled(fn: () => void) {
+    if (pendingTabMoves > 0 && tabMovesSettled) {
+      void (async () => {
+        while (tabMovesSettled) await tabMovesSettled;
+        fn();
+      })();
+    } else {
+      fn();
+    }
+  }
 
   /** Find a tab by workspace/pane/tab IDs (helper for direct mutations). */
   function findTab(workspaceId: string, paneId: string, tabId: string) {
@@ -631,7 +645,11 @@ function createWorkspacesStore() {
     async deleteWorkspace(workspaceId: string) {
       // Captured before, logged after: every live and archived tab goes with the workspace.
       const doomed = workspaces.find(w => w.id === workspaceId);
-      await commands.deleteWorkspace(workspaceId);
+      const updatedTasks = await commands.deleteWorkspace(workspaceId);
+      tasksStore.forgetWorkspace(workspaceId);
+      for (const u of updatedTasks) {
+        tasksStore.applyFromBackend(u.workspace_id, u.tasks, u.workstreams, u.rev);
+      }
       for (const t of [...(doomed?.panes.flatMap(p => p.tabs) ?? []), ...(doomed?.archived_tabs ?? [])]) {
         terminalsStore.clearPreserveOrderOnWake(t.id);
         logDroppedFollowUps(t, 'removed with its workspace');
@@ -1432,7 +1450,7 @@ function createWorkspacesStore() {
       // duplicate-then-close, so the replacement tab has a NEW id and would otherwise fail
       // to recognize its own list and create a second copy of every item. Unassigned rows
       // are reclaimable by title, so the resumed agent picks its work back up.
-      import('$lib/stores/tasks.svelte').then(m => m.tasksStore.releaseTab(tabId)).catch(() => {});
+      afterTabMovesSettled(() => tasksStore.releaseTab(tabId));
       // Its follow-ups go with it — there is nothing left to deliver them to. Say so: an
       // agent that scheduled one and never heard back has to be distinguishable from one that
       // never scheduled it (docs/follow-ups.md §3, §6.3). Logged HERE, not in Rust delete_tab,
@@ -1832,7 +1850,7 @@ function createWorkspacesStore() {
       // claim control that is their only route back is offered only for unclaimed rows —
       // unreadable and undeletable from every surface, visible only in an `elsewhere` count.
       // Here rather than at the call site so the tab strip's delete button is covered too.
-      import('$lib/stores/tasks.svelte').then(m => m.tasksStore.releaseTab(tabId)).catch(() => {});
+      afterTabMovesSettled(() => tasksStore.releaseTab(tabId));
     },
 
     async reorderTabs(workspaceId: string, paneId: string, tabIds: string[]) {
@@ -3134,7 +3152,7 @@ function createWorkspacesStore() {
       // closeable by the importer (its completion paths are tab-scoped), and not matched
       // by the dedup, so the resumed session would mirror its whole list a second time
       // on the very next tick, and again on every subsequent reload.
-      import('$lib/stores/tasks.svelte').then(m => m.tasksStore.remapTab(tabId, newTab.id)).catch(() => {});
+      afterTabMovesSettled(() => tasksStore.remapTab(tabId, newTab.id));
       // The Files agent ledger (docs/file-tree.md §9.1) is keyed by tab id too: the resumed
       // session's turn and its marks carry on under the new one.
       commands.agentFilesRemapTab(tabId, newTab.id).catch(() => {});

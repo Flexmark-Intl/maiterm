@@ -126,7 +126,8 @@ pub(crate) trait HiveWindow: Clone + Send + Sync + 'static {
     fn decisions_changed(&self, _workspace_id: &str) {}
     /// Rust wrote the workspace's task list itself (a row maiTerm asks the human on): the tasks
     /// store adopts it (`mailink-tasks-changed`), or its next whole-list persist drops the row.
-    fn tasks_changed(&self, _workspace_id: &str, _tasks: &[crate::state::Task], _workstreams: &[crate::state::Workstream]) {}
+    /// `rev` is the workspace's `task_rev` bumped inside the same write lock that mutated `tasks`.
+    fn tasks_changed(&self, _workspace_id: &str, _tasks: &[crate::state::Task], _workstreams: &[crate::state::Workstream], _rev: u64) {}
     /// Rust changed a tab's follow-ups (a New goal cleared the queen's): the window's follow-ups
     /// store mirrors the list (`follow-ups-changed`).
     fn follow_ups_changed(&self, _workspace_id: &str, _tab_id: &str, _list: &[crate::state::workspace::FollowUp]) {}
@@ -361,17 +362,8 @@ impl HiveWindow for AppWindow {
         super::decisions::emit_changed(&self.handle, &self.label, workspace_id);
     }
 
-    fn tasks_changed(&self, workspace_id: &str, tasks: &[crate::state::Task], workstreams: &[crate::state::Workstream]) {
+    fn tasks_changed(&self, workspace_id: &str, tasks: &[crate::state::Task], workstreams: &[crate::state::Workstream], rev: u64) {
         use tauri::Emitter;
-        let rev = {
-            let mut data = self.app.app_data.write();
-            data.window_mut(&self.label)
-                .and_then(|w| w.workspaces.iter_mut().find(|ws| ws.id == workspace_id))
-                .map(|ws| {
-                    ws.task_rev = ws.task_rev.wrapping_add(1);
-                    ws.task_rev
-                })
-        };
         // The tasks store's channel for a write Rust made, as the pause's (`fuses::announce`).
         let payload = serde_json::json!({ "workspaceId": workspace_id, "tasks": tasks, "workstreams": workstreams, "rev": rev });
         if let Err(e) = self.handle.emit("mailink-tasks-changed", payload) {

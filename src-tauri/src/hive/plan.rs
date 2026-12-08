@@ -279,11 +279,12 @@ pub(crate) async fn propose_tool<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Calle
     let now = crate::mailink::board::iso_now();
     let blocker = plan_blocker(&hive.goal, &a, &now);
     let note = format!("Needs you: {}", blocker.question);
-    let (task_id, asked_at, tasks, workstreams) = {
+    let (task_id, asked_at, tasks, workstreams, rev) = {
         let mut d = ctx.data.write();
         let ws = super::tools::workspace_mut(&mut d, caller)?;
         let (task_id, asked_at) = super::fuses::file_row_blocker(ws, Some(&coordinator), PLAN_TASK_TITLE, blocker.clone(), &note, &now);
-        (task_id, asked_at, ws.tasks.clone(), ws.workstreams.clone())
+        ws.task_rev = ws.task_rev.wrapping_add(1);
+        (task_id, asked_at, ws.tasks.clone(), ws.workstreams.clone(), ws.task_rev)
     };
     let rec = PlanRecord {
         id: new_id(),
@@ -337,7 +338,7 @@ pub(crate) async fn propose_tool<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Calle
     if let Err(e) = super::tools::save(ctx) {
         log::warn!("hive {}: plan row not saved: {e}", caller.hive.id);
     }
-    ctx.window.tasks_changed(&caller.workspace_id, &tasks, &workstreams);
+    ctx.window.tasks_changed(&caller.workspace_id, &tasks, &workstreams, rev);
     ctx.window.decisions_changed(&caller.workspace_id);
     log::info!("hive {}: plan {} proposed ({} workers){}", caller.hive.id, rec.id, rec.titles.len(), superseded.as_ref().map(|p| format!(", replacing {p}")).unwrap_or_default());
     Ok(json!({

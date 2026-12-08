@@ -56,7 +56,7 @@ impl HiveWindow for Win {
     fn stop_agent(&self, _tab: &str) -> impl std::future::Future<Output = Result<bool, String>> + Send {
         async { Ok(false) }
     }
-    fn tasks_changed(&self, _workspace_id: &str, _tasks: &[Task], _workstreams: &[Workstream]) {
+    fn tasks_changed(&self, _workspace_id: &str, _tasks: &[Task], _workstreams: &[Workstream], _rev: u64) {
         self.st().tasks_pushed += 1;
     }
     fn hive_changed(&self, _workspace_id: &str, hive: &Hive) {
