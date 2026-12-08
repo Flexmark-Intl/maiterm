@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { makeTask } from '$lib/tasks/model';
 import type { ChatTurn } from '$lib/tauri/commands';
 import type { Task } from '$lib/tauri/types';
-import { chatKey, chatRows, decisionsQueue, injectedTurn, focusSections, focusSince, isQuiet, loomAgents, QUIET_MS, sentNote, summarize, taskEventsFor, toolVerb, unexplainedBlocked } from './model';
+import { chatKey, chatRows, decisionsQueue, injectedTurn, focusSections, focusSince, isQuiet, latestAskingTask, loomAgents, QUIET_MS, sentNote, summarize, taskEventsFor, toolVerb, unexplainedBlocked } from './model';
 
 const NOW = Date.parse('2026-09-27T18:00:00Z');
 const task = (over: Partial<Task> = {}): Task => ({ ...makeTask({ title: over.title ?? 't' }, '2026-09-27T17:00:00Z'), ...over });
@@ -213,6 +213,27 @@ describe('Focus', () => {
     const s = focusSections([chat('gone', { state: null })], NOW, 'gone');
     expect(s.recent.map((c) => c.tabId)).toEqual(['gone']);
     expect(focusSections([chat('gone', { state: null })], NOW).recent).toEqual([]);
+  });
+
+  it('orders needsYou newest askedAt first, ignoring newer lastActivity', () => {
+    const s = focusSections(
+      [
+        chat('older-card-recent-activity', { asks: true, askedAt: NOW - 86_400_000, lastActivity: NOW - 1000 }),
+        chat('newest-card', { asks: true, askedAt: NOW - 60_000, lastActivity: NOW - 3600_000 }),
+        chat('perm-mid', { state: 'permission' as never, askedAt: NOW - 600_000, lastActivity: NOW }),
+      ],
+      NOW,
+    );
+    expect(s.needsYou.map((c) => c.tabId)).toEqual(['newest-card', 'perm-mid', 'older-card-recent-activity']);
+  });
+
+  it('latestAskingTask picks the newest open decision/action blocker on the tab', () => {
+    const older = task({ id: 'old', tab_id: 't1', status: 'blocked', blocker: blocker('decision', '2026-09-20T10:00:00Z') });
+    const newer = task({ id: 'new', tab_id: 't1', status: 'blocked', blocker: blocker('decision', '2026-09-27T10:00:00Z') });
+    const ext = task({ id: 'ext', tab_id: 't1', status: 'blocked', blocker: blocker('external', '2026-09-28T10:00:00Z') });
+    const otherTab = task({ id: 'other', tab_id: 't2', status: 'blocked', blocker: blocker('decision', '2026-09-29T10:00:00Z') });
+    expect(latestAskingTask([older, ext, newer, otherTab], 't1')?.id).toBe('new');
+    expect(latestAskingTask([ext, otherTab], 't1')).toBeUndefined();
   });
 });
 

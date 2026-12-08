@@ -13,7 +13,7 @@
 -->
 <script lang="ts" module>
   import type { Task } from '$lib/tauri/types';
-  import type { ChatSource } from '$lib/loom/model';
+  import { latestAskingTask, type ChatSource } from '$lib/loom/model';
   import type { ComposerAttachment } from '$lib/composer/attachments';
 
   export type { ChatSource };
@@ -24,10 +24,9 @@
   const drafts = $state<Record<string, string>>({});
   const attached = $state<Record<string, ComposerAttachment[]>>({});
 
-  /** The task question a tab's agent waits on the human for: the list pins the chat on it, the
-   *  column answers it. */
-  export const asking = (tasks: Task[], tabId: string) =>
-    tasks.find((t) => t.tab_id === tabId && t.status === 'blocked' && (t.blocker?.kind === 'decision' || t.blocker?.kind === 'action'));
+  /** The newest task question a tab's agent waits on the human for: the list pins the chat on it,
+   *  the column answers it. */
+  export const asking = latestAskingTask;
 </script>
 
 <script lang="ts">

@@ -97,7 +97,9 @@ those.
 ## Focus
 
 The maiLink inbox rules (`focusSections`): needs you (a permission, or a question on one of
-its tasks) → working now → unread or active since the start of yesterday. How far back that
+its tasks — ordered newest-first by when the latest card, watch script, or permission prompt
+was raised, displaying that age on the row rather than tab activity) → working now → unread or
+active since the start of yesterday. How far back that
 last section reaches is a picker on its own heading (Today, Since yesterday, 3, 7 or 30 days;
 `FOCUS_WINDOWS`), kept per viewer in `localStorage` like the column widths. It is a view filter
 changed where it is used, so it isn't a preference, and the section is drawn even when empty

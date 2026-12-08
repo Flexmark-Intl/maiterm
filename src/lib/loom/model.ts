@@ -29,6 +29,23 @@ export function decisionsQueue(tasks: Task[]): Task[] {
     .sort((a, b) => Date.parse(a.blocker!.asked_at) - Date.parse(b.blocker!.asked_at));
 }
 
+/** Newest open decision/action blocker task on `tabId` (by `blocker.asked_at`). */
+export function latestAskingTask(tasks: readonly Task[], tabId: string): Task | undefined {
+  let best: Task | undefined;
+  let bestAt = -Infinity;
+  for (const t of tasks) {
+    if (t.tab_id !== tabId || t.status !== 'blocked') continue;
+    if (t.blocker?.kind !== 'decision' && t.blocker?.kind !== 'action') continue;
+    const parsed = Date.parse(t.blocker.asked_at);
+    const at = Number.isFinite(parsed) ? parsed : 0;
+    if (!best || at > bestAt) {
+      best = t;
+      bestAt = at;
+    }
+  }
+  return best;
+}
+
 /** Blocked with nothing saying why: no blocker record and no unmet dependency. The question it
  *  stopped on exists only in the agent's scrollback. Imported rows are left out: they mirror
  *  the runtime's own task list, whose dependencies live in that store and never reach
@@ -272,6 +289,9 @@ export interface FocusChat {
   /** An open decision or action blocker on one of its tasks, or a watch script waiting to be
    *  allowed. */
   asks: boolean;
+  /** Epoch ms when the newest open blocker, watch-script approval, or permission prompt on
+   *  this chat was raised. Orders `needsYou` newest-first, ignoring later unrelated activity. */
+  askedAt?: number;
 }
 
 export interface FocusSections<T extends FocusChat> {
@@ -280,13 +300,15 @@ export interface FocusSections<T extends FocusChat> {
   recent: T[];
 }
 
-/** Needs you (a permission prompt, or a question on one of its tasks), then working, then
- *  unread or active since the start of yesterday. Opening a chat never removes it: `openId`
- *  is always listed (in recent when it qualifies for nothing else), so a chat answered after
- *  its agent exited keeps a row to come back to. */
+/** Needs you (a permission prompt, or a question on one of its tasks — newest `askedAt` first),
+ *  then working, then unread or active since the start of yesterday. Opening a chat never removes
+ *  it: `openId` is always listed (in recent when it qualifies for nothing else), so a chat
+ *  answered after its agent exited keeps a row to come back to. */
 export function focusSections<T extends FocusChat>(chats: T[], now: number, openId?: string | null, daysBack = 1): FocusSections<T> {
   const since = focusSince(now, daysBack);
-  const needsYou = chats.filter((c) => c.state === 'permission' || c.asks);
+  const needsYou = chats
+    .filter((c) => c.state === 'permission' || c.asks)
+    .sort((a, b) => (b.askedAt ?? 0) - (a.askedAt ?? 0));
   const working = chats.filter((c) => !needsYou.includes(c) && c.state === 'active');
   const recent = chats
     .filter(

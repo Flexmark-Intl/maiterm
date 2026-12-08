@@ -86,8 +86,17 @@
           .map((t) => {
             const s = claudeStateStore.getState(t.id);
             const ask = asking(t.id);
-            const scripts = scriptsByTab.get(t.id)?.length ?? 0;
+            const pendingScripts = scriptsByTab.get(t.id) ?? [];
+            const scripts = pendingScripts.length;
             const scriptAsk = !scripts ? null : scripts === 1 ? 'Allow a watch script?' : `Allow ${scripts} watch scripts?`;
+            const askAt = ask?.blocker?.asked_at ? Date.parse(ask.blocker.asked_at) : NaN;
+            let scriptAt = 0;
+            for (const a of pendingScripts) {
+              const ts = Date.parse(a.followUp.created_at);
+              if (Number.isFinite(ts) && ts > scriptAt) scriptAt = ts;
+            }
+            const permAt = s?.state === 'permission' && Number.isFinite(s.updatedAt) ? s.updatedAt : 0;
+            const askedAt = Math.max(Number.isFinite(askAt) ? askAt : 0, scriptAt, permAt);
             return {
               tabId: t.id,
               name: tabDisplayName(t.id),
@@ -98,6 +107,7 @@
               // whichever is newer.
               lastActivity: Math.max(lastActivity[t.id] ?? 0, s?.updatedAt ?? 0),
               asks: !!ask || scripts > 0,
+              askedAt,
               preview: s?.state === 'permission' ? 'Needs your approval' : ask?.blocker?.question ?? scriptAsk ?? (s?.state === 'active' ? (s.toolDetail ?? s.toolName ?? 'Working…') : ''),
             };
           })
@@ -203,17 +213,18 @@
       {#if list.length}
         <section>
           <h4 class:needs><span>{title}</span><span>{list.length}</span></h4>
-          {@render chatRowsFor(list)}
+          {@render chatRowsFor(list, needs)}
         </section>
       {/if}
     {/snippet}
-    {#snippet chatRowsFor(list: Chat[])}
+    {#snippet chatRowsFor(list: Chat[], useAskedAge = false)}
           {#each list as c (c.tabId)}
             {@const pct = overlordStore.facts.get(c.tabId)?.context_pct ?? null}
+            {@const ageAt = useAskedAge ? (c.askedAt || c.lastActivity) : c.lastActivity}
             <button class="row" aria-pressed={openId === c.tabId} onclick={() => loomStore.openChat(c.tabId)}>
               <i class="dot" data-state={c.state === 'permission' ? 'permission' : c.asks ? 'ask' : (c.state ?? 'none')} class:pulse={c.state === 'active'}></i>
               <span class="nm">{c.name}</span>
-              <span class="age">{pct !== null ? `${pct}% · ` : ''}{c.lastActivity ? fmtAge(c.lastActivity) : ''}</span>
+              <span class="age">{pct !== null ? `${pct}% · ` : ''}{ageAt ? fmtAge(ageAt) : ''}</span>
               {#if workspaces.length > 1}<span class="ws">{c.workspace}</span>{/if}
               {#if c.preview}<span class="pv" class:ask={c.asks || c.state === 'permission'}>{c.preview}</span>{/if}
             </button>
