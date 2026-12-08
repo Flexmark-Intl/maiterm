@@ -1133,15 +1133,18 @@ and the pass cannot run twice. Two details that matter:
 4. **A tab moved between workspaces (or windows).** Resolved: `move_tab_to_workspace` and
    `move_tab_to_window` carry the moved tab's tasks and referenced workstreams across
    (`extract_tab_tasks` / `ingest_tab_tasks` in `commands/tasks.rs`), merging workstreams by
-   normalized name, pruning cross-workspace `blocked_by` edges (on both live and archived source
-   tasks), keeping source workstreams still referenced by remaining or archived tasks, and
-   retargeting unmet `when_task_done` follow-ups (`retarget_task_follow_ups`). The frontend
-   pre-validates predictable refusals (including Hive targets), locks the affected workspace(s)
-   in `tasksStore.lockForMove` across the single Rust move IPC with zero pre-invoke mutations
-   (async writers await `whenUnlocked()` so they wait ~1 ms and run on the post-move state),
-   updates `tasksStore` and `workspacesStore` synchronously in one turn right after Rust
-   succeeds before unlocking, and Rust pushes the updated target workspace list to the
-   receiving window via `mailink-tasks-changed` immediately after saving.
+   normalized name, keeping source workstreams still referenced by remaining or archived tasks,
+   and retargeting unmet `when_task_done` follow-ups (`retarget_task_follow_ups`). Same-window
+   moves preserve `blocked_by` edges intact — dependency checks (`effectiveStatus`,
+   `explainBlocked`, `listTasks`, `deleteTasks`, `autoContinue`, and `mailink::board`) resolve
+   across all workspaces in the window so moving a tab never prematurely unblocks downstream
+   work; cross-window moves prune cross-window `blocked_by` edges (on moved, remaining,
+   archived, and other source-window workspaces). Each workspace carries an in-memory
+   `task_rev: u64` bumped on Rust-side writes (moves, phone/maiLink, Hive): `set_workspace_tasks`
+   checks `expected_rev` and refuses stale whole-list clobbers, `move_tab_to_workspace` /
+   `move_tab_to_window` return the authoritative post-move lists + `rev` directly (with zero
+   pre-invoke frontend mutations), and `move_tab_to_window` pushes the target workspace's list
+   + `rev` immediately via `mailink-tasks-changed`.
 
 ## 9. Rejected
 

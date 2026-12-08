@@ -50,9 +50,9 @@ export function latestAskingTask(tasks: readonly Task[], tabId: string): Task | 
  *  stopped on exists only in the agent's scrollback. Imported rows are left out: they mirror
  *  the runtime's own task list, whose dependencies live in that store and never reach
  *  `blocked_by`, so they would all read as unexplained. */
-export function unexplainedBlocked(tasks: Task[], parked?: ReadonlySet<string>): Task[] {
+export function unexplainedBlocked(tasks: Task[], parked?: ReadonlySet<string>, allTasks: Task[] = tasks): Task[] {
   return tasks.filter(
-    (t) => t.status === 'blocked' && !t.blocker && t.origin !== 'imported' && !hasUnmetDeps(t, tasks, parked),
+    (t) => t.status === 'blocked' && !t.blocker && t.origin !== 'imported' && !hasUnmetDeps(t, allTasks, parked),
   );
 }
 
@@ -65,13 +65,13 @@ export interface LoomSummary {
   quiet: number;
 }
 
-export function summarize(tasks: Task[], now: number, parked?: ReadonlySet<string>): LoomSummary {
+export function summarize(tasks: Task[], now: number, parked?: ReadonlySet<string>, allTasks: Task[] = tasks): LoomSummary {
   const s: LoomSummary = { active: 0, needsYou: 0, waiting: 0, quiet: 0 };
   for (const t of tasks) {
     // Counts what the loom draws: backlog is the parking lot and isn't drawn, even when a
     // dependency makes its effective lane read blocked.
     if (t.status === 'backlog') continue;
-    const lane = laneOf(t, tasks, parked);
+    const lane = laneOf(t, allTasks, parked);
     if (lane === 'active') s.active++;
     if (lane === 'blocked') {
       if (t.status === 'blocked' && (t.blocker?.kind === 'decision' || t.blocker?.kind === 'action')) s.needsYou++;

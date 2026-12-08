@@ -77,8 +77,11 @@ function createAutoContinueStore() {
   }
 
   function tabState(tabId: string, ws: Workspace) {
-    const all = tasksStore.forWorkspace(ws.id);
-    const mine = all.filter((t) => t.tab_id === tabId);
+    const wsTasks = tasksStore.forWorkspace(ws.id);
+    // Dependency universe spans the whole window so a prerequisite carried to another workspace
+    // with its tab still blocks downstream tasks here.
+    const all = tasksStore.allInWindow;
+    const mine = wsTasks.filter((t) => t.tab_id === tabId);
     const parked = workspacesStore.parkedTaskIds;
     const order = runOrder(mine, tasksStore.workstreams(ws.id));
     const { stopAfter } = workspacesStore.autoContinueOf(tabId);
@@ -127,7 +130,7 @@ function createAutoContinueStore() {
   /** Decide and act for one tab: pause, review a finished workstream, start the next task,
    *  or stop. */
   async function advance(tabId: string): Promise<void> {
-    await tasksStore.whenUnlocked();
+    await workspacesStore.whenTabMovesSettled();
     const ac = workspacesStore.autoContinueOf(tabId);
     if (!ac.on) return;
     const place = placeOf(tabId);

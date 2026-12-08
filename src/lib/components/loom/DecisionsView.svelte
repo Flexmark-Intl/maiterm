@@ -77,7 +77,7 @@
     void signature;
     listChangedAt = Date.now();
   });
-  const unexplained = $derived(unexplainedBlocked(tasks, workspacesStore.parkedTaskIds));
+  const unexplained = $derived(unexplainedBlocked(tasks, workspacesStore.parkedTaskIds, tasksStore.allInWindow));
   /** Receipts for "Ask for the reason", by task id. */
   let asked = $state<Record<string, string>>({});
   /** Asks in flight. The button stays up across the liveness round trip, and a second ask

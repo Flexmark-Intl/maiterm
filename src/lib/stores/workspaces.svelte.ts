@@ -231,6 +231,12 @@ function createWorkspacesStore() {
   // workspaces un-suspended by load() (full-restore mode). Their pty_id was
   // cleared at suspend time, so buildRestoreList in +page needs this hint.
   const pendingWakeTabIds = new Set<string>();
+  // Lightweight non-blocking barrier for async task callers (`claudeCode`, `autoContinue`):
+  // waits for an in-flight tab move IPC + synchronous post-move store update to settle, without
+  // blocking or dropping any `tasksStore` writes (Rust's `task_rev` guards stale persists).
+  let pendingTabMoves = 0;
+  let tabMovesSettled: Promise<void> | null = null;
+  let resolveTabMovesSettled: (() => void) | null = null;
 
   /** Find a tab by workspace/pane/tab IDs (helper for direct mutations). */
   function findTab(workspaceId: string, paneId: string, tabId: string) {
@@ -2327,6 +2333,34 @@ function createWorkspacesStore() {
       workspaces = data.workspaces;
     },
 
+    /** Mark a tab move in flight; call the returned idempotent callback in `finally` right
+     *  after Rust succeeds and both stores have updated synchronously. */
+    beginTabMove(): () => void {
+      if (pendingTabMoves === 0) {
+        tabMovesSettled = new Promise<void>((r) => { resolveTabMovesSettled = r; });
+      }
+      pendingTabMoves += 1;
+      let done = false;
+      return () => {
+        if (done) return;
+        done = true;
+        pendingTabMoves = Math.max(0, pendingTabMoves - 1);
+        if (pendingTabMoves === 0) {
+          const resolve = resolveTabMovesSettled;
+          tabMovesSettled = null;
+          resolveTabMovesSettled = null;
+          resolve?.();
+        }
+      };
+    },
+
+    /** Wait until any in-flight tab move IPC + synchronous post-move update has settled. */
+    async whenTabMovesSettled(): Promise<void> {
+      while (tabMovesSettled) {
+        await tabMovesSettled;
+      }
+    },
+
     /**
      * Move a tab to another workspace (delete source, create in target).
      */
@@ -2337,7 +2371,7 @@ function createWorkspacesStore() {
       if (!sourceWs || !sourcePane || !sourceTab) return;
 
       // Pre-validate predictable Rust refusals (`hive::refuse_tab_move`, missing target/panes)
-      // before locking or invoking Rust.
+      // before invoking Rust.
       const targetWs = workspaces.find(w => w.id === targetWsId);
       if (!targetWs) throw new Error('Target workspace not found');
       if (targetWs.panes.length === 0) throw new Error('Target workspace has no panes');
@@ -2353,59 +2387,44 @@ function createWorkspacesStore() {
       const movedTabWasActive = sourcePane.active_tab_id === sourceTabId;
       const movedTabIndex = sourcePane.tabs.findIndex(t => t.id === sourceTabId);
 
-      // Lock task writes across the single Rust move IPC without mutating any local store
-      // beforehand:
-      // - if Rust rejects the move, `unlock()` releases cleanly with zero PTY/store side effects;
-      // - while Rust runs, no frontend write or `set_workspace_tasks` can mutate either workspace,
-      //   so Rust moves the exact snapshot `applyTabMove` will mirror;
-      // - once Rust succeeds, PTY preservation, `tasksStore`, and `workspacesStore` update
-      //   synchronously in one turn right before `unlock()` (zero store-split window).
-      const unlock = sourceWsId !== targetWsId
-        ? tasksStore.lockForMove([sourceWsId, targetWsId])
-        : () => {};
-
-      // Move the tab (and its tasks) in backend state (preserves PTY, scrollback, everything)
+      // Zero pre-invoke mutations: Rust moves the tab + tasks atomically, bumps `task_rev` on
+      // both workspaces (preventing any stale `set_workspace_tasks` from clobbering disk), and
+      // returns the authoritative post-move lists. `try/finally` guarantees `endMove()` runs.
+      const endMove = this.beginTabMove();
       try {
-        await commands.moveTabToWorkspaceCmd(sourceWsId, sourcePaneId, sourceTabId, targetWsId);
-      } catch (e) {
-        unlock();
-        throw e;
-      }
+        const taskSync = await commands.moveTabToWorkspaceCmd(sourceWsId, sourcePaneId, sourceTabId, targetWsId);
 
-      const termInstance = terminalsStore.get(sourceTabId);
-      if (termInstance) {
-        terminalsStore.preservePty(termInstance.ptyId);
-      }
-      const liveSourceWs = workspaces.find(w => w.id === sourceWsId);
-      const liveSourcePane = liveSourceWs?.panes.find(p => p.id === sourcePaneId);
-      const liveTargetWs = workspaces.find(w => w.id === targetWsId);
-      const liveTargetPane = liveTargetWs?.panes[0];
-
-      const archivedStreamIds = new Set<string>();
-      for (const a of liveSourceWs?.archived_tabs ?? []) {
-        for (const t of a.archived_tasks ?? []) {
-          if (t.workstream_id) archivedStreamIds.add(t.workstream_id);
+        const termInstance = terminalsStore.get(sourceTabId);
+        if (termInstance) {
+          terminalsStore.preservePty(termInstance.ptyId);
         }
-      }
-      const movedIds = sourceWsId !== targetWsId
-        ? tasksStore.applyTabMove(sourceWsId, targetWsId, sourceTabId, archivedStreamIds)
-        : [];
-
-      if (liveSourcePane && liveTargetPane) {
-        const idx = liveSourcePane.tabs.findIndex(t => t.id === sourceTabId);
-        if (idx >= 0) {
-          const [movedTab] = liveSourcePane.tabs.splice(idx, 1);
-          movedTab.service_id = null;
-          if (liveSourcePane.active_tab_id === sourceTabId) {
-            liveSourcePane.active_tab_id = pickNextActiveTab(liveSourcePane.tabs, idx);
+        if (taskSync) {
+          for (const u of taskSync.updated) {
+            tasksStore.applyFromBackend(u.workspace_id, u.tasks, u.workstreams, u.rev);
           }
-          liveTargetPane.tabs.push(movedTab);
-          liveTargetPane.active_tab_id = movedTab.id;
-          terminalsStore.updateTabLocation(sourceTabId, targetWsId, liveTargetPane.id);
         }
+
+        const liveSourceWs = workspaces.find(w => w.id === sourceWsId);
+        const liveSourcePane = liveSourceWs?.panes.find(p => p.id === sourcePaneId);
+        const liveTargetWs = workspaces.find(w => w.id === targetWsId);
+        const liveTargetPane = liveTargetWs?.panes[0];
+        if (liveSourcePane && liveTargetPane) {
+          const idx = liveSourcePane.tabs.findIndex(t => t.id === sourceTabId);
+          if (idx >= 0) {
+            const [movedTab] = liveSourcePane.tabs.splice(idx, 1);
+            movedTab.service_id = null;
+            if (liveSourcePane.active_tab_id === sourceTabId) {
+              liveSourcePane.active_tab_id = pickNextActiveTab(liveSourcePane.tabs, idx);
+            }
+            liveTargetPane.tabs.push(movedTab);
+            liveTargetPane.active_tab_id = movedTab.id;
+            terminalsStore.updateTabLocation(sourceTabId, targetWsId, liveTargetPane.id);
+          }
+        }
+        this._syncMovedTaskSideEffects(sourceWsId, targetWsId, taskSync?.moved_ids ?? [], false);
+      } finally {
+        endMove();
       }
-      this._syncMovedTaskSideEffects(sourceWsId, targetWsId, movedIds);
-      unlock();
 
       await this.settleSourceAfterTabLeft(sourceWsId, sourcePaneId, movedTabWasActive, movedTabIndex);
 
@@ -2418,14 +2437,15 @@ function createWorkspacesStore() {
     },
 
     /** Synchronously remove a tab that Rust just moved to another window, along with its
-     *  moved-task side effects (archived `blocked_by` pruning and `task_done` follow-up
-     *  retargeting), in the exact same turn as `tasksStore.applyTabMove`. */
+     *  moved-task side effects (follow-up retargeting, and archived `blocked_by` pruning on
+     *  cross-window moves), in the exact same turn as applying Rust's task sync. */
     applyLocalTabDeparture(
       sourceWsId: string,
       sourcePaneId: string,
       tabId: string,
       movedTaskIds: string[],
       targetWsId: string,
+      pruneArchivedDeps = true,
     ) {
       const sourceWs = workspaces.find(w => w.id === sourceWsId);
       const sourcePane = sourceWs?.panes.find(p => p.id === sourcePaneId);
@@ -2438,20 +2458,27 @@ function createWorkspacesStore() {
           }
         }
       }
-      this._syncMovedTaskSideEffects(sourceWsId, targetWsId, movedTaskIds);
+      this._syncMovedTaskSideEffects(sourceWsId, targetWsId, movedTaskIds, pruneArchivedDeps);
     },
 
-    /** Mirror Rust's `extract_tab_tasks` archived-dep pruning and `retarget_task_follow_ups`
-     *  locally so `followUpsStore` and `parkedTaskIds` agree immediately before `getWindowData`. */
-    _syncMovedTaskSideEffects(sourceWsId: string, targetWsId: string, movedTaskIds: string[]) {
+    /** Mirror Rust's `retarget_task_follow_ups` (and cross-window archived `blocked_by`
+     *  pruning) locally so `followUpsStore` and `parkedTaskIds` agree immediately before
+     *  `getWindowData`. Same-window moves keep `blocked_by` intact across workspaces. */
+    _syncMovedTaskSideEffects(
+      sourceWsId: string,
+      targetWsId: string,
+      movedTaskIds: string[],
+      pruneArchivedDeps: boolean,
+    ) {
       if (movedTaskIds.length === 0 || sourceWsId === targetWsId) return;
       const movedSet = new Set(movedTaskIds);
-      const sourceWs = workspaces.find(w => w.id === sourceWsId);
-      if (sourceWs) {
-        for (const arch of sourceWs.archived_tabs) {
-          for (const t of arch.archived_tasks ?? []) {
-            if (t.blocked_by?.some(dep => movedSet.has(dep))) {
-              t.blocked_by = t.blocked_by.filter(dep => !movedSet.has(dep));
+      if (pruneArchivedDeps) {
+        for (const ws of workspaces) {
+          for (const arch of ws.archived_tabs) {
+            for (const t of arch.archived_tasks ?? []) {
+              if (t.blocked_by?.some(dep => movedSet.has(dep))) {
+                t.blocked_by = t.blocked_by.filter(dep => !movedSet.has(dep));
+              }
             }
           }
         }

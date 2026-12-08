@@ -108,8 +108,9 @@
     return out.sort((a, b) => weight(a) - weight(b));
   });
 
+  const depAll = $derived(tasksStore.allInWindow);
   const byId = $derived(new Map(tasks.map((t) => [t.id, t])));
-  const lane = (t: Task): TaskStatus => laneOf(t, tasks, parked);
+  const lane = (t: Task): TaskStatus => laneOf(t, depAll, parked);
 
   const KIND_COLOR = { decision: 'var(--orange, #ff9e64)', action: 'var(--red)', external: 'var(--cyan)' } as const;
   function color(t: Task): string {
@@ -125,7 +126,7 @@
   }
   const unmet = (t: Task) => {
     const seen = new Set<string>();
-    return resolveBlockers(t, tasks, parked).filter(
+    return resolveBlockers(t, depAll, parked).filter(
       (b) => (b.state === 'waiting' || b.state === 'parked') && !seen.has(b.id) && !!seen.add(b.id),
     );
   };

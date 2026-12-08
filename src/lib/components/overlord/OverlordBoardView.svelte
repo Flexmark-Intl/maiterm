@@ -70,8 +70,9 @@
     // status to `done`, `effectiveStatus` short-circuits on done, and the card jumped to
     // Done — work marked finished that never started, with its prerequisite still parked.
     const parked = workspacesStore.parkedTaskIds;
+    const depAll = tasksStore.allInWindow;
     for (const list of grouped.values()) {
-      for (const t of list) if (hasUnmetDeps(t, list, parked)) out.add(t.id);
+      for (const t of list) if (hasUnmetDeps(t, depAll, parked)) out.add(t.id);
     }
     return out;
   });
@@ -137,7 +138,7 @@
           };
           buckets.set(bucketKey, e);
         }
-        const lane = effectiveStatus(t, all, workspacesStore.parkedTaskIds);
+        const lane = effectiveStatus(t, tasksStore.allInWindow, workspacesStore.parkedTaskIds);
         e.lanes[lane].push(t);
         e.total++;
         if (t.status === 'done') {
@@ -406,8 +407,7 @@
     // Comparing the stored one meant dropping a dependency-blocked card back on Blocked
     // rewrote its stored status to 'blocked', so it never returned to Active when the
     // prerequisite finished: stuck in Blocked with nothing blocking it.
-    const all = overlordStore.tasks.filter((x) => x.workspace_id === t.workspace_id);
-    if (effectiveStatus(t, all, workspacesStore.parkedTaskIds) !== lane) tasksStore.setStatus(t.workspace_id, t.id, lane);
+    if (effectiveStatus(t, tasksStore.allInWindow, workspacesStore.parkedTaskIds) !== lane) tasksStore.setStatus(t.workspace_id, t.id, lane);
   }
 
   function dropOnStream(t: TaskRow, rowKey: string) {
@@ -530,9 +530,8 @@
   /** Shared with the panel via `explainBlocked`, so the two surfaces cannot drift back into
    *  telling the reader different things about the same held row. */
   function waitingWhy(t: TaskRow): string {
-    const all = grouped.get(t.workspace_id) ?? [];
     return (
-      explainBlocked(t, all, workspacesStore.parkedTaskIds, (id) => {
+      explainBlocked(t, tasksStore.allInWindow, workspacesStore.parkedTaskIds, (id) => {
         const held = workspacesStore.parkedTasks.get(id);
         return held
           ? { title: held.task.title, status: held.task.status, tab_id: held.tabId, tab_name: held.tabName }

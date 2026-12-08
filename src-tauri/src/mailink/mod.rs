@@ -744,7 +744,7 @@ fn announce_tasks(s: &ApiState, w: &board::Written) {
     if let Some(h) = &s.app_handle {
         let _ = h.emit(
             "mailink-tasks-changed",
-            json!({ "workspaceId": w.workspace_id, "tasks": w.tasks, "workstreams": w.workstreams }),
+            json!({ "workspaceId": w.workspace_id, "tasks": w.tasks, "workstreams": w.workstreams, "rev": w.rev }),
         );
     }
 }

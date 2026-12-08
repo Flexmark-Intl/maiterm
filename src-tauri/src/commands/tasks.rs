@@ -8,11 +8,42 @@
 use crate::state::persistence::save_state;
 use crate::state::workspace::TASK_NOTE_CAP;
 use crate::state::{AppState, Task, Workstream};
+use serde::Serialize;
 use std::sync::Arc;
 use tauri::State;
 
+/// Authoritative snapshot of one workspace's task state + in-memory revision.
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceTasksSync {
+    pub workspace_id: String,
+    pub tasks: Vec<Task>,
+    pub workstreams: Vec<Workstream>,
+    pub rev: u64,
+}
+
+/// Returned by `move_tab_to_workspace` / `move_tab_to_window` whenever tasks moved with the tab.
+#[derive(Debug, Clone, Serialize)]
+pub struct TabMoveTaskSync {
+    pub moved_ids: Vec<String>,
+    pub updated: Vec<WorkspaceTasksSync>,
+}
+
+/// Returned by `set_workspace_tasks`. When `accepted` is `false`, a Rust-side writer (tab move,
+/// phone edit, Hive) bumped `task_rev` ahead of the caller's `expected_rev`; Rust did NOT
+/// overwrite disk, and returns its authoritative copy so the frontend can resync.
+#[derive(Debug, Clone, Serialize)]
+pub struct SetWorkspaceTasksResult {
+    pub accepted: bool,
+    pub rev: u64,
+    pub tasks: Vec<Task>,
+    pub workstreams: Vec<Workstream>,
+}
+
 /// Replace one workspace's task list. Whole-list persistence: the frontend store is the
 /// editing surface and sends the full vector, so ordering is simply the Vec order.
+///
+/// `expected_rev` guards against a stale whole-list write (from the same webview, another
+/// window, or a delayed persist) clobbering a newer Rust-side mutation.
 ///
 /// `normalized_title` is recomputed here rather than trusted from the caller, so the dedup
 /// key can never drift from the title no matter which writer produced the row (human
@@ -26,7 +57,8 @@ pub fn set_workspace_tasks(
     workspace_id: String,
     mut tasks: Vec<Task>,
     mut workstreams: Vec<Workstream>,
-) -> Result<(), String> {
+    expected_rev: Option<u64>,
+) -> Result<SetWorkspaceTasksResult, String> {
     let label = window.label().to_string();
     for t in tasks.iter_mut() {
         t.normalized_title = Task::normalize_title(&t.title);
@@ -67,7 +99,7 @@ pub fn set_workspace_tasks(
     // Drop workstreams nothing points at any more. They exist only to group tasks, so an
     // empty one is a label with no referent — and leaving them would let an agent's
     // throwaway names accumulate on the board forever.
-    let (data_clone, blockers) = {
+    let (data_clone, blockers, rev) = {
         let mut app_data = state.app_data.write();
         let win = app_data.window_mut(&label).ok_or("Window not found")?;
         let workspace = win
@@ -75,6 +107,14 @@ pub fn set_workspace_tasks(
             .iter_mut()
             .find(|w| w.id == workspace_id)
             .ok_or("Workspace not found")?;
+        if expected_rev.is_some_and(|exp| exp != workspace.task_rev) {
+            return Ok(SetWorkspaceTasksResult {
+                accepted: false,
+                rev: workspace.task_rev,
+                tasks: workspace.tasks.clone(),
+                workstreams: workspace.workstreams.clone(),
+            });
+        }
         // A Hive worker's question blocker goes to one asker (docs/hive.md §7.4): what this
         // write added or removed, diffed while the old list is still here.
         let blockers = workspace.hive.is_some().then(|| crate::hive::prompts::blocker_diff(&workspace.tasks, &tasks));
@@ -95,7 +135,8 @@ pub fn set_workspace_tasks(
         });
         workspace.tasks = tasks;
         workspace.workstreams = workstreams;
-        (app_data.clone(), blockers)
+        let rev = workspace.task_rev;
+        (app_data.clone(), blockers, rev)
     };
     save_state(&data_clone)?;
     // A Hive's waiting workers launch once their dependencies' tasks are done (docs/hive.md §3.1).
@@ -103,33 +144,68 @@ pub fn set_workspace_tasks(
         crate::hive::prompts::blockers_changed(state.inner().clone(), app.clone(), workspace_id.clone(), added, removed);
         crate::hive::waiters::poll_soon(state.inner().clone(), app, workspace_id);
     }
-    Ok(())
+    Ok(SetWorkspaceTasksResult {
+        accepted: true,
+        rev,
+        tasks: Vec::new(),
+        workstreams: Vec::new(),
+    })
 }
 
-/// Every task in this window, as `(workspace_id, tasks)` pairs in workspace order. The
-/// store hydrates from this on mount; it is also what the Overlord board groups by.
+/// Every task in this window, as `(workspace_id, tasks, workstreams, rev)` tuples in workspace
+/// order. The store hydrates from this on mount; it is also what the Overlord board groups by.
 #[tauri::command]
 pub fn get_window_tasks(
     window: tauri::Window,
     state: State<'_, Arc<AppState>>,
-) -> Result<Vec<(String, Vec<Task>, Vec<Workstream>)>, String> {
+) -> Result<Vec<(String, Vec<Task>, Vec<Workstream>, u64)>, String> {
     let label = window.label().to_string();
     let app_data = state.app_data.read();
     let win = app_data.window(&label).ok_or("Window not found")?;
     Ok(win
         .workspaces
         .iter()
-        .map(|w| (w.id.clone(), w.tasks.clone(), w.workstreams.clone()))
+        .map(|w| (w.id.clone(), w.tasks.clone(), w.workstreams.clone(), w.task_rev))
         .collect())
 }
 
+/// One workspace's tasks, workstreams, and current `task_rev` — used when a whole workspace
+/// arrives in a window (`move_workspace_to_window`) so the receiving window seeds only that
+/// workspace without touching any other workspace's mirror or losing its `task_rev`.
+#[tauri::command]
+pub fn get_workspace_tasks(
+    window: tauri::Window,
+    state: State<'_, Arc<AppState>>,
+    workspace_id: String,
+) -> Result<WorkspaceTasksSync, String> {
+    let label = window.label().to_string();
+    let app_data = state.app_data.read();
+    let win = app_data.window(&label).ok_or("Window not found")?;
+    let ws = win
+        .workspaces
+        .iter()
+        .find(|w| w.id == workspace_id)
+        .ok_or("Workspace not found")?;
+    Ok(WorkspaceTasksSync {
+        workspace_id: ws.id.clone(),
+        tasks: ws.tasks.clone(),
+        workstreams: ws.workstreams.clone(),
+        rev: ws.task_rev,
+    })
+}
+
 /// Extract every task owned by `tab_id` from `source_ws`, along with the workstreams they
-/// reference. Strips moved task IDs from remaining (and archived) tasks' `blocked_by`, strips
-/// non-moved IDs from moved tasks' `blocked_by`, and drops source workstreams no longer
-/// referenced by any remaining or archived task in `source_ws`.
+/// reference. Drops source workstreams no longer referenced by any remaining or archived task
+/// in `source_ws` and bumps `source_ws.task_rev` when tasks moved.
+///
+/// When `prune_cross_workspace_deps` is `false` (same-window move), `blocked_by` edges are
+/// preserved intact because prerequisites resolve across workspaces in the same window.
+/// When `true` (cross-window move, where the two windows cannot observe each other's tasks),
+/// cross-boundary `blocked_by` edges are pruned on moved, remaining, and archived source tasks.
 pub(crate) fn extract_tab_tasks(
     source_ws: &mut crate::state::Workspace,
     tab_id: &str,
+    prune_cross_workspace_deps: bool,
 ) -> (Vec<Task>, Vec<Workstream>) {
     let (mut moved, mut kept): (Vec<Task>, Vec<Task>) = std::mem::take(&mut source_ws.tasks)
         .into_iter()
@@ -138,20 +214,19 @@ pub(crate) fn extract_tab_tasks(
         source_ws.tasks = kept;
         return (Vec::new(), Vec::new());
     }
-    let moved_ids: std::collections::HashSet<String> =
-        moved.iter().map(|t| t.id.clone()).collect();
-    for t in moved.iter_mut() {
-        t.blocked_by.retain(|dep| moved_ids.contains(dep));
-    }
-    for t in kept.iter_mut() {
-        t.blocked_by.retain(|dep| !moved_ids.contains(dep));
-    }
-    // Parked tasks on archived tabs also participate in window-wide `parked_ids` checks
-    // (`mailink::board::parked_ids` and `workspacesStore.parkedTaskIds`) and `deleteTasks`
-    // dependent checks, so prune cross-workspace `blocked_by` edges there too.
-    for tab in source_ws.archived_tabs.iter_mut() {
-        for t in tab.archived_tasks.iter_mut() {
+    if prune_cross_workspace_deps {
+        let moved_ids: std::collections::HashSet<String> =
+            moved.iter().map(|t| t.id.clone()).collect();
+        for t in moved.iter_mut() {
+            t.blocked_by.retain(|dep| moved_ids.contains(dep));
+        }
+        for t in kept.iter_mut() {
             t.blocked_by.retain(|dep| !moved_ids.contains(dep));
+        }
+        for tab in source_ws.archived_tabs.iter_mut() {
+            for t in tab.archived_tasks.iter_mut() {
+                t.blocked_by.retain(|dep| !moved_ids.contains(dep));
+            }
         }
     }
     let used_streams: std::collections::HashSet<String> = moved
@@ -177,12 +252,56 @@ pub(crate) fn extract_tab_tasks(
                     .any(|t| t.workstream_id.as_deref() == Some(id))
             })
     });
+    source_ws.task_rev = source_ws.task_rev.wrapping_add(1);
     (moved, carried_streams)
+}
+
+/// For a cross-window move, prune `moved_ids` from `blocked_by` across any OTHER workspace in
+/// the source window (live and archived tasks) that held a cross-workspace link to a task that
+/// just left the window. Returns sync snapshots for every workspace whose live tasks changed.
+pub(crate) fn prune_window_blocked_by(
+    win: &mut crate::state::WindowData,
+    moved_ids: &std::collections::HashSet<String>,
+    skip_workspace_id: &str,
+) -> Vec<WorkspaceTasksSync> {
+    if moved_ids.is_empty() {
+        return Vec::new();
+    }
+    let mut updated = Vec::new();
+    for ws in win.workspaces.iter_mut() {
+        if ws.id == skip_workspace_id {
+            continue;
+        }
+        let mut live_changed = false;
+        for t in ws.tasks.iter_mut() {
+            let before = t.blocked_by.len();
+            t.blocked_by.retain(|dep| !moved_ids.contains(dep));
+            if t.blocked_by.len() != before {
+                live_changed = true;
+            }
+        }
+        for tab in ws.archived_tabs.iter_mut() {
+            for t in tab.archived_tasks.iter_mut() {
+                t.blocked_by.retain(|dep| !moved_ids.contains(dep));
+            }
+        }
+        if live_changed {
+            ws.task_rev = ws.task_rev.wrapping_add(1);
+            updated.push(WorkspaceTasksSync {
+                workspace_id: ws.id.clone(),
+                tasks: ws.tasks.clone(),
+                workstreams: ws.workstreams.clone(),
+                rev: ws.task_rev,
+            });
+        }
+    }
+    updated
 }
 
 /// Merge `moved` tasks and their `carried_streams` into `target_ws`, reusing existing
 /// workstreams in `target_ws` with the same normalized name (or inserting a copy, with a
-/// deterministic suffix if an unrelated workstream already holds that ID).
+/// deterministic suffix if an unrelated workstream already holds that ID). Bumps
+/// `target_ws.task_rev` when tasks were ingested.
 pub(crate) fn ingest_tab_tasks(
     target_ws: &mut crate::state::Workspace,
     mut moved: Vec<Task>,
@@ -223,6 +342,7 @@ pub(crate) fn ingest_tab_tasks(
     target_ws
         .tasks
         .extend(moved.into_iter().filter(|t| !existing_task_ids.contains(&t.id)));
+    target_ws.task_rev = target_ws.task_rev.wrapping_add(1);
 }
 
 /// Retarget unmet `when_task_done` follow-ups that pointed at `moved_task_ids` in
@@ -339,10 +459,13 @@ mod tests {
             mk_task("t-stay", Some("tab-stay"), Some("s-shared"), &["t1"]),
         ];
 
-        let (moved, streams) = extract_tab_tasks(&mut src, "tab-move");
+        let (moved, streams) = extract_tab_tasks(&mut src, "tab-move", true);
         ingest_tab_tasks(&mut dst, moved, streams);
 
-        // Source keeps only t-stay, with cross-workspace dep on t1 pruned.
+        assert_eq!(src.task_rev, 1);
+        assert_eq!(dst.task_rev, 1);
+
+        // Source keeps only t-stay, with cross-window dep on t1 pruned.
         assert_eq!(src.tasks.len(), 1);
         assert_eq!(src.tasks[0].id, "t-stay");
         assert!(src.tasks[0].blocked_by.is_empty());
@@ -352,7 +475,7 @@ mod tests {
         // Archived task drops moved dep t1 but preserves dep on t-stay in source.
         assert_eq!(src.archived_tabs[0].archived_tasks[0].blocked_by, vec!["t-stay".to_string()]);
 
-        // Target receives t1, t2, t3; internal dep t2 -> t1 survives, cross-ws dep t2 -> t-stay dropped.
+        // Target receives t1, t2, t3; internal dep t2 -> t1 survives, cross-window dep t2 -> t-stay dropped.
         let dst_ids: Vec<&str> = dst.tasks.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(dst_ids, vec!["t1", "t2", "t3"]);
         assert_eq!(dst.tasks[1].blocked_by, vec!["t1".to_string()]);
@@ -367,6 +490,46 @@ mod tests {
         assert!(dst.workstreams.iter().any(|w| w.id == "s-only-moved" && w.name == "Auth flow"));
         assert!(dst.workstreams.iter().any(|w| w.id == "s-archived" && w.name == "Legacy"));
         assert_eq!(dst.workstreams.iter().filter(|w| w.normalized_name == "bug fixes").count(), 1);
+    }
+
+    #[test]
+    fn same_window_extract_preserves_cross_workspace_blocked_by_edges() {
+        let mut src = Workspace::new("Source".to_string());
+        let mut dst = Workspace::new("Target".to_string());
+        let mut archived = Tab::new("Old".to_string());
+        archived.archived_tasks = vec![mk_task("arch1", Some("old-tab"), None, &["t1"])];
+        src.archived_tabs.push(archived);
+        src.tasks = vec![
+            mk_task("t1", Some("tab-move"), None, &["t-stay"]),
+            mk_task("t-stay", Some("tab-stay"), None, &["t1"]),
+        ];
+
+        let (moved, streams) = extract_tab_tasks(&mut src, "tab-move", false);
+        ingest_tab_tasks(&mut dst, moved, streams);
+
+        assert_eq!(src.tasks[0].blocked_by, vec!["t1".to_string()]);
+        assert_eq!(src.archived_tabs[0].archived_tasks[0].blocked_by, vec!["t1".to_string()]);
+        assert_eq!(dst.tasks[0].blocked_by, vec!["t-stay".to_string()]);
+        assert_eq!(src.task_rev, 1);
+        assert_eq!(dst.task_rev, 1);
+    }
+
+    #[test]
+    fn cross_window_prune_window_blocked_by_cleans_other_workspaces_in_source_window() {
+        let src = Workspace::new("Source".to_string());
+        let src_id = src.id.clone();
+        let mut other = Workspace::new("Other".to_string());
+        other.tasks = vec![mk_task("o1", Some("other-tab"), None, &["t1", "o-stay"])];
+        let mut win = WindowData::new("main".to_string());
+        win.workspaces = vec![src, other];
+
+        let moved_ids: std::collections::HashSet<String> = ["t1".to_string()].into_iter().collect();
+        let updated = prune_window_blocked_by(&mut win, &moved_ids, &src_id);
+
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].rev, 1);
+        assert_eq!(updated[0].tasks[0].blocked_by, vec!["o-stay".to_string()]);
+        assert_eq!(win.workspaces[1].task_rev, 1);
     }
 
     #[test]

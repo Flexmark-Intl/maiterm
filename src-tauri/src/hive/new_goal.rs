@@ -577,7 +577,7 @@ fn save_record<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, edit: impl FnOn
         // meanwhile survives. Until then `in_progress` refuses a new one and a due one's relaunch.
         let queen_tab = coordinator.as_deref().and_then(|c| ws.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()).find(|t| t.id == c));
         let prev_follow_ups = queen_tab.map(|t| std::mem::take(&mut t.follow_ups)).unwrap_or_default();
-        let change = StatusChange { window_label: label, workspace_id: ws.id.clone(), hive, coordinator, tasks };
+        let change = StatusChange { window_label: label, workspace_id: ws.id.clone(), hive, coordinator, tasks, tasks_rev: ws.task_rev };
         (prev, prev_tasks, prev_follow_ups, change, d.clone())
     };
     if let Err(e) = (ctx.save)(&snapshot) {

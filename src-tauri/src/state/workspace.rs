@@ -1054,6 +1054,11 @@ pub struct Workspace {
     /// Named task groups (docs/tasks.md §4) — one per distinct job in this workspace.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workstreams: Vec<Workstream>,
+    /// In-memory revision bumped by Rust-side task writers (tab moves, maiLink phone writes,
+    /// Hive backend writes). Never serialized (`serde(skip)`): guards `set_workspace_tasks`
+    /// against stale whole-list persists and orders `mailink-tasks-changed` deliveries.
+    #[serde(skip)]
+    pub task_rev: u64,
     /// The services this project runs (docs/stack.md §3). Definitions only — which tab
     /// runs each one is derived from `Tab::service_id`, and status lives in the frontend
     /// store. Travels with a duplicated/exported workspace like `tasks` does.
@@ -2923,6 +2928,7 @@ impl Workspace {
             mesh_links: Vec::new(),
             tasks: Vec::new(),
             workstreams: Vec::new(),
+            task_rev: 0,
             stack: Vec::new(),
             overlord: false,
             overlord_exempt: false,

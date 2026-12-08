@@ -396,12 +396,12 @@ pub fn move_tab_to_window(
     tab_id: String,
     target_label: String,
     target_workspace_id: String,
-) -> Result<(), String> {
+) -> Result<Option<super::tasks::TabMoveTaskSync>, String> {
     let source_label = window.label().to_string();
     if source_label == target_label {
         return Err("Same window: use move_tab_to_workspace".to_string());
     }
-    let (data_clone, target_tasks_update) = {
+    let (data_clone, source_task_sync, target_tasks_update) = {
         let mut app_data = state.app_data.write();
         let target_ws = app_data.window(&target_label)
             .and_then(|w| w.workspaces.iter().find(|ws| ws.id == target_workspace_id))
@@ -424,9 +424,25 @@ pub fn move_tab_to_window(
         if source_pane.active_tab_id.as_ref() == Some(&tab_id) {
             source_pane.active_tab_id = super::workspace::pick_active_after_close(&source_pane.tabs, tab_pos);
         }
-        let (moved_tasks, carried_streams) = super::tasks::extract_tab_tasks(source_ws, &tab_id);
-        let moved_ids: std::collections::HashSet<String> =
-            moved_tasks.iter().map(|t| t.id.clone()).collect();
+        // Cross-window move: prune cross-window `blocked_by` edges (neither window can observe
+        // the other's tasks), including any other workspaces in the source window.
+        let (moved_tasks, carried_streams) = super::tasks::extract_tab_tasks(source_ws, &tab_id, true);
+        let moved_id_list: Vec<String> = moved_tasks.iter().map(|t| t.id.clone()).collect();
+        let moved_ids: std::collections::HashSet<String> = moved_id_list.iter().cloned().collect();
+        let mut source_updated = Vec::new();
+        if !moved_ids.is_empty() {
+            source_updated.push(super::tasks::WorkspaceTasksSync {
+                workspace_id: source_ws.id.clone(),
+                tasks: source_ws.tasks.clone(),
+                workstreams: source_ws.workstreams.clone(),
+                rev: source_ws.task_rev,
+            });
+            source_updated.extend(super::tasks::prune_window_blocked_by(
+                source,
+                &moved_ids,
+                &source_workspace_id,
+            ));
+        }
 
         let target = app_data.window_mut(&target_label).ok_or("Target window not found")?;
         target.active_workspace_id = Some(target_workspace_id.clone());
@@ -437,7 +453,7 @@ pub fn move_tab_to_window(
         target_pane.tabs.push(tab);
         super::tasks::ingest_tab_tasks(target_ws, moved_tasks, carried_streams);
         let target_update = (!moved_ids.is_empty())
-            .then(|| (target_ws.tasks.clone(), target_ws.workstreams.clone()));
+            .then(|| (target_ws.tasks.clone(), target_ws.workstreams.clone(), target_ws.task_rev));
         if !moved_ids.is_empty() {
             super::tasks::retarget_task_follow_ups(
                 &mut app_data,
@@ -446,13 +462,17 @@ pub fn move_tab_to_window(
                 &target_workspace_id,
             );
         }
-        (app_data.clone(), target_update)
+        let source_sync = (!moved_ids.is_empty()).then(|| super::tasks::TabMoveTaskSync {
+            moved_ids: moved_id_list,
+            updated: source_updated,
+        });
+        (app_data.clone(), source_sync, target_update)
     };
     save_state(&data_clone)?;
-    // Push the updated target workspace task list to the target window immediately — before
-    // this command returns and before the source window runs `settleSourceAfterTabLeft` — so
-    // any concurrent write in the target window never clobbers the moved tasks with a stale list.
-    if let Some((tasks, workstreams)) = target_tasks_update {
+    // Push the updated target workspace task list + bumped `rev` to the target window immediately;
+    // any stale `set_workspace_tasks` already in flight from the target window carries an older
+    // `expected_rev` and is refused by Rust instead of clobbering the moved rows.
+    if let Some((tasks, workstreams, rev)) = target_tasks_update {
         let _ = window.app_handle().emit_to(
             &target_label,
             "mailink-tasks-changed",
@@ -460,10 +480,11 @@ pub fn move_tab_to_window(
                 "workspaceId": target_workspace_id,
                 "tasks": tasks,
                 "workstreams": workstreams,
+                "rev": rev,
             }),
         );
     }
-    Ok(())
+    Ok(source_task_sync)
 }
 
 /// Name this window (titlebar centre, maiLink, `listWindows`), or clear the name with `None`
@@ -1524,6 +1545,7 @@ pub(crate) fn clone_workspace_with_id_mapping(
         parent_id: ws.parent_id.clone(),
         tasks: new_tasks,
         workstreams: new_workstreams,
+        task_rev: 0,
         // A copy of the project runs the same services; the definitions carry no tab ids.
         // Their ids must be fresh, though: the frontend stack runtime is keyed by service
         // id alone, so a shared id would share status, starts and restart timers with the

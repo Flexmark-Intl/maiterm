@@ -13,7 +13,7 @@
 import { error as logError } from '@tauri-apps/plugin-log';
 import * as commands from '$lib/tauri/commands';
 import type { Task, TaskStatus, Workstream } from '$lib/tauri/types';
-import { findDuplicate, findWorkstream, isRetired, makeTask, makeWorkstream, normalizeTitle, settleBlocker, transferTabTasks, type TaskInput } from '$lib/tasks/model';
+import { findDuplicate, findWorkstream, isRetired, makeTask, makeWorkstream, normalizeTitle, settleBlocker, type TaskInput } from '$lib/tasks/model';
 import { moveStream, moveTasks } from '$lib/tasks/runOrder';
 import { settleHumanStatus } from '$lib/tasks/reviewer';
 
@@ -21,21 +21,34 @@ function createTasksStore() {
   let byWorkspace = $state<Map<string, Task[]>>(new Map());
   let streamsByWorkspace = $state<Map<string, Workstream[]>>(new Map());
   let loaded = $state(false);
-  /** Reference-counted move locks held ONLY across the single Rust move IPC
-   *  (`move_tab_to_workspace` / `move_tab_to_window`). While a workspace is locked, no
-   *  frontend mutation or `set_workspace_tasks` write can touch it, so Rust moves the exact
-   *  in-memory snapshot; async writers (`claudeCode`, `autoContinue`, `overlord`) await
-   *  `whenUnlocked()` (~1 ms) and then run against the post-move state. */
-  const lockedWorkspaces = new Map<string, { count: number; promise: Promise<void>; resolve: () => void }>();
+  /** Per-workspace Rust `task_rev` last observed by this window. Sent as `expectedRev` on
+   *  `set_workspace_tasks` so a stale whole-list persist from before a Rust-side write (tab
+   *  move, phone edit, Hive) is refused rather than clobbering disk, and checked monotonically
+   *  in `applyFromBackend` so delayed or duplicate events never revert newer state. */
+  const revByWorkspace = new Map<string, number>();
+
+  function applyAuthoritative(workspaceId: string, tasks: Task[], workstreams: Workstream[], rev?: number) {
+    const cur = revByWorkspace.get(workspaceId);
+    if (rev !== undefined && cur !== undefined && rev <= cur) return;
+    if (rev !== undefined) revByWorkspace.set(workspaceId, rev);
+    byWorkspace.set(workspaceId, tasks);
+    byWorkspace = new Map(byWorkspace);
+    streamsByWorkspace.set(workspaceId, workstreams);
+    streamsByWorkspace = new Map(streamsByWorkspace);
+  }
 
   /** Persist one workspace's list. Fire-and-forget: the in-memory copy is authoritative
-   *  for the UI, and a failed write is logged rather than rolled back (same contract as
-   *  the Overlord ledger and mesh topics). */
+   *  for the UI, unless Rust reports a newer `task_rev` (`accepted: false`), in which case
+   *  we adopt Rust's authoritative copy rather than keeping stale state in memory. */
   function persist(workspaceId: string) {
-    if (lockedWorkspaces.has(workspaceId)) return;
     const list = ($state.snapshot(byWorkspace.get(workspaceId) ?? []) as Task[]);
     const streams = ($state.snapshot(streamsByWorkspace.get(workspaceId) ?? []) as Workstream[]);
-    commands.setWorkspaceTasks(workspaceId, list, streams).catch((e) =>
+    const expectedRev = revByWorkspace.get(workspaceId) ?? 0;
+    commands.setWorkspaceTasks(workspaceId, list, streams, expectedRev).then((res) => {
+      if (!res.accepted && res.rev > (revByWorkspace.get(workspaceId) ?? 0)) {
+        applyAuthoritative(workspaceId, res.tasks, res.workstreams, res.rev);
+      }
+    }).catch((e) =>
       logError(`tasks: persist failed for workspace ${workspaceId}: ${e}`),
     );
   }
@@ -44,7 +57,6 @@ function createTasksStore() {
    *  so this is where a blocker left behind by a move out of Blocked is dropped: the in-memory
    *  copy then agrees with what Rust writes to disk. */
   function commit(workspaceId: string, list: Task[]) {
-    if (lockedWorkspaces.has(workspaceId)) return;
     list = list.map(settleBlocker);
     byWorkspace.set(workspaceId, list);
     byWorkspace = new Map(byWorkspace);
@@ -56,6 +68,16 @@ function createTasksStore() {
 
     /** All workspace ids that currently hold tasks. */
     get workspaceIds(): string[] { return [...byWorkspace.keys()]; },
+
+    /** Every live task across all workspaces in this window — the dependency universe for
+     *  `blocked_by` resolution (`effectiveStatus`, `hasUnmetDeps`, `resolveBlockers`,
+     *  `explainBlocked`, `blocking`) so moving a tab between workspaces in the same window
+     *  never prematurely unblocks downstream work. */
+    get allInWindow(): Task[] {
+      const out: Task[] = [];
+      for (const list of byWorkspace.values()) out.push(...list);
+      return out;
+    },
 
     forWorkspace(workspaceId: string): Task[] {
       return byWorkspace.get(workspaceId) ?? [];
@@ -77,7 +99,6 @@ function createTasksStore() {
       if (!trimmed) return null;
       const existing = findWorkstream(this.workstreams(workspaceId), trimmed);
       if (existing) return existing;
-      if (lockedWorkspaces.has(workspaceId)) return null;
       const created = makeWorkstream(trimmed);
       streamsByWorkspace.set(workspaceId, [...this.workstreams(workspaceId), created]);
       streamsByWorkspace = new Map(streamsByWorkspace);
@@ -85,7 +106,6 @@ function createTasksStore() {
     },
 
     renameWorkstream(workspaceId: string, id: string, name: string): boolean {
-      if (lockedWorkspaces.has(workspaceId)) return false;
       const list = this.workstreams(workspaceId);
       if (!list.some((w) => w.id === id)) return false;
       streamsByWorkspace.set(
@@ -126,86 +146,32 @@ function createTasksStore() {
         const rows = await commands.getWindowTasks();
         byWorkspace = new Map(rows.map(([wsId, list]) => [wsId, list]));
         streamsByWorkspace = new Map(rows.map(([wsId, , streams]) => [wsId, streams]));
+        revByWorkspace.clear();
+        for (const [wsId, , , rev] of rows) revByWorkspace.set(wsId, rev);
         loaded = true;
       } catch (e) {
         logError(`tasks: load failed: ${e}`);
       }
     },
 
-    /** Add one task. Returns the created row, or the existing one when an identical
-     *  title is already on the same tab — callers treat creation as idempotent so a
-     *  re-primed agent re-sending its list is a no-op rather than a duplication. */
     /** Replace one workspace's copy with what the BACKEND just wrote — a phone edit through
-     *  maiLink (`mailink-tasks-changed`). No persist: Rust already saved it, and this store's
-     *  whole-list persist would otherwise clobber the phone's row on the next desktop edit,
-     *  which is the reason the event exists.
+     *  maiLink (`mailink-tasks-changed`), a Hive write, or a Rust tab move. No persist: Rust
+     *  already saved it. Monotonic on `rev`: delayed or duplicate deliveries with `rev <= cur`
+     *  are ignored so they can never revert newer edits or a newer Rust revision.
      *
      *  Sets the key even when this store has none for the workspace: a workspace created after
      *  `rehydrate()` (sidebar "+") has no key here, and a "not in the map" guard silently
      *  dropped the phone's rows for it — then the next desktop edit persisted `[newRow]` over
      *  them, on disk. The CALLER (+layout) decides "does this window hold the workspace", from
      *  the workspaces store; the event is app-wide and every window receives it. */
-    applyFromBackend(workspaceId: string, tasks: Task[], workstreams: Workstream[]) {
-      byWorkspace.set(workspaceId, tasks);
-      byWorkspace = new Map(byWorkspace);
-      streamsByWorkspace.set(workspaceId, workstreams);
-      streamsByWorkspace = new Map(streamsByWorkspace);
-    },
-
-    /** Lock `workspaceIds` against frontend task writes across a Rust-side tab move IPC.
-     *  Returns an idempotent `unlock()` callback. Must be called BEFORE invoking Rust and
-     *  released AFTER both `applyTabMove` and `workspacesStore` have updated synchronously
-     *  (or immediately in `catch` when Rust rejects the move, leaving every store untouched). */
-    lockForMove(workspaceIds: string[]): () => void {
-      const unique = [...new Set(workspaceIds)];
-      for (const id of unique) {
-        const entry = lockedWorkspaces.get(id);
-        if (entry) {
-          entry.count += 1;
-        } else {
-          let resolve!: () => void;
-          const promise = new Promise<void>((r) => { resolve = r; });
-          lockedWorkspaces.set(id, { count: 1, promise, resolve });
-        }
-      }
-      let released = false;
-      return () => {
-        if (released) return;
-        released = true;
-        for (const id of unique) {
-          const entry = lockedWorkspaces.get(id);
-          if (!entry) continue;
-          entry.count -= 1;
-          if (entry.count <= 0) {
-            lockedWorkspaces.delete(id);
-            entry.resolve();
-          }
-        }
-      };
-    },
-
-    isLocked(workspaceId?: string): boolean {
-      return workspaceId ? lockedWorkspaces.has(workspaceId) : lockedWorkspaces.size > 0;
-    },
-
-    /** Wait until any in-flight tab-move lock on `workspaceId` (or any workspace, when omitted)
-     *  has released and the post-move `tasksStore` + `workspacesStore` updates have landed. */
-    async whenUnlocked(workspaceId?: string): Promise<void> {
-      while (true) {
-        if (workspaceId) {
-          const entry = lockedWorkspaces.get(workspaceId);
-          if (!entry) return;
-          await entry.promise;
-        } else {
-          if (lockedWorkspaces.size === 0) return;
-          await Promise.all([...lockedWorkspaces.values()].map((e) => e.promise));
-        }
-      }
+    applyFromBackend(workspaceId: string, tasks: Task[], workstreams: Workstream[], rev?: number) {
+      applyAuthoritative(workspaceId, tasks, workstreams, rev);
     },
 
     /** Drop a workspace that moved out of this window (`moveWorkspaceToWindow`) without
      *  clobbering unrelated workspaces in this window via whole-window `rehydrate()`. */
     forgetWorkspace(workspaceId: string) {
+      revByWorkspace.delete(workspaceId);
       if (!byWorkspace.has(workspaceId) && !streamsByWorkspace.has(workspaceId)) return;
       byWorkspace.delete(workspaceId);
       byWorkspace = new Map(byWorkspace);
@@ -218,7 +184,6 @@ function createTasksStore() {
      *  title dedup, and replaces a row with that id. Its workstream is the Hive's: added when this
      *  copy lacks it, or the row is filed under the one this copy already has by that name. */
     adoptHiveTask(workspaceId: string, task: Task, workstream: Workstream | null) {
-      if (lockedWorkspaces.has(workspaceId)) return;
       let row = task;
       if (workstream) {
         const streams = this.workstreams(workspaceId);
@@ -303,7 +268,6 @@ function createTasksStore() {
 
     /** Patch a task. `updated_at` is stamped here so every writer gets it for free. */
     update(workspaceId: string, id: string, patch: Partial<Omit<Task, 'id' | 'created_at'>>): boolean {
-      if (lockedWorkspaces.has(workspaceId)) return false;
       const list = this.forWorkspace(workspaceId);
       if (!list.some((t) => t.id === id)) return false;
       commit(
@@ -340,7 +304,6 @@ function createTasksStore() {
      *  (docs/tasks.md §5). The guards on what an agent may delete live in the MCP handler;
      *  this only removes. Returns how many rows went. */
     removeMany(workspaceId: string, ids: ReadonlySet<string>): number {
-      if (lockedWorkspaces.has(workspaceId)) return 0;
       const list = this.forWorkspace(workspaceId);
       const kept = list.filter((t) => !ids.has(t.id));
       if (kept.length === list.length) return 0;
@@ -350,6 +313,17 @@ function createTasksStore() {
           t.blocked_by?.some((b) => ids.has(b)) ? { ...t, blocked_by: t.blocked_by.filter((b) => !ids.has(b)) } : t,
         ),
       );
+      // Clean up cross-workspace `blocked_by` edges in other workspaces of this window too.
+      for (const [otherWsId, otherList] of [...byWorkspace]) {
+        if (otherWsId === workspaceId) continue;
+        if (!otherList.some((t) => t.blocked_by?.some((b) => ids.has(b)))) continue;
+        commit(
+          otherWsId,
+          otherList.map((t) =>
+            t.blocked_by?.some((b) => ids.has(b)) ? { ...t, blocked_by: t.blocked_by.filter((b) => !ids.has(b)) } : t,
+          ),
+        );
+      }
       return list.length - kept.length;
     },
 
@@ -363,7 +337,6 @@ function createTasksStore() {
      *  deleting the archived tab that held its last rows) is still on disk with no task
      *  write coming to clear it. */
     pruneWorkstreams(workspaceId: string, referenced: ReadonlySet<string>) {
-      if (lockedWorkspaces.has(workspaceId)) return;
       const list = this.workstreams(workspaceId);
       const kept = list.filter((w) => referenced.has(w.id));
       if (kept.length === list.length) return;
@@ -391,7 +364,6 @@ function createTasksStore() {
 
     /** Workstream order is run order: move one before `beforeId` (null: last). */
     moveWorkstream(workspaceId: string, id: string, beforeId: string | null) {
-      if (lockedWorkspaces.has(workspaceId)) return;
       const list = this.workstreams(workspaceId);
       const next = moveStream(list, id, beforeId);
       if (next === list) return;
@@ -404,7 +376,6 @@ function createTasksStore() {
      *  tick (the importer, the engine's sweeps) must use this rather than looping
      *  `update`, which would fire a persist per row. Returns whether anything changed. */
     mutate(workspaceId: string, fn: (list: Task[]) => Task[] | null): boolean {
-      if (lockedWorkspaces.has(workspaceId)) return false;
       const next = fn([...this.forWorkspace(workspaceId)]);
       if (!next) return false;
       commit(workspaceId, next);
@@ -419,10 +390,6 @@ function createTasksStore() {
      *  another tab that happens to use the same title. Mirrors agentBridge/agentMesh
      *  `remapTab`, which exist for the same reason. */
     remapTab(oldTabId: string, newTabId: string) {
-      if (lockedWorkspaces.size > 0) {
-        void this.whenUnlocked().then(() => this.remapTab(oldTabId, newTabId));
-        return;
-      }
       // A card's command FOR this tab (`blocker.run_in`, docs/tasks.md §3.1.3) follows it too:
       // left on the old id, the card would name a hex id and its Run refuse a tab still open.
       const moves = (t: Task) => t.tab_id === oldTabId || t.blocker?.run_in === oldTabId;
@@ -487,38 +454,6 @@ function createTasksStore() {
       return moved;
     },
 
-    /** Mirror a move Rust just made in `move_tab_to_workspace` / `move_tab_to_window`.
-     *  Local only (no `persist()`): call inside a `lockForMove` barrier right after Rust
-     *  succeeds, in the exact same synchronous turn as updating `workspacesStore` and right
-     *  before calling `unlock()`. Returns the moved task IDs. Pass `targetWorkspaceId = null`
-     *  when the tab left for another window. */
-    applyTabMove(
-      sourceWorkspaceId: string,
-      targetWorkspaceId: string | null,
-      tabId: string,
-      sourceArchivedStreamIds?: ReadonlySet<string>,
-    ): string[] {
-      if (targetWorkspaceId === sourceWorkspaceId) return [];
-      const res = transferTabTasks({
-        sourceTasks: byWorkspace.get(sourceWorkspaceId) ?? [],
-        sourceStreams: streamsByWorkspace.get(sourceWorkspaceId) ?? [],
-        sourceArchivedStreamIds,
-        targetTasks: targetWorkspaceId ? (byWorkspace.get(targetWorkspaceId) ?? []) : null,
-        targetStreams: targetWorkspaceId ? (streamsByWorkspace.get(targetWorkspaceId) ?? []) : null,
-        tabId,
-      });
-      if (res.movedCount === 0) return [];
-      byWorkspace.set(sourceWorkspaceId, res.sourceTasks);
-      streamsByWorkspace.set(sourceWorkspaceId, res.sourceStreams);
-      if (targetWorkspaceId && res.targetTasks && res.targetStreams) {
-        byWorkspace.set(targetWorkspaceId, res.targetTasks);
-        streamsByWorkspace.set(targetWorkspaceId, res.targetStreams);
-      }
-      byWorkspace = new Map(byWorkspace);
-      streamsByWorkspace = new Map(streamsByWorkspace);
-      return res.movedIds;
-    },
-
     /** The other half: rows that came back with a restored tab. */
     applyTabRestore(workspaceId: string, rows: Task[]) {
       if (!rows.length) return;
@@ -529,10 +464,6 @@ function createTasksStore() {
     },
 
     releaseTab(tabId: string) {
-      if (lockedWorkspaces.size > 0) {
-        void this.whenUnlocked().then(() => this.releaseTab(tabId));
-        return;
-      }
       // Snapshot the entries: commit() reassigns the Map underneath the iteration.
       for (const [workspaceId, list] of [...byWorkspace]) {
         if (!list.some((t) => t.tab_id === tabId && !isRetired(t.status))) continue;

@@ -1149,6 +1149,7 @@ pub fn run() {
             commands::workspace::set_workspace_parent,
             commands::tasks::set_workspace_tasks,
             commands::tasks::get_window_tasks,
+            commands::tasks::get_workspace_tasks,
             commands::comms::comms_test_connection,
             commands::comms::comms_list_bot_channels,
             commands::workspace::set_tab_comms_monitor,

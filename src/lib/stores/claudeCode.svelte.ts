@@ -2081,7 +2081,7 @@ function createClaudeCodeStore() {
     ready?: boolean;
     limit?: number;
   }) {
-    await tasksStore.whenUnlocked();
+    await workspacesStore.whenTabMovesSettled();
     const loc = resolveActiveTab(args.tabId);
     if ('error' in loc) return loc;
     const warnings = checkListTasksArgs(args);
@@ -2091,6 +2091,9 @@ function createClaudeCodeStore() {
     const statusFilter = args.status ?? [];
 
     const all = tasksStore.forWorkspace(loc.workspace.id);
+    // Dependency resolution spans all workspaces in the window so a prerequisite carried to
+    // another workspace with its tab still blocks its dependents here.
+    const depAll = tasksStore.allInWindow;
     const parked = workspacesStore.parkedTaskIds;
     const tabScope = args.scope === 'tab';
     let scoped = tabScope ? all.filter((t) => t.tab_id === loc.tab.id) : all;
@@ -2098,7 +2101,7 @@ function createClaudeCodeStore() {
 
     // Lane is matched on the EFFECTIVE status, the one the board and this tool both show —
     // filtering on the stored value would omit a task the same call reports as `blocked`.
-    const laneOf = (t: Task) => effectiveStatus(t, all, parked);
+    const laneOf = (t: Task) => effectiveStatus(t, depAll, parked);
     if (statusFilter.length) {
       const want = new Set(statusFilter.map((s) => coerceStatus(s)));
       scoped = scoped.filter((t) => want.has(laneOf(t)));
@@ -2110,7 +2113,7 @@ function createClaudeCodeStore() {
       scoped = scoped.filter(
         (t) =>
           isInFlight(t) &&
-          !hasUnmetDeps(t, all, parked) &&
+          !hasUnmetDeps(t, depAll, parked) &&
           (t.tab_id === loc.tab.id || !t.tab_id),
       );
     }
@@ -2135,7 +2138,7 @@ function createClaudeCodeStore() {
     for (const t of scoped) {
       const key = t.workstream_id ?? '';
       if (!groups.has(key)) groups.set(key, { workstream: nameOf(t.workstream_id) ?? null, tasks: [] });
-      groups.get(key)!.tasks.push(taskForAgent(t, all, loc.tab.id, nameOf(t.workstream_id), noteTail));
+      groups.get(key)!.tasks.push(taskForAgent(t, depAll, loc.tab.id, nameOf(t.workstream_id), noteTail));
     }
     // Groups in the run order the panel shows (docs/tasks-run-order.md §2): workstreams in their
     // stored order, loose tasks last — so "the order of your list is the order to work in" holds
@@ -2170,7 +2173,7 @@ function createClaudeCodeStore() {
   }
 
   async function handleCreateTasks(args: { tabId?: string; workstream?: string; tasks?: TaskToolInput[] }) {
-    await tasksStore.whenUnlocked();
+    await workspacesStore.whenTabMovesSettled();
     const loc = resolveActiveTab(args.tabId);
     if ('error' in loc) return loc;
     const rawTasks = Array.isArray(args.tasks) ? args.tasks : [];
@@ -2325,7 +2328,7 @@ function createClaudeCodeStore() {
   }
 
   async function handleUpdateTasks(args: UpdateTasksArgs) {
-    await tasksStore.whenUnlocked();
+    await workspacesStore.whenTabMovesSettled();
     const loc = resolveActiveTab(args.tabId);
     if ('error' in loc) return loc;
     const rawUpdates = Array.isArray(args.updates) ? args.updates : [];
@@ -2472,8 +2475,9 @@ function createClaudeCodeStore() {
           // and why is `resolveEdges`, where it is unit-testable.
           //
           // Parked ids count as existing: off the list with an archived tab, still blocking.
+          const depAll = tasksStore.allInWindow;
           const edges = resolveEdges(u.id!, list[idx].blocked_by ?? [], u, (b) =>
-            list.some((t) => t.id === b) || workspacesStore.parkedTaskIds.has(b),
+            depAll.some((t) => t.id === b) || workspacesStore.parkedTaskIds.has(b),
           );
           if (!edges.ok) {
             refused.push({
@@ -2723,7 +2727,7 @@ function createClaudeCodeStore() {
    *  - **maiTerm's reserved rows and a standing `Budget:` question** are refused: deleting
    *    one would withdraw the human's question (`agentTaskDeleteRefusal`). */
   async function handleDeleteTasks(args: { tabId?: string; ids?: string[]; workstreams?: string[] }) {
-    await tasksStore.whenUnlocked();
+    await workspacesStore.whenTabMovesSettled();
     const loc = resolveActiveTab(args.tabId);
     if ('error' in loc) return loc;
     const wsId = loc.workspace.id;
@@ -2784,8 +2788,9 @@ function createClaudeCodeStore() {
       // Live dependents outside this delete — on the board, or parked on an archived tab
       // (restoring it would bring back an edge to a row that no longer exists, read as met).
       // A DONE prerequisite is already met, so removing it frees nothing; a dropped one is not.
+      const depAll = tasksStore.allInWindow;
       const waiters = t.status === 'done' ? [] : [
-        ...blocking(t, all).filter((w) => !target.has(w.id) && !isRetired(w.status)).map((w) => w.title),
+        ...blocking(t, depAll).filter((w) => !target.has(w.id) && !isRetired(w.status)).map((w) => w.title),
         ...[...parked.values()]
           .filter((p) => p.task.blocked_by?.includes(id) && !isRetired(p.task.status))
           .map((p) => `${p.task.title} (parked on archived tab ${p.tabName})`),

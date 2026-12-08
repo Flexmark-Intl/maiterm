@@ -61,9 +61,11 @@
   let showDropped = $state(false);
   let showUnclaimed = $state(false);
 
-  /** The whole workspace list — the dependency universe for `effectiveStatus` (a prerequisite
-   *  can live on another tab) and the vector every move rewrites. Never rendered as such. */
+  /** The workspace list (rendered and rewritten by moves) and the window-wide dependency
+   *  universe (`depAll`, so prerequisites carried to another workspace with their tab still
+   *  block downstream tasks here). */
   const all = $derived(tasksStore.forWorkspace(workspaceId));
+  const depAll = $derived(tasksStore.allInWindow);
   const mine = $derived(all.filter((t) => t.tab_id === tabId));
   const parkedIds = $derived(workspacesStore.parkedTaskIds);
 
@@ -107,7 +109,7 @@
    *  where they are, so the panel reads as one flow (a separate Now section above everything
    *  split the running task from its job, 2026-12-01). Uses `effectiveStatus` so a
    *  stored-`active` task held back by an unmet prerequisite reads Blocked instead. */
-  const activeTasks = $derived(mine.filter((t) => effectiveStatus(t, all, parkedIds) === 'active'));
+  const activeTasks = $derived(mine.filter((t) => effectiveStatus(t, depAll, parkedIds) === 'active'));
   const activeIds = $derived(new Set(activeTasks.map((t) => t.id)));
 
   /** This tab's rows in the order the queue walks them. */
@@ -118,7 +120,7 @@
   const runNumber = $derived.by(() => {
     const m = new Map<string, number>();
     let n = 0;
-    for (const t of order) if (!activeIds.has(t.id) && isRunnable(t, all, parkedIds)) m.set(t.id, ++n);
+    for (const t of order) if (!activeIds.has(t.id) && isRunnable(t, depAll, parkedIds)) m.set(t.id, ++n);
     return m;
   });
 
@@ -202,7 +204,7 @@
   /** The chip a row carries. To-do carries none: it is the default, and the run number says
    *  more about it than a label would. */
   function chipOf(t: Task): { text: string; cls: string } | null {
-    const eff = effectiveStatus(t, all, parkedIds);
+    const eff = effectiveStatus(t, depAll, parkedIds);
     if (eff === 'todo' || eff === 'active') return null;
     // The check strip under the row says it; a Done chip beside it would say less.
     if (needsCheck(t)) return null;
@@ -226,7 +228,7 @@
   /** The same sentence the Overlord board shows, so the two surfaces cannot tell the reader
    *  different things about one held row. */
   function blockedWhy(t: Task): string {
-    return explainBlocked(t, all, parkedIds, parkedLookup) ?? 'Waiting on an unfinished prerequisite.';
+    return explainBlocked(t, depAll, parkedIds, parkedLookup) ?? 'Waiting on an unfinished prerequisite.';
   }
 
   const parkedLookup: ParkedLookup = (id) => {
@@ -239,7 +241,7 @@
   /** The prerequisites actually holding a task up — `waiting` and `parked`, never `met` or
    *  `gone`. Draws on the same resolver the agent tools use. */
   function unmetBlockers(t: Task) {
-    return resolveBlockers(t, all, parkedIds, parkedLookup).filter(
+    return resolveBlockers(t, depAll, parkedIds, parkedLookup).filter(
       (b) => b.state === 'waiting' || b.state === 'parked',
     );
   }
@@ -248,7 +250,7 @@
    *  reads Blocked whatever is stored, and a control whose label cannot move must not move the
    *  value either (the board holds those cards for the same reason). */
   function setStatus(t: Task, status: TaskStatus) {
-    if (hasUnmetDeps(t, all, parkedIds) && status !== 'dropped') return;
+    if (hasUnmetDeps(t, depAll, parkedIds) && status !== 'dropped') return;
     // The human's own move (`settleHumanStatus`, docs/tasks-run-order.md §6.5).
     tasksStore.update(workspaceId, t.id, settleHumanStatus(t, status));
     if (isParked(status)) showParked = true;
@@ -607,7 +609,7 @@
     // task no longer on its list.
     const rows = ids
       .map((id) => all.find((t) => t.id === id))
-      .filter((t): t is Task => !!t && effectiveStatus(t, all, parkedIds) !== 'active');
+      .filter((t): t is Task => !!t && effectiveStatus(t, depAll, parkedIds) !== 'active');
     if (!rows.length) return;
     ids = rows.map((t) => t.id);
     tasksStore.mutate(workspaceId, (list) => {
@@ -659,7 +661,7 @@
   function taskMenu(t: Task, isUnclaimed: boolean): MenuItem[] {
     const ids = () => targetsFor(t);
     const many = targetsFor(t).length > 1;
-    const depBlocked = hasUnmetDeps(t, all, parkedIds);
+    const depBlocked = hasUnmetDeps(t, depAll, parkedIds);
     const finished = t.status === 'done' || isDropped(t.status);
     const otherStreams = streams.filter((w) => w.id !== wsOf(t));
     const items: MenuItem[] = [];
@@ -688,7 +690,7 @@
       );
     }
     items.push({ label: '', action: () => {}, separator: true });
-    const inFlightHere = effectiveStatus(t, all, parkedIds) === 'active';
+    const inFlightHere = effectiveStatus(t, depAll, parkedIds) === 'active';
     items.push(
       inFlightHere
         ? { label: 'Send to tab (not while Active)', action: () => {}, disabled: true }
@@ -733,7 +735,7 @@
                 label: 'Unpark',
                 // Per row, not only the clicked one: only parked rows, and a dependency-blocked
                 // one elsewhere in the selection keeps the hold the old ↑ button gave it.
-                action: each((r) => { if (isParked(r.status) && !hasUnmetDeps(r, all, parkedIds)) tasksStore.update(workspaceId, r.id, { status: 'todo' }); }),
+                action: each((r) => { if (isParked(r.status) && !hasUnmetDeps(r, depAll, parkedIds)) tasksStore.update(workspaceId, r.id, { status: 'todo' }); }),
                 disabled: depBlocked,
               }
             : { label: 'Park for later', action: each((r) => setStatus(r, 'backlog')), disabled: depBlocked },
@@ -779,8 +781,8 @@
     // active one Park all, a mixed one both. Each skips a dependency-blocked row, as the row menu does.
     // Re-read at click time: the menu can stay open while an agent moves a row.
     const rows = () => g.list.map((r) => all.find((x) => x.id === r.id)).filter((r): r is Task => !!r);
-    const parkable = () => rows().filter((r) => r.status === 'todo' && !hasUnmetDeps(r, all, parkedIds));
-    const unparkable = () => rows().filter((r) => isParked(r.status) && !hasUnmetDeps(r, all, parkedIds));
+    const parkable = () => rows().filter((r) => r.status === 'todo' && !hasUnmetDeps(r, depAll, parkedIds));
+    const unparkable = () => rows().filter((r) => isParked(r.status) && !hasUnmetDeps(r, depAll, parkedIds));
     const canUnpark = unparkable().length > 0;
     const canPark = parkable().length > 0;
     if (canUnpark)
@@ -1105,7 +1107,7 @@
 
     {#snippet taskRow(t: Task, isUnclaimed: boolean, wsLabel: string | null = null, inNow = false)}
       <!-- `inNow`: the row the agent is running, shown where it sits in its workstream. -->
-      {@const why = isUnclaimed || inNow ? null : skipReason(t, all, parkedIds)}
+      {@const why = isUnclaimed || inNow ? null : skipReason(t, depAll, parkedIds)}
       {@const chip = inNow ? null : chipOf(t)}
       {@const n = runNumber.get(t.id)}
       <!-- Focusable so the keyboard can reach the row menu (Shift+F10) and move it (Alt+↑/↓). -->
@@ -1179,7 +1181,7 @@
               </button>
             {/if}
             {#if why}
-              <span class="why">{t.status === 'blocked' || !hasUnmetDeps(t, all, parkedIds) ? why : blockedWhy(t)}</span>
+              <span class="why">{t.status === 'blocked' || !hasUnmetDeps(t, depAll, parkedIds) ? why : blockedWhy(t)}</span>
             {/if}
             {#if wsLabel}
               <span class="active-ws">{wsLabel}</span>

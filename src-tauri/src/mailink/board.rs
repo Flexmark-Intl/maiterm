@@ -80,19 +80,29 @@ fn parked_ids(win: &WindowData) -> HashSet<&str> {
 /// resolves to nothing is treated as MET (a deleted prerequisite must not wedge its dependents
 /// forever) — unless it is parked on an archived tab, which is not deleted, only off the list,
 /// and treating that as met silently unblocked every dependent the moment a tab was archived.
-/// `all` is the WORKSPACE's list, as on the desktop (TasksPanel / listTasks pass the workspace).
+/// `all` is every live task in the WINDOW (across workspaces), matching desktop
+/// `tasksStore.allInWindow`, so moving a tab to another workspace in the same window keeps its
+/// cross-workspace `blocked_by` edges live rather than prematurely unblocking downstream work.
 ///
 /// This crosses the wire as its own field because the phone cannot derive it: it would need
-/// the workspace's whole list AND the parked set, and it receives neither with a tab's rows.
+/// the window's whole list AND the parked set, and it receives neither with a tab's rows.
 /// Serving only the stored status made a task the desktop shows as blocked arrive as `todo`.
-fn effective_status<'a>(t: &'a Task, ws: &Workspace, parked: &HashSet<&str>) -> &'a str {
+fn window_tasks<'a>(win: &'a WindowData) -> HashMap<&'a str, &'a Task> {
+    win.workspaces
+        .iter()
+        .flat_map(|ws| ws.tasks.iter())
+        .map(|t| (t.id.as_str(), t))
+        .collect()
+}
+
+fn effective_status<'a>(t: &'a Task, all: &HashMap<&str, &Task>, parked: &HashSet<&str>) -> &'a str {
     // Retired rows short-circuit, `dropped` as well as `done`: a lane is derived for work
     // that is still going to happen. Without this, a retracted task holding an unfinished
     // prerequisite rendered as BLOCKED — the one lane meaning the opposite of retired.
     if t.status == "done" || t.status == "dropped" {
         return &t.status;
     }
-    let unmet = t.blocked_by.iter().any(|id| match ws.tasks.iter().find(|d| &d.id == id) {
+    let unmet = t.blocked_by.iter().any(|id| match all.get(id.as_str()) {
         Some(dep) => dep.status != "done",
         None => parked.contains(id.as_str()),
     });
@@ -383,6 +393,7 @@ pub(crate) fn tasks_for_tab(app: &AppState, tab_id: &str) -> Vec<Value> {
     let mut out = Vec::new();
     for win in &data.windows {
         let parked = parked_ids(win);
+        let all_tasks = window_tasks(win);
         for ws in &win.workspaces {
             for t in run_order(ws).into_iter().filter(|t| t.tab_id.as_deref() == Some(tab_id)) {
                 out.push(task_view(
@@ -390,7 +401,7 @@ pub(crate) fn tasks_for_tab(app: &AppState, tab_id: &str) -> Vec<Value> {
                     ws,
                     &data,
                     &titles,
-                    effective_status(t, ws, &parked),
+                    effective_status(t, &all_tasks, &parked),
                     titles.get(tab_id).copied(),
                     workstream_name(ws, t.workstream_id.as_deref()),
                 ));
@@ -417,6 +428,7 @@ pub(crate) fn tab_change_keys(app: &AppState) -> HashMap<String, u64> {
     let mut hashers: HashMap<&str, std::collections::hash_map::DefaultHasher> = HashMap::new();
     for win in &data.windows {
         let parked = parked_ids(win);
+        let all_tasks = window_tasks(win);
         for ws in &win.workspaces {
             // In run order, so the key moves when the order does — a workstream moved up the
             // list reorders every tab's rows without touching one of them.
@@ -427,7 +439,7 @@ pub(crate) fn tab_change_keys(app: &AppState) -> HashMap<String, u64> {
                 t.title.hash(h);
                 t.detail.hash(h);
                 t.status.hash(h);
-                effective_status(t, ws, &parked).hash(h);
+                effective_status(t, &all_tasks, &parked).hash(h);
                 t.blocked_by.hash(h);
                 t.updated_at.hash(h);
                 t.workstream_id.hash(h);
@@ -480,6 +492,7 @@ pub(crate) fn board(app: &AppState) -> Value {
     let mut workspaces = Vec::new();
     for win in &data.windows {
         let parked = parked_ids(win);
+        let all_tasks = window_tasks(win);
         for ws in &win.workspaces {
             let exposed = ws
                 .panes
@@ -508,7 +521,7 @@ pub(crate) fn board(app: &AppState) -> Value {
                     ws,
                     &data,
                     &titles,
-                    effective_status(t, ws, &parked),
+                    effective_status(t, &all_tasks, &parked),
                     t.tab_id.as_deref().and_then(|id| titles.get(id).copied()),
                     workstream_name(ws, t.workstream_id.as_deref()),
                 )).collect::<Vec<_>>(),
@@ -561,6 +574,7 @@ pub(crate) struct Written {
     pub rows: Vec<Value>,
     pub tasks: Vec<Task>,
     pub workstreams: Vec<Workstream>,
+    pub rev: u64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -617,6 +631,7 @@ fn find_duplicate<'a>(
 fn views_for(data: &AppData, win: &WindowData, ws: &Workspace, ids: &[String], designated: &HashSet<String>) -> Vec<Value> {
     let titles = tab_titles(data, designated);
     let parked = parked_ids(win);
+    let all_tasks = window_tasks(win);
     ids.iter()
         .filter_map(|id| ws.tasks.iter().find(|t| &t.id == id))
         .map(|t| {
@@ -625,7 +640,7 @@ fn views_for(data: &AppData, win: &WindowData, ws: &Workspace, ids: &[String], d
                 ws,
                 data,
                 &titles,
-                effective_status(t, ws, &parked),
+                effective_status(t, &all_tasks, &parked),
                 t.tab_id.as_deref().and_then(|id| titles.get(id).copied()),
                 workstream_name(ws, t.workstream_id.as_deref()),
             )
@@ -755,6 +770,8 @@ fn create_in(
         });
         ids.push(id);
     }
+    let ws_mut = &mut data.windows[wi].workspaces[si];
+    ws_mut.task_rev = ws_mut.task_rev.wrapping_add(1);
     let win = &data.windows[wi];
     let ws = &win.workspaces[si];
     Ok(Written {
@@ -762,6 +779,7 @@ fn create_in(
         rows: views_for(data, win, ws, &ids, designated),
         tasks: ws.tasks.clone(),
         workstreams: ws.workstreams.clone(),
+        rev: ws.task_rev,
     })
 }
 
@@ -790,6 +808,7 @@ pub(crate) fn task_row(app: &AppState, task_id: &str) -> Option<Value> {
     let titles = tab_titles(&data, &designated);
     for win in &data.windows {
         let parked = parked_ids(win);
+        let all_tasks = window_tasks(win);
         for ws in &win.workspaces {
             let Some(t) = ws.tasks.iter().find(|t| t.id == task_id) else { continue };
             let exposed = ws.panes.iter().flat_map(|p| p.tabs.iter()).any(|t| designated.contains(&t.id));
@@ -803,7 +822,7 @@ pub(crate) fn task_row(app: &AppState, task_id: &str) -> Option<Value> {
                     ws,
                     &data,
                     &titles,
-                    effective_status(t, ws, &parked),
+                    effective_status(t, &all_tasks, &parked),
                     t.tab_id.as_deref().and_then(|id| titles.get(id).copied()),
                     workstream_name(ws, t.workstream_id.as_deref()),
                 )
@@ -901,6 +920,7 @@ fn update_in(
         t.workstream_id = w;
     }
     t.updated_at = now.to_string();
+    ws.task_rev = ws.task_rev.wrapping_add(1);
     let win = &data.windows[wi];
     let ws = &win.workspaces[si];
     Ok(Written {
@@ -908,6 +928,7 @@ fn update_in(
         rows: views_for(data, win, ws, &[id.to_string()], designated),
         tasks: ws.tasks.clone(),
         workstreams: ws.workstreams.clone(),
+        rev: ws.task_rev,
     })
 }
 
@@ -1264,6 +1285,10 @@ mod tests {
             parked_row.status = "backlog".into();
             parked_row.blocked_by = vec!["blocker".into()];
             ws.tasks.push(parked_row);
+            other.tasks.push(task("other-ws-dep", "Moved schema migration", None, None));
+            let mut cross_ws = task("cross-ws", "Deploy after moved migration", Some(&tab_a), None);
+            cross_ws.blocked_by = vec!["other-ws-dep".into()];
+            ws.tasks.push(cross_ws);
             win.workspaces.push(ws);
             win.workspaces.push(other);
             data.windows.push(win);
@@ -1279,6 +1304,7 @@ mod tests {
         assert_eq!(eff("parked-dep"), "blocked", "an id parked on an archived tab — in any workspace of the window — is WAITING, not gone");
         assert_eq!(eff("done-anyway"), "done", "done is done whatever it was blocked by");
         assert_eq!(eff("parked-row"), "blocked", "no parked special-case, exactly like the desktop: a backlog row with an open dep shows blocked (and is still COUNTED parked, off its stored status)");
+        assert_eq!(eff("cross-ws"), "blocked", "a live prerequisite in another workspace of the same window still blocks");
 
         // The peer's scenario: the blocker finishes on ITS tab, nothing on tab A's own rows
         // changes, and tab A's lock must still lift — so tab A's change key must move.

@@ -195,34 +195,34 @@ export async function moveTabToWindow(
   const movedTabWasActive = liveSourcePane.active_tab_id === tabId;
   const movedTabIndex = liveSourcePane.tabs.findIndex((t) => t.id === tabId);
 
-  // Lock task writes for `sourceWsId` across the single Rust move IPC without mutating any
-  // local store or tearing down bridges beforehand:
-  // - if Rust rejects the move, `unlock()` releases cleanly with zero PTY/bridge/store effects;
-  // - while Rust runs, no frontend write or `set_workspace_tasks` can mutate `sourceWsId`, so
-  //   Rust moves the exact snapshot `applyTabMove` mirrors (and pushes to `targetLabel`);
-  // - once Rust succeeds, `releaseTabs`, `tasksStore.applyTabMove`, and
-  //   `workspacesStore.applyLocalTabDeparture` run synchronously in one turn before `unlock()`.
-  const unlock = tasksStore.lockForMove([sourceWsId]);
+  // Zero pre-invoke mutations: Rust moves the tab + tasks atomically, bumps `task_rev` on
+  // affected workspaces (refusing stale `set_workspace_tasks` in either window), pushes
+  // `mailink-tasks-changed` (with `rev`) to `targetLabel`, and returns the authoritative
+  // post-move lists for this window. `try/finally` guarantees `endMove()` always runs.
+  const endMove = workspacesStore.beginTabMove();
+  let released: Released;
+  let postTab = liveTab;
   try {
-    await commands.moveTabToWindow(sourceWsId, sourcePaneId, tabId, targetLabel, targetWsId);
-  } catch (e) {
-    unlock();
-    logError(`windowMove: tab ${tabId} → ${targetLabel}/${targetWsId}: ${e}`);
-    return refuse(String(e), quiet);
-  }
-
-  const postSourceWs = workspacesStore.workspaces.find((w) => w.id === sourceWsId);
-  const postTab = postSourceWs?.panes.find((p) => p.id === sourcePaneId)?.tabs.find((t) => t.id === tabId) ?? liveTab;
-  const archivedStreamIds = new Set<string>();
-  for (const a of postSourceWs?.archived_tabs ?? []) {
-    for (const t of a.archived_tasks ?? []) {
-      if (t.workstream_id) archivedStreamIds.add(t.workstream_id);
+    let taskSync: commands.TabMoveTaskSync | null;
+    try {
+      taskSync = await commands.moveTabToWindow(sourceWsId, sourcePaneId, tabId, targetLabel, targetWsId);
+    } catch (e) {
+      logError(`windowMove: tab ${tabId} → ${targetLabel}/${targetWsId}: ${e}`);
+      return refuse(String(e), quiet);
     }
+
+    const postSourceWs = workspacesStore.workspaces.find((w) => w.id === sourceWsId);
+    postTab = postSourceWs?.panes.find((p) => p.id === sourcePaneId)?.tabs.find((t) => t.id === tabId) ?? liveTab;
+    released = releaseTabs([postTab], new Set([tabId]));
+    if (taskSync) {
+      for (const u of taskSync.updated) {
+        tasksStore.applyFromBackend(u.workspace_id, u.tasks, u.workstreams, u.rev);
+      }
+    }
+    workspacesStore.applyLocalTabDeparture(sourceWsId, sourcePaneId, tabId, taskSync?.moved_ids ?? [], targetWsId, true);
+  } finally {
+    endMove();
   }
-  const released = releaseTabs([postTab], new Set([tabId]));
-  const movedIds = tasksStore.applyTabMove(sourceWsId, null, tabId, archivedStreamIds);
-  workspacesStore.applyLocalTabDeparture(sourceWsId, sourcePaneId, tabId, movedIds, targetWsId);
-  unlock();
 
   try {
     await workspacesStore.settleSourceAfterTabLeft(sourceWsId, sourcePaneId, movedTabWasActive, movedTabIndex);
@@ -241,9 +241,10 @@ export async function moveTabToWindow(
  *  are in the list (their panes read both on mount), auto-start held before the workspace
  *  turns active, stack rows only once the service tabs have registered. */
 async function receiveMove(payload: MoveInPayload) {
-  const [data, live] = await Promise.all([
+  const [data, live, arrivedTasks] = await Promise.all([
     commands.getWindowData(),
     commands.listLivePtys(),
+    payload.kind === 'workspace' ? commands.getWorkspaceTasks(payload.workspaceId).catch(() => null) : Promise.resolve(null),
   ]);
   const liveIds = new Set(live);
   const moving = new Set(payload.tabIds);
@@ -256,14 +257,18 @@ async function receiveMove(payload: MoveInPayload) {
   if (payload.kind === 'workspace') stackStore.holdAutoStart(payload.workspaceId);
 
   workspacesStore.applyWindowData(data);
-  // Seed tasks ONLY for a moved-in workspace (avoiding whole-window `rehydrate()`, which would
-  // overwrite concurrent writes to unrelated workspaces). For a moved tab, Rust's
-  // `move_tab_to_window` already pushed the target workspace's updated list via
+  // Seed tasks + `task_rev` ONLY for a moved-in workspace (avoiding whole-window `rehydrate()`,
+  // which would overwrite concurrent writes to unrelated workspaces). For a moved tab, Rust's
+  // `move_tab_to_window` already pushed the target workspace's updated list + `rev` via
   // `mailink-tasks-changed` immediately after saving.
   if (payload.kind === 'workspace') {
-    const arrivedWs = data.workspaces.find((w) => w.id === payload.workspaceId);
-    if (arrivedWs) {
-      tasksStore.applyFromBackend(arrivedWs.id, arrivedWs.tasks ?? [], arrivedWs.workstreams ?? []);
+    if (arrivedTasks) {
+      tasksStore.applyFromBackend(arrivedTasks.workspace_id, arrivedTasks.tasks, arrivedTasks.workstreams, arrivedTasks.rev);
+    } else {
+      const arrivedWs = data.workspaces.find((w) => w.id === payload.workspaceId);
+      if (arrivedWs) {
+        tasksStore.applyFromBackend(arrivedWs.id, arrivedWs.tasks ?? [], arrivedWs.workstreams ?? []);
+      }
     }
   }
 

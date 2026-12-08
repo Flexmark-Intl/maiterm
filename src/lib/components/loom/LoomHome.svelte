@@ -53,7 +53,7 @@
     return () => clearInterval(t);
   });
 
-  const summary = $derived(summarize(tasks, now, workspacesStore.parkedTaskIds));
+  const summary = $derived(summarize(tasks, now, workspacesStore.parkedTaskIds, tasksStore.allInWindow));
   /** Watch scripts waiting to be allowed: the other half of the Decisions queue. NOT limited to
    *  awake workspaces, unlike the tasks: a script is a question put to the human, and a parked
    *  workspace's is still waiting — its notification opens this view, which must show it

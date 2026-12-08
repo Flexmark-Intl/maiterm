@@ -556,9 +556,9 @@ pub fn move_tab_to_workspace(
     source_pane_id: String,
     tab_id: String,
     target_workspace_id: String,
-) -> Result<(), String> {
+) -> Result<Option<super::tasks::TabMoveTaskSync>, String> {
     let label = window.label().to_string();
-    let data_clone = {
+    let (data_clone, task_sync) = {
         let mut app_data = state.app_data.write();
         let win = app_data.window_mut(&label).ok_or("Window not found")?;
         {
@@ -589,13 +589,21 @@ pub fn move_tab_to_workspace(
             source_pane.active_tab_id = pick_active_after_close(&source_pane.tabs, tab_pos);
         }
 
+        // Same-window move: preserve cross-workspace `blocked_by` edges so moving a tab never
+        // prematurely unblocks downstream tasks in the window.
         let (moved_tasks, carried_streams) = if source_workspace_id != target_workspace_id {
-            super::tasks::extract_tab_tasks(source_ws, &tab_id)
+            super::tasks::extract_tab_tasks(source_ws, &tab_id, false)
         } else {
             (Vec::new(), Vec::new())
         };
-        let moved_ids: std::collections::HashSet<String> =
-            moved_tasks.iter().map(|t| t.id.clone()).collect();
+        let moved_id_list: Vec<String> = moved_tasks.iter().map(|t| t.id.clone()).collect();
+        let moved_ids: std::collections::HashSet<String> = moved_id_list.iter().cloned().collect();
+        let source_sync = (!moved_ids.is_empty()).then(|| super::tasks::WorkspaceTasksSync {
+            workspace_id: source_ws.id.clone(),
+            tasks: source_ws.tasks.clone(),
+            workstreams: source_ws.workstreams.clone(),
+            rev: source_ws.task_rev,
+        });
 
         // Insert into target workspace's first pane and make it the active tab
         let target_ws = win.workspaces.iter_mut().find(|w| w.id == target_workspace_id)
@@ -605,6 +613,12 @@ pub fn move_tab_to_workspace(
         target_pane.active_tab_id = Some(tab.id.clone());
         target_pane.tabs.push(tab);
         super::tasks::ingest_tab_tasks(target_ws, moved_tasks, carried_streams);
+        let target_sync = (!moved_ids.is_empty()).then(|| super::tasks::WorkspaceTasksSync {
+            workspace_id: target_ws.id.clone(),
+            tasks: target_ws.tasks.clone(),
+            workstreams: target_ws.workstreams.clone(),
+            rev: target_ws.task_rev,
+        });
         if !moved_ids.is_empty() {
             super::tasks::retarget_task_follow_ups(
                 &mut app_data,
@@ -613,10 +627,18 @@ pub fn move_tab_to_workspace(
                 &target_workspace_id,
             );
         }
+        let task_sync = match (source_sync, target_sync) {
+            (Some(s), Some(t)) => Some(super::tasks::TabMoveTaskSync {
+                moved_ids: moved_id_list,
+                updated: vec![s, t],
+            }),
+            _ => None,
+        };
 
-        app_data.clone()
+        (app_data.clone(), task_sync)
     };
-    save_state(&data_clone)
+    save_state(&data_clone)?;
+    Ok(task_sync)
 }
 
 /// Move a tab between panes within the same workspace. The tab (and its PTY)

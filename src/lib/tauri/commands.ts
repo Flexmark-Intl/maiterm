@@ -937,19 +937,46 @@ export async function mailinkRingQueueStopped(tabId: string): Promise<void> {
   return invoke('mailink_ring_queue_stopped', { tabId });
 }
 
+export interface WorkspaceTasksSync {
+  workspace_id: string;
+  tasks: Task[];
+  workstreams: Workstream[];
+  rev: number;
+}
+
+export interface TabMoveTaskSync {
+  moved_ids: string[];
+  updated: WorkspaceTasksSync[];
+}
+
+export interface SetWorkspaceTasksResult {
+  accepted: boolean;
+  rev: number;
+  tasks: Task[];
+  workstreams: Workstream[];
+}
+
 /** Replace one workspace's task list (docs/tasks.md). Whole-list persistence, like
- *  setWorkspaceMeshTopics; Rust recomputes `normalized_title` on the way in. */
+ *  setWorkspaceMeshTopics; Rust recomputes `normalized_title` on the way in and checks
+ *  `expectedRev` against `Workspace.task_rev` so a stale write never clobbers a newer
+ *  Rust-side mutation. */
 export async function setWorkspaceTasks(
   workspaceId: string,
   tasks: Task[],
   workstreams: Workstream[],
-): Promise<void> {
-  return invoke('set_workspace_tasks', { workspaceId, tasks, workstreams });
+  expectedRev?: number,
+): Promise<SetWorkspaceTasksResult> {
+  return invoke('set_workspace_tasks', { workspaceId, tasks, workstreams, expectedRev: expectedRev ?? null });
 }
 
-/** Every task in this window as [workspaceId, tasks, workstreams] triples, in workspace order. */
-export async function getWindowTasks(): Promise<[string, Task[], Workstream[]][]> {
+/** Every task in this window as [workspaceId, tasks, workstreams, rev] tuples, in workspace order. */
+export async function getWindowTasks(): Promise<[string, Task[], Workstream[], number][]> {
   return invoke('get_window_tasks');
+}
+
+/** One workspace's tasks, workstreams, and current `task_rev`. */
+export async function getWorkspaceTasks(workspaceId: string): Promise<WorkspaceTasksSync> {
+  return invoke('get_workspace_tasks', { workspaceId });
 }
 
 /** Flag/unflag a workspace as this window's Overlord workspace (at most one per window). */
@@ -1097,7 +1124,7 @@ export async function deleteTab(workspaceId: string, paneId: string, tabId: stri
   return invoke('delete_tab', { workspaceId, paneId, tabId, replacedBy: replacedBy ?? null });
 }
 
-export async function moveTabToWorkspaceCmd(sourceWorkspaceId: string, sourcePaneId: string, tabId: string, targetWorkspaceId: string): Promise<void> {
+export async function moveTabToWorkspaceCmd(sourceWorkspaceId: string, sourcePaneId: string, tabId: string, targetWorkspaceId: string): Promise<TabMoveTaskSync | null> {
   return invoke('move_tab_to_workspace', { sourceWorkspaceId, sourcePaneId, tabId, targetWorkspaceId });
 }
 
@@ -1993,7 +2020,7 @@ export async function moveTabToWindow(
   tabId: string,
   targetLabel: string,
   targetWorkspaceId: string,
-): Promise<void> {
+): Promise<TabMoveTaskSync | null> {
   return invoke('move_tab_to_window', { sourceWorkspaceId, sourcePaneId, tabId, targetLabel, targetWorkspaceId });
 }
 

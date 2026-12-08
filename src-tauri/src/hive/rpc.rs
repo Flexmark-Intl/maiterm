@@ -363,8 +363,17 @@ impl HiveWindow for AppWindow {
 
     fn tasks_changed(&self, workspace_id: &str, tasks: &[crate::state::Task], workstreams: &[crate::state::Workstream]) {
         use tauri::Emitter;
+        let rev = {
+            let mut data = self.app.app_data.write();
+            data.window_mut(&self.label)
+                .and_then(|w| w.workspaces.iter_mut().find(|ws| ws.id == workspace_id))
+                .map(|ws| {
+                    ws.task_rev = ws.task_rev.wrapping_add(1);
+                    ws.task_rev
+                })
+        };
         // The tasks store's channel for a write Rust made, as the pause's (`fuses::announce`).
-        let payload = serde_json::json!({ "workspaceId": workspace_id, "tasks": tasks, "workstreams": workstreams });
+        let payload = serde_json::json!({ "workspaceId": workspace_id, "tasks": tasks, "workstreams": workstreams, "rev": rev });
         if let Err(e) = self.handle.emit("mailink-tasks-changed", payload) {
             log::warn!("hive: task rows not sent to the tasks store: {e}");
         }

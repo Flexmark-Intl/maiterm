@@ -780,6 +780,8 @@ pub struct StatusChange {
     pub coordinator: Option<String>,
     /// The workspace's tasks and workstreams when the change wrote the pause row.
     pub tasks: Option<(Vec<Task>, Vec<Workstream>)>,
+    /// Bumped `Workspace.task_rev` when `tasks` is `Some`.
+    pub tasks_rev: u64,
 }
 
 /// Sets the Hive's status when it's `from` (any status when None). None when the Hive is gone
@@ -804,6 +806,7 @@ pub fn set_status(data: &mut AppData, hive_id: &str, from: Option<&str>, to: &st
                 hive: h.clone(),
                 coordinator,
                 tasks: None,
+                tasks_rev: 0,
             });
         }
     }
@@ -829,7 +832,7 @@ pub fn set_status_with(data: &mut AppData, hive_id: &str, from: &[&str], to: Opt
                 .flat_map(|p| p.tabs.iter())
                 .find(|t| t.hive_role.as_deref() == Some(super::ROLE_COORDINATOR))
                 .map(|t| t.id.clone());
-            return Some(StatusChange { window_label: w.label.clone(), workspace_id: ws.id.clone(), hive: h.clone(), coordinator, tasks: None });
+            return Some(StatusChange { window_label: w.label.clone(), workspace_id: ws.id.clone(), hive: h.clone(), coordinator, tasks: None, tasks_rev: 0 });
         }
     }
     None
@@ -871,7 +874,9 @@ pub fn pause_in(data: &mut AppData, hive_id: &str, limit: &str, cause: PauseCaus
     };
     if let Some(ws) = changed_workspace(data, &c) {
         file_pause_blocker(ws, c.coordinator.as_deref(), limit, cause, now);
+        ws.task_rev = ws.task_rev.wrapping_add(1);
         c.tasks = Some((ws.tasks.clone(), ws.workstreams.clone()));
+        c.tasks_rev = ws.task_rev;
     }
     Some(c)
 }
@@ -887,7 +892,9 @@ pub fn resume_in(data: &mut AppData, hive_id: &str, now: &str) -> Option<StatusC
     let mut c = set_status_with(data, hive_id, &[STATUS_PAUSED], Some(STATUS_ACTIVE), |h| h.paused_by.clear())?;
     if let Some(ws) = changed_workspace(data, &c) {
         if close_pause_blocker(ws, c.coordinator.as_deref(), now) {
+            ws.task_rev = ws.task_rev.wrapping_add(1);
             c.tasks = Some((ws.tasks.clone(), ws.workstreams.clone()));
+            c.tasks_rev = ws.task_rev;
         }
     }
     Some(c)
@@ -905,7 +912,7 @@ pub(crate) fn announce(handle: &tauri::AppHandle, c: &StatusChange) {
     }
     // The tasks store's channel for a write Rust made, or its next whole-list persist drops it.
     if let Some((tasks, workstreams)) = &c.tasks {
-        let payload = serde_json::json!({ "workspaceId": c.workspace_id, "tasks": tasks, "workstreams": workstreams });
+        let payload = serde_json::json!({ "workspaceId": c.workspace_id, "tasks": tasks, "workstreams": workstreams, "rev": c.tasks_rev });
         if let Err(e) = handle.emit("mailink-tasks-changed", payload) {
             log::warn!("hive {}: pause task not sent to the tasks store: {e}", c.hive.id);
         }
