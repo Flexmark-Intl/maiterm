@@ -252,16 +252,16 @@ function createClaudeCodeStore() {
           result = handleCompleteTopic(args as { tabId?: string; topicId: string });
           break;
         case 'listTasks':
-          result = handleListTasks(args as { tabId?: string; scope?: 'tab' | 'workspace'; status?: string[]; ready?: boolean; limit?: number });
+          result = await handleListTasks(args as { tabId?: string; scope?: 'tab' | 'workspace'; status?: string[]; ready?: boolean; limit?: number });
           break;
         case 'createTasks':
-          result = handleCreateTasks(args as { tabId?: string; workstream?: string; tasks?: TaskToolInput[] });
+          result = await handleCreateTasks(args as { tabId?: string; workstream?: string; tasks?: TaskToolInput[] });
           break;
         case 'updateTasks':
           result = await handleUpdateTasks(args as UpdateTasksArgs);
           break;
         case 'deleteTasks':
-          result = handleDeleteTasks(args as { tabId?: string; ids?: string[]; workstreams?: string[] });
+          result = await handleDeleteTasks(args as { tabId?: string; ids?: string[]; workstreams?: string[] });
           break;
         // Workspace stack (docs/stack.md §6.1) — all resolve "this project" from the calling tab.
         case 'listStack':
@@ -2074,13 +2074,14 @@ function createClaudeCodeStore() {
     active: 0, blocked: 1, review: 2, todo: 3, backlog: 4, done: 5, dropped: 6,
   };
 
-  function handleListTasks(args: {
+  async function handleListTasks(args: {
     tabId?: string;
     scope?: 'tab' | 'workspace';
     status?: string[];
     ready?: boolean;
     limit?: number;
   }) {
+    await tasksStore.whenUnlocked();
     const loc = resolveActiveTab(args.tabId);
     if ('error' in loc) return loc;
     const warnings = checkListTasksArgs(args);
@@ -2168,7 +2169,8 @@ function createClaudeCodeStore() {
     };
   }
 
-  function handleCreateTasks(args: { tabId?: string; workstream?: string; tasks?: TaskToolInput[] }) {
+  async function handleCreateTasks(args: { tabId?: string; workstream?: string; tasks?: TaskToolInput[] }) {
+    await tasksStore.whenUnlocked();
     const loc = resolveActiveTab(args.tabId);
     if ('error' in loc) return loc;
     const rawTasks = Array.isArray(args.tasks) ? args.tasks : [];
@@ -2323,6 +2325,7 @@ function createClaudeCodeStore() {
   }
 
   async function handleUpdateTasks(args: UpdateTasksArgs) {
+    await tasksStore.whenUnlocked();
     const loc = resolveActiveTab(args.tabId);
     if ('error' in loc) return loc;
     const rawUpdates = Array.isArray(args.updates) ? args.updates : [];
@@ -2719,7 +2722,8 @@ function createClaudeCodeStore() {
    *    edge, which frees the dependent — the back door `dropped` exists to close.
    *  - **maiTerm's reserved rows and a standing `Budget:` question** are refused: deleting
    *    one would withdraw the human's question (`agentTaskDeleteRefusal`). */
-  function handleDeleteTasks(args: { tabId?: string; ids?: string[]; workstreams?: string[] }) {
+  async function handleDeleteTasks(args: { tabId?: string; ids?: string[]; workstreams?: string[] }) {
+    await tasksStore.whenUnlocked();
     const loc = resolveActiveTab(args.tabId);
     if ('error' in loc) return loc;
     const wsId = loc.workspace.id;

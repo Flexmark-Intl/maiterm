@@ -2337,7 +2337,7 @@ function createWorkspacesStore() {
       if (!sourceWs || !sourcePane || !sourceTab) return;
 
       // Pre-validate predictable Rust refusals (`hive::refuse_tab_move`, missing target/panes)
-      // before holding persists or touching any store.
+      // before locking or invoking Rust.
       const targetWs = workspaces.find(w => w.id === targetWsId);
       if (!targetWs) throw new Error('Target workspace not found');
       if (targetWs.panes.length === 0) throw new Error('Target workspace has no panes');
@@ -2353,19 +2353,36 @@ function createWorkspacesStore() {
       const movedTabWasActive = sourcePane.active_tab_id === sourceTabId;
       const movedTabIndex = sourcePane.tabs.findIndex(t => t.id === sourceTabId);
 
-      // All deterministic Rust refusals passed above. Update PTY preservation, `tasksStore`,
-      // and `workspacesStore` synchronously in ONE turn BEFORE invoking Rust:
-      // - Tauri executes prior `set_workspace_tasks` FIFO ahead of `move_tab_to_workspace`, so
-      //   Rust moves the exact same snapshot `applyTabMove` just computed;
-      // - any concurrent writer during the `await` sees BOTH stores already reflecting the
-      //   post-move workspace and queues `set_workspace_tasks` behind `move_tab_to_workspace`;
-      // - zero store-split window for `autoContinueStore`, importer, MCP handlers, or follow-ups.
+      // Lock task writes across the single Rust move IPC without mutating any local store
+      // beforehand:
+      // - if Rust rejects the move, `unlock()` releases cleanly with zero PTY/store side effects;
+      // - while Rust runs, no frontend write or `set_workspace_tasks` can mutate either workspace,
+      //   so Rust moves the exact snapshot `applyTabMove` will mirror;
+      // - once Rust succeeds, PTY preservation, `tasksStore`, and `workspacesStore` update
+      //   synchronously in one turn right before `unlock()` (zero store-split window).
+      const unlock = sourceWsId !== targetWsId
+        ? tasksStore.lockForMove([sourceWsId, targetWsId])
+        : () => {};
+
+      // Move the tab (and its tasks) in backend state (preserves PTY, scrollback, everything)
+      try {
+        await commands.moveTabToWorkspaceCmd(sourceWsId, sourcePaneId, sourceTabId, targetWsId);
+      } catch (e) {
+        unlock();
+        throw e;
+      }
+
       const termInstance = terminalsStore.get(sourceTabId);
       if (termInstance) {
         terminalsStore.preservePty(termInstance.ptyId);
       }
+      const liveSourceWs = workspaces.find(w => w.id === sourceWsId);
+      const liveSourcePane = liveSourceWs?.panes.find(p => p.id === sourcePaneId);
+      const liveTargetWs = workspaces.find(w => w.id === targetWsId);
+      const liveTargetPane = liveTargetWs?.panes[0];
+
       const archivedStreamIds = new Set<string>();
-      for (const a of sourceWs.archived_tabs) {
+      for (const a of liveSourceWs?.archived_tabs ?? []) {
         for (const t of a.archived_tasks ?? []) {
           if (t.workstream_id) archivedStreamIds.add(t.workstream_id);
         }
@@ -2374,31 +2391,21 @@ function createWorkspacesStore() {
         ? tasksStore.applyTabMove(sourceWsId, targetWsId, sourceTabId, archivedStreamIds)
         : [];
 
-      const targetPane = targetWs.panes[0];
-      const idx = sourcePane.tabs.findIndex(t => t.id === sourceTabId);
-      if (idx >= 0) {
-        const [movedTab] = sourcePane.tabs.splice(idx, 1);
-        movedTab.service_id = null;
-        if (sourcePane.active_tab_id === sourceTabId) {
-          sourcePane.active_tab_id = pickNextActiveTab(sourcePane.tabs, idx);
+      if (liveSourcePane && liveTargetPane) {
+        const idx = liveSourcePane.tabs.findIndex(t => t.id === sourceTabId);
+        if (idx >= 0) {
+          const [movedTab] = liveSourcePane.tabs.splice(idx, 1);
+          movedTab.service_id = null;
+          if (liveSourcePane.active_tab_id === sourceTabId) {
+            liveSourcePane.active_tab_id = pickNextActiveTab(liveSourcePane.tabs, idx);
+          }
+          liveTargetPane.tabs.push(movedTab);
+          liveTargetPane.active_tab_id = movedTab.id;
+          terminalsStore.updateTabLocation(sourceTabId, targetWsId, liveTargetPane.id);
         }
-        targetPane.tabs.push(movedTab);
-        targetPane.active_tab_id = movedTab.id;
-        terminalsStore.updateTabLocation(sourceTabId, targetWsId, targetPane.id);
       }
       this._syncMovedTaskSideEffects(sourceWsId, targetWsId, movedIds);
-
-      // Move the tab (and its tasks) in backend state (preserves PTY, scrollback, everything)
-      try {
-        await commands.moveTabToWorkspaceCmd(sourceWsId, sourcePaneId, sourceTabId, targetWsId);
-      } catch (e) {
-        const data = await commands.getWindowData();
-        workspaces = data.workspaces;
-        const inst = terminalsStore.get(sourceTabId);
-        if (inst) terminalsStore.consumePreserve(inst.ptyId);
-        if (sourceWsId !== targetWsId) await tasksStore.rehydrate();
-        throw e;
-      }
+      unlock();
 
       await this.settleSourceAfterTabLeft(sourceWsId, sourcePaneId, movedTabWasActive, movedTabIndex);
 

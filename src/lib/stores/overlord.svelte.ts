@@ -2701,7 +2701,7 @@ function createOverlordStore() {
   function adoptRow(tabId: string, tabName: string, live: AgentState): 'created' | 'refreshed' | 'skipped' {
     if (!isBoardableTab(tabId)) return 'skipped';
     const ws = workspaceForTab(tabId);
-    if (!ws) return 'skipped';
+    if (!ws || tasksStore.isLocked(ws.id)) return 'skipped';
     const existing = overlordRowFor(tabId);
     if (existing) {
       // A closed-out row stays closed out — finished or retracted alike; a scan is an
@@ -2742,7 +2742,7 @@ function createOverlordStore() {
     // of them is noise, not information.
     if (hasMirrorRows(tabId)) return false;
     const ws = workspaceForTab(tabId);
-    if (!ws) return false;
+    if (!ws || tasksStore.isLocked(ws.id)) return false;
     const existing = overlordRowFor(tabId);
     if (existing) {
       if (isRetired(existing.status) || existing.title === title) return false;
@@ -2764,7 +2764,7 @@ function createOverlordStore() {
     if (!hasMirrorRows(tabId)) return false;
     const ws = workspaceForTab(tabId);
     const existing = overlordRowFor(tabId);
-    if (!ws || !existing || isRetired(existing.status)) return false;
+    if (!ws || tasksStore.isLocked(ws.id) || !existing || isRetired(existing.status)) return false;
     return tasksStore.remove(ws.id, existing.id);
   }
 
@@ -3651,6 +3651,7 @@ function createOverlordStore() {
      *  who is not running a supervisor. Only the RELAY belongs to Overlord, and it is gated
      *  below, on the same three conditions `startTask` uses. */
     async deleteTask(id: string): Promise<{ removed: boolean; told: 'tab' | 'agent' | 'nobody' }> {
+      await tasksStore.whenUnlocked();
       const hit = tasksStore.findAnywhere(id);
       if (!hit) return { removed: false, told: 'nobody' };
       const { workspaceId, task } = hit;
@@ -3730,6 +3731,7 @@ function createOverlordStore() {
      * actually reached the agent, which is a different question and the caller's to surface.
      */
     async startTask(id: string): Promise<{ started: boolean; told: 'tab' | 'agent' | 'nobody' }> {
+      await tasksStore.whenUnlocked();
       const hit = tasksStore.findAnywhere(id);
       if (!hit) return { started: false, told: 'nobody' };
       const { workspaceId, task } = hit;
@@ -3857,6 +3859,7 @@ function createOverlordStore() {
       id: string,
       answer: BlockerAnswer,
     ): Promise<{ answered: boolean; told: 'tab' | 'agent' | 'nobody'; reason?: string; detail?: string }> {
+      await tasksStore.whenUnlocked();
       const hit = tasksStore.findAnywhere(id);
       if (!hit) return { answered: false, told: 'nobody', reason: 'not_found', detail: 'No such task.' };
       const { workspaceId, task } = hit;
@@ -3918,6 +3921,7 @@ function createOverlordStore() {
       askedAt: string,
       from: 'desktop' | 'phone' = 'desktop',
     ): Promise<{ ran: true; where: 'agent' | 'tab'; askerTold?: 'tab' | 'agent' | 'nobody' } | { ran: false; detail: string }> {
+      await tasksStore.whenUnlocked();
       const hit = tasksStore.findAnywhere(id);
       if (!hit) return { ran: false, detail: 'No such task.' };
       const { workspaceId, task } = hit;
@@ -3984,9 +3988,11 @@ function createOverlordStore() {
           return { ran: true, where: 'agent', askerTold: !told.answered ? 'nobody' : told.told };
         }
         // Re-read: the await let the agent re-ask, and its new question must not be closed.
-        const now = tasksStore.findAnywhere(id)?.task;
-        if (now?.status === 'blocked' && now.blocker?.asked_at === askedAt) {
-          tasksStore.update(workspaceId, id, { status: 'active', notes: appendNote(now, `${RAN_IN_AGENT_NOTE}: ${run.line}`, 'human') });
+        await tasksStore.whenUnlocked();
+        const nowHit = tasksStore.findAnywhere(id);
+        const now = nowHit?.task;
+        if (nowHit && now?.status === 'blocked' && now.blocker?.asked_at === askedAt) {
+          tasksStore.update(nowHit.workspaceId, id, { status: 'active', notes: appendNote(now, `${RAN_IN_AGENT_NOTE}: ${run.line}`, 'human') });
           bumpLive();
         }
         logInfo(`overlord: blocker command for ${id.slice(0, 8)} typed into its agent's tab (${from})`);
@@ -4042,8 +4048,9 @@ function createOverlordStore() {
         if (recentTabRuns.get(runKey) === opening) recentTabRuns.delete(runKey);
         return { ran: false, detail: `No tab could be opened to run it: ${e instanceof Error ? e.message : e}` };
       }
-      const now = tasksStore.findAnywhere(id)?.task;
-      if (now) tasksStore.update(workspaceId, id, { notes: appendNote(now, `Opened a tab to run the command: ${run.line}`, 'human') });
+      await tasksStore.whenUnlocked();
+      const nowHit = tasksStore.findAnywhere(id);
+      if (nowHit) tasksStore.update(nowHit.workspaceId, id, { notes: appendNote(nowHit.task, `Opened a tab to run the command: ${run.line}`, 'human') });
       logInfo(`overlord: blocker command for ${id.slice(0, 8)} opened in a new tab (${from})`);
       return { ran: true, where: 'tab' };
     },

@@ -1136,11 +1136,12 @@ and the pass cannot run twice. Two details that matter:
    normalized name, pruning cross-workspace `blocked_by` edges (on both live and archived source
    tasks), keeping source workstreams still referenced by remaining or archived tasks, and
    retargeting unmet `when_task_done` follow-ups (`retarget_task_follow_ups`). The frontend
-   pre-validates predictable refusals (including Hive targets), updates `tasksStore` and
-   `workspacesStore` synchronously in one turn before invoking Rust (so concurrent writers queue
-   post-move state FIFO behind the move with zero store-split window), and Rust pushes the
-   updated target workspace list to the receiving window via `mailink-tasks-changed` immediately
-   after saving.
+   pre-validates predictable refusals (including Hive targets), locks the affected workspace(s)
+   in `tasksStore.lockForMove` across the single Rust move IPC with zero pre-invoke mutations
+   (async writers await `whenUnlocked()` so they wait ~1 ms and run on the post-move state),
+   updates `tasksStore` and `workspacesStore` synchronously in one turn right after Rust
+   succeeds before unlocking, and Rust pushes the updated target workspace list to the
+   receiving window via `mailink-tasks-changed` immediately after saving.
 
 ## 9. Rejected
 

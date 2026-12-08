@@ -127,6 +127,7 @@ function createAutoContinueStore() {
   /** Decide and act for one tab: pause, review a finished workstream, start the next task,
    *  or stop. */
   async function advance(tabId: string): Promise<void> {
+    await tasksStore.whenUnlocked();
     const ac = workspacesStore.autoContinueOf(tabId);
     if (!ac.on) return;
     const place = placeOf(tabId);

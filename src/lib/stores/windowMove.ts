@@ -194,46 +194,42 @@ export async function moveTabToWindow(
   const liveViewing = workspacesStore.activeWorkspaceId === sourceWsId && liveSourcePane.active_tab_id === tabId;
   const movedTabWasActive = liveSourcePane.active_tab_id === tabId;
   const movedTabIndex = liveSourcePane.tabs.findIndex((t) => t.id === tabId);
+
+  // Lock task writes for `sourceWsId` across the single Rust move IPC without mutating any
+  // local store or tearing down bridges beforehand:
+  // - if Rust rejects the move, `unlock()` releases cleanly with zero PTY/bridge/store effects;
+  // - while Rust runs, no frontend write or `set_workspace_tasks` can mutate `sourceWsId`, so
+  //   Rust moves the exact snapshot `applyTabMove` mirrors (and pushes to `targetLabel`);
+  // - once Rust succeeds, `releaseTabs`, `tasksStore.applyTabMove`, and
+  //   `workspacesStore.applyLocalTabDeparture` run synchronously in one turn before `unlock()`.
+  const unlock = tasksStore.lockForMove([sourceWsId]);
+  try {
+    await commands.moveTabToWindow(sourceWsId, sourcePaneId, tabId, targetLabel, targetWsId);
+  } catch (e) {
+    unlock();
+    logError(`windowMove: tab ${tabId} → ${targetLabel}/${targetWsId}: ${e}`);
+    return refuse(String(e), quiet);
+  }
+
+  const postSourceWs = workspacesStore.workspaces.find((w) => w.id === sourceWsId);
+  const postTab = postSourceWs?.panes.find((p) => p.id === sourcePaneId)?.tabs.find((t) => t.id === tabId) ?? liveTab;
   const archivedStreamIds = new Set<string>();
-  for (const a of liveSourceWs.archived_tabs ?? []) {
+  for (const a of postSourceWs?.archived_tabs ?? []) {
     for (const t of a.archived_tasks ?? []) {
       if (t.workstream_id) archivedStreamIds.add(t.workstream_id);
     }
   }
-
-  // Synchronously release PTY/bridges, mirror task departure, and remove the tab from
-  // `workspacesStore` in ONE turn BEFORE invoking Rust:
-  // - Tauri runs prior `set_workspace_tasks` FIFO ahead of `move_tab_to_window`, so Rust moves
-  //   the exact snapshot `applyTabMove` just removed;
-  // - while `move_tab_to_window` is in flight, neither `tabId` nor its tasks exist in
-  //   `sourceWsId`, so no writer in this window can mutate/drop/resurrect them, and edits to
-  //   other tabs in `sourceWsId` queue FIFO behind `move_tab_to_window` with the post-move list.
-  const released = releaseTabs([liveTab], new Set([tabId]));
+  const released = releaseTabs([postTab], new Set([tabId]));
   const movedIds = tasksStore.applyTabMove(sourceWsId, null, tabId, archivedStreamIds);
   workspacesStore.applyLocalTabDeparture(sourceWsId, sourcePaneId, tabId, movedIds, targetWsId);
-
-  try {
-    await commands.moveTabToWindow(sourceWsId, sourcePaneId, tabId, targetLabel, targetWsId);
-  } catch (e) {
-    // Ultra-rare race (e.g. target window closed since `listMoveTargets`): restore bridges and
-    // resync stores from Rust so the preserved PTY reattaches cleanly.
-    for (const [id, handoff] of Object.entries(released.bridges)) adoptBridgeHandoff(id, handoff);
-    workspacesStore.applyWindowData(await commands.getWindowData());
-    const inst = terminalsStore.get(tabId);
-    if (inst) terminalsStore.consumePreserve(inst.ptyId);
-    await tasksStore.rehydrate();
-    agentBridgeStore.rehydrate();
-    agentMeshStore.rehydrate();
-    logError(`windowMove: tab ${tabId} → ${targetLabel}/${targetWsId}: ${e}`);
-    return refuse(String(e), quiet);
-  }
+  unlock();
 
   try {
     await workspacesStore.settleSourceAfterTabLeft(sourceWsId, sourcePaneId, movedTabWasActive, movedTabIndex);
   } catch (e) {
     logError(`windowMove: settle source after ${tabId} left: ${e}`);
   } finally {
-    forgetTabs([liveTab]);
+    forgetTabs([postTab]);
     const payload: MoveInPayload = { kind: 'tab', workspaceId: targetWsId, tabIds: [tabId], ...released, stackRows: [], follow: liveViewing };
     await emitTo(targetLabel, MOVE_IN_EVENT, payload);
   }
