@@ -257,9 +257,9 @@ function fmtMinutes(m: number): string {
 }
 
 /** Compact age: 2d, 4h, 12m, now. */
-export function fmtAge(at: number | string | undefined | null): string {
+export function fmtAge(at: number | string | undefined | null, now = Date.now()): string {
   if (at === undefined || at === null) return '—';
-  const ms = Date.now() - (typeof at === 'number' ? at : Date.parse(at));
+  const ms = now - (typeof at === 'number' ? at : Date.parse(at));
   if (!Number.isFinite(ms) || ms < 0) return '—';
   const d = Math.floor(ms / 86_400_000);
   if (d > 0) return `${d}d`;

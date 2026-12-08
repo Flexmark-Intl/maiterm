@@ -89,14 +89,25 @@
             const pendingScripts = scriptsByTab.get(t.id) ?? [];
             const scripts = pendingScripts.length;
             const scriptAsk = !scripts ? null : scripts === 1 ? 'Allow a watch script?' : `Allow ${scripts} watch scripts?`;
-            const askAt = ask?.blocker?.asked_at ? Date.parse(ask.blocker.asked_at) : NaN;
+            const askAtRaw = ask?.blocker?.asked_at ? Date.parse(ask.blocker.asked_at) : NaN;
+            const askAt = Number.isFinite(askAtRaw) ? askAtRaw : 0;
             let scriptAt = 0;
             for (const a of pendingScripts) {
               const ts = Date.parse(a.followUp.created_at);
               if (Number.isFinite(ts) && ts > scriptAt) scriptAt = ts;
             }
             const permAt = s?.state === 'permission' && Number.isFinite(s.updatedAt) ? s.updatedAt : 0;
-            const askedAt = Math.max(Number.isFinite(askAt) ? askAt : 0, scriptAt, permAt);
+            // Pick the newest open needs-you item for both `askedAt` and `preview` so the row's
+            // age and text describe the same prompt (breaking ties: permission > blocker > script).
+            const needsItems: { at: number; text: string }[] = [];
+            if (s?.state === 'permission') needsItems.push({ at: permAt, text: 'Needs your approval' });
+            if (ask?.blocker) needsItems.push({ at: askAt, text: ask.blocker.question ?? '' });
+            if (scriptAsk) needsItems.push({ at: scriptAt, text: scriptAsk });
+            let latestNeed: { at: number; text: string } | null = null;
+            for (const item of needsItems) {
+              if (!latestNeed || item.at > latestNeed.at) latestNeed = item;
+            }
+            const askedAt = latestNeed?.at ?? 0;
             return {
               tabId: t.id,
               name: tabDisplayName(t.id),
@@ -108,7 +119,7 @@
               lastActivity: Math.max(lastActivity[t.id] ?? 0, s?.updatedAt ?? 0),
               asks: !!ask || scripts > 0,
               askedAt,
-              preview: s?.state === 'permission' ? 'Needs your approval' : ask?.blocker?.question ?? scriptAsk ?? (s?.state === 'active' ? (s.toolDetail ?? s.toolName ?? 'Working…') : ''),
+              preview: latestNeed?.text ?? (s?.state === 'active' ? (s.toolDetail ?? s.toolName ?? 'Working…') : ''),
             };
           })
           // The open chat stays listed even when it stops qualifying. Answering the question on
@@ -224,7 +235,7 @@
             <button class="row" aria-pressed={openId === c.tabId} onclick={() => loomStore.openChat(c.tabId)}>
               <i class="dot" data-state={c.state === 'permission' ? 'permission' : c.asks ? 'ask' : (c.state ?? 'none')} class:pulse={c.state === 'active'}></i>
               <span class="nm">{c.name}</span>
-              <span class="age">{pct !== null ? `${pct}% · ` : ''}{ageAt ? fmtAge(ageAt) : ''}</span>
+              <span class="age">{pct !== null ? `${pct}% · ` : ''}{ageAt ? fmtAge(ageAt, Math.max(now, Date.now())) : ''}</span>
               {#if workspaces.length > 1}<span class="ws">{c.workspace}</span>{/if}
               {#if c.preview}<span class="pv" class:ask={c.asks || c.state === 'permission'}>{c.preview}</span>{/if}
             </button>
