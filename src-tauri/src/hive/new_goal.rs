@@ -584,21 +584,28 @@ fn save_record<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, edit: impl FnOn
         (prev, prev_tasks, prev_follow_ups, change, d.clone())
     };
     if let Err(e) = (ctx.save)(&snapshot) {
-        let mut d = ctx.data.write();
-        if let Ok(ws) = super::tools::workspace_mut(&mut d, caller) {
-            if ws.hive.as_ref() == Some(&change.hive) {
-                ws.hive = Some(prev);
-                if change.tasks.is_some() {
-                    ws.tasks = prev_tasks;
-                    // Keep `task_rev` monotonic so any frontend that observed the rolled-back
-                    // revision via a rejected persist resyncs cleanly to `prev_tasks`.
-                    ws.task_rev = ws.task_rev.wrapping_add(1);
-                }
-                let queen = change.coordinator.as_deref();
-                if let Some(t) = ws.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()).find(|t| Some(t.id.as_str()) == queen) {
-                    t.follow_ups = prev_follow_ups;
+        let mut sync_on_err = change.tasks.as_ref().map(|(t, w)| (t.clone(), w.clone(), change.tasks_rev));
+        {
+            let mut d = ctx.data.write();
+            if let Ok(ws) = super::tools::workspace_mut(&mut d, caller) {
+                if ws.hive.as_ref() == Some(&change.hive) {
+                    ws.hive = Some(prev);
+                    if change.tasks.is_some() {
+                        ws.tasks = prev_tasks;
+                        // Keep `task_rev` monotonic and announce the restored list so the
+                        // frontend stays synchronized with Rust's `task_rev`.
+                        ws.task_rev = ws.task_rev.wrapping_add(1);
+                        sync_on_err = Some((ws.tasks.clone(), ws.workstreams.clone(), ws.task_rev));
+                    }
+                    let queen = change.coordinator.as_deref();
+                    if let Some(t) = ws.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()).find(|t| Some(t.id.as_str()) == queen) {
+                        t.follow_ups = prev_follow_ups;
+                    }
                 }
             }
+        }
+        if let Some((tasks, workstreams, rev)) = sync_on_err {
+            ctx.window.tasks_changed(&change.workspace_id, &tasks, &workstreams, rev);
         }
         return Err(format!("maiTerm couldn't save the Hive ({e}), so it keeps its old goal. Its workers are retired; try again."));
     }

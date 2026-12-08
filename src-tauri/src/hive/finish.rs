@@ -401,10 +401,13 @@ async fn ask_criteria<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, hive: &H
     let key = super::prompts::blocker_key(&task_id, &asked_at);
     let k = key.clone();
     // Saves the row with it: both are in the state this write saves.
-    write_status(ctx, caller, &[STATUS_ACTIVE, STATUS_PAUSED], None, move |h| {
+    if let Err(e) = write_status(ctx, caller, &[STATUS_ACTIVE, STATUS_PAUSED], None, move |h| {
         h.criteria_confirm = CRITERIA_ASKED.to_string();
         h.criteria_key = k;
-    })?;
+    }) {
+        ctx.window.tasks_changed(&caller.workspace_id, &tasks, &workstreams, rev);
+        return Err(e);
+    }
     let line = DecisionLine {
         id: decisions::new_id(),
         hive_id: hive.id.clone(),

@@ -476,7 +476,12 @@ pub(crate) async fn set_checked<W: HiveWindow>(ctx: &Ctx<'_, W>, label: &str, wo
     let now = crate::mailink::board::iso_now();
     let applied = apply_in(&mut ctx.data.write(), label, workspace_id, hive_id, checked, spent, &now)?;
     let snapshot = ctx.data.read().clone();
-    (ctx.save)(&snapshot)?;
+    if let Err(e) = (ctx.save)(&snapshot) {
+        if let Some((tasks, workstreams, rev)) = applied.closed {
+            ctx.window.tasks_changed(workspace_id, &tasks, &workstreams, rev);
+        }
+        return Err(e);
+    }
     let Applied { hive, coordinator, closed, raised } = applied;
     log::info!(
         "hive {}: gallery settings saved: budget {}, {} output folder(s), {} generator host(s)",

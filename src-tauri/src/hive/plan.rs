@@ -312,7 +312,7 @@ pub(crate) async fn propose_tool<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Calle
         ..DecisionLine::default()
     };
     let (paths, r, hive_id) = (caller.paths.clone(), rec.clone(), hive.id.clone());
-    let superseded = blocking(move || {
+    let superseded = match blocking(move || {
         let _held = lock();
         let prev = read(&paths).filter(|p| p.status == STATUS_PROPOSED);
         write(&paths, &r)?;
@@ -334,7 +334,14 @@ pub(crate) async fn propose_tool<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Calle
         }
         Ok(prev.map(|p| p.id))
     })
-    .await?;
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            ctx.window.tasks_changed(&caller.workspace_id, &tasks, &workstreams, rev);
+            return Err(e);
+        }
+    };
     if let Err(e) = super::tools::save(ctx) {
         log::warn!("hive {}: plan row not saved: {e}", caller.hive.id);
     }
