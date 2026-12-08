@@ -1714,12 +1714,12 @@
     const pane = workspacesStore.activePane;
     const tab = workspacesStore.activeTab;
     if (ws && pane && tab && tab.tab_type === 'terminal') {
-      openFileFromTerminal(ws.id, pane.id, tab.id, filePath);
+      openFileFromTerminal(ws.id, pane.id, tab.id, filePath, tab.id);
     } else if (ws && pane) {
-      // Find a terminal tab in pane for context
+      // Find a terminal tab in pane for context, but insert next to the active tab
       const termTab = pane.tabs.find(t => t.tab_type === 'terminal');
       if (termTab) {
-        openFileFromTerminal(ws.id, pane.id, termTab.id, filePath);
+        openFileFromTerminal(ws.id, pane.id, termTab.id, filePath, tab?.id);
       }
     }
   }}

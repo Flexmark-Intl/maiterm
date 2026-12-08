@@ -352,6 +352,27 @@ pub fn rename_pane(
     save_state(&data_clone)
 }
 
+/// Compute the storage insertion index for a new (unpinned) tab opened from `after_tab_id`.
+///
+/// Normally inserts immediately after the anchor (`idx + 1`). When the anchor is pinned,
+/// pinned tabs are always displayed clustered at the front of the tab strip regardless of
+/// their storage index (pinning sets `tab.pinned` without moving the tab in `pane.tabs`).
+/// Inserting before the first unpinned tab places the new tab directly after the pinned
+/// cluster in display order instead of dropping it at the end of the strip.
+pub(crate) fn tab_insert_index(tabs: &[Tab], after_tab_id: Option<&str>) -> usize {
+    let Some(id) = after_tab_id else {
+        return tabs.len();
+    };
+    let Some(idx) = tabs.iter().position(|t| t.id == id) else {
+        return tabs.len();
+    };
+    if tabs[idx].pinned {
+        tabs.iter().position(|t| !t.pinned).unwrap_or(tabs.len())
+    } else {
+        idx + 1
+    }
+}
+
 #[tauri::command]
 pub fn create_tab(
     window: tauri::Window,
@@ -377,10 +398,7 @@ pub fn create_tab(
             let Some(pane) = workspace.panes.iter_mut().find(|p| p.id == pane_id) else {
                 return Err("Pane not found".to_string());
             };
-            let insert_idx = after_tab_id
-                .and_then(|id| pane.tabs.iter().position(|t| t.id == id))
-                .map(|idx| idx + 1)
-                .unwrap_or(pane.tabs.len());
+            let insert_idx = tab_insert_index(&pane.tabs, after_tab_id.as_deref());
             pane.tabs.insert(insert_idx, tab.clone());
             if activate {
                 pane.active_tab_id = Some(tab.id.clone());
@@ -3187,10 +3205,7 @@ pub fn create_diff_tab(
     let tab = Tab::new_diff(name, diff_context);
     let tab_id = tab.id.clone();
 
-    let insert_idx = after_tab_id
-        .and_then(|id| pane.tabs.iter().position(|t| t.id == id))
-        .map(|idx| idx + 1)
-        .unwrap_or(pane.tabs.len());
+    let insert_idx = tab_insert_index(&pane.tabs, after_tab_id.as_deref());
     pane.tabs.insert(insert_idx, tab.clone());
     pane.active_tab_id = Some(tab_id);
 
@@ -4613,5 +4628,39 @@ mod service_copy_binding_tests {
         assert!(super::apply_window_mesh_links(&mut ws, &soft, &["missing".to_string()]).is_err());
         ws[3].overlord = true;
         assert!(super::apply_window_mesh_links(&mut ws, &soft, &[plain.clone()]).is_err());
+    }
+
+    #[test]
+    fn tab_insert_index_places_after_anchor_and_next_to_pinned_cluster() {
+        let mk = |name: &str, pinned: bool| {
+            let mut t = Tab::new(name.to_string());
+            t.pinned = pinned;
+            t
+        };
+
+        // Unpinned anchor inserts immediately after itself; None or missing appends.
+        let tabs = vec![mk("a", false), mk("b", false), mk("c", false)];
+        assert_eq!(super::tab_insert_index(&tabs, Some(&tabs[0].id)), 1);
+        assert_eq!(super::tab_insert_index(&tabs, Some(&tabs[2].id)), 3);
+        assert_eq!(super::tab_insert_index(&tabs, None), 3);
+        assert_eq!(super::tab_insert_index(&tabs, Some("missing")), 3);
+
+        // Pinned tab sitting at the end of storage still inserts before the first unpinned tab
+        // (index 0), which renders directly after the pinned cluster in TerminalTabs.
+        let late_pinned = vec![mk("a", false), mk("b", false), mk("p", true)];
+        assert_eq!(super::tab_insert_index(&late_pinned, Some(&late_pinned[2].id)), 0);
+
+        // Pinned tab in the middle of storage also inserts before the first unpinned tab.
+        let mid_pinned = vec![mk("a", false), mk("p", true), mk("b", false)];
+        assert_eq!(super::tab_insert_index(&mid_pinned, Some(&mid_pinned[1].id)), 0);
+
+        // Pinned tabs already clustered at the front insert at the pin boundary.
+        let front_pinned = vec![mk("p1", true), mk("p2", true), mk("a", false), mk("b", false)];
+        assert_eq!(super::tab_insert_index(&front_pinned, Some(&front_pinned[0].id)), 2);
+        assert_eq!(super::tab_insert_index(&front_pinned, Some(&front_pinned[1].id)), 2);
+
+        // When every tab is pinned, appends at the end (right after the pinned cluster).
+        let all_pinned = vec![mk("p1", true), mk("p2", true)];
+        assert_eq!(super::tab_insert_index(&all_pinned, Some(&all_pinned[0].id)), 2);
     }
 }

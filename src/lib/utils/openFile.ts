@@ -14,6 +14,7 @@ export async function openFileFromTerminal(
   paneId: string,
   tabId: string,
   filePath: string,
+  afterTabId: string | undefined = tabId,
 ) {
   try {
     const instance = terminalsStore.get(tabId);
@@ -55,6 +56,7 @@ export async function openFileFromTerminal(
       remote: sshCommand ? { sshCommand } : null,
       workspaceId,
       paneId,
+      afterTabId,
     });
   } catch (e) {
     logError(`Failed to open file: ${e}`);

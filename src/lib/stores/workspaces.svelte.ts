@@ -18,6 +18,7 @@ import { MESH_IDENTITY_VARS } from '$lib/stores/meshRouting';
 import { CLAUDE_RESUME_COMMAND } from '$lib/triggers/defaults';
 import { disableBridge } from '$lib/stores/sshMcpBridge.svelte';
 import { isServiceTab, isStripHidden } from '$lib/workspace/hiddenTabs';
+import { tabInsertIndex } from '$lib/utils/tabInsertIndex';
 import { adoptInstalled, dispatchHiveOpenColumn, HIVE_NO_NEW_TABS, openTargetFor } from '$lib/hive/model';
 import { doneNotice } from '$lib/hive/finish';
 
@@ -1340,10 +1341,8 @@ function createWorkspacesStore() {
       const wsForTab = workspaces.find(w => w.id === workspaceId);
       const paneForTab = wsForTab?.panes.find(p => p.id === paneId);
       if (paneForTab) {
-        const insertIdx = afterTabId
-          ? paneForTab.tabs.findIndex(t => t.id === afterTabId) + 1
-          : paneForTab.tabs.length;
-        paneForTab.tabs.splice(insertIdx >= 0 ? insertIdx : paneForTab.tabs.length, 0, tab);
+        const insertIdx = tabInsertIndex(paneForTab.tabs, afterTabId);
+        paneForTab.tabs.splice(insertIdx, 0, tab);
         terminalsStore.markSpawning(tab.id);
         if (!options?.background && !options?.service) {
           const { navHistoryStore } = await import('$lib/stores/navHistory.svelte');
@@ -1368,8 +1367,7 @@ function createWorkspacesStore() {
       const wsForEditor = workspaces.find(w => w.id === workspaceId);
       const paneForEditor = wsForEditor?.panes.find(p => p.id === paneId);
       if (paneForEditor) {
-        const targetIdx = afterTabId ? paneForEditor.tabs.findIndex(t => t.id === afterTabId) : paneForEditor.tabs.findIndex(t => t.id === paneForEditor.active_tab_id);
-        const insertIdx = targetIdx === -1 ? paneForEditor.tabs.length : targetIdx + 1;
+        const insertIdx = tabInsertIndex(paneForEditor.tabs, afterTabId);
         paneForEditor.tabs.splice(insertIdx, 0, tab);
         const { navHistoryStore } = await import('$lib/stores/navHistory.svelte');
         paneForEditor.active_tab_id = tab.id;
@@ -1379,12 +1377,13 @@ function createWorkspacesStore() {
     },
 
     async createDiffTab(workspaceId: string, paneId: string, name: string, diffContext: DiffContext, afterTabId?: string | null) {
-      const tab = await commands.createDiffTab(workspaceId, paneId, name, diffContext, afterTabId);
+      const pane = workspaces.flatMap(w => w.panes).find(p => p.id === paneId);
+      const resolvedAfter = afterTabId ?? pane?.active_tab_id ?? null;
+      const tab = await commands.createDiffTab(workspaceId, paneId, name, diffContext, resolvedAfter);
       const wsForDiffTab = workspaces.find(w => w.id === workspaceId);
       const paneForDiffTab = wsForDiffTab?.panes.find(p => p.id === paneId);
       if (paneForDiffTab) {
-        const activeIdx = paneForDiffTab.tabs.findIndex(t => t.id === (afterTabId ?? paneForDiffTab.active_tab_id));
-        const insertIdx = activeIdx === -1 ? paneForDiffTab.tabs.length : activeIdx + 1;
+        const insertIdx = tabInsertIndex(paneForDiffTab.tabs, resolvedAfter);
         paneForDiffTab.tabs.splice(insertIdx, 0, tab);
         const { navHistoryStore: navHistory } = await import('$lib/stores/navHistory.svelte');
         paneForDiffTab.active_tab_id = tab.id;
@@ -2065,7 +2064,7 @@ function createWorkspacesStore() {
       if (anchorTabId && anchorTabId !== tabId) {
         const anchorIdx = without.findIndex(t => t.id === anchorTabId);
         if (anchorIdx !== -1 && !isSuspendedTerminal(without[anchorIdx])) {
-          insertAt = anchorIdx + 1;
+          insertAt = tabInsertIndex(without, anchorTabId);
         }
       }
       if (insertAt === -1) {

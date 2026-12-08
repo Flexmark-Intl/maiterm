@@ -1128,11 +1128,8 @@ pub async fn create_editor_tab(
     let tab = Tab::new_editor(name, file_info);
     let tab_id = tab.id.clone();
 
-    // Insert after the specified tab, or append to end
-    let insert_idx = after_tab_id
-        .and_then(|id| pane.tabs.iter().position(|t| t.id == id))
-        .map(|idx| idx + 1)
-        .unwrap_or(pane.tabs.len());
+    // Insert after the specified tab (or right after the pinned cluster when the anchor is pinned)
+    let insert_idx = crate::commands::workspace::tab_insert_index(&pane.tabs, after_tab_id.as_deref());
     pane.tabs.insert(insert_idx, tab.clone());
     pane.active_tab_id = Some(tab_id);
 
