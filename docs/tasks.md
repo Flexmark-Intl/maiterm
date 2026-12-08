@@ -1133,10 +1133,14 @@ and the pass cannot run twice. Two details that matter:
 4. **A tab moved between workspaces (or windows).** Resolved: `move_tab_to_workspace` and
    `move_tab_to_window` carry the moved tab's tasks and referenced workstreams across
    (`extract_tab_tasks` / `ingest_tab_tasks` in `commands/tasks.rs`), merging workstreams by
-   normalized name, pruning cross-workspace `blocked_by` edges, and keeping source workstreams
-   still referenced by remaining or archived tasks. The frontend mirrors the move synchronously
-   before invoking Rust (`tasksStore.applyTabMove`, rolling back via `rehydrate()` on error) and
-   rehydrates the receiving window's tasks before mounting a cross-window moved tab.
+   normalized name, pruning cross-workspace `blocked_by` edges (on both live and archived source
+   tasks), keeping source workstreams still referenced by remaining or archived tasks, and
+   retargeting unmet `when_task_done` follow-ups (`retarget_task_follow_ups`). The frontend
+   pre-validates predictable refusals (including Hive targets), updates `tasksStore` and
+   `workspacesStore` synchronously in one turn before invoking Rust (so concurrent writers queue
+   post-move state FIFO behind the move with zero store-split window), and Rust pushes the
+   updated target workspace list to the receiving window via `mailink-tasks-changed` immediately
+   after saving.
 
 ## 9. Rejected
 

@@ -21,20 +21,11 @@ function createTasksStore() {
   let byWorkspace = $state<Map<string, Task[]>>(new Map());
   let streamsByWorkspace = $state<Map<string, Workstream[]>>(new Map());
   let loaded = $state(false);
-  /** Reference-counted persist holds while a Rust-side structural move is in flight.
-   *  Mutations still land in memory and mark the workspace dirty; releasing flushes any
-   *  dirty workspace AFTER the post-move mirror patch runs. */
-  const persistHolds = new Map<string, number>();
-  const deferredPersists = new Set<string>();
 
   /** Persist one workspace's list. Fire-and-forget: the in-memory copy is authoritative
    *  for the UI, and a failed write is logged rather than rolled back (same contract as
    *  the Overlord ledger and mesh topics). */
   function persist(workspaceId: string) {
-    if ((persistHolds.get(workspaceId) ?? 0) > 0) {
-      deferredPersists.add(workspaceId);
-      return;
-    }
     const list = ($state.snapshot(byWorkspace.get(workspaceId) ?? []) as Task[]);
     const streams = ($state.snapshot(streamsByWorkspace.get(workspaceId) ?? []) as Workstream[]);
     commands.setWorkspaceTasks(workspaceId, list, streams).catch((e) =>
@@ -151,37 +142,9 @@ function createTasksStore() {
       streamsByWorkspace = new Map(streamsByWorkspace);
     },
 
-    /** Pause `set_workspace_tasks` IPCs for `workspaceIds` while a Rust-side structural move
-     *  (`move_tab_to_workspace` / `move_tab_to_window`) is in flight. Keeps `tasksStore` and
-     *  `workspacesStore` in sync until Rust succeeds, prevents a refused move from corrupting
-     *  disk via concurrent persists, and flushes any deferred dirty writes once released. */
-    holdPersist(workspaceIds: string[]): () => void {
-      const unique = [...new Set(workspaceIds)];
-      for (const id of unique) {
-        persistHolds.set(id, (persistHolds.get(id) ?? 0) + 1);
-      }
-      let released = false;
-      return () => {
-        if (released) return;
-        released = true;
-        for (const id of unique) {
-          const next = (persistHolds.get(id) ?? 1) - 1;
-          if (next <= 0) {
-            persistHolds.delete(id);
-            if (deferredPersists.delete(id)) {
-              persist(id);
-            }
-          } else {
-            persistHolds.set(id, next);
-          }
-        }
-      };
-    },
-
     /** Drop a workspace that moved out of this window (`moveWorkspaceToWindow`) without
      *  clobbering unrelated workspaces in this window via whole-window `rehydrate()`. */
     forgetWorkspace(workspaceId: string) {
-      deferredPersists.delete(workspaceId);
       if (!byWorkspace.has(workspaceId) && !streamsByWorkspace.has(workspaceId)) return;
       byWorkspace.delete(workspaceId);
       byWorkspace = new Map(byWorkspace);
@@ -453,10 +416,12 @@ function createTasksStore() {
       return moved;
     },
 
-    /** Mirror a move Rust just made in `move_tab_to_workspace` / `move_tab_to_window`.
-     *  Local only (no `persist()`): call inside a `holdPersist` barrier right after Rust
-     *  succeeds, in the same synchronous turn as updating `workspacesStore`. Returns the moved
-     *  task IDs. Pass `targetWorkspaceId = null` when the tab left for another window. */
+    /** Mirror a move Rust is about to make in `move_tab_to_workspace` / `move_tab_to_window`.
+     *  Local only (no `persist()`): call AFTER pre-validating predictable refusals and
+     *  synchronously BEFORE invoking Rust, in the exact same turn as updating `workspacesStore`.
+     *  Because Tauri executes IPC commands FIFO, any subsequent `commit()` carries the exact
+     *  post-move state and lands after the Rust move. Returns the moved task IDs. Pass
+     *  `targetWorkspaceId = null` when the tab is leaving for another window. */
     applyTabMove(
       sourceWorkspaceId: string,
       targetWorkspaceId: string | null,
@@ -478,12 +443,6 @@ function createTasksStore() {
       if (targetWorkspaceId && res.targetTasks && res.targetStreams) {
         byWorkspace.set(targetWorkspaceId, res.targetTasks);
         streamsByWorkspace.set(targetWorkspaceId, res.targetStreams);
-        // If a concurrent edit dirtied `sourceWorkspaceId` while the same-window move was in
-        // flight, the moved tab's edited/new task is now in `targetWorkspaceId` — flush target
-        // too when the hold releases so disk matches memory on both sides.
-        if (deferredPersists.has(sourceWorkspaceId)) {
-          deferredPersists.add(targetWorkspaceId);
-        }
       }
       byWorkspace = new Map(byWorkspace);
       streamsByWorkspace = new Map(streamsByWorkspace);

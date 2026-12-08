@@ -109,8 +109,9 @@ pub struct FollowUp {
 pub struct FollowUpDue {
     pub kind: String,                    // "at" | "service_ready" | "service_stopped" | "task_done"
     pub at: Option<String>,              // kind "at": RFC 3339, wall clock
-    // Services and tasks are per WORKSPACE, and the tab can move. The condition records the
-    // workspace it was set in, so a moved tab's follow-up still looks in the right place.
+    // Services stay per WORKSPACE when a tab moves, so the condition records the workspace it
+    // was set in. For `task_done`, moving the task's owning tab carries the task with it and
+    // retargets `workspace_id` to the destination (`commands::tasks::retarget_task_follow_ups`).
     pub workspace_id: Option<String>,
     pub service_id: Option<String>,      // service_ready / service_stopped (stopped or crashed)
     pub task_id: Option<String>,         // task_done
@@ -132,7 +133,7 @@ copies or moves a tab** (memory: reload-mints-a-new-tab-id). Each one here is de
 |------|-----------|-----|
 | Reload (`carry_tab_state_on_reload`) | **Moved** — one line | The replacement is the same session, and `carry_tab_record` copies the whole record (`..src`, `commands/workspace.rs` ~2113), so the new tab gets them for free. But reload *copies*, then deletes the original later (`reloadTab` → `deleteTab`, `workspaces.svelte.ts` ~2564 → ~2593), and in between **both tabs hold the same follow-ups**. So clear them on the original in the release block that already does this for comms claims, under the same write lock (~2195). |
 | Duplicate / split clone / copy to workspace / new conversation | **Cleared** | A duplicate that inherited them would deliver every follow-up twice, to two agents. Every frontend path (`duplicateTab`, `splitPaneWithContext`, `copyTabToWorkspace`, `newConversationFrom`) builds a fresh `Tab` and copies named fields, so they drop a new field by default. `Tab` has no `Default`: the three constructors (`state/workspace.rs` ~1873ff) and `clone_workspace_with_id_mapping` (`commands/window.rs` ~593, behind `duplicate_workspace` and `duplicate_window`) are full struct literals, so adding the field is a compile error in all four until each says empty. Plus the `fully_populated` test literal (`commands/workspace.rs` ~3272), which only `cargo check --tests` compiles. |
-| Move to another pane or workspace | Carried | Same tab, same session. (Unlike `service_id`, which `move_tab_to_workspace` clears because a service belongs to its workspace — `commands/workspace.rs` ~467. A follow-up belongs to the tab, and its condition carries its own `workspace_id`.) |
+| Move to another pane or workspace | Carried | Same tab, same session. (Unlike `service_id`, which `move_tab_to_workspace` clears because a service belongs to its workspace — `commands/workspace.rs` ~467. A follow-up belongs to the tab; service conditions keep their original `workspace_id`, while unmet `task_done` conditions retarget `workspace_id` when the watched task moves with its tab.) |
 | Workspace Share export | **Never** | The share file is an allowlist of `Shared*` types (`docs/workspace-share.md`), so a new `Tab` field doesn't reach it unless added. Keep it that way: a follow-up is this agent's note about this session. |
 | Archive | Held | Delivered on restore, marked late (§6.3). Archiving is reversible; dropping them would make it not. |
 | Close | **Dropped, logged** | Nothing left to deliver to. Log it from the store's `deleteTab`, **not** from Rust `delete_tab`: reload removes the original through `delete_tab` too, so logging there reports a false drop on every reload. |
@@ -147,7 +148,9 @@ An unmeetable condition is still news to the agent.
 
 "No longer exists" has two false positives to rule out:
 - **A moved tab.** Look up in the condition's own `workspace_id`, not the tab's current
-  workspace, or every follow-up on a moved tab fires as orphaned.
+  workspace, so a moved tab's service condition still watches the workspace where that service
+  lives, and a `task_done` condition retargeted by `retarget_task_follow_ups` follows the task
+  into its destination workspace.
 - **An archived task.** `archive_tab` lifts the archived tab's tasks out of `workspace.tasks`
   into `tab.archived_tasks` (~2365). A follow-up on *another* tab waiting on one of them
   must search `archived_tabs[*].archived_tasks` too, or it reads a parked task as deleted.

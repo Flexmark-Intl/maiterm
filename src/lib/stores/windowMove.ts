@@ -175,38 +175,66 @@ export async function moveTabToWindow(
   if (!canMoveTabAcrossWindows(tab)) return refuse('Only terminal and editor tabs can move to another window.', quiet);
   if (dirtyEditor([tab])) return refuse(`“${tab.name}” has unsaved changes. Save it first.`, quiet);
 
-  const movedTabWasActive = sourcePane.active_tab_id === tabId;
-  const movedTabIndex = sourcePane.tabs.findIndex((t) => t.id === tabId);
-  const releasePersist = tasksStore.holdPersist([sourceWsId]);
-  try {
-    await commands.moveTabToWindow(sourceWsId, sourcePaneId, tabId, targetLabel, targetWsId);
-  } catch (e) {
-    releasePersist();
-    logError(`windowMove: tab ${tabId} → ${targetLabel}/${targetWsId}: ${e}`);
-    return refuse(String(e), quiet);
-  }
+  // Pre-validate the destination workspace in the other window BEFORE mutating any local store
+  // so predictable refusals (e.g. moving into a Hive or a deleted workspace) never touch state.
+  const targets = await commands.listMoveTargets();
+  const destWin = targets.find((w) => w.label === targetLabel);
+  const destWs = destWin?.workspaces.find((ws) => ws.id === targetWsId);
+  if (!destWin || !destWs) return refuse('Target workspace not found.', quiet);
+  if (destWs.hive) return refuse("A tab can't be moved into a Hive.", quiet);
 
-  // Synchronously release PTY/bridges, mirror task departure, and remove the tab from
-  // `workspacesStore` in ONE turn (zero store-split window during `settleSourceAfterTabLeft`).
-  const sourceWs = workspacesStore.workspaces.find((w) => w.id === sourceWsId);
+  // Re-read after the read-only await above so we snapshot the exact live state going into Rust.
+  const liveSourceWs = workspacesStore.workspaces.find((w) => w.id === sourceWsId);
+  const liveSourcePane = liveSourceWs?.panes.find((p) => p.id === sourcePaneId);
+  const liveTab = liveSourcePane?.tabs.find((t) => t.id === tabId);
+  if (!liveSourceWs || !liveSourcePane || !liveTab) return 'Tab not found in this window.';
+  if (liveTab.hive_role) return refuse("A Hive's agent can't be moved: it belongs to its Hive.", quiet);
+  if (dirtyEditor([liveTab])) return refuse(`“${liveTab.name}” has unsaved changes. Save it first.`, quiet);
+
+  const liveViewing = workspacesStore.activeWorkspaceId === sourceWsId && liveSourcePane.active_tab_id === tabId;
+  const movedTabWasActive = liveSourcePane.active_tab_id === tabId;
+  const movedTabIndex = liveSourcePane.tabs.findIndex((t) => t.id === tabId);
   const archivedStreamIds = new Set<string>();
-  for (const a of sourceWs?.archived_tabs ?? []) {
+  for (const a of liveSourceWs.archived_tabs ?? []) {
     for (const t of a.archived_tasks ?? []) {
       if (t.workstream_id) archivedStreamIds.add(t.workstream_id);
     }
   }
-  const released = releaseTabs([tab], new Set([tabId]));
+
+  // Synchronously release PTY/bridges, mirror task departure, and remove the tab from
+  // `workspacesStore` in ONE turn BEFORE invoking Rust:
+  // - Tauri runs prior `set_workspace_tasks` FIFO ahead of `move_tab_to_window`, so Rust moves
+  //   the exact snapshot `applyTabMove` just removed;
+  // - while `move_tab_to_window` is in flight, neither `tabId` nor its tasks exist in
+  //   `sourceWsId`, so no writer in this window can mutate/drop/resurrect them, and edits to
+  //   other tabs in `sourceWsId` queue FIFO behind `move_tab_to_window` with the post-move list.
+  const released = releaseTabs([liveTab], new Set([tabId]));
   const movedIds = tasksStore.applyTabMove(sourceWsId, null, tabId, archivedStreamIds);
   workspacesStore.applyLocalTabDeparture(sourceWsId, sourcePaneId, tabId, movedIds, targetWsId);
-  releasePersist();
+
+  try {
+    await commands.moveTabToWindow(sourceWsId, sourcePaneId, tabId, targetLabel, targetWsId);
+  } catch (e) {
+    // Ultra-rare race (e.g. target window closed since `listMoveTargets`): restore bridges and
+    // resync stores from Rust so the preserved PTY reattaches cleanly.
+    for (const [id, handoff] of Object.entries(released.bridges)) adoptBridgeHandoff(id, handoff);
+    workspacesStore.applyWindowData(await commands.getWindowData());
+    const inst = terminalsStore.get(tabId);
+    if (inst) terminalsStore.consumePreserve(inst.ptyId);
+    await tasksStore.rehydrate();
+    agentBridgeStore.rehydrate();
+    agentMeshStore.rehydrate();
+    logError(`windowMove: tab ${tabId} → ${targetLabel}/${targetWsId}: ${e}`);
+    return refuse(String(e), quiet);
+  }
 
   try {
     await workspacesStore.settleSourceAfterTabLeft(sourceWsId, sourcePaneId, movedTabWasActive, movedTabIndex);
   } catch (e) {
     logError(`windowMove: settle source after ${tabId} left: ${e}`);
   } finally {
-    forgetTabs([tab]);
-    const payload: MoveInPayload = { kind: 'tab', workspaceId: targetWsId, tabIds: [tabId], ...released, stackRows: [], follow: viewing };
+    forgetTabs([liveTab]);
+    const payload: MoveInPayload = { kind: 'tab', workspaceId: targetWsId, tabIds: [tabId], ...released, stackRows: [], follow: liveViewing };
     await emitTo(targetLabel, MOVE_IN_EVENT, payload);
   }
   logInfo(`windowMove: tab ${tabId} → ${targetLabel}/${targetWsId}`);
