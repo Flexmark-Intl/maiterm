@@ -13,6 +13,13 @@
   import StatusDot from '$lib/components/ui/StatusDot.svelte';
   import * as commands from '$lib/tauri/commands';
   import { SERVER_NAME_RE, startSignIn, suggestServerName } from '$lib/mcp/addServer';
+  import {
+    groupWorkspacesByWindow,
+    selectedWorkspaceChips,
+    summarizeScope,
+    toggleWorkspaceGroup,
+    toggleWorkspaceId,
+  } from '$lib/mcp/workspaceScope';
   import type { McpProbe, McpServerView } from '$lib/tauri/commands';
   import type { MoveTargetWindow } from '$lib/tauri/types';
 
@@ -42,7 +49,12 @@
   let tokenFor = $state<string | null>(null);
   let newToken = $state('');
   let scopeFor = $state<string | null>(null);
+  let scopeQuery = $state('');
   let toolsFor = $state<string | null>(null);
+
+  function refreshWindows() {
+    commands.listMoveTargets().then((w) => (windows = w)).catch(() => {});
+  }
 
   async function load() {
     try {
@@ -55,7 +67,7 @@
 
   onMount(() => {
     void load();
-    commands.listMoveTargets().then((w) => (windows = w)).catch(() => {});
+    refreshWindows();
     const offs = [listen('mcp-proxy-status', () => void load()), listen('mcp-proxy-changed', () => void load())];
     return () => offs.forEach((p) => p.then((off) => off()));
   });
@@ -165,16 +177,23 @@
     }
   }
 
-  const allWorkspaces = $derived(windows.flatMap((w) => w.workspaces.map((ws) => ({ ...ws, window: w.name ?? w.active_workspace_name ?? 'Window' }))));
+  const totalWorkspaces = $derived(windows.reduce((n, w) => n + w.workspaces.length, 0));
+  const filteredGroups = $derived(groupWorkspacesByWindow(windows, scopeQuery));
+  const showWindowHeaders = $derived(windows.length > 1);
 
-  function scopeLabel(s: McpServerView): string {
-    if (s.workspaces.length === 0) return 'Every workspace';
-    const names = s.workspaces.map((id) => allWorkspaces.find((w) => w.id === id)?.name ?? 'a removed workspace');
-    return names.join(', ');
+  function toggleScopePanel(serverId: string) {
+    if (scopeFor === serverId) {
+      scopeFor = null;
+      scopeQuery = '';
+      return;
+    }
+    scopeFor = serverId;
+    scopeQuery = '';
+    refreshWindows();
   }
 
-  function toggleScope(s: McpServerView, wsId: string) {
-    const next = s.workspaces.includes(wsId) ? s.workspaces.filter((w) => w !== wsId) : [...s.workspaces, wsId];
+  function setScope(s: McpServerView, next: string[]) {
+    if (busyId === s.id) return;
     void act(s, () => commands.mcpServerSetWorkspaces(s.id, next));
   }
 
@@ -255,7 +274,9 @@
             {#if s.tools.length > 0}
               <Button variant="ghost" onclick={() => (toolsFor = toolsFor === s.id ? null : s.id)}>Tools</Button>
             {/if}
-            <Button variant="ghost" onclick={() => (scopeFor = scopeFor === s.id ? null : s.id)}>Workspaces</Button>
+            <Button variant={scopeFor === s.id ? 'secondary' : 'ghost'} onclick={() => toggleScopePanel(s.id)}>
+              {s.workspaces.length > 0 ? `Workspaces (${s.workspaces.length})` : 'Workspaces'}
+            </Button>
             {#if s.duplicates.length > 0 || s.collisions.length > 0}
               <Button variant="ghost" onclick={() => (confirmAdopt = s.id)}>Move to maiTerm</Button>
             {/if}
@@ -275,17 +296,109 @@
           {/if}
 
           {#if scopeFor === s.id}
+            {@const chips = selectedWorkspaceChips(s.workspaces, windows)}
+            {@const selectedSet = new Set(s.workspaces)}
             <div class="scope">
-              <p class="sub">Offered to: <strong>{scopeLabel(s)}</strong>. Tick workspaces to limit it; none ticked means every workspace.</p>
-              {#each allWorkspaces as ws (ws.id)}
-                <label class="check">
-                  <input type="checkbox" checked={s.workspaces.includes(ws.id)} disabled={busyId === s.id} onchange={() => toggleScope(s, ws.id)} />
-                  <span>{ws.name}</span>
-                </label>
-              {/each}
+              <div class="scope-head">
+                <p class="sub">
+                  {#if chips.length === 0}
+                    Offered to <strong>every workspace</strong>. Pick workspaces below to limit it.
+                  {:else}
+                    Limited to <strong>{chips.length} {chips.length === 1 ? 'workspace' : 'workspaces'}</strong>.
+                  {/if}
+                </p>
+                {#if chips.length > 0}
+                  <button
+                    type="button"
+                    class="scope-link"
+                    disabled={busyId === s.id}
+                    onclick={() => setScope(s, [])}
+                  >Every workspace</button>
+                {/if}
+              </div>
+
+              {#if chips.length > 0}
+                <div class="scope-chips">
+                  {#each chips as chip (chip.id)}
+                    <span class="scope-chip" class:missing={chip.missing}>
+                      <span class="scope-chip-label" title={chip.label}>{chip.label}</span>
+                      {#if chip.hive}<span class="ws-badge">Hive</span>{/if}
+                      <button
+                        type="button"
+                        class="scope-chip-x"
+                        aria-label={`Remove ${chip.label}`}
+                        disabled={busyId === s.id}
+                        onclick={() => setScope(s, toggleWorkspaceId(s.workspaces, chip.id))}
+                      >×</button>
+                    </span>
+                  {/each}
+                </div>
+              {/if}
+
+              {#if totalWorkspaces > 6}
+                <div class="scope-search">
+                  <input
+                    type="text"
+                    placeholder="Filter workspaces…"
+                    bind:value={scopeQuery}
+                    spellcheck="false"
+                    aria-label="Filter workspaces"
+                  />
+                  {#if scopeQuery}
+                    <button
+                      type="button"
+                      class="scope-search-clear"
+                      aria-label="Clear filter"
+                      onclick={() => (scopeQuery = '')}
+                    >×</button>
+                  {/if}
+                </div>
+              {/if}
+
+              {#if totalWorkspaces === 0}
+                <p class="sub">No open workspaces.</p>
+              {:else if filteredGroups.length === 0}
+                <p class="sub">No workspaces match “{scopeQuery.trim()}”.</p>
+              {:else}
+                <div class="scope-scroll">
+                  {#each filteredGroups as group (group.windowId)}
+                    {@const groupIds = group.workspaces.map((w) => w.id)}
+                    {@const allGroupSelected = groupIds.every((id) => selectedSet.has(id))}
+                    <div class="scope-group">
+                      {#if showWindowHeaders}
+                        <div class="scope-group-head">
+                          <span class="scope-group-title" title={group.windowLabel}>{group.windowLabel}</span>
+                          <button
+                            type="button"
+                            class="scope-link"
+                            disabled={busyId === s.id}
+                            onclick={() => setScope(s, toggleWorkspaceGroup(s.workspaces, groupIds))}
+                          >{allGroupSelected ? 'Clear' : 'Select all'}</button>
+                        </div>
+                      {/if}
+                      <div class="scope-grid">
+                        {#each group.workspaces as ws (ws.id)}
+                          {@const checked = selectedSet.has(ws.id)}
+                          <label class="ws-tile" class:selected={checked} title={ws.name}>
+                            <input
+                              type="checkbox"
+                              {checked}
+                              disabled={busyId === s.id}
+                              onchange={() => setScope(s, toggleWorkspaceId(s.workspaces, ws.id))}
+                            />
+                            <span class="ws-name">{ws.name}</span>
+                            {#if ws.hive}<span class="ws-badge">Hive</span>{/if}
+                          </label>
+                        {/each}
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
             </div>
           {:else}
-            <p class="sub">Workspaces: {scopeLabel(s)}</p>
+            {@const summary = summarizeScope(s.workspaces, windows)}
+            <p class="sub" title={summary.full}>Workspaces: {summary.short}</p>
           {/if}
 
           {#if confirmAdopt === s.id}
@@ -552,8 +665,213 @@
     border-top: 1px solid var(--bg-light);
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
     padding-top: 8px;
+  }
+
+  .scope-head {
+    align-items: baseline;
+    display: flex;
+    gap: 10px;
+    justify-content: space-between;
+  }
+
+  .scope-link {
+    background: none;
+    border: none;
+    color: var(--accent);
+    cursor: pointer;
+    flex: none;
+    font-size: 0.72rem;
+    padding: 0;
+  }
+
+  .scope-link:hover:not(:disabled) {
+    text-decoration: underline;
+  }
+
+  .scope-link:disabled {
+    cursor: default;
+    opacity: 0.5;
+  }
+
+  .scope-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    max-height: 76px;
+    overflow-y: auto;
+  }
+
+  .scope-chip {
+    align-items: center;
+    background: color-mix(in srgb, var(--accent) 16%, var(--bg-dark));
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--bg-light));
+    border-radius: 999px;
+    color: var(--fg);
+    display: inline-flex;
+    font-size: 0.72rem;
+    gap: 4px;
+    max-width: 220px;
+    padding: 2px 6px 2px 8px;
+  }
+
+  .scope-chip.missing {
+    background: var(--bg-dark);
+    border-color: var(--bg-light);
+    border-style: dashed;
+    color: var(--fg-dim);
+  }
+
+  .scope-chip-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .scope-chip-x {
+    align-items: center;
+    background: none;
+    border: none;
+    border-radius: 50%;
+    color: var(--fg-dim);
+    cursor: pointer;
+    display: inline-flex;
+    flex: none;
+    font-size: 0.85rem;
+    height: 16px;
+    justify-content: center;
+    line-height: 1;
+    padding: 0;
+    width: 16px;
+  }
+
+  .scope-chip-x:hover:not(:disabled) {
+    background: var(--bg-light);
+    color: var(--fg);
+  }
+
+  .scope-chip-x:disabled {
+    cursor: default;
+    opacity: 0.5;
+  }
+
+  .scope-search {
+    position: relative;
+  }
+
+  .scope-search input {
+    box-sizing: border-box;
+    font-size: 0.75rem;
+    padding: 4px 24px 4px 8px;
+    width: 100%;
+  }
+
+  .scope-search-clear {
+    background: none;
+    border: none;
+    color: var(--fg-dim);
+    cursor: pointer;
+    font-size: 0.9rem;
+    line-height: 1;
+    padding: 2px 6px;
+    position: absolute;
+    right: 2px;
+    top: 50%;
+    transform: translateY(-50%);
+  }
+
+  .scope-search-clear:hover {
+    color: var(--fg);
+  }
+
+  .scope-scroll {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    max-height: 220px;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+
+  .scope-group {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .scope-group-head {
+    align-items: center;
+    display: flex;
+    gap: 8px;
+    justify-content: space-between;
+  }
+
+  .scope-group-title {
+    color: var(--fg-dim);
+    font-size: 0.68rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+
+  .scope-grid {
+    display: grid;
+    gap: 5px;
+    grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
+  }
+
+  .ws-tile {
+    align-items: center;
+    background: var(--bg-dark);
+    border: 1px solid var(--bg-light);
+    border-radius: 4px;
+    color: var(--fg);
+    cursor: pointer;
+    display: flex;
+    font-size: 0.76rem;
+    gap: 6px;
+    min-width: 0;
+    padding: 5px 8px;
+    transition: border-color 0.12s, background-color 0.12s;
+    user-select: none;
+  }
+
+  .ws-tile:hover {
+    border-color: color-mix(in srgb, var(--accent) 55%, var(--bg-light));
+  }
+
+  .ws-tile.selected {
+    background: color-mix(in srgb, var(--accent) 14%, var(--bg-dark));
+    border-color: var(--accent);
+  }
+
+  .ws-tile input[type='checkbox'] {
+    accent-color: var(--accent);
+    flex: none;
+    margin: 0;
+  }
+
+  .ws-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ws-badge {
+    background: var(--bg-light);
+    border-radius: 3px;
+    color: var(--fg-dim);
+    flex: none;
+    font-size: 0.62rem;
+    letter-spacing: 0.02em;
+    padding: 1px 4px;
+    text-transform: uppercase;
   }
 
   .add {
