@@ -214,8 +214,10 @@ const EVERYTHING = [
     // v3.18.0. Backed by features/agent-defaults.md, checked against src-tauri/src/agent_defaults.rs
     // and components/agentDefaults/AgentDefaultsPane.svelte. Only TICKED settings are managed;
     // hosts need python3 — don't promise "every machine" without the tick.
+    // v3.24.0: compaction window (autoCompactWindow) seeded to 1M where unset, and the advisor
+    // (Fable) seeded where unset; both tick their rows. A per-model /autocompact still wins.
     title: 'Every agent’s defaults, one place',
-    body: 'Set what every session starts with — Claude Code’s model, effort and advisor, Codex’s model, reasoning effort and whether it keeps its conversation in your scrollback, Antigravity’s mode — written into each agent’s own settings file. Tick a setting and every SSH host you bridge to follows it, removals included; an unticked one is never touched.',
+    body: 'Set what every session starts with — Claude Code’s model, effort, advisor and compaction window (set to the whole 1M, so a long session isn’t condensed at 400k), Codex’s model, reasoning effort and whether it keeps its conversation in your scrollback, Antigravity’s mode — written into each agent’s own settings file. Tick a setting and every SSH host you bridge to follows it, removals included; an unticked one is never touched.',
   },
   {
     // v3.18.0. Backed by features/apple-mail.md, checked against src-tauri/src/mail/ and
@@ -756,7 +758,7 @@ const EVERYTHING = [
           <p>
             Making or linking a mesh, bridging two agents, a new agent tab on this machine or an
             SSH host, a reload, a restart, a Mattermost post nobody asked it for: each
-            waits in the Loom's Decisions and on your paired phone, and lapses if nobody answers.
+            waits in the Loom's Decisions and in maiLink on your paired device, and lapses if nobody answers.
           </p>
         </div>
         <div class="ln-card">
@@ -1260,7 +1262,7 @@ const EVERYTHING = [
         <p class="ln-eyebrow">maiLink companion</p>
         <h2 class="ln-h2">Your agents, in your pocket. No cloud in the middle.</h2>
         <p class="ln-lead">
-          A phone app that connects <strong>directly to maiTerm on your own computer</strong>.
+          A phone and tablet app that connects <strong>directly to maiTerm on your own computer</strong>.
           Watch agents work, answer their questions, approve permissions, and interrupt a
           runaway turn — from the couch, the garden, anywhere in the house.
         </p>

@@ -21,7 +21,7 @@ Conditions fire on **semantic state**, not on terminal output (that's what [trig
 
 | Condition | Fires when |
 |-----------|-----------|
-| Context reaches *N*% | The tab's context window crosses a threshold, optionally only once it also holds at least a number of tokens |
+| Context reaches *N*% | The tab's context crosses a threshold, optionally only once it also holds at least a number of tokens. For Claude Code the percentage is of [where Claude compacts](#measured-against-where-claude-compacts), not of the whole window |
 | A commit lands | A `git commit` in that tab actually succeeded — a denied prompt, a refusing pre-commit hook and "nothing to commit" don't count |
 | Every turn ends | The agent goes from working to idle |
 | Tab goes idle for *N* min | Nothing has happened in the tab for a while |
@@ -57,6 +57,10 @@ Guards are **human-only**. The supervisor agent can propose changes to a rule's 
 They behave like [triggers](/features/triggers/): seeded on first run, individually toggleable, editable in place, hideable and restorable, and auto-updated with new versions of maiTerm until you edit one — at which point your wording is frozen and left alone. If a later version retires a default you had edited, your copy stays, as a rule of your own. **Checkpoint a busy agent** arrived split out of **Checkpoint before compaction**, so it starts with that rule's on/off and scope, and doesn't arrive at all if you had edited or deleted it.
 
 The token floor is why the checkpoint starts earlier now without firing too soon: on a 1M-token window 35% is a lot of conversation, and on a small one the 130k floor keeps it below where Claude compacts on its own. Compaction itself no longer raises a notification, now that it happens often.
+
+### Measured against where Claude compacts
+
+Recent Claude Code versions compact a 1M-context session at about 400k tokens unless its compaction window says otherwise. Measured against the full 1M, the busy rule's 55% would never be reached, and the idle rule's 35% would land just before Claude's own cut. So in a tab running [maiTerm's mod](/features/agents/#the-maiterm-mod-claude-code), a Claude agent's context percentage is out of its configured compaction window (never more than the model's window), or Claude's own default where none is set. maiTerm sets that window to the whole 1M in [Agent Defaults](/features/agent-defaults/#compaction-window-the-whole-1m), so on your own sessions the rules fire as the table says. A host left on a 400k default is measured against 400k, so its checkpoints come at 140k idle and 220k busy, still ahead of Claude's cut. Without the mod, the percentage is of the model's window. The context gauge in [maiLink](/features/mailink/) still shows the whole window.
 
 ### Before Claude's own idle compaction
 

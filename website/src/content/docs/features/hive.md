@@ -15,7 +15,7 @@ Right-click an empty workspace in the sidebar — one with no tabs, or just one 
 |------|------|
 | **Goal** | *What should this Hive get done?* The goal, a name, an optional project brief, files to attach, and rules for every agent |
 | **Folders** | *Where does the work happen?* The primary folder and any others. A git repo gets its own copies per worker; a plain folder (footage, brand assets, documents) is shared read-only. Each repo can have a **Setup** command and a **Land check** — both can wait, and the Queen can set them as the project takes shape |
-| **Crew** | *Who does the work, and how does it land?* **Workers at once**, the Queen's and the workers' models and effort, **How work lands**, **Push after each land**, and **Chats on your phone** |
+| **Crew** | *Who does the work, and how does it land?* **Workers at once**, the Queen's and the workers' models and effort, **How work lands**, **Push after each land**, and **Chats in maiLink** |
 | **Tools** | *What can it make things with?* [What it can make](#making-media) on this Mac, the skills and MCP servers the Hive may use, and a **Budget for paid generation** |
 | **Stack** | *Does the work need anything running?* The [stack services](/features/stack/) its workers can run on their own branches |
 | **Review** | *Ready to start* — everything at once, then **Create Hive** |
@@ -191,11 +191,11 @@ A proposal can also say what the Hive needs: tools (MCP servers, CLIs and skills
 
 ## On your phone
 
-With [maiLink](/features/mailink/), a Hive's chats come to the phone like any other: each shows its role and status, and the Queen's shows her Done report. **Chats on your phone** chooses **The queen only** (the default), **The queen and its workers** or **Nobody**.
+With [maiLink](/features/mailink/), a Hive's chats come to the phone like any other: each shows its role and status, and the Queen's shows her Done report. **Chats in maiLink** chooses **The queen only** (the default), **The queen and its workers** or **Nobody**.
 
 ## Your defaults
 
-**Preferences → Hive** holds the **Defaults for new Hives** the wizard starts from: **Tools**, **Models**, **Workers at once**, **Budget for paid generation**, **Chats on your phone**, **Push after each land** and **Rules for every agent**, plus who approves the Queen's changes for each new Hive: **Workers' access** (**Queen** unless you change it) and **Other settings changes** (**Ask me** unless you change it). The wizard's **Save as my defaults** saves its choices back here. No agent can change these.
+**Preferences → Hive** holds the **Defaults for new Hives** the wizard starts from: **Tools**, **Models**, **Workers at once**, **Budget for paid generation**, **Chats in maiLink**, **Push after each land** and **Rules for every agent**, plus who approves the Queen's changes for each new Hive: **Workers' access** (**Queen** unless you change it) and **Other settings changes** (**Ask me** unless you change it). The wizard's **Save as my defaults** saves its choices back here. No agent can change these.
 
 ## Requirements
 

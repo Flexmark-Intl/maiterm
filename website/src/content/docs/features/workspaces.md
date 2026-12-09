@@ -47,7 +47,7 @@ Windows tend to be sorted by what you're paying attention to, and that changes. 
 
 Agents can do this too, with `moveTab` and `moveWorkspace`. A move that would change which agents can message each other — a tab going into, out of or between [meshes](/features/mesh-workspace/), or a linked mesh workspace leaving its window — waits for [your approval](/features/agents/#organising-tabs-meshes-and-maiterm) instead.
 
-The terminals keep running through the move: an agent mid-turn carries on, a dev server stays up, an SSH session stays connected and keeps its MCP bridge. A workspace takes its [stack](/features/stack/) services and its [tasks](/features/tasks/) with it.
+The terminals keep running through the move: an agent mid-turn carries on, a dev server stays up, an SSH session stays connected and keeps its MCP bridge. A workspace takes its [stack](/features/stack/) services and its [tasks](/features/tasks/) with it, and a tab takes the tasks assigned to it, with their workstreams, whether it moves to another workspace or another window.
 
 A few things stay put. Only terminal and editor tabs can cross to another window — diff and board tabs can't — and an editor with unsaved changes has to be saved first. The [Overlord](/features/overlord/) workspace belongs to its window. An [agent bridge](/features/agent-bridge/) whose partner stays behind in the other window is disconnected.
 

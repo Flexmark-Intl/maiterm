@@ -1,6 +1,6 @@
 ---
 title: Agent Defaults
-description: Set the model, effort, advisor and transcript retention each coding agent starts every session with, written into the agent's own settings file and kept the same on every SSH host you bridge to.
+description: Set the model, effort, advisor, compaction window and transcript retention each coding agent starts every session with, written into the agent's own settings file and kept the same on every SSH host you bridge to.
 ---
 
 Every coding agent keeps its own defaults: which model a new session starts on, how hard it thinks, which advisor Claude consults, how long transcripts are kept. Changing them usually means `/model` or `/advisor` in every session, or hand-editing a settings file on every machine you work on. **Preferences → Agent Defaults** sets them in one place.
@@ -15,7 +15,7 @@ There's a part per agent, headed with the file it edits. A part whose agent isn'
 
 | Agent | File | Settings |
 |-------|------|----------|
-| **Claude Code** | `~/.claude/settings.json` | **Advisor**, **Default model**, **Effort** (one row per model, since Claude keeps effort per model), **Keep transcripts (days)** |
+| **Claude Code** | `~/.claude/settings.json` | **Advisor**, **Default model**, **Effort** (one row per model, since Claude keeps effort per model), **Compaction window**, **Keep transcripts (days)** |
 | **Codex** | `~/.codex/config.toml` | **Default model**, **Reasoning effort**, **Approvals reviewer**, **Screen** |
 | **Antigravity** | `~/.gemini/antigravity-cli/settings.json` | **Agent mode**, **Thinking**, **Messages sent while it works** |
 
@@ -27,7 +27,7 @@ With your own `CLAUDE_CONFIG_DIR` and no [managed accounts](/features/accounts/)
 
 ## Only what you tick
 
-maiTerm changes **only the settings you tick**. Each row has a tick; unticked, its control is read-only and maiTerm never changes that setting, here or on a host. Ticking records what the file holds now and writes nothing. **maiTerm sets the ticked settings**, at the top, turns the whole section off without forgetting your ticks.
+maiTerm changes **only the settings you tick**. Each row has a tick; unticked, its control is read-only and maiTerm never changes that setting, here or on a host. Ticking records what the file holds now and writes nothing. The two defaults maiTerm sets itself where nothing is set, the [advisor](#the-advisor) and the [compaction window](#compaction-window-the-whole-1m), tick their own rows. **maiTerm sets the ticked settings**, at the top, turns the whole section off without forgetting your ticks.
 
 The section reads each file every time you open it, so a value you change with the agent's own `/config` shows here. If it differs from what maiTerm has recorded for your hosts, the row says so and offers to **give hosts this machine's** value.
 
@@ -43,7 +43,15 @@ The advisor is a stronger model Claude consults before and after substantial wor
 
 Claude only turns the advisor on behind a feature flag it fetches, and with telemetry off — [Deshittification](/features/deshittification/)'s **Disable telemetry**, for one — it never fetches it, so the advisor is silently ignored. maiTerm writes the switch that bypasses the flag (`CLAUDE_CODE_ENABLE_EXPERIMENTAL_ADVISOR_TOOL`) together with the advisor, and removes it with it. If an advisor is set but your settings would still keep it off, the row says so.
 
+Where your settings name no advisor, maiTerm turns it on, once per settings file: **Fable**, the most capable, so it's never weaker than the model it advises. It ticks the row, so your SSH hosts get it too. An advisor you had already set is left alone, and once it's applied an untick or a change sticks. Pick **Agent's default** to turn it off.
+
 [Hive](/features/hive/) workers consult an advisor too. By default it's the one set here; **Workers and access…** in the Hive's settings can pick another or none. Each consultation costs, so a Hive multiplies it by its workers.
+
+## Compaction window: the whole 1M
+
+Recent Claude Code versions compact a 1M-context session at about **400k** tokens unless told otherwise, so a long session is condensed well before its window is full, and ahead of the [Overlord](/features/overlord/)'s own checkpoints. **Compaction window** sets how big a chat may grow before Claude compacts it itself: **Whole window (1M)**, **800k**, **600k**, **400k** or **200k**.
+
+Where nothing sets one, maiTerm sets the whole 1M, once per settings file, and ticks the row, so every SSH host you bridge to gets it too. A value you'd already set is left alone, and once it's applied an untick or a change sticks. A per-model value set with Claude's own `/autocompact` still wins for that model; the row lists any it finds. With a smaller window, the Overlord checkpoints earlier to match.
 
 ## Transcripts: 500 days, not 30
 

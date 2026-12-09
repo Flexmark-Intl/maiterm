@@ -9,7 +9,7 @@ maiTerm owns that state instead. **Tasks** is one list per project that both sid
 
 ## Tasks belong to the project, not to a session
 
-A task hangs off the **workspace**, because a workspace is a project. That means the work outlives the tab that created it — a tab reload mints a new tab id, a fork mints another, and the tasks stay put and stay attributed. Move a workspace to another window and its tasks travel with it.
+A task hangs off the **workspace**, because a workspace is a project. That means the work outlives the tab that created it — a tab reload mints a new tab id, a fork mints another, and the tasks stay put and stay attributed. Move a workspace to another window and its tasks travel with it. Move a single tab to another workspace, in this window or another, and the tasks assigned to it go too, with their workstreams: a workstream of the same name in the new workspace is joined rather than duplicated. Within a window, a task waiting on one that stayed behind keeps waiting on it; moved to another window, a dependency on a task left in the old window is dropped.
 
 A tab is the **assignee**, never the owner. Close a tab and its unfinished tasks are released to the project rather than deleted, where any tab can claim them back.
 
