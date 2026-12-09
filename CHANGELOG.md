@@ -1,5 +1,32 @@
 # Changelog
 
+## v3.24.0
+
+A tab's tasks now move with it, the Loom's Focus view puts the newest request first, and Claude sessions get their whole 1M context before compacting.
+
+### Tasks
+
+- **Moving a tab takes its tasks with it.** Drag an agent tab to another workspace or window and its tasks and their workstreams go along, instead of staying behind on the old workspace's list. A workstream with the same name in the new workspace is merged into rather than duplicated.
+
+### Claude Code
+
+- **1M sessions use their whole context.** Recent Claude Code versions compact a 1M-context session at about 400k unless told otherwise. Agent Defaults has a new **Compaction window** setting, set to the full 1M wherever you haven't chosen a value, and passed on to the SSH hosts you bridge to.
+- **The Overlord checks context against where Claude actually compacts**, so its checkpoints land before Claude's own cut instead of after it.
+- **The advisor is on by default** in Agent Defaults, unless you had already set it yourself.
+
+### Loom and tabs
+
+- **Focus lists "Needs you" newest first** and shows how long each card has been waiting.
+- **New tabs opened from a pinned tab** appear just after the pinned tabs instead of at the end of the tab strip.
+
+### Mesh workspaces
+
+- **Linking and unlinking no longer interrupts your agents.** They stop getting a message each time you change links; their peer list simply reflects the current links. In the mesh cockpit, link changes are staged and take effect when you click **Apply**.
+
+### maiLink
+
+- **Says "maiLink" rather than "phone"** throughout, and pairing is now **Pair a device**, ready for maiLink on iPad.
+
 ## v3.23.0
 
 The Files column's Changed view opens each file as its diff, and linked meshes now connect exactly the workspaces you pair.
