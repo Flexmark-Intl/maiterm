@@ -44,36 +44,59 @@ describe('mcp/workspaceScope', () => {
     ], 'Docs'),
   ];
 
-  it('derives window display names from explicit name, active workspace, or fallback', () => {
-    expect(windowDisplayName(win('1', 'Work', []))).toBe('Work');
-    expect(windowDisplayName(win('2', '   ', [], 'maiBlog'))).toBe('maiBlog');
-    expect(windowDisplayName(win('3', null, [], null))).toBe('Window');
+  it('derives window display names from explicit name, active workspace with ordinal, or fallback', () => {
+    expect(windowDisplayName(win('1', 'Work', []), 0)).toBe('Work');
+    expect(windowDisplayName(win('2', '   ', [], 'maiBlog'), 1)).toBe('Window 2 — maiBlog');
+    expect(windowDisplayName(win('3', null, [], null), 2)).toBe('Window 3');
   });
 
-  it('groups by window and filters by workspace name or window name', () => {
+  it('groups by window and filters by workspace name (plus explicit window name only when multi-window)', () => {
     const all = groupWorkspacesByWindow(sampleWindows, '');
-    expect(all.map((g) => g.windowLabel)).toEqual(['Main', 'Docs']);
+    expect(all.map((g) => g.windowLabel)).toEqual(['Main', 'Window 2 — Docs']);
     expect(all[0].workspaces.map((w) => w.id)).toEqual(['ws-a', 'ws-b', 'ws-c']);
 
     const byWs = groupWorkspacesByWindow(sampleWindows, 'hive');
     expect(byWs).toHaveLength(1);
     expect(byWs[0].workspaces.map((w) => w.id)).toEqual(['ws-c']);
 
-    // Matching the window name keeps all of that window's workspaces visible.
+    // Multi-window: matching an explicit window name keeps all of that window's workspaces visible.
     const byWin = groupWorkspacesByWindow(sampleWindows, 'main');
     expect(byWin).toHaveLength(1);
     expect(byWin[0].workspaces.map((w) => w.id)).toEqual(['ws-a', 'ws-b', 'ws-c']);
 
+    // Multi-window unnamed window: searching its active workspace does NOT leak siblings.
+    const byActiveWs = groupWorkspacesByWindow(sampleWindows, 'docs');
+    expect(byActiveWs).toHaveLength(1);
+    expect(byActiveWs[0].workspaces.map((w) => w.id)).toEqual(['ws-e']);
+
+    // Single-window: searching the hidden window name or active workspace still filters strictly by workspace name.
+    const singleNamed = [win('w1', 'maiTerm', [
+      { id: 'ws-a', name: 'maiTerm' },
+      { id: 'ws-b', name: 'Other' },
+    ], 'maiTerm')];
+    const singleFiltered = groupWorkspacesByWindow(singleNamed, 'maiterm');
+    expect(singleFiltered).toHaveLength(1);
+    expect(singleFiltered[0].workspaces.map((w) => w.id)).toEqual(['ws-a']);
+
     expect(groupWorkspacesByWindow(sampleWindows, 'nonexistent')).toEqual([]);
   });
 
-  it('builds selected chips, disambiguating duplicate names across windows and surfacing removed ids', () => {
+  it('builds selected chips, disambiguating duplicate names even across two unnamed windows on the same active workspace', () => {
     const chips = selectedWorkspaceChips(['ws-a', 'ws-b', 'ws-d', 'ws-gone', 'ws-a'], sampleWindows);
     expect(chips).toEqual([
       { id: 'ws-a', label: 'maiTerm', missing: false, hive: false },
       { id: 'ws-b', label: 'Default (Main)', missing: false, hive: false },
-      { id: 'ws-d', label: 'Default (Docs)', missing: false, hive: false },
+      { id: 'ws-d', label: 'Default (Window 2 — Docs)', missing: false, hive: false },
       { id: 'ws-gone', label: 'Removed workspace', missing: true, hive: false },
+    ]);
+
+    const twoUnnamed = [
+      win('u1', null, [{ id: 'a', name: 'Default' }], 'Default'),
+      win('u2', null, [{ id: 'b', name: 'Default' }], 'Default'),
+    ];
+    expect(selectedWorkspaceChips(['a', 'b'], twoUnnamed).map((c) => c.label)).toEqual([
+      'Default (Window 1 — Default)',
+      'Default (Window 2 — Default)',
     ]);
   });
 

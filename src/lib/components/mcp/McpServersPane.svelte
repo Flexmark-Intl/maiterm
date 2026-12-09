@@ -178,7 +178,8 @@
   }
 
   const totalWorkspaces = $derived(windows.reduce((n, w) => n + w.workspaces.length, 0));
-  const filteredGroups = $derived(groupWorkspacesByWindow(windows, scopeQuery));
+  const activeScopeQuery = $derived(totalWorkspaces > 6 ? scopeQuery : '');
+  const filteredGroups = $derived(groupWorkspacesByWindow(windows, activeScopeQuery));
   const showWindowHeaders = $derived(windows.length > 1);
 
   function toggleScopePanel(serverId: string) {
@@ -384,7 +385,11 @@
                               type="checkbox"
                               {checked}
                               disabled={busyId === s.id}
-                              onchange={() => setScope(s, toggleWorkspaceId(s.workspaces, ws.id))}
+                              onchange={(e) => {
+                                // Keep DOM checkbox synced with authoritative `s.workspaces` if the IPC fails.
+                                e.currentTarget.checked = checked;
+                                setScope(s, toggleWorkspaceId(s.workspaces, ws.id));
+                              }}
                             />
                             <span class="ws-name">{ws.name}</span>
                             {#if ws.hive}<span class="ws-badge">Hive</span>{/if}
@@ -423,7 +428,14 @@
               </p>
               <div class="card-actions">
                 <Button variant="primary" disabled={busyId === s.id}
-                  onclick={() => act(s, async () => { await commands.mcpServerRemove(s.id); confirmRemove = null; })}>Remove</Button>
+                  onclick={() => act(s, async () => {
+                    await commands.mcpServerRemove(s.id);
+                    confirmRemove = null;
+                    if (scopeFor === s.id) {
+                      scopeFor = null;
+                      scopeQuery = '';
+                    }
+                  })}>Remove</Button>
                 <Button variant="ghost" onclick={() => (confirmRemove = null)}>Cancel</Button>
               </div>
             </div>

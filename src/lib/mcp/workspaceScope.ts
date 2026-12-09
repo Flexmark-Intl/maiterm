@@ -26,12 +26,14 @@ export interface SelectedWorkspaceChip {
   hive: boolean;
 }
 
-export function windowDisplayName(w: MoveTargetWindow): string {
+/** What a window is called in headers and duplicate-name badges: its explicit name, else
+ *  `Window N — <active>` (matching `windowMove.ts`) so two unnamed windows on same-named
+ *  workspaces stay distinct. */
+export function windowDisplayName(w: MoveTargetWindow, index = 0): string {
   const named = w.name?.trim();
   if (named) return named;
   const active = w.active_workspace_name?.trim();
-  if (active) return active;
-  return 'Window';
+  return active ? `Window ${index + 1} — ${active}` : `Window ${index + 1}`;
 }
 
 /** Count how many times each workspace name appears across all windows, so chips and summaries
@@ -49,8 +51,9 @@ function workspaceNameCounts(windows: MoveTargetWindow[]): Map<string, number> {
 
 function indexWorkspaces(windows: MoveTargetWindow[]): Map<string, WorkspaceOption> {
   const map = new Map<string, WorkspaceOption>();
-  for (const w of windows) {
-    const windowLabel = windowDisplayName(w);
+  for (let i = 0; i < windows.length; i++) {
+    const w = windows[i];
+    const windowLabel = windowDisplayName(w, i);
     for (const ws of w.workspaces) {
       map.set(ws.id, {
         id: ws.id,
@@ -71,13 +74,20 @@ function displayLabel(opt: WorkspaceOption, nameCounts: Map<string, number>, mul
   return opt.name;
 }
 
-/** Group workspaces by window and filter by `query` (matches workspace name or window name). */
+/** Group workspaces by window and filter by `query`.
+ *
+ *  Matches workspace names always; when multiple windows are shown (`windows.length > 1`),
+ *  also matches a window's explicit `name` (never its fallback `active_workspace_name`, so
+ *  searching for the active workspace never leaks every sibling in an unnamed window). */
 export function groupWorkspacesByWindow(windows: MoveTargetWindow[], query: string): WindowWorkspaceGroup[] {
   const q = query.trim().toLowerCase();
+  const multiWindow = windows.length > 1;
   const groups: WindowWorkspaceGroup[] = [];
-  for (const w of windows) {
-    const windowLabel = windowDisplayName(w);
-    const windowMatches = q.length > 0 && windowLabel.toLowerCase().includes(q);
+  for (let i = 0; i < windows.length; i++) {
+    const w = windows[i];
+    const windowLabel = windowDisplayName(w, i);
+    const explicitWindowName = w.name?.trim().toLowerCase() ?? '';
+    const windowMatches = multiWindow && q.length > 0 && explicitWindowName.length > 0 && explicitWindowName.includes(q);
     const items: WorkspaceOption[] = [];
     for (const ws of w.workspaces) {
       if (q.length === 0 || windowMatches || ws.name.toLowerCase().includes(q)) {
