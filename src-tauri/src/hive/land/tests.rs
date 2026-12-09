@@ -1473,7 +1473,7 @@ async fn a_denial_or_a_lapse_puts_the_worker_back_and_the_coordinator_is_told() 
     assert_eq!(r.phase, worker::PHASE_REPORTED);
     assert!(r.land.is_none());
     assert_eq!(rig.tips(&w), branch, "its branch as it was");
-    assert!(rig.told().last().unwrap().contains("The human denied it from their phone."), "{:?}", rig.told());
+    assert!(rig.told().last().unwrap().contains("The human denied it from maiLink."), "{:?}", rig.told());
     let noted = rig.seen.lock().unwrap().verbs.iter().any(|(v, a)| v == crate::hive::rpc::VERB_TASK && a["note"].as_str().is_some_and(|n| n.contains("Land refused: The human denied it")));
     assert!(noted, "the task gets a note");
     assert!(approval::closed(&rig.ctx(), &rig.caller, &d, "denied").await.is_none(), "once");

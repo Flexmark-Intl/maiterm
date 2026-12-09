@@ -1948,7 +1948,7 @@ async fn handle_send_files_to_phone(arguments: &Value, state: &Arc<AppState>) ->
     // a person, so a false "it's on your phone" is worse than a clear no.
     if !crate::mailink::is_designated(state, &tab_id) {
         return serde_json::json!({ "error":
-            "This tab is not available in maiLink, so there is no chat on the phone to send to. \
+            "This tab is not available in maiLink, so there is no chat there to send to. \
              The human can enable it from the tab's context menu." });
     }
 
@@ -1996,7 +1996,7 @@ async fn handle_send_files_to_phone(arguments: &Value, state: &Arc<AppState>) ->
                     }
                     if meta.len() > assets::MAX_FILE_BYTES {
                         return Err(format!(
-                            "{} — over the {} limit for a file sent to a phone",
+                            "{} — over the {} limit for a file sent to maiLink",
                             assets::human_bytes(meta.len()),
                             assets::human_bytes(assets::MAX_FILE_BYTES)
                         ));
@@ -2061,10 +2061,10 @@ async fn handle_send_files_to_phone(arguments: &Value, state: &Arc<AppState>) ->
         "note": if sent == 0 {
             "Nothing was sent.".to_string()
         } else if state.app_data.read().preferences.mailink_devices.is_empty() {
-            "Stored, but no phone is paired with maiLink yet — they will appear once one is."
+            "Stored, but no device is paired with maiLink yet — they will appear once one is."
                 .to_string()
         } else {
-            "On the phone these appear in this chat and in its Files list.".to_string()
+            "In maiLink these appear in this chat and in its Files list.".to_string()
         },
     })
 }
@@ -2485,7 +2485,7 @@ async fn handle_bind_comms_thread(
     result["posting_needs_approval"] = Value::Bool(needs_approval);
     if needs_approval {
         result["posting_note"] = Value::String(
-            "You can read this thread and @mentions of the bot reach you, but posting here is your human's call: your first postCommsReply on it files a request they approve on a card in maiTerm or on their phone, and posts once they do. After that approval you post here without asking. Write that first post as the one you mean to send.".to_string(),
+            "You can read this thread and @mentions of the bot reach you, but posting here is your human's call: your first postCommsReply on it files a request they approve on a card in maiTerm or in maiLink, and posts once they do. After that approval you post here without asking. Write that first post as the one you mean to send.".to_string(),
         );
     }
     if refreshed {
@@ -3101,7 +3101,7 @@ async fn file_comms_post(
             "status": "awaiting_approval",
             "request_id": r.id,
             "summary": r.summary,
-            "note": "Nothing is posted yet. Your human approves or denies this on a card in maiTerm or on their phone, and you will be told the outcome in this tab (with the post's root_id and permalink once it is posted); getRequestStatus reads it meanwhile. Do not ask them to approve it in chat: only the card counts.",
+            "note": "Nothing is posted yet. Your human approves or denies this on a card in maiTerm or in maiLink, and you will be told the outcome in this tab (with the post's root_id and permalink once it is posted); getRequestStatus reads it meanwhile. Do not ask them to approve it in chat: only the card counts.",
         }),
         Err(e) => serde_json::json!({ "error": e }),
     }

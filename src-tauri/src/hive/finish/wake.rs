@@ -96,7 +96,7 @@ pub(super) fn route(c: Option<Caller>, files_empty: bool) -> Route {
 /// with their line breaks kept, so only maiTerm opens a `[maiTerm]` line.
 pub fn wake_text(done_since: Option<i64>, by: &str, text: &str) -> String {
     let since = done_since.map(|ms| format!(", which was Done since {}", super::super::autonomy::local_when(ms))).unwrap_or_else(|| ", which was Done".to_string());
-    let from = if by == BY_PHONE { " (from their phone)" } else { "" };
+    let from = if by == BY_PHONE { " (from maiLink)" } else { "" };
     format!("[maiTerm] Your human has woken this Hive{since}. Their message{from}:\n\n{}", frame_escape(text))
 }
 

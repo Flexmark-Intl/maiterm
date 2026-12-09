@@ -326,7 +326,7 @@ async fn the_card_is_maiterms_words_and_the_agents_why_is_only_a_quoted_reason()
          credits). Set up\u{2026}"
     );
     assert!(req.effects[0].starts_with("Approving opens ElevenLabs\u{2019}s setup sheet in this Hive\u{2019}s window on the Mac: you sign in with ElevenLabs"), "{:?}", req.effects);
-    assert_eq!(req.effects[1], "Approved from your phone, it waits for you at the Mac.");
+    assert_eq!(req.effects[1], "Approved from maiLink, it waits for you at the Mac.");
     assert!(req.effects[2].starts_with("Once it works, maiTerm adds it to this Hive\u{2019}s tools"), "{:?}", req.effects);
     // The why: one line, no frame of its own, no line opening as maiTerm's.
     let reason = req.reason.clone().unwrap();
@@ -360,11 +360,11 @@ fn a_card_names_the_hosts_it_brings_and_what_the_phone_can_start() {
     let with = card("Make it", &hive, "finish", &finish, &here(true), &[]).unwrap();
     assert_eq!(with.provider_id, "homebrew-kit");
     assert!(with.effects[0].contains("maiTerm runs `brew install ffmpeg imagemagick sox whisper-cpp` in a terminal tab"), "{:?}", with.effects);
-    assert_eq!(with.effects[1], "Approved from your phone, the install starts on the Mac at once.");
+    assert_eq!(with.effects[1], "Approved from maiLink, the install starts on the Mac at once.");
     assert!(with.hosts.is_empty() && with.summary.contains("(free)"));
     let without = card("Make it", &hive, "finish", &finish, &here(false), &[]).unwrap();
     assert!(without.effects[0].contains("Homebrew\u{2019}s own installer runs first and asks for your password"), "{:?}", without.effects);
-    assert_eq!(without.effects[1], "Approved from your phone, it waits for you at the Mac.");
+    assert_eq!(without.effects[1], "Approved from maiLink, it waits for you at the Mac.");
     // Nothing recommendable: refused, not a card with no provider.
     let none = MediaRow { capability: "music".into(), covered_by: vec![], recommended: None, alternatives: vec![] };
     assert!(card("Make it", &hive, "music", &none, &here(true), &[]).unwrap_err().contains("no provider it can set up for music"));
@@ -382,14 +382,14 @@ fn a_stdio_providers_card_says_key_at_the_mac_what_runs_and_its_folder() {
     assert_eq!(c.provider_id, "meshy");
     assert!(c.hosts.is_empty(), "no sandbox host: its server runs outside every sandbox");
     let what = &c.effects[0];
-    assert!(what.contains("you paste a key from Meshy there (never on the phone)"), "{what}");
+    assert!(what.contains("you paste a key from Meshy there (never in maiLink)"), "{what}");
     assert!(what.contains("runs Meshy\u{2019}s local server (`npx -y @meshy-ai/meshy-mcp-server@0.6.7`) itself, outside every sandbox"), "{what}");
     assert!(what.contains("first start downloads the package"), "{what}");
-    assert_eq!(c.effects[1], "Approved from your phone, it waits for you at the Mac.");
+    assert_eq!(c.effects[1], "Approved from maiLink, it waits for you at the Mac.");
     assert!(c.effects[2].contains("the folder its server saves files in to this Hive\u{2019}s output folders") && c.effects[2].ends_with("Approving allows that folder."), "{:?}", c.effects);
     assert!(!crate::hive::media::install::phone_startable(media::provider("meshy").unwrap(), &here(true)));
     assert!(!crate::hive::media::install::phone_startable(media::provider("minimax").unwrap(), &here(true)));
-    assert_eq!(mac_reason(media::provider("meshy").unwrap(), &here(true)), "a key from Meshy is pasted at the Mac, never on the phone");
+    assert_eq!(mac_reason(media::provider("meshy").unwrap(), &here(true)), "a key from Meshy is pasted at the Mac, never in maiLink");
 }
 
 #[tokio::test]
@@ -403,7 +403,7 @@ async fn a_plugin_maiterm_cant_install_is_never_carded_as_an_install() {
     assert_eq!(c.provider_id, "remotion");
     assert!(!c.effects[0].contains("maiTerm installs"), "{:?}", c.effects);
     assert_eq!(c.effects[0], format!("Approving opens Remotion\u{2019}s setup sheet in this Hive\u{2019}s window on the Mac, where you install it by hand: {refused}"));
-    assert_eq!(c.effects[1], "Approved from your phone, it waits for you at the Mac.");
+    assert_eq!(c.effects[1], "Approved from maiLink, it waits for you at the Mac.");
 
     // From the phone nothing starts, and the outcome says why it waits.
     rig.win.st().install_ok = true;
@@ -485,7 +485,7 @@ async fn from_the_phone_only_a_brew_with_homebrew_or_a_plugin_starts_and_the_res
     let rig = Rig::new(&[]);
     let r = rig.request(args_for(&rig, "finish", "homebrew-kit"), "phone");
     let a = approved_in(&rig.ctx(), &rig.caller, &r, &here(true)).await;
-    assert!(a.ok && a.outcome.starts_with("Approved, waiting for the Mac: the install couldn\u{2019}t start from the phone (no window to open it in)."), "{}", a.outcome);
+    assert!(a.ok && a.outcome.starts_with("Approved, waiting for the Mac: the install couldn\u{2019}t start from maiLink (no window to open it in)."), "{}", a.outcome);
 }
 
 #[tokio::test]

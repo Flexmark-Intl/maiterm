@@ -2551,7 +2551,7 @@
       {:else if activeSection === 'mailink'}
         <h3 class="section-heading">maiLink Mobile Companion</h3>
         <p class="section-desc">
-          maiLink is a phone app that lets you answer your agents (approve a permission, reply to
+          maiLink is a phone and tablet app that lets you answer your agents (approve a permission, reply to
           a question, nudge one forward) and drive them — over your local network or a
           WireGuard tunnel, with no cloud in the data path. By default every agent tab is available;
           use “Tab availability” below to switch to opt-in, and each tab’s right-click menu to make
@@ -2562,7 +2562,7 @@
           <div>
             <label for="mailink-enabled">Enable maiLink bridge</label>
             <p class="setting-hint">
-              Starts the on-device LAN bridge that paired phones connect to. Off by default; no
+              Starts the on-device LAN bridge that paired devices connect to. Off by default; no
               device can connect until you enable it and pair one (below).
             </p>
           </div>
@@ -2583,7 +2583,7 @@
           <p class="section-desc">
             maiLink only ever surfaces agent tabs (Claude, Codex, …) — never plain shells. A tab
             whose agent has stopped (network drop, quit) stays available so you can auto-resume it
-            from your phone.
+            from maiLink.
           </p>
 
           <div class="setting" style="align-items: flex-start;">
@@ -2593,7 +2593,7 @@
                 On by default: every agent tab is available, except ones you mark “Make unavailable
                 in maiLink” from the tab’s right-click menu. Turn this off to make maiLink opt-in —
                 then only tabs (or whole workspaces) you explicitly mark “Make available in maiLink”
-                appear on your phone.
+                appear in maiLink.
               </p>
             </div>
             <button
@@ -2610,10 +2610,10 @@
 
           <h3 class="section-heading" style="margin-top: 20px;">Doorbell (push wake)</h3>
           <p class="section-desc">
-            When a designated chat needs you and no phone is actively connected, maiTerm sends a
-            <em>content-free</em> wake to your paired phones — only the tab name and kind travel,
-            never terminal content. The phone wakes and pulls the real content over your
-            LAN/WireGuard link. This works automatically once you pair a phone and allow its
+            When a designated chat needs you and no device is actively connected, maiTerm sends a
+            <em>content-free</em> wake to your paired devices — only the tab name and kind travel,
+            never terminal content. The device wakes and pulls the real content over your
+            LAN/WireGuard link. This works automatically once you pair a device and allow its
             notifications; there’s nothing to configure.
           </p>
 
@@ -2629,14 +2629,14 @@
             />
             <p class="setting-hint">
               Leave empty to use the built-in shared relay. Only set this if you self-host your own
-              push relay. No secret is needed here — each phone mints its own device capability when
+              push relay. No secret is needed here — each device mints its own capability when
               it pairs.
             </p>
           </div>
 
           <h3 class="section-heading" style="margin-top: 20px;">Paired devices</h3>
           <p class="section-desc">
-            Phones paired to this computer. Pairing shows a one-time QR the maiLink app scans; the
+            Phones and tablets paired to this computer. Pairing shows a one-time QR the maiLink app scans; the
             code expires in two minutes and works once. Revoke a device to stop it connecting and
             ringing.
           </p>
@@ -2671,7 +2671,7 @@
           </div>
 
           <button class="mailink-pair-btn" onclick={startPairing} disabled={pairingBusy}>
-            {pairingBusy ? 'Generating…' : 'Pair a phone'}
+            {pairingBusy ? 'Generating…' : 'Pair a device'}
           </button>
           {#if pairingError}
             <p class="setting-hint" style="color: var(--red, #f7768e);">{pairingError}</p>
@@ -3127,14 +3127,14 @@
     class="pairing-backdrop"
     role="dialog"
     aria-modal="true"
-    aria-label="Pair a phone"
+    aria-label="Pair a device"
     tabindex="-1"
     onclick={onPairingBackdropClick}
     onkeydown={onPairingKeydown}
   >
     <div class="pairing-modal">
       <h2 class="pairing-title">Scan with maiLink</h2>
-      <p class="pairing-sub">Open maiLink on your phone and scan this code to pair it with this computer.</p>
+      <p class="pairing-sub">Open maiLink on your phone or tablet and scan this code to pair it with this computer.</p>
 
       <div class="pairing-qr">
         <!-- eslint-disable-next-line svelte/no-at-html-tags -->

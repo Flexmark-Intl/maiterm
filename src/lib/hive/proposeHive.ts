@@ -147,10 +147,10 @@ export async function proposeHive(tab: Tab, args: Record<string, unknown>): Prom
         ? `${t.hiveName}, a Hive that already works in ${p.folders[0]}, is done or paused, so your human is offered this as ` +
           'its new goal rather than a second Hive on the same folder (they can still choose a new Hive). On the desktop, ' +
           'Open shows its New goal sheet filled in with your goal, brief and files, and nothing changes until they start it; ' +
-          'from their phone, Approve starts it as the card shows. Its settings (workers at once, models) stay as they are.'
-        : 'Your human sees a card naming you, in maiTerm and on their phone. On the desktop, Open makes a new workspace with ' +
+          'from maiLink, Approve starts it as the card shows. Its settings (workers at once, models) stay as they are.'
+        : 'Your human sees a card naming you, in maiTerm and in maiLink. On the desktop, Open makes a new workspace with ' +
           'the Create sheet filled in from this, which they can change, and nothing is created until they press Create; from ' +
-          "their phone, Approve creates it as the card shows, with their Hive defaults. The Hive's coordinator starts on its " +
+          "maiLink, Approve creates it as the card shows, with their Hive defaults. The Hive's coordinator starts on its " +
           'own and reads the brief and files.') +
       " You are told when they answer. Calling again replaces this proposal. Don't ask them to approve it in chat: only the card counts.",
     name: p.name,

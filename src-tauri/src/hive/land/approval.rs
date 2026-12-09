@@ -261,7 +261,7 @@ pub(crate) async fn await_human<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller
         "request": id,
         "why": why,
         "result": format!("Worker {label}'s land {} waits for the human's approval: {what}. Nothing has landed.", land.id),
-        "note": "The card is in their Decisions, in the worker's column and on their phone; don't ask them yourself. The result arrives \
+        "note": "The card is in their Decisions, in the worker's column and in maiLink; don't ask them yourself. The result arrives \
                  as ⟦HIVE LAND⟧ once they answer. A denial, or no answer within 24 hours, puts the worker back in Reported.",
     }))
 }
@@ -278,7 +278,7 @@ pub(crate) struct Decision {
 
 impl Decision {
     pub(crate) fn where_from(&self) -> &'static str {
-        if self.by == "phone" { " from their phone" } else { "" }
+        if self.by == "phone" { " from maiLink" } else { "" }
     }
 }
 

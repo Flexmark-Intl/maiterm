@@ -533,7 +533,7 @@ pub const DONE_TOOLS: [&str; 4] = ["hiveListWorkers", "hivePrecedents", "hiveSet
 
 /// What a Done Hive's queen is told wakes it. Her terminal is not a wake (docs/hive.md §11.4): the
 /// human typing there is told nothing else, so she has to send them to the message box.
-pub const DONE_WAKE_HINT: &str = "Your human wakes it from the Hive's message box or their phone; a message typed in \
+pub const DONE_WAKE_HINT: &str = "Your human wakes it from the Hive's message box or maiLink; a message typed in \
                                   your terminal doesn't, so if they wrote to you there, ask them to send it from the message box.";
 
 /// Why `tool` is refused in `hive` now, if it is: a Done Hive does nothing until a message from

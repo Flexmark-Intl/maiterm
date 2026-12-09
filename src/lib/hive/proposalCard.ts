@@ -145,7 +145,7 @@ export function proposalEffects(p: HiveProposal, plan: ProposalPlan): string[] {
       ...(p.coordinatorModel || p.coordinatorEffort || p.tools?.length || p.workerHosts?.length || p.workerSockets?.length
         ? ['The queen’s model, tools, hosts or sockets the agent suggested are not applied either: change them in the Hive’s settings.']
         : []),
-      'From the phone, Approve starts it as shown. On the desktop, Open shows it in the New goal sheet to change first.',
+      'From maiLink, Approve starts it as shown. On the desktop, Open shows it in the New goal sheet to change first.',
     ];
   }
   const trustUnder = plan.trustAccount ? ` under “${plan.trustAccount}”` : '';
@@ -174,14 +174,14 @@ export function proposalEffects(p: HiveProposal, plan: ProposalPlan): string[] {
       : []),
     ...((p.workerHosts ?? []).length ? [`Workers may also reach: ${(p.workerHosts ?? []).join(', ')}. Every worker’s sandbox lets it connect there, beyond the package registries.`] : []),
     ...((p.workerSockets ?? []).length ? [`Workers may also connect to: ${(p.workerSockets ?? []).join(', ')}, a local database’s socket${(p.workerSockets ?? []).length === 1 ? '' : 's'}.`] : []),
-    ...(p.media?.length ? [`Media the agent expects to need: ${listed(plan.mediaLabels?.length === p.media.length ? plan.mediaLabels : p.media)}. Approving from the phone sets none up; on the desktop the Create sheet opens “What it can make” and tags them “Asked for”.`] : []),
+    ...(p.media?.length ? [`Media the agent expects to need: ${listed(plan.mediaLabels?.length === p.media.length ? plan.mediaLabels : p.media)}. Approving from maiLink sets none up; on the desktop the Create sheet opens “What it can make” and tags them “Asked for”.`] : []),
     `Budget $${(plan.budgetCents / 100).toFixed(plan.budgetCents % 100 ? 2 : 0)}. Work lands on Base${plan.pushAfterLand ? ' and is pushed' : ', not pushed'}.`,
     ...files,
     ...(plan.rules.trim() ? ['Rules for every agent: your default rules.'] : []),
     `On your phone: ${PHONE[plan.phone]}. Nothing in its stack yet.`,
     plan.parentWorkspaceName
-      ? `From the phone, Approve creates it as shown, in a new workspace under “${plan.parentWorkspaceName}” that the desktop switches to. On the desktop, Open shows it in the Create sheet to change first.`
-      : 'From the phone, Approve creates it as shown, in a new workspace the desktop switches to. On the desktop, Open shows it in the Create sheet to change first.',
+      ? `From maiLink, Approve creates it as shown, in a new workspace under “${plan.parentWorkspaceName}” that the desktop switches to. On the desktop, Open shows it in the Create sheet to change first.`
+      : 'From maiLink, Approve creates it as shown, in a new workspace the desktop switches to. On the desktop, Open shows it in the Create sheet to change first.',
   ];
 }
 

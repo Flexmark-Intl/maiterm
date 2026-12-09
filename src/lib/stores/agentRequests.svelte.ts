@@ -641,7 +641,7 @@ async function addMcpServer(a: { tabId?: string; url?: string; name?: string; re
   const shown = shownName;
   const signIn =
     probe.auth === 'oauth'
-      ? `It needs you to sign in with ${issuerHost}. Approving here opens that in your browser; approving from your phone leaves it waiting in Preferences → MCP servers on this computer.`
+      ? `It needs you to sign in with ${issuerHost}. Approving here opens that in your browser; approving from maiLink leaves it waiting in Preferences → MCP servers on this computer.`
       : probe.auth === 'token'
         ? 'It needs a token from the service, which you paste in Preferences → MCP servers. Until then its tools fail.'
         : 'It needs no sign-in.';
@@ -925,7 +925,7 @@ async function onSettled(r: AgentRequest) {
   if (r.kind === 'restart' && r.status === 'done') return;
   // So is a reload of the window the asker is in.
   if (r.kind === 'window_reload' && r.status === 'done' && r.args.window === r.window_label) return;
-  const by = r.decided_by === 'phone' ? ' (from their phone)' : '';
+  const by = r.decided_by === 'phone' ? ' (from maiLink)' : '';
   const text =
     r.status === 'done'
       ? `[maiTerm] The human approved your request${by} — ${r.summary} — and it is done: ${r.outcome ?? ''}.`

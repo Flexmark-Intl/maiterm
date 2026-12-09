@@ -642,7 +642,7 @@ mod tests {
         let claims = coordinator_claims(&Hive::default(), &paths, "kick".into(), || board(Vec::new(), None), 0);
         assert_eq!(claims.iter().map(|c| c.kind).collect::<Vec<_>>(), vec![KIND_DIGEST, KIND_WAKE]);
         let w = &claims[1].text;
-        assert!(w.starts_with("[maiTerm] Your human has woken this Hive, which was Done since ") && w.contains("Their message (from their phone):\n\n"), "{w}");
+        assert!(w.starts_with("[maiTerm] Your human has woken this Hive, which was Done since ") && w.contains("Their message (from maiLink):\n\n"), "{w}");
         assert!(!w.contains('⟦') && !w.contains('⟧'), "{w}");
         assert_eq!(w.lines().filter(|l| l.trim_start().to_ascii_lowercase().starts_with("[maiterm]")).count(), 1, "only maiTerm's own line: {w}");
         // Another start while this one is in flight claims nothing of it.

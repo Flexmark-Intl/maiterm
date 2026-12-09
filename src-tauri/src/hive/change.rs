@@ -358,7 +358,7 @@ pub fn check_core(hive: &Hive, c: &SettingsChange, by: By, remote_hosts: &[Strin
     if let Some(v) = c.workers_on_phone {
         if v != hive.settings.workers_on_phone {
             out.workers_on_phone = Some(v);
-            lines.push(format!("On the phone: {} (workers started from now on)", if v { "the queen and its workers" } else { "the queen only" }));
+            lines.push(format!("In maiLink: {} (workers started from now on)", if v { "the queen and its workers" } else { "the queen only" }));
         }
     }
 
@@ -813,7 +813,7 @@ fn more_properties() -> serde_json::Map<String, Value> {
         "add_generator_hosts": { "type": "array", "items": { "type": "string" }, "description": "Hosts paid generators reach, for media workers" },
         "add_output_folders": { "type": "array", "items": { "type": "string" }, "description": "Absolute folders galleryAdd may file from" },
         "push_after_land": { "type": "boolean", "description": "maiTerm pushes each land to its remote" },
-        "workers_on_phone": { "type": "boolean", "description": "Workers are chats on your human's phone too" },
+        "workers_on_phone": { "type": "boolean", "description": "Workers are chats in your human's maiLink too" },
         "budget_usd": { "type": "number", "minimum": 0, "description": "The generation budget in dollars; a raise always goes on a card" },
         "prompt_timeout_minutes": { "type": "integer", "minimum": 1, "maximum": 60, "description": "How long you have to answer a worker's prompt before your human is told" },
         "daily_digest": { "type": "boolean" },

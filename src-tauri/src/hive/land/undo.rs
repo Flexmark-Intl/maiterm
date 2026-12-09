@@ -843,7 +843,7 @@ async fn await_human<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, mut u: Un
             u.undoes,
             driver::files_line(&u.config_hits)
         ),
-        "note": "The card is in their Decisions and on their phone; don't ask them yourself. The result arrives as ⟦HIVE UNDO⟧ once \
+        "note": "The card is in their Decisions and in maiLink; don't ask them yourself. The result arrives as ⟦HIVE UNDO⟧ once \
                  they answer; a denial, or no answer within 24 hours, leaves the land as it is.",
     }))
 }
@@ -885,7 +885,7 @@ pub(crate) async fn approved<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d
         Outcome::Gone => (false, "the undo isn't there to carry out any more".to_string()),
     };
     ctx.window.settle_request(&d.id, ok, outcome);
-    let from = if d.by == "phone" { " from their phone" } else { "" };
+    let from = if d.by == "phone" { " from maiLink" } else { "" };
     let rest = match &out {
         Outcome::Checking(_) => Some("Its land check runs now; the result follows as ⟦HIVE UNDO⟧.".to_string()),
         Outcome::Refused(e) => Some(e.clone()),
@@ -907,7 +907,7 @@ pub(crate) async fn closed<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d: 
         return None;
     }
     let why = match status {
-        "denied" => format!("the human denied it{}", if d.by == "phone" { " from their phone" } else { "" }),
+        "denied" => format!("the human denied it{}", if d.by == "phone" { " from maiLink" } else { "" }),
         "expired" => "the human didn't answer its card within 24 hours, so it lapsed".to_string(),
         other => format!("its card ended without an approval ({other})"),
     };

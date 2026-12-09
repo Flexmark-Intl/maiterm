@@ -221,9 +221,9 @@
       </label>
 
       <div class="field">
-        <span class="label">On the phone</span>
+        <span class="label">In maiLink</span>
         {#if offPhone}
-          <span class="note">Kept off when the Hive was made: no agent of this Hive is a chat on the phone.</span>
+          <span class="note">Kept off when the Hive was made: no agent of this Hive is a chat in maiLink.</span>
         {:else}
           <label class="check"><input type="radio" name="phone" value="coordinator" bind:group={phone} /><span>The queen only</span></label>
           <label class="check"><input type="radio" name="phone" value="all" bind:group={phone} /><span>The queen and its workers</span></label>

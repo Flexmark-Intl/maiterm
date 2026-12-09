@@ -63,7 +63,7 @@ pub fn tool_definition(tab_id: &Value) -> Value {
         "description": format!(
             "Ask your human for a media capability this Hive lacks (a worker reported a tool missing, or the plan needs one). \
              maiTerm files a card in its own words naming the provider it recommends for this Mac and what that spends; your why \
-             is quoted on it. Approving opens the setup sheet on the Mac. Approved from the phone, a Homebrew or plugin install \
+             is quoted on it. Approving opens the setup sheet on the Mac. Approved from maiLink, a Homebrew or plugin install \
              starts at once only when maiTerm can install that provider there; anything else (a sign-in, a key, an install \
              maiTerm can\u{2019}t do) waits for your human at the Mac, and the card says which. Once the capability works, maiTerm adds it to this \
              Hive\u{2019}s tools and tells you: workers launched from then on have it, running ones don\u{2019}t. Refused for a \
@@ -183,7 +183,7 @@ fn what_setup_does(p: &Provider, here: &Here) -> String {
     }
     let how = match route.map(|r| (r.kind.as_str(), r.auth.as_str())) {
         Some(("remote_mcp", "token")) => format!(
-            "you paste a key from {name} there (never on the phone); maiTerm keeps it in the keychain and serves {name} through its \
+            "you paste a key from {name} there (never in maiLink); maiTerm keeps it in the keychain and serves {name} through its \
              MCP proxy to this Hive\u{2019}s workspace only"
         ),
         Some(("remote_mcp", _)) => {
@@ -192,7 +192,7 @@ fn what_setup_does(p: &Provider, here: &Here) -> String {
         Some(("stdio_mcp", _)) => {
             let shown = route.and_then(|r| r.stdio_spec()).map(|s| std::iter::once(s.command).chain(s.args).collect::<Vec<_>>().join(" ")).unwrap_or_default();
             format!(
-                "you paste a key from {name} there (never on the phone); maiTerm keeps it in the keychain and runs {name}\u{2019}s local \
+                "you paste a key from {name} there (never in maiLink); maiTerm keeps it in the keychain and runs {name}\u{2019}s local \
                  server (`{}`) itself, outside every sandbox, serving it through its MCP proxy to this Hive\u{2019}s workspace only. Its \
                  first start downloads the package, which can take a minute or more",
                 one_line(&shown, 200)
@@ -242,9 +242,9 @@ pub fn card(hive_name: &str, hive: &Hive, cap: &str, row: &MediaRow, here: &Here
     );
     let mut effects = vec![what_setup_does(p, here)];
     effects.push(if phone_startable(p, here) {
-        "Approved from your phone, the install starts on the Mac at once.".to_string()
+        "Approved from maiLink, the install starts on the Mac at once.".to_string()
     } else {
-        "Approved from your phone, it waits for you at the Mac.".to_string()
+        "Approved from maiLink, it waits for you at the Mac.".to_string()
     });
     let hosts = card_hosts(p, hive, remote_hosts);
     let plugin = p.routes.iter().all(|r| r.kind == "plugin");
@@ -597,7 +597,7 @@ fn mac_reason(p: &Provider, here: &Here) -> String {
     }
     let route = p.mcp_route().or_else(|| p.routes.first());
     match route.map(|r| (r.kind.as_str(), r.auth.as_str())) {
-        Some(("remote_mcp" | "stdio_mcp", "token")) => format!("a key from {} is pasted at the Mac, never on the phone", p.name),
+        Some(("remote_mcp" | "stdio_mcp", "token")) => format!("a key from {} is pasted at the Mac, never in maiLink", p.name),
         Some(("remote_mcp", _)) => format!("signing in to {} happens in a browser at the Mac", p.name),
         Some(("brew", _)) if here.brew.is_none() => "Homebrew\u{2019}s installer asks for your password at the Mac".to_string(),
         _ => format!("{}\u{2019}s setup steps are done at the Mac", p.name),
@@ -653,7 +653,7 @@ pub(crate) async fn approved_in<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller
         (false, _, _) => format!("Approved: {}\u{2019}s setup sheet is open in the Hive\u{2019}s window. {joins}", p.name),
         (true, _, Some(s)) => format!("Approved: {} is installing in a tab on the Mac (`{}`). {joins}", p.name, one_line(&s.command_shown, 200)),
         (true, Some(Err(e)), None) => {
-            format!("Approved, waiting for the Mac: the install couldn\u{2019}t start from the phone ({}). {}\u{2019}s setup sheet is open there.", one_line(e, 200), p.name)
+            format!("Approved, waiting for the Mac: the install couldn\u{2019}t start from maiLink ({}). {}\u{2019}s setup sheet is open there.", one_line(e, 200), p.name)
         }
         (true, _, None) => format!("Approved, waiting for the Mac: {}. Its setup sheet is open there.", mac_reason(p, here)),
     };

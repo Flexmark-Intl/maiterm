@@ -1140,8 +1140,8 @@ pub fn finish_tool_definition(tab_id: &Value) -> Value {
              file on its landing target, named by its path in the folder, not your read copy; in a plain folder or the \
              gallery's stored assets, a file on disk; never under .git) and gallery assets. A worker's own report is no receipt. maiTerm adds what landed, the final assets, the spend and \
              what you decided alone, shows your human the report, stops the stack services this Hive started, cancels every \
-             Hive tab's follow-ups and keeps your session open. Your human wakes the Hive from its message box or their \
-             phone; a message typed in your terminal doesn't. \
+             Hive tab's follow-ups and keeps your session open. Your human wakes the Hive from its message box or \
+             maiLink; a message typed in your terminal doesn't. \
              summary at most {MAX_SUMMARY} characters, how {MAX_HOW}, {MAX_RECEIPTS} receipts per criterion."
         ),
         "inputSchema": {
@@ -1255,7 +1255,7 @@ pub(crate) async fn finish_tool<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller
         "done": true,
         "finish": record.id,
         "stack": stack,
-        "note": "Your session stays open. Until your human wakes this Hive, the Hive tools that change anything refuse, and nothing you do here is part of its record. A message from the Hive's message box or their phone wakes this Hive; one typed in your terminal doesn't, so if they write to you there, ask them to send it from the message box.",
+        "note": "Your session stays open. Until your human wakes this Hive, the Hive tools that change anything refuse, and nothing you do here is part of its record. A message from the Hive's message box or maiLink wakes this Hive; one typed in your terminal doesn't, so if they write to you there, ask them to send it from the message box.",
     }))
 }
 

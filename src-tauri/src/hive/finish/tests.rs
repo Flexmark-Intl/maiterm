@@ -1165,7 +1165,7 @@ async fn a_wake_from_the_phone_tells_the_coordinator_where_it_came_from() {
     assert_eq!(w.msg_ids, vec!["hw-1".to_string(), "hw-2".to_string()]);
     assert_eq!(w.by, BY_PHONE);
     let text = wake_text(w.done_since, &w.by, &w.text);
-    assert!(text.contains("Their message (from their phone):\n\nAdd a dark mode too.\n\nAnd a logo."), "{text}");
+    assert!(text.contains("Their message (from maiLink):\n\nAdd a dark mode too.\n\nAnd a logo."), "{text}");
     assert!(done_coordinator(&rig.data.read(), "coord").is_none(), "active again");
 }
 

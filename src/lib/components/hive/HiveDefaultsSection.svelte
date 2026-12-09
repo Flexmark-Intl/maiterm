@@ -153,7 +153,7 @@
 
   <div class="row">
     <div class="copy">
-      <label for="hive-def-phone" class="label">Chats on your phone</label>
+      <label for="hive-def-phone" class="label">Chats in maiLink</label>
       <p class="hint">Which of a Hive's agents are chats in maiLink.</p>
     </div>
     <select id="hive-def-phone" value={start.phone} onchange={(e) => void save({ phone: e.currentTarget.value })}>

@@ -217,7 +217,7 @@ pub fn store_batch(
             failed.push((
                 file.name.clone(),
                 format!(
-                    "{} — over the {} limit for a file sent to a phone",
+                    "{} — over the {} limit for a file sent to maiLink",
                     human_bytes(len),
                     human_bytes(MAX_FILE_BYTES)
                 ),

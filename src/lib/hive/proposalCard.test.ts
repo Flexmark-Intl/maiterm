@@ -52,7 +52,7 @@ describe('a proposal card', () => {
   it('names the media the agent expects to need, and says the phone sets none up', () => {
     expect(proposalEffects(proposal, plan).some((l) => l.startsWith('Media the agent expects'))).toBe(false);
     const fx = proposalEffects({ ...proposal, media: ['video', 'finish'] }, { ...plan, mediaLabels: ['Video', 'Finishing'] });
-    expect(fx.find((l) => l.startsWith('Media the agent expects to need: Video, Finishing.'))).toContain('Approving from the phone sets none up');
+    expect(fx.find((l) => l.startsWith('Media the agent expects to need: Video, Finishing.'))).toContain('Approving from maiLink sets none up');
   });
 
   it('falls back to the ids when the labels are missing or do not match the list', () => {

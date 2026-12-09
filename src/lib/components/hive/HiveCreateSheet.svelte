@@ -1030,7 +1030,7 @@
             </label>
           {/if}
           <fieldset class="field">
-            <legend class="label">Chats on your phone</legend>
+            <legend class="label">Chats in maiLink</legend>
             <label class="choice"><input type="radio" name="hive-phone" value="coordinator" bind:group={phone} /><span><b>The queen only</b><span class="hint">It speaks for its workers.</span></span></label>
             <label class="choice"><input type="radio" name="hive-phone" value="all" bind:group={phone} /><span><b>The queen and its workers</b></span></label>
             <label class="choice"><input type="radio" name="hive-phone" value="none" bind:group={phone} /><span><b>Nobody</b><span class="hint">No agent of this Hive is a chat in maiLink. Can't be changed later.</span></span></label>
@@ -1072,7 +1072,7 @@
             {#if savedDefaults}
               <span class="hint">Saved. New Hives start from these tools and crew choices.</span>
             {:else}
-              <Tooltip text="Your tool picks, models, workers at once, budget, push after land and phone choice become the starting point for new Hives (Preferences → Hive).">
+              <Tooltip text="Your tool picks, models, workers at once, budget, push after land and maiLink choice become the starting point for new Hives (Preferences → Hive).">
                 <button type="button" class="link" disabled={!!validateCap({ cap: Number(cap) })} onclick={() => void saveAsDefaults()}>Save as my defaults</button>
               </Tooltip>
             {/if}
@@ -1159,7 +1159,7 @@
               {pickedWords.length ? `It can make things with ${pickedWords.join(', ')}` : 'No extra tools'}, with
               a ${budget} budget for paid generation.
               {stackRows.length ? `Its stack: ${stackRows.map((r) => r.name).join(', ')}.` : 'It has no stack services.'}
-              On your phone: {PHONE_TEXT[phone].toLowerCase()}.
+              In maiLink: {PHONE_TEXT[phone].toLowerCase()}.
             </p>
             <p>
               {#if brief.trim() || briefFiles.length}
