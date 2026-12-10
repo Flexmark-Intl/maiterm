@@ -1411,7 +1411,7 @@ async fn post_message(
     if body.has_attachments() {
         if !supports_attachments(runtime_for_tab(&s.app, &tab_id)) {
             return Ok(Json(json!({ "status": "unsupported", "reason": "unsupported_runtime",
-                "detail": "This agent can't accept images yet." })));
+                "detail": "This agent can't take attachments yet." })));
         }
         // 0.30: an image or a .log/.txt/.csv/.md file. Anything else is refused whole, before a
         // byte is staged, rather than saved as a .png.
@@ -1449,7 +1449,7 @@ async fn post_message(
             };
             let Some((host_key, ssh_args)) = tunnel else {
                 return Ok(Json(json!({ "status": "unsupported", "reason": "unsupported_ssh",
-                    "detail": "Images need the maiTerm SSH bridge, which isn't connected for this tab." })));
+                    "detail": "Attachments need the maiTerm SSH bridge, which isn't connected for this tab." })));
             };
             let mut paths = match stage_images_remote(&host_key, &ssh_args, &body.images).await {
                 Ok(paths) => paths,
@@ -1485,18 +1485,28 @@ async fn post_message(
         };
         // Used up here, typed or held: a send that typed nothing above left them for a retry.
         // None if another message took one meanwhile.
-        if !uploads::take(&tab_id, &body.uploads) {
+        let Some(taken) = uploads::take(&tab_id, &body.uploads) else {
             return Ok(Json(json!({ "status": "unsupported", "reason": "bad_upload",
                 "detail": "That file is no longer waiting to be sent: upload it again." })));
-        }
-        if body.submit && draft_hold::must_hold(&s.app, &tab_id) {
+        };
+        // Staging can take minutes (an upload's ssh copy), and a dialog may have opened since
+        // `ready_to_type` looked: typed into it, the CR would answer it. Held instead; the hold
+        // worker types only once no dialog is up.
+        let dialog = draft_hold::dialog_open(&s.app, &tab_id);
+        if body.submit && (dialog || draft_hold::must_hold(&s.app, &tab_id)) {
             let msg_id = draft_hold::new_msg_id();
-            draft_hold::hold(s.app.clone(), &tab_id, draft_hold::Held { msg_id: msg_id.clone(), paths, text: body.text.clone(), what: "phone message", desktop: false }, "draft");
-            return Ok(Json(held_reply(msg_id, woke)));
+            draft_hold::hold(s.app.clone(), &tab_id, draft_hold::Held { msg_id: msg_id.clone(), paths, text: body.text.clone(), what: "phone message", desktop: false }, if dialog { "dialog" } else { "draft" });
+            let mut reply = held_reply(msg_id, woke);
+            if dialog {
+                reply["detail"] = json!("Waiting until the question on the computer is answered.");
+            }
+            return Ok(Json(reply));
         }
-        inject_image_paths_and_text(&s.app, &pty, &paths, &body)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if let Err(e) = inject_image_paths_and_text(&s.app, &pty, &paths, &body).await {
+            log::warn!("[maiLink] typing a phone message with files into tab {tab_id} failed: {e:?}");
+            taken.restore();
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
         return Ok(Json(
             json!({ "status": "delivered", "msg_id": format!("m_{}", now_ms()), "woke": woke }),
         ));

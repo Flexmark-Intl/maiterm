@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -55,20 +56,42 @@ const UNSENT_TTL: Duration = Duration::from_secs(60 * 60);
 /// never limits how long a moving transfer may take.
 const IDLE_DEADLINE: Duration = Duration::from_secs(60);
 
-/// One copy of an upload on an ssh host: the remote path, or why it failed. Shared, so the copy
-/// started when the upload ended and the message waiting on it are the same copy.
-type RemoteCopy = Arc<OnceCell<Result<String, String>>>;
+/// One copy of an upload on an ssh host, set once it is there. Shared, so the copy started when
+/// the upload ended and the message waiting on it are the same copy. A failed copy leaves it
+/// empty, so the next send tries again (the upload stays valid for a retry).
+struct RemoteCopy {
+    done: Arc<OnceCell<String>>,
+    ssh_args: String,
+}
 
 struct Upload {
     tab_id: String,
     path: PathBuf,
     ext: &'static str,
+    /// When it ended, or last finished a copy: what the hour's expiry counts from.
     at: Instant,
     /// By the host's `host_key`.
     remote: HashMap<String, RemoteCopy>,
+    /// Copies running now. An upload a message is waiting on is never expired under it.
+    copying: usize,
+    /// Set when it is released or expired: a running copy stops and removes what it wrote.
+    cancelled: Arc<AtomicBool>,
 }
 
 static UPLOADS: LazyLock<Mutex<HashMap<String, Upload>>> = LazyLock::new(Default::default);
+
+/// Uploads still arriving, `(tab, bytes)` by id: counted against the per-chat cap and the free
+/// space, so parallel uploads can't each see room the others are about to take.
+static RECEIVING: LazyLock<Mutex<HashMap<String, (String, u64)>>> = LazyLock::new(Default::default);
+
+/// Releases an arriving upload's reservation however its handler ends.
+struct Receiving(String);
+
+impl Drop for Receiving {
+    fn drop(&mut self) {
+        RECEIVING.lock().remove(&self.0);
+    }
+}
 
 /// The extension to save a file under, or None when it is not audio or video from the list: the
 /// mime's, when it is one of ours, else the name's own extension (iOS reports `.mkv`, `.opus` and
@@ -163,17 +186,54 @@ fn free_space(dir: &Path) -> Option<u64> {
     (ok != 0).then_some(avail)
 }
 
-/// Delete what no message named in time.
+/// Delete what no message named in time. An upload with a copy running (a message waiting on it)
+/// is left alone; its clock restarts when the copy ends.
 fn sweep() {
-    let gone: Vec<PathBuf> = {
+    let gone: Vec<Upload> = {
         let mut map = UPLOADS.lock();
-        let stale: Vec<String> = map.iter().filter(|(_, u)| u.at.elapsed() > UNSENT_TTL).map(|(id, _)| id.clone()).collect();
-        stale.into_iter().filter_map(|id| map.remove(&id)).map(|u| u.path).collect()
+        let stale: Vec<String> = map.iter().filter(|(_, u)| u.copying == 0 && u.at.elapsed() > UNSENT_TTL).map(|(id, _)| id.clone()).collect();
+        stale.into_iter().filter_map(|id| map.remove(&id)).collect()
     };
-    for path in gone {
-        let _ = std::fs::remove_file(&path);
-        log::info!("[maiLink] unsent upload {} deleted after an hour", path.display());
+    for u in gone {
+        log::info!("[maiLink] unsent upload {} deleted after an hour", u.path.display());
+        discard(u);
     }
+}
+
+/// Delete an unsent upload: the file here, and any copy of it on an ssh host (a running copy
+/// stops and removes its own partial file).
+fn discard(u: Upload) {
+    u.cancelled.store(true, Ordering::Relaxed);
+    let _ = std::fs::remove_file(&u.path);
+    let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+    for (host_key, copy) in u.remote {
+        if let Some(remote) = copy.done.get().cloned() {
+            rt.spawn(async move { remove_remote(&host_key, &copy.ssh_args, &remote).await });
+        }
+    }
+}
+
+/// `rm -f` a copy on an ssh host, bounded by [`IDLE_DEADLINE`]. Best effort: logged, not retried.
+async fn remove_remote(host_key: &str, ssh_args: &str, remote_path: &str) {
+    let quoted = format!("'{}'", remote_path.replace('\'', "'\\''"));
+    let argv = crate::commands::ssh_tunnel::mux_argv(host_key, ssh_args, format!("rm -f {quoted}"));
+    let run = tokio::process::Command::new("ssh")
+        .args(&argv)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    match tokio::time::timeout(IDLE_DEADLINE, run).await {
+        Ok(Ok(s)) if s.success() => log::info!("[maiLink] removed {host_key}:{remote_path}"),
+        other => log::warn!("[maiLink] couldn't remove {host_key}:{remote_path}: {other:?}"),
+    }
+}
+
+/// Where an upload's copy lands on a host: its own file name, so a re-opened thread names it
+/// on a remote tab too.
+fn remote_path_for(local: &Path, ext: &str) -> String {
+    format!("/tmp/{}", local.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| format!("maiterm-mailink-{}.{ext}", uuid::Uuid::new_v4())))
 }
 
 /// `POST /mailink/v1/chats/{tabId}/uploads`.
@@ -210,16 +270,25 @@ pub(super) async fn post_upload(
             format!("{what} can't be uploaded. Upload audio or video: {}.", MEDIA_EXTS.join(", ")));
     };
     sweep();
-    if UPLOADS.lock().values().filter(|u| u.tab_id == tab_id).count() >= MAX_PENDING_PER_TAB {
-        return refuse(StatusCode::TOO_MANY_REQUESTS, "too_many_uploads",
-            format!("This chat already has {MAX_PENDING_PER_TAB} files waiting to be sent. Send them first."));
-    }
-    let dir = std::env::temp_dir();
-    if free_space(&dir).is_some_and(|free| free < len.saturating_add(DISK_MARGIN)) {
-        return refuse(StatusCode::INSUFFICIENT_STORAGE, "no_space", "The computer doesn't have room for this file.".into());
-    }
-
     let id = uuid::Uuid::new_v4().to_string();
+    let dir = std::env::temp_dir();
+    // Checked and reserved under one lock, so uploads arriving side by side count each other.
+    let _reserved = {
+        let mut receiving = RECEIVING.lock();
+        let waiting = UPLOADS.lock().values().filter(|u| u.tab_id == tab_id).count()
+            + receiving.values().filter(|(t, _)| *t == tab_id).count();
+        if waiting >= MAX_PENDING_PER_TAB {
+            return refuse(StatusCode::TOO_MANY_REQUESTS, "too_many_uploads",
+                format!("This chat already has {MAX_PENDING_PER_TAB} files waiting to be sent. Send them first."));
+        }
+        let arriving: u64 = receiving.values().map(|(_, n)| n).sum();
+        if free_space(&dir).is_some_and(|free| free < len.saturating_add(arriving).saturating_add(DISK_MARGIN)) {
+            return refuse(StatusCode::INSUFFICIENT_STORAGE, "no_space", "The computer doesn't have room for this file.".into());
+        }
+        receiving.insert(id.clone(), (tab_id.clone(), len));
+        Receiving(id.clone())
+    };
+
     let path = dir.join(file_name(&id, &name, ext));
     if let Err(e) = receive(body, &path, len).await {
         let _ = tokio::fs::remove_file(&path).await;
@@ -227,7 +296,9 @@ pub(super) async fn post_upload(
         return refuse(StatusCode::BAD_REQUEST, "incomplete_upload", format!("The upload didn't finish: {e}"));
     }
     log::info!("[maiLink] uploaded {len} bytes for tab {tab_id} → {}", path.display());
-    UPLOADS.lock().insert(id.clone(), Upload { tab_id: tab_id.clone(), path, ext, at: Instant::now(), remote: HashMap::new() });
+    UPLOADS.lock().insert(id.clone(), Upload {
+        tab_id: tab_id.clone(), path, ext, at: Instant::now(), remote: HashMap::new(), copying: 0, cancelled: Arc::default(),
+    });
 
     // An ssh tab: start the copy to the host now, while the phone writes its caption.
     if let Some((host_key, ssh_args)) = super::tunnel_for_tab(&s.app, &tab_id).filter(|_| super::tab_in_ssh_session(&s.app, &tab_id)) {
@@ -264,13 +335,13 @@ pub(super) async fn delete_upload(
     let gone = {
         let mut map = UPLOADS.lock();
         match map.get(&upload_id) {
-            Some(u) if u.tab_id == tab_id => map.remove(&upload_id).map(|u| u.path),
+            Some(u) if u.tab_id == tab_id => map.remove(&upload_id),
             _ => None,
         }
     };
-    if let Some(path) = gone {
-        let _ = tokio::fs::remove_file(&path).await;
+    if let Some(u) = gone {
         log::info!("[maiLink] upload {upload_id} released by the phone");
+        discard(u);
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -299,27 +370,44 @@ async fn receive(body: Body, path: &Path, len: u64) -> Result<(), String> {
     file.sync_all().await.map_err(|e| e.to_string())
 }
 
-/// Copy an upload to an ssh host, once: a second caller waits for the first copy's result.
+/// Copy an upload to an ssh host, once: a second caller waits for the running copy, and after a
+/// failed one starts it again.
 async fn remote_copy(id: &str, host_key: &str, ssh_args: &str) -> Result<String, String> {
-    let (cell, local, ext) = {
+    let (done, local, ext, cancelled) = {
         let mut map = UPLOADS.lock();
         let u = map.get_mut(id).ok_or("the upload is gone")?;
-        (u.remote.entry(host_key.to_string()).or_default().clone(), u.path.clone(), u.ext)
+        u.copying += 1;
+        let copy = u.remote.entry(host_key.to_string()).or_insert_with(|| RemoteCopy { done: Arc::default(), ssh_args: ssh_args.to_string() });
+        (copy.done.clone(), u.path.clone(), u.ext, u.cancelled.clone())
     };
-    cell.get_or_init(|| async move {
-        // The local file's name, so a re-opened thread names the file on a remote tab too.
-        let remote = format!("/tmp/{}", local.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| format!("maiterm-mailink-{}.{ext}", uuid::Uuid::new_v4())));
-        push_file_remote(host_key, ssh_args, &local, &remote).await?;
-        log::info!("[maiLink] copied {} → {host_key}:{remote}", local.display());
-        Ok(remote)
-    })
-    .await
-    .clone()
+    let result = done
+        .get_or_try_init(|| async {
+            let remote = remote_path_for(&local, ext);
+            push_file_remote(host_key, ssh_args, &local, &remote, &cancelled).await?;
+            log::info!("[maiLink] copied {} → {host_key}:{remote}", local.display());
+            Ok::<_, String>(remote)
+        })
+        .await
+        .cloned();
+    if let Some(u) = UPLOADS.lock().get_mut(id) {
+        u.copying -= 1;
+        u.at = Instant::now();
+    }
+    result
 }
 
 /// `push_bytes_remote` for a file on disk: streamed, never read into memory, failed only by
-/// [`IDLE_DEADLINE`] without progress.
-async fn push_file_remote(host_key: &str, ssh_args: &str, local: &Path, remote_path: &str) -> Result<(), String> {
+/// [`IDLE_DEADLINE`] without progress or by the upload being released. A copy that doesn't
+/// finish removes what it wrote on the host.
+async fn push_file_remote(host_key: &str, ssh_args: &str, local: &Path, remote_path: &str, cancelled: &AtomicBool) -> Result<(), String> {
+    let result = stream_to_host(host_key, ssh_args, local, remote_path, cancelled).await;
+    if result.is_err() {
+        remove_remote(host_key, ssh_args, remote_path).await;
+    }
+    result
+}
+
+async fn stream_to_host(host_key: &str, ssh_args: &str, local: &Path, remote_path: &str, cancelled: &AtomicBool) -> Result<(), String> {
     let quoted = format!("'{}'", remote_path.replace('\'', "'\\''"));
     let argv = crate::commands::ssh_tunnel::mux_argv(host_key, ssh_args, format!("cat > {quoted}"));
     let mut child = tokio::process::Command::new("ssh")
@@ -337,6 +425,9 @@ async fn push_file_remote(host_key: &str, ssh_args: &str, local: &Path, remote_p
         let n = file.read(&mut buf).await.map_err(|e| format!("can't read {}: {e}", local.display()))?;
         if n == 0 {
             break;
+        }
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("the upload was released".into());
         }
         tokio::time::timeout(IDLE_DEADLINE, stdin.write_all(&buf[..n]))
             .await
@@ -390,16 +481,27 @@ pub(super) async fn remote_paths(ids: &[String], host_key: &str, ssh_args: &str)
     Ok(out)
 }
 
+/// Uploads a message has used up, kept until it is typed: a typing that fails puts them back.
+pub(super) struct Taken(Vec<(String, Upload)>);
+
+impl Taken {
+    /// The message typed nothing after all: the uploads wait to be sent again.
+    pub(super) fn restore(self) {
+        let mut map = UPLOADS.lock();
+        for (id, mut u) in self.0 {
+            u.at = Instant::now();
+            map.insert(id, u);
+        }
+    }
+}
+
 /// Use `ids` up: all of them, or none when one went meanwhile (another message took it).
-pub(super) fn take(tab_id: &str, ids: &[String]) -> bool {
+pub(super) fn take(tab_id: &str, ids: &[String]) -> Option<Taken> {
     let mut map = UPLOADS.lock();
     if !ids.iter().all(|id| map.get(id).is_some_and(|u| u.tab_id == tab_id)) {
-        return false;
+        return None;
     }
-    for id in ids {
-        map.remove(id);
-    }
-    true
+    Some(Taken(ids.iter().filter_map(|id| map.remove(id).map(|u| (id.clone(), u))).collect()))
 }
 
 #[cfg(test)]
@@ -440,7 +542,7 @@ mod tests {
     }
 
     fn upload(tab: &str, path: PathBuf, at: Instant) -> Upload {
-        Upload { tab_id: tab.into(), path, ext: "mp3", at, remote: HashMap::new() }
+        Upload { tab_id: tab.into(), path, ext: "mp3", at, remote: HashMap::new(), copying: 0, cancelled: Arc::default() }
     }
 
     #[test]
@@ -457,10 +559,13 @@ mod tests {
         assert!(check(&a, std::slice::from_ref(&u2)).is_err(), "another chat's");
         assert!(check(&a, &["nope".into()]).is_err());
         assert_eq!(local_paths(std::slice::from_ref(&u1)).unwrap(), vec!["/nonexistent/1.mp3".to_string()]);
-        assert!(!take(&a, &[u1.clone(), u2.clone()]), "all or none");
+        assert!(take(&a, &[u1.clone(), u2.clone()]).is_none(), "all or none");
         assert!(UPLOADS.lock().contains_key(&u1), "a refused take leaves it");
-        assert!(take(&a, std::slice::from_ref(&u1)));
-        assert!(!take(&a, std::slice::from_ref(&u1)), "used once");
+        let taken = take(&a, std::slice::from_ref(&u1)).unwrap();
+        assert!(take(&a, std::slice::from_ref(&u1)).is_none(), "used once");
+        taken.restore();
+        assert!(check(&a, std::slice::from_ref(&u1)).is_ok(), "a typing that failed puts it back");
+        let _sent = take(&a, std::slice::from_ref(&u1)).unwrap();
         assert!(check(&a, std::slice::from_ref(&u1)).is_err());
         UPLOADS.lock().remove(&u2);
     }
@@ -479,10 +584,16 @@ mod tests {
             map.insert(a.clone(), upload("t", old.clone(), long_ago));
             map.insert(b.clone(), upload("t", new.clone(), Instant::now()));
         }
+        let copying = dir.join("copying.mp3");
+        std::fs::write(&copying, b"x").unwrap();
+        let c = uuid::Uuid::new_v4().to_string();
+        UPLOADS.lock().insert(c.clone(), Upload { copying: 1, ..upload("t", copying.clone(), long_ago) });
         sweep();
         assert!(!old.exists() && !UPLOADS.lock().contains_key(&a));
         assert!(new.exists() && UPLOADS.lock().contains_key(&b));
+        assert!(copying.exists() && UPLOADS.lock().contains_key(&c), "a message is waiting on its copy");
         UPLOADS.lock().remove(&b);
+        UPLOADS.lock().remove(&c);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

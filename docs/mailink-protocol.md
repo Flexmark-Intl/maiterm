@@ -24,12 +24,16 @@
 >   `{status:"unsupported", reason:"bad_upload", detail}` and nothing is typed. **An id is used up
 >   only when its path is typed or the send is `held`**: any answer that typed nothing
 >   (`unreachable`, `unsupported`, a failed ssh copy, a bad id beside it) leaves every id valid.
->   An unsent upload is deleted an hour after it ended; a sent one stays in temp for the agent.
+>   An unsent upload expires an hour after it ended (deleted at the next upload or send that
+>   comes after), never while a send waits on its ssh copy; a sent one stays in temp for the agent.
+>   A send that waited (an ssh copy) and finds a question open on the computer is `held`, its
+>   `detail` saying so (`reason` stays `"draft"`), and typed once the question is answered.
 > - **SSH tabs**: the copy to the host starts when the upload ends, and `/message` waits for it,
 >   however long it takes (it fails only after 60 s with no bytes moving, as `unsupported_ssh`).
->   Give a send that carries uploads a long timeout.
+>   A failed copy is tried again by the next send. Give a send that carries uploads a long timeout.
 > - **`DELETE /chats/{tabId}/uploads/{uploadId}`**: the phone dropped the file from its message.
->   Always `204`, for an unknown, used or another chat's id too (that one is left alone).
+>   Always `204`, for an unknown, used or another chat's id too (that one is left alone). A
+>   released or expired upload's copy on an ssh host is stopped and removed.
 > - **`Message.attachments?: {ext, name?}[]`** on a user turn: the files maiTerm typed ahead of its
 >   caption, in order, so a re-opened thread redraws them. A turn of files with no caption now
 >   comes back with `text: ""` rather than not at all. `name` is set for an upload only (its file
