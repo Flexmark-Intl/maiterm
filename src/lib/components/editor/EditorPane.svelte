@@ -101,7 +101,8 @@
    *  effect, a Files rename's retarget), and each awaits several times: only the newest may
    *  keep its listeners, or the others' pairs are never removed. */
   let watchGen = 0;
-  const isLocalFile = !editorFile.is_remote;
+  let watchingMode: 'local' | 'remote' | null = null;
+  const isLocalFile = $derived(!editorFile.is_remote);
 
   // PDF viewer state
   let pdfDoc = $state<any>(null);
@@ -116,6 +117,8 @@
   // Markdown preview state
   let markdownPreview = $state(false);
   let markdownHtml = $state('');
+  let markdownRenderGen = 0;
+  let mdRenderEl = $state<HTMLDivElement | null>(null);
 
   // Goto line modal state
   let gotoOpen = $state(false);
@@ -187,14 +190,13 @@
       closeGotoLine();
     }
   }
-  const isMarkdown = isMarkdownFile(editorFile.remote_path ?? editorFile.file_path);
+  const isMarkdown = $derived(isMarkdownFile(editorFile.remote_path ?? editorFile.file_path));
 
-  /** Resolve a potentially relative path against the directory of the current file. */
-  function resolveRelativePath(src: string): string | null {
+  /** Resolve a potentially relative path against the directory of `basePath`. */
+  function resolveRelativePath(src: string, basePath: string): string | null {
     // Skip absolute URLs, data URIs, and protocol URLs
     if (/^(https?:|data:|blob:|file:)/i.test(src)) return null;
-    const filePath = editorFile.remote_path ?? editorFile.file_path;
-    const dir = filePath.substring(0, filePath.lastIndexOf('/'));
+    const dir = basePath.substring(0, basePath.lastIndexOf('/'));
     if (src.startsWith('/')) return src;
     // Resolve relative: ./foo, ../foo, foo
     const parts = `${dir}/${src}`.split('/');
@@ -208,35 +210,83 @@
   }
 
   /** After rendering markdown HTML, replace relative img src with base64 data URLs. */
-  async function resolveMarkdownImages(html: string): Promise<string> {
+  async function resolveMarkdownImages(html: string, basePath: string, remoteSsh: string | null): Promise<string> {
     const imgRe = /<img\s+([^>]*?)src="([^"]+)"([^>]*)>/gi;
     const replacements: { original: string; replacement: string }[] = [];
     let match;
     while ((match = imgRe.exec(html)) !== null) {
       const fullTag = match[0];
+      const before = match[1];
       const src = match[2];
-      const absPath = resolveRelativePath(src);
+      const after = match[3];
+      const absPath = resolveRelativePath(src, basePath);
       if (!absPath) continue;
       const mime = getImageMimeType(absPath) ?? 'image/png';
       try {
         let data: string;
-        if (editorFile.is_remote && editorFile.remote_ssh_command) {
-          const result = await scpReadFileBase64(editorFile.remote_ssh_command, absPath);
+        if (remoteSsh) {
+          const result = await scpReadFileBase64(remoteSsh, absPath);
           data = result.data;
         } else {
           const result = await readFileBase64(absPath);
           data = result.data;
         }
         const dataUrl = `data:${mime};base64,${data}`;
-        replacements.push({ original: fullTag, replacement: fullTag.replace(src, dataUrl) });
+        replacements.push({ original: fullTag, replacement: `<img ${before}src="${dataUrl}"${after}>` });
       } catch {
         // Leave broken — file might not exist
       }
     }
     for (const { original, replacement } of replacements) {
-      html = html.replace(original, replacement);
+      html = html.replace(original, () => replacement);
     }
     return html;
+  }
+
+  function clearMarkdownPreview() {
+    markdownPreview = false;
+    markdownHtml = '';
+    markdownRenderGen++;
+  }
+
+  /** Render markdown preview from `src` (or the live editor doc) while preserving scroll position
+   *  on live reloads and guarding async image resolution against stale overwrites. */
+  function renderMarkdownPreview(src?: string) {
+    if (!markdownPreview) return;
+    const text = src ?? editorView?.state.doc.toString();
+    if (text === undefined) return;
+    const gen = ++markdownRenderGen;
+    const scrollTop = mdRenderEl?.scrollTop ?? 0;
+    const scrollLeft = mdRenderEl?.scrollLeft ?? 0;
+    const html = marked.parse(text, { breaks: true, gfm: true }) as string;
+    markdownHtml = html;
+    if (mdRenderEl) {
+      requestAnimationFrame(() => {
+        if (mdRenderEl && gen === markdownRenderGen) {
+          mdRenderEl.scrollTop = scrollTop;
+          mdRenderEl.scrollLeft = scrollLeft;
+        }
+      });
+    }
+    const basePath = editorFile.remote_path ?? editorFile.file_path;
+    const remoteSsh = editorFile.is_remote && editorFile.remote_ssh_command ? editorFile.remote_ssh_command : null;
+    // Async: resolve relative images after initial render
+    resolveMarkdownImages(html, basePath, remoteSsh).then((resolved) => {
+      if (gen !== markdownRenderGen || !markdownPreview) return;
+      if (resolved !== html) {
+        const curTop = mdRenderEl?.scrollTop ?? scrollTop;
+        const curLeft = mdRenderEl?.scrollLeft ?? scrollLeft;
+        markdownHtml = resolved;
+        if (mdRenderEl) {
+          requestAnimationFrame(() => {
+            if (mdRenderEl && gen === markdownRenderGen) {
+              mdRenderEl.scrollTop = curTop;
+              mdRenderEl.scrollLeft = curLeft;
+            }
+          });
+        }
+      }
+    }).catch(() => {});
   }
 
   function toggleWordWrap() {
@@ -248,12 +298,10 @@
 
   function toggleMarkdownPreview() {
     markdownPreview = !markdownPreview;
-    if (markdownPreview && editorView) {
-      const src = editorView.state.doc.toString();
-      const html = marked.parse(src, { breaks: true, gfm: true }) as string;
-      markdownHtml = html;
-      // Async: resolve relative images after initial render
-      resolveMarkdownImages(html).then(resolved => { markdownHtml = resolved; });
+    if (markdownPreview) {
+      renderMarkdownPreview();
+    } else {
+      markdownRenderGen++;
     }
   }
 
@@ -566,6 +614,11 @@
     await stopWatching();
     fileDeleted = false;
     if (editorView) setEditorFilePath(tabId, editorFile.file_path);
+    if (!isMarkdown) {
+      clearMarkdownPreview();
+    } else if (markdownPreview) {
+      renderMarkdownPreview();
+    }
     // A hidden tab starts watching when it is shown, like any other.
     if (visible) await startWatching();
   }
@@ -597,6 +650,7 @@
         }
         // Swap in new image atomically — no loading flash
         stopWatching();
+        clearMarkdownPreview();
         if (editorView) { editorView.destroy(); editorView = null; }
         if (pdfDoc) { pdfDoc.destroy(); pdfDoc = null; }
         pdfPageCount = 0; pdfFileSize = 0;
@@ -622,6 +676,7 @@
         const doc = await pdfjsLib.getDocument({ data: raw }).promise;
         // Swap in new PDF
         stopWatching();
+        clearMarkdownPreview();
         if (editorView) { editorView.destroy(); editorView = null; }
         if (pdfDoc) pdfDoc.destroy();
         imageDataUrl = null; imageFileSize = 0;
@@ -648,10 +703,17 @@
         imageDataUrl = null; imageFileSize = 0;
         pdfPageCount = 0; pdfFileSize = 0;
         errorMsg = null;
+        if (!isMarkdownFile(filePath)) {
+          clearMarkdownPreview();
+        } else if (markdownPreview && mdRenderEl) {
+          mdRenderEl.scrollTop = 0;
+          mdRenderEl.scrollLeft = 0;
+        }
 
         if (editorView) {
           // Reuse existing editor — just replace content
           originalContent = content;
+          const beforeRenderGen = markdownRenderGen;
           // The swap itself is not undoable, and the old file's history goes with it:
           // removing `history()` drops its state, putting it back starts an empty one.
           editorView.dispatch({
@@ -660,6 +722,9 @@
             effects: historyCompartment.reconfigure([]),
           });
           editorView.dispatch({ effects: historyCompartment.reconfigure(history()) });
+          if (markdownPreview && markdownRenderGen === beforeRenderGen) {
+            renderMarkdownPreview(content);
+          }
           dirty = false;
           setEditorDirty(tabId, false);
           registerEditor(tabId, editorView, editorFile.file_path);
@@ -701,9 +766,11 @@
             ...buildEditorExtension(getTheme(preferencesStore.theme, preferencesStore.customThemes)),
             EditorView.updateListener.of((update) => {
               if (update.docChanged) {
-                const isDirty = update.state.doc.toString() !== originalContent;
+                const text = update.state.doc.toString();
+                const isDirty = text !== originalContent;
                 dirty = isDirty;
                 setEditorDirty(tabId, isDirty);
+                if (markdownPreview) renderMarkdownPreview(text);
               }
             }),
             EditorView.theme({
@@ -786,9 +853,13 @@
           content = result.content;
         }
         originalContent = content;
+        const beforeRenderGen = markdownRenderGen;
         editorView.dispatch({
           changes: { from: 0, to: editorView.state.doc.length, insert: content },
         });
+        if (markdownPreview && markdownRenderGen === beforeRenderGen) {
+          renderMarkdownPreview(content);
+        }
         dirty = false;
         setEditorDirty(tabId, false);
         if (isLocalFile) {
@@ -835,6 +906,7 @@
         // Start fs watcher
         await watchFile(tabId, editorFile.file_path);
         if (gen !== watchGen) return;
+        watchingMode = 'local';
         unlistenFileChanged = keepIfCurrent(gen, await listen(`file-changed-${tabId}`, async () => {
           try {
             const newMtime = await getFileMtime(editorFile.file_path);
@@ -862,6 +934,7 @@
         // Register with backend polling task
         await watchRemoteFile(tabId, editorFile.remote_ssh_command, editorFile.remote_path);
         if (gen !== watchGen) return;
+        watchingMode = 'remote';
         unlistenFileChanged = keepIfCurrent(gen, await listen(`file-changed-${tabId}`, async () => {
           try {
             const newMtime = await getRemoteFileMtime(editorFile.remote_ssh_command!, editorFile.remote_path!);
@@ -889,7 +962,9 @@
   async function stopWatching() {
     watchGen++;
     dropListeners();
-    if (isLocalFile) {
+    const mode = watchingMode ?? (isLocalFile ? 'local' : 'remote');
+    watchingMode = null;
+    if (mode === 'local') {
       try { await unwatchFile(tabId); } catch { /* ignore */ }
     } else {
       try { await unwatchRemoteFile(tabId); } catch { /* ignore */ }
@@ -1290,9 +1365,11 @@
           ...buildEditorExtension(getTheme(preferencesStore.theme, preferencesStore.customThemes)),
           EditorView.updateListener.of((update) => {
             if (update.docChanged) {
-              const isDirty = update.state.doc.toString() !== originalContent;
+              const text = update.state.doc.toString();
+              const isDirty = text !== originalContent;
               dirty = isDirty;
               setEditorDirty(tabId, isDirty);
+              if (markdownPreview) renderMarkdownPreview(text);
             }
             if (update.selectionSet) {
               const sel = update.state.selection.main;
@@ -1407,6 +1484,7 @@
   });
 
   onDestroy(() => {
+    markdownRenderGen++;
     stopWatching();
     closeMerge();
     window.removeEventListener('terminal-slot-ready', handleSlotReady);
@@ -1680,7 +1758,7 @@
     {#if markdownPreview}
       <!-- svelte-ignore a11y_click_events_have_key_events -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div class="md-render" onclick={handleMarkdownClick}>{@html markdownHtml}</div>
+      <div class="md-render" bind:this={mdRenderEl} onclick={handleMarkdownClick}>{@html markdownHtml}</div>
     {/if}
   {/if}
   {#if gotoOpen}
