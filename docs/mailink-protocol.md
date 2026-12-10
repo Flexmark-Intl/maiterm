@@ -4,6 +4,39 @@
 > maiTerm **desktop** side (this repo) and the **maiLink mobile app** (separate codebase,
 > built collaboratively with the maiLink agent). Date: 2026-06-30.
 >
+> **v0.36 changelog** (2026-12-10). Additive: **audio and video from the phone**. A file too big
+> for `POST /message`'s inline base64 is uploaded first, then named by the message.
+> - **`POST /chats/{tabId}/uploads`**: the raw bytes as the body, `Content-Type` the file's mime,
+>   `X-Filename` its name percent-encoded, and **`Content-Length` required**. The desktop streams
+>   it to disk, never holding it in memory, and answers `{uploadId, bytes, ext, name}` (`name`:
+>   `X-Filename` decoded, for the chip). Taken: `mp3 m4a aac wav aiff aif flac ogg opus caf mp4 m4v
+>   mov webm mkv`, by the mime when it is one of the known audio/video types, else by the name's
+>   extension. Refusals, each `{reason, detail}`: `411 length_required`; `413 too_large` (also
+>   carries `maxUploadBytes`); `415 unsupported_attachment`; `409 unsupported_runtime` (an agent
+>   that takes no attachments, before a byte is read); `429 too_many_uploads` (8 unsent per chat);
+>   `507 no_space` (the file plus 1 GiB doesn't fit); `400 incomplete_upload` (the stream ended
+>   short, broke, or sent nothing for 60 s: nothing is kept). `404` for a chat the phone can't see,
+>   `409` (no body) for one with no terminal, as `/message`.
+> - **`maxUploadBytes`** on `GET /heartbeat`, beside `protocolVersion` (2 GiB today): refuse a
+>   bigger file before sending a byte.
+> - **`POST /message` takes `uploads: [uploadId]`** beside `images`. Paths are typed images first,
+>   then uploads, then the caption. Every id must be this chat's and unused, or the answer is
+>   `{status:"unsupported", reason:"bad_upload", detail}` and nothing is typed. **An id is used up
+>   only when its path is typed or the send is `held`**: any answer that typed nothing
+>   (`unreachable`, `unsupported`, a failed ssh copy, a bad id beside it) leaves every id valid.
+>   An unsent upload is deleted an hour after it ended; a sent one stays in temp for the agent.
+> - **SSH tabs**: the copy to the host starts when the upload ends, and `/message` waits for it,
+>   however long it takes (it fails only after 60 s with no bytes moving, as `unsupported_ssh`).
+>   Give a send that carries uploads a long timeout.
+> - **`DELETE /chats/{tabId}/uploads/{uploadId}`**: the phone dropped the file from its message.
+>   Always `204`, for an unknown, used or another chat's id too (that one is left alone).
+> - **`Message.attachments?: {ext, name?}[]`** on a user turn: the files maiTerm typed ahead of its
+>   caption, in order, so a re-opened thread redraws them. A turn of files with no caption now
+>   comes back with `text: ""` rather than not at all. `name` is set for an upload only (its file
+>   is `maiterm-mailink-<uuid>-<safe name>.<ext>`: the name with anything but letters, digits, `-`
+>   and `_` as `_`, at most 60 characters, plus the extension); images and text files typed as
+>   paths carry `{ext}` alone, and an `[Image #N]` chip is not listed.
+>
 > **v0.35 changelog** (2026-11-30). **"Check it" replaces review for the human** (maiTerm
 > docs/tasks-run-order.md §6.5, §13.6.1 here). A task in `review` is now the agent's
 > (`reviewer: "agent"`), or in a Hive a worker's report waiting to be landed (`reviewer: ""`). Work the agent wants the human to look at is `status: "done"` with the
@@ -676,6 +709,8 @@ everything except `/pair`. JSON bodies. All times are unix ms.
 | `GET  /chats/{tabId}?before={msg_id}&limit=N` | One chat + transcript (paging params reserved) | → `ChatDetail` |
 | `GET  /chats/{tabId}/context?lines=N` | Distilled plain-text context | → `{text, truncated}` |
 | `POST /chats/{tabId}/message` | Send a message / proactive command (auto-wakes an unregistered tab first — §5) | `{text, submit?:true}` → `{status:"delivered", msg_id, woke:null\|"init"\|"resume"\|"hive"}` \| `{status:"held", reason:"draft", msg_id, woke, detail}` (v0.19: typed once the human's draft in the agent's box is sent or cleared) \| `{status:"held", reason:"hive_wake", msg_id, woke:"hive", detail}` (v0.25: a Done Hive's coordinator, woken and relaunching; typed once it is up; `403` for the dev token) \| `{status:"unreachable", reason, detail}` (v0.25 reasons `hive`, `hive_done`) |
+| `POST /chats/{tabId}/uploads` | Upload one audio or video file for a later message (v0.36) | raw bytes, `Content-Type`, `X-Filename`, `Content-Length` required → `{uploadId, bytes, ext, name}`; refusals in the v0.36 changelog |
+| `DELETE /chats/{tabId}/uploads/{uploadId}` | Release an unsent upload (v0.36) | → `204`, always |
 | `POST /chats/{tabId}/respond` | Answer a pending permission/question | `{choice, prompt_id}` (see §5) → `{ok}` \| `{ok:false, reason:"stale"}`; `403` for the dev token (v0.23) |
 | `POST /chats/{tabId}/activate` | Activate/focus/resume a designated tab | `{}` → `{state}` |
 | `POST /chats/{tabId}/keys` | Press named keys in the tab's terminal (v0.12): the escape hatch for a screen nobody has taught maiTerm to read. Real key sequences, never a paste; arrows follow the terminal's cursor-key mode; keys go in ~40 ms apart so a lone `esc` can't merge with the next key into an Alt chord. Works on an unregistered tab | `{keys: string[]}` from `up down left right enter esc tab space backspace` (1–16) → `{ok:true}`. `400` for an unknown name, an empty list or more than 16, with NOTHING sent; `404` not designated; `409` no terminal |
@@ -1091,7 +1126,9 @@ interface ScriptApproval {
 // msg_id identity guarantee: the id POST /message returns IS the id later emitted on the
 // `message{role:'user'}` WS echo for that turn (mints at accept-time, reused for both) —
 // lets the app reconcile an optimistic local bubble against the echo.
-interface Message { msg_id: string; role: 'agent'|'user'|'system'; text: string; ts: number; }
+interface Message { msg_id: string; role: 'agent'|'user'|'system'; text: string; ts: number;
+  attachments?: { ext: string; name?: string }[];  // 0.36, user turns: files maiTerm typed ahead of the caption
+}
 
 // A file an agent sent to the phone (`sendFilesToPhone`). Appears twice: as a `kind:"asset"` turn
 // in its chat's transcript, and in GET /assets across all chats.
@@ -2742,6 +2779,7 @@ layer leaves no way back, so "the Overlord button does nothing and now its neigh
 | `0.33` | adds `parentWorkspaceId` + `parentWorkspace` (the workspace a chat's workspace is shown under in the sidebar) on `Chat` / `ChatDetail`, `ArchivedChat`, the `TaskBoard` workspaces and the agent request's `asker`; a change sends `chats_changed` |
 | `0.34` | adds `ChatHive.progress` (`{ percent, note, at }`) on a Hive coordinator: the queen's progress estimate, absent until she sets one; a set or clear sends `chats_changed` |
 | `0.35` | adds `MaitermTask.awaitingCheck` and `POST /tasks/{id}/check` (§13.6.1): review for the human became Done with a check flag; `review` is only the agent's |
+| `0.36` | adds `POST /chats/{tabId}/uploads` and `DELETE /chats/{tabId}/uploads/{uploadId}` (audio and video, streamed to disk), `uploads` on `POST /message`, `maxUploadBytes` on the heartbeat, and `Message.attachments` on user turns |
 
 **0.9 is the one lane addition a client cannot treat as optional.** `dropped` is retracted work —
 filed by mistake, superseded, decided against — and it arrives on rows the phone already renders,

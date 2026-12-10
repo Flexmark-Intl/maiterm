@@ -2082,7 +2082,7 @@ fn push_agy_line_messages(line_no: u64, v: &Value, tools: ToolRender, out: &mut 
             let stripped_attachment = cleaned.len() < trimmed.len();
             if cleaned.trim().is_empty() {
                 if stripped_attachment {
-                    out.push(msg(format!("ag{line_no}"), "user", "", ts));
+                    out.push(user_msg(format!("ag{line_no}"), trimmed, "", ts));
                 }
                 return;
             }
@@ -2100,7 +2100,7 @@ fn push_agy_line_messages(line_no: u64, v: &Value, tools: ToolRender, out: &mut 
             if is_system_noise(cleaned) {
                 return;
             }
-            out.push(msg(format!("ag{line_no}"), "user", cleaned, ts));
+            out.push(user_msg(format!("ag{line_no}"), trimmed, cleaned, ts));
         }
         "PLANNER_RESPONSE" => {
             if let Some(content) = v.get("content").and_then(|c| c.as_str()) {
@@ -2469,7 +2469,10 @@ fn push_line_messages(v: &Value, tools: ToolRender, out: &mut Vec<Value>) {
                     if let Some(env) = parse_peer_envelope(cleaned) {
                         out.push(peer_msg(uuid.to_string(), "in", env.name, env.topic, env.body, ts));
                     } else if !cleaned.trim().is_empty() && !is_system_noise(cleaned) {
-                        out.push(msg(uuid.to_string(), "user", cleaned, ts));
+                        out.push(user_msg(uuid.to_string(), text, cleaned, ts));
+                    } else if cleaned.trim().is_empty() && !leading_attachments(text).is_empty() {
+                        // Files with no caption: still a turn, or it comes back empty-handed.
+                        out.push(user_msg(uuid.to_string(), text, "", ts));
                     }
                 }
                 // List content is normally a tool_result (skip). The exception is a human message
@@ -2488,7 +2491,13 @@ fn push_line_messages(v: &Value, tools: ToolRender, out: &mut Vec<Value>) {
                         // Empty caption is legitimate (images with no text) — still emit so the
                         // phone can reconcile by role + msg_id.
                         let caption = image_message_caption(blocks);
-                        out.push(msg(uuid.to_string(), "user", &caption, ts));
+                        let typed = blocks
+                            .iter()
+                            .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+                            .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        out.push(user_msg(uuid.to_string(), &typed, &caption, ts));
                     }
                 }
                 _ => {}
@@ -2526,7 +2535,7 @@ fn push_line_messages(v: &Value, tools: ToolRender, out: &mut Vec<Value>) {
             // phone reconciles its optimistic bubble against the bare CAPTION. Without this the
             // queued path would echo text the phone never sent, so those bubbles would hang.
             let text = strip_leading_image_refs(raw);
-            if text.trim().is_empty() || is_system_noise(text) {
+            if (text.trim().is_empty() && leading_attachments(raw).is_empty()) || is_system_noise(text) {
                 return;
             }
             // ORDERING: the attachment's own timestamp is when the message was ENQUEUED, but the
@@ -2541,7 +2550,7 @@ fn push_line_messages(v: &Value, tools: ToolRender, out: &mut Vec<Value>) {
                 .and_then(|m| m.get("ts"))
                 .and_then(|t| t.as_i64())
                 .map_or(ts, |prev| prev.saturating_add(1).max(ts));
-            let mut m = msg(uuid.to_string(), "user", text, after);
+            let mut m = user_msg(uuid.to_string(), raw, text, after);
             if ts > 0 {
                 m["queuedAt"] = json!(ts);
             }
@@ -2569,6 +2578,59 @@ fn push_line_messages(v: &Value, tools: ToolRender, out: &mut Vec<Value>) {
 
 fn msg(msg_id: String, role: &str, text: &str, ts: i64) -> Value {
     json!({ "msg_id": msg_id, "role": role, "text": text, "ts": ts })
+}
+
+/// v0.36: the files maiTerm typed ahead of a user turn's caption (`…/maiterm-mailink-<uuid>[-<safe
+/// name>].<ext>`), in order, as `{ext, name?}`, so a re-opened thread can redraw them: a turn of
+/// audio or video alone would otherwise come back with nothing in it. `name` is there only for
+/// an upload (`mailink/uploads.rs` puts it in the file name, made safe); `[Image #N]` chips are
+/// not listed. Walks the same leading run `strip_leading_image_refs` removes.
+fn leading_attachments(s: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut s = s.trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix("[Image #") {
+            if let Some(end) = rest.find(']') {
+                if end > 0 && rest[..end].bytes().all(|b| b.is_ascii_digit()) {
+                    s = rest[end + 1..].trim_start();
+                    continue;
+                }
+            }
+        }
+        let token = s.split_whitespace().next().unwrap_or("");
+        if is_absolute_path_token(token) && token.contains("maiterm-mailink-") {
+            if let Some(a) = attachment_of(token) {
+                out.push(a);
+            }
+            s = s[token.len()..].trim_start();
+            continue;
+        }
+        break;
+    }
+    out
+}
+
+/// `{ext, name?}` for one typed path; see [`leading_attachments`].
+fn attachment_of(path: &str) -> Option<Value> {
+    let file = path.rsplit(['/', '\\']).next()?;
+    let rest = file.split_once("maiterm-mailink-")?.1;
+    let (body, ext) = rest.rsplit_once('.')?;
+    let ext = ext.to_ascii_lowercase();
+    // `<uuid>-<safe name>`: a uuid is 36 characters.
+    match body.get(36..).and_then(|t| t.strip_prefix('-')).filter(|n| !n.is_empty()) {
+        Some(stem) => Some(json!({ "ext": ext, "name": format!("{stem}.{ext}") })),
+        None => Some(json!({ "ext": ext })),
+    }
+}
+
+/// A user turn, with `attachments` when maiTerm typed files ahead of its caption.
+fn user_msg(msg_id: String, typed: &str, caption: &str, ts: i64) -> Value {
+    let mut m = msg(msg_id, "user", caption, ts);
+    let atts = leading_attachments(typed);
+    if !atts.is_empty() {
+        m["attachments"] = Value::Array(atts);
+    }
+    m
 }
 
 /// An agent-to-agent message as a thin `kind:"peer_message"` row (mailink-protocol §4.3).
@@ -3647,6 +3709,18 @@ mod tests {
         let mut out7 = Vec::new();
         push_line_messages(&ordinary, ToolRender::Marker, &mut out7);
         assert_eq!(out7[0]["text"], "check /var/log/app.png for the crash");
+        assert!(out7[0].get("attachments").is_none());
+        assert!(out6[0]["attachments"] == json!([{ "ext": "png" }, { "ext": "jpg" }]), "typed images listed, unnamed");
+
+        // v0.36: an upload with no caption is still a turn, naming what it was.
+        let u = "0f8c2a51-3b7e-4c1d-9a6f-2e4b8d7c1a90";
+        let media = json!({ "type": "user", "uuid": "iu8", "timestamp": at,
+            "message": { "role": "user", "content": format!("/tmp/maiterm-mailink-{u}-Take_3.MOV /tmp/maiterm-mailink-{u}.m4a") } });
+        let mut out8 = Vec::new();
+        push_line_messages(&media, ToolRender::Marker, &mut out8);
+        assert_eq!(out8.len(), 1, "{out8:?}");
+        assert_eq!(out8[0]["text"], "");
+        assert_eq!(out8[0]["attachments"], json!([{ "ext": "mov", "name": "Take_3.mov" }, { "ext": "m4a" }]));
 
         // Windows stages under %TEMP%, a drive path; a text attachment strips like an image.
         assert_eq!(

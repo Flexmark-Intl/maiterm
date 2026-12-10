@@ -52,6 +52,7 @@ pub(crate) mod queue;
 pub(crate) mod overlord;
 pub(crate) mod rpc;
 pub(crate) mod transcript;
+mod uploads;
 
 /// Default LAN port. The pairing QR carries the actual host:port, so this is just a
 /// sensible default until a `mailink_port` preference is wired (P2b).
@@ -425,6 +426,13 @@ fn build_router(api: ApiState) -> Router {
             "/mailink/v1/chats/{tab_id}/message",
             post(post_message).layer(DefaultBodyLimit::max(MAX_MESSAGE_BODY_BYTES)),
         )
+        // v0.36: audio and video, streamed to disk. The handler enforces its own limit
+        // (`uploads::MAX_UPLOAD_BYTES`, against the Content-Length it requires).
+        .route(
+            "/mailink/v1/chats/{tab_id}/uploads",
+            post(uploads::post_upload).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/mailink/v1/chats/{tab_id}/uploads/{upload_id}", axum::routing::delete(uploads::delete_upload))
         .route("/mailink/v1/chats/{tab_id}/respond", post(post_respond))
         .route("/mailink/v1/chats/{tab_id}/interrupt", post(post_interrupt))
         .route("/mailink/v1/chats/{tab_id}/keys", post(post_keys))
@@ -542,6 +550,9 @@ async fn heartbeat(State(s): State<ApiState>) -> Json<Value> {
         // gates compatibility shims on this, not on a calendar — added when the second breaking
         // change in a week found there was no version anywhere on the wire.
         "protocolVersion": PROTOCOL_VERSION,
+        // v0.36: the largest `POST /chats/{tabId}/uploads`, so the phone refuses a bigger file
+        // before sending a byte.
+        "maxUploadBytes": uploads::MAX_UPLOAD_BYTES,
     }))
 }
 
@@ -552,7 +563,7 @@ async fn heartbeat(State(s): State<ApiState>) -> Json<Value> {
 /// stopped answering the only question it exists to answer. That is not hypothetical: `windowLabel`,
 /// `rules` and `agentTabIds` were added under an unchanged "0.5" and a phone that assumed them
 /// present crashed its Overlord screen against a desktop that predated them.
-const PROTOCOL_VERSION: &str = "0.35";
+const PROTOCOL_VERSION: &str = "0.36";
 
 /// GET /mailink/v1/chats — the maiLink-native tabs as chats, with live agent state.
 async fn chats_list(
@@ -1346,6 +1357,16 @@ struct MessageBody {
     /// today's plain-text message, unchanged for every runtime. See ImageInput.
     #[serde(default)]
     images: Vec<ImageInput>,
+    /// v0.36: audio and video uploaded first (`uploads.rs`), by `uploadId`. Their paths are typed
+    /// after the images'. Used up only when typed or held.
+    #[serde(default)]
+    uploads: Vec<String>,
+}
+
+impl MessageBody {
+    fn has_attachments(&self) -> bool {
+        !self.images.is_empty() || !self.uploads.is_empty()
+    }
 }
 
 /// One inline image from the phone, or since 0.30 a text file (see `attachment_ext`). `data` is
@@ -1387,7 +1408,7 @@ async fn post_message(
     // the wake (a refused send must not relaunch an exited agent), and return a machine-readable
     // `status:"unsupported"` (HTTP 200) so the phone reframes it as an in-app notice — never a
     // "do it on the desktop" deferral. Text-only messages are unchanged for all runtimes.
-    if !body.images.is_empty() {
+    if body.has_attachments() {
         if !supports_attachments(runtime_for_tab(&s.app, &tab_id)) {
             return Ok(Json(json!({ "status": "unsupported", "reason": "unsupported_runtime",
                 "detail": "This agent can't accept images yet." })));
@@ -1399,6 +1420,10 @@ async fn post_message(
             return Ok(Json(json!({ "status": "unsupported", "reason": "unsupported_attachment",
                 "detail": format!("{what} can't be attached. Attach an image, or a .log, .txt, .csv or .md file.") })));
         }
+        // 0.36: every upload this chat's, unused and unexpired, before anything is staged.
+        if let Err(detail) = uploads::check(&tab_id, &body.uploads) {
+            return Ok(Json(json!({ "status": "unsupported", "reason": "bad_upload", "detail": detail })));
+        }
     }
     let pty = pty_for_tab(&s.app, &tab_id).ok_or(StatusCode::CONFLICT)?;
     let woke = match ready_to_type(&s.app, s.app_handle.as_ref(), &tab_id).await {
@@ -1406,7 +1431,7 @@ async fn post_message(
         Err(unreachable) => return Ok(Json(unreachable)),
     };
 
-    if !body.images.is_empty() {
+    if body.has_attachments() {
         // foreground_command is Some only for a live ssh/mosh: the temp files are LOCAL paths the
         // remote claude can't see. With a live bridge tunnel we stage the bytes on the remote host
         // over its mux socket and type THOSE paths; no tunnel (mosh, bridge down/disabled) or a
@@ -1426,24 +1451,44 @@ async fn post_message(
                 return Ok(Json(json!({ "status": "unsupported", "reason": "unsupported_ssh",
                     "detail": "Images need the maiTerm SSH bridge, which isn't connected for this tab." })));
             };
-            match stage_images_remote(&host_key, &ssh_args, &body.images).await {
+            let mut paths = match stage_images_remote(&host_key, &ssh_args, &body.images).await {
                 Ok(paths) => paths,
                 Err(e) => {
                     log::warn!("[maiLink] remote image staging failed for tab {tab_id}: {e}");
                     return Ok(Json(json!({ "status": "unsupported", "reason": "unsupported_ssh",
                         "detail": "Couldn't stage the images on the remote host." })));
                 }
+            };
+            // The copy started when each upload ended; this waits for it, however long it takes.
+            match uploads::remote_paths(&body.uploads, &host_key, &ssh_args).await {
+                Ok(more) => paths.extend(more),
+                Err(e) => {
+                    log::warn!("[maiLink] remote upload staging failed for tab {tab_id}: {e}");
+                    return Ok(Json(json!({ "status": "unsupported", "reason": "unsupported_ssh",
+                        "detail": "Couldn't copy the files to the remote host." })));
+                }
             }
+            paths
         } else {
-            let mut paths = Vec::with_capacity(body.images.len());
+            let mut paths = Vec::with_capacity(body.images.len() + body.uploads.len());
             for img in &body.images {
                 paths.push(save_image_temp(img).map_err(|e| {
                     log::warn!("[maiLink] local image staging failed for tab {tab_id}: {e}");
                     StatusCode::INTERNAL_SERVER_ERROR
                 })?);
             }
+            match uploads::local_paths(&body.uploads) {
+                Ok(more) => paths.extend(more),
+                Err(detail) => return Ok(Json(json!({ "status": "unsupported", "reason": "bad_upload", "detail": detail }))),
+            }
             paths
         };
+        // Used up here, typed or held: a send that typed nothing above left them for a retry.
+        // None if another message took one meanwhile.
+        if !uploads::take(&tab_id, &body.uploads) {
+            return Ok(Json(json!({ "status": "unsupported", "reason": "bad_upload",
+                "detail": "That file is no longer waiting to be sent: upload it again." })));
+        }
         if body.submit && draft_hold::must_hold(&s.app, &tab_id) {
             let msg_id = draft_hold::new_msg_id();
             draft_hold::hold(s.app.clone(), &tab_id, draft_hold::Held { msg_id: msg_id.clone(), paths, text: body.text.clone(), what: "phone message", desktop: false }, "draft");
@@ -1504,7 +1549,7 @@ fn held_reply(msg_id: String, woke: Option<&'static str>) -> Value {
 /// token any local agent can read.
 async fn phone_hive_send(s: &ApiState, headers: &HeaderMap, tab_id: &str, body: &MessageBody) -> Result<Option<Value>, StatusCode> {
     use crate::hive::finish::{self, Route};
-    let route = finish::route_send(&s.app.app_data.read(), tab_id, body.images.is_empty());
+    let route = finish::route_send(&s.app.app_data.read(), tab_id, !body.has_attachments());
     let caller = match route {
         Route::Send => return Ok(None),
         Route::Refuse(detail) => return Ok(Some(hive_unreachable("hive", detail))),
@@ -4613,6 +4658,19 @@ const MAX_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
 /// refused until verified end to end.
 fn supports_attachments(rt: Option<AgentRuntime>) -> bool {
     matches!(rt, Some(AgentRuntime::Claude | AgentRuntime::Gemini))
+}
+
+/// Whether the tab's terminal is in a live ssh/mosh session now, as the image send decides it
+/// (`tab_is_ssh` asks only whether a bridge tunnel lists the tab).
+fn tab_in_ssh_session(app: &Arc<AppState>, tab_id: &str) -> bool {
+    pty_for_tab(app, tab_id)
+        .and_then(|pty| crate::pty::get_pty_info(app, &pty).ok())
+        .is_some_and(|i| i.foreground_command.is_some())
+}
+
+/// The bridge tunnel a tab rides, `(host_key, ssh_args)`.
+fn tunnel_for_tab(app: &AppState, tab_id: &str) -> Option<(String, String)> {
+    app.ssh_tunnels.read().values().find(|t| t.tab_ids.iter().any(|t| t == tab_id)).map(|t| (t.host_key.clone(), t.ssh_args.clone()))
 }
 
 /// The paths to type for a Loom composer's attachments: the local files as they are, or on an
@@ -9446,6 +9504,75 @@ mod tests {
         assert_eq!(reply["status"], "unreachable");
         assert!(reply["detail"].as_str().unwrap().contains("attach files once"), "{reply}");
         assert_eq!(app.app_data.read().windows[0].workspaces[0].hive.as_ref().unwrap().status, crate::hive::record::STATUS_DONE, "nothing woke it");
+    }
+
+    /// v0.36 over the router: a length is required, only audio and video are taken, the bytes
+    /// land on disk under a safe name, a short body leaves nothing, and DELETE releases it.
+    #[tokio::test]
+    async fn an_upload_streams_to_disk_and_a_delete_releases_it() {
+        use crate::state::workspace::{WindowData, Workspace};
+        use tower::ServiceExt as _;
+        let app = Arc::new(AppState::new());
+        let tab = {
+            let mut data = app.app_data.write();
+            let mut win = WindowData::new("main".into());
+            let mut ws = Workspace::new("w".into());
+            ws.panes[0].tabs[0].runtime = Some(AgentRuntime::Claude);
+            let id = ws.panes[0].tabs[0].id.clone();
+            win.workspaces.push(ws);
+            data.windows.push(win);
+            data.preferences.mailink_devices.push(
+                serde_json::from_value(json!({ "id": "d1", "name": "phone", "token_hash": sha256_hex(b"phone-token"),
+                    "created_at": 0, "last_seen_at": now_ms() as i64 })).unwrap(),
+            );
+            id
+        };
+        app.tab_pty_map.write().insert(tab.clone(), "pty-upload".into());
+        assert!(is_designated(&app, &tab), "the test needs a chat the phone can see");
+        let api = ApiState { app: app.clone(), app_handle: None, server_name: "maiTerm".into(), fingerprint: "sha256/test".into(), dev_token: "dev-token".into() };
+        let call = |method: &'static str, uri: String, headers: Vec<(&'static str, String)>, body: Vec<u8>| {
+            let api = api.clone();
+            async move {
+                let mut req = axum::http::Request::builder().method(method).uri(uri).header("authorization", "Bearer phone-token");
+                for (k, v) in headers {
+                    req = req.header(k, v);
+                }
+                let res = build_router(api).oneshot(req.body(axum::body::Body::from(body)).unwrap()).await.unwrap();
+                let status = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+            }
+        };
+        let url = format!("/mailink/v1/chats/{tab}/uploads");
+        let clip = b"not really a movie".to_vec();
+        let named = |len: usize, mime: &str, name: &str| vec![("content-length", len.to_string()), ("content-type", mime.to_string()), ("x-filename", name.to_string())];
+
+        let (status, _) = call("POST", url.clone(), vec![("content-type", "video/quicktime".into())], Vec::new()).await;
+        assert_eq!(status, StatusCode::LENGTH_REQUIRED);
+        let (status, reply) = call("POST", url.clone(), named(clip.len(), "application/zip", "a.zip"), clip.clone()).await;
+        assert_eq!((status, reply["reason"].as_str()), (StatusCode::UNSUPPORTED_MEDIA_TYPE, Some("unsupported_attachment")));
+        let (status, reply) = call("POST", url.clone(), named((uploads::MAX_UPLOAD_BYTES + 1) as usize, "video/mp4", "big.mp4"), Vec::new()).await;
+        assert_eq!((status, reply["maxUploadBytes"].as_u64()), (StatusCode::PAYLOAD_TOO_LARGE, Some(uploads::MAX_UPLOAD_BYTES)));
+
+        let (status, reply) = call("POST", url.clone(), named(clip.len(), "video/quicktime", "Take%203.MOV"), clip.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!((reply["bytes"].as_u64(), reply["ext"].as_str(), reply["name"].as_str()), (Some(clip.len() as u64), Some("mov"), Some("Take 3.MOV")));
+        let id = reply["uploadId"].as_str().unwrap().to_string();
+        let path = uploads::local_paths(std::slice::from_ref(&id)).unwrap().remove(0);
+        assert!(path.ends_with(&format!("maiterm-mailink-{id}-Take_3.mov")), "{path}");
+        assert_eq!(std::fs::read(&path).unwrap(), clip);
+
+        // A message naming an unknown id types nothing and leaves this one waiting.
+        let message = json!({ "text": "", "submit": true, "uploads": [id.clone(), "nope"] }).to_string().into_bytes();
+        let (_, reply) = call("POST", format!("/mailink/v1/chats/{tab}/message"), vec![("content-type", "application/json".into())], message).await;
+        assert_eq!((reply["status"].as_str(), reply["reason"].as_str()), (Some("unsupported"), Some("bad_upload")), "{reply}");
+        assert!(uploads::check(&tab, std::slice::from_ref(&id)).is_ok(), "a refused send uses nothing up");
+
+        let (status, _) = call("DELETE", format!("{url}/{id}"), Vec::new(), Vec::new()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(!std::path::Path::new(&path).exists(), "released");
+        let (status, _) = call("DELETE", format!("{url}/{id}"), Vec::new(), Vec::new()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "idempotent");
     }
 
     #[test]
