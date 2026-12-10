@@ -101,7 +101,7 @@
    *  effect, a Files rename's retarget), and each awaits several times: only the newest may
    *  keep its listeners, or the others' pairs are never removed. */
   let watchGen = 0;
-  let watchingMode: 'local' | 'remote' | null = null;
+  let desiredWatchMode: 'local' | 'remote' | null = null;
   const isLocalFile = $derived(!editorFile.is_remote);
 
   // PDF viewer state
@@ -209,12 +209,28 @@
     return '/' + resolved.join('/');
   }
 
+  /** Return true when `html` contains at least one `<img src="...">` pointing to a relative path. */
+  function hasRelativeMarkdownImages(html: string, basePath: string): boolean {
+    const imgRe = /<img\s+[^>]*?src="([^"]+)"[^>]*>/gi;
+    let match;
+    while ((match = imgRe.exec(html)) !== null) {
+      if (resolveRelativePath(match[1], basePath)) return true;
+    }
+    return false;
+  }
+
   /** After rendering markdown HTML, replace relative img src with base64 data URLs. */
-  async function resolveMarkdownImages(html: string, basePath: string, remoteSsh: string | null): Promise<string> {
+  async function resolveMarkdownImages(
+    html: string,
+    basePath: string,
+    remoteSsh: string | null,
+    isStale: () => boolean,
+  ): Promise<string> {
     const imgRe = /<img\s+([^>]*?)src="([^"]+)"([^>]*)>/gi;
     const replacements: { original: string; replacement: string }[] = [];
     let match;
     while ((match = imgRe.exec(html)) !== null) {
+      if (isStale()) return html;
       const fullTag = match[0];
       const before = match[1];
       const src = match[2];
@@ -231,6 +247,7 @@
           const result = await readFileBase64(absPath);
           data = result.data;
         }
+        if (isStale()) return html;
         const dataUrl = `data:${mime};base64,${data}`;
         replacements.push({ original: fullTag, replacement: `<img ${before}src="${dataUrl}"${after}>` });
       } catch {
@@ -249,16 +266,9 @@
     markdownRenderGen++;
   }
 
-  /** Render markdown preview from `src` (or the live editor doc) while preserving scroll position
-   *  on live reloads and guarding async image resolution against stale overwrites. */
-  function renderMarkdownPreview(src?: string) {
-    if (!markdownPreview) return;
-    const text = src ?? editorView?.state.doc.toString();
-    if (text === undefined) return;
-    const gen = ++markdownRenderGen;
-    const scrollTop = mdRenderEl?.scrollTop ?? 0;
-    const scrollLeft = mdRenderEl?.scrollLeft ?? 0;
-    const html = marked.parse(text, { breaks: true, gfm: true }) as string;
+  function applyMarkdownHtml(html: string, gen: number, preserveScroll: boolean) {
+    const scrollTop = preserveScroll ? (mdRenderEl?.scrollTop ?? 0) : 0;
+    const scrollLeft = preserveScroll ? (mdRenderEl?.scrollLeft ?? 0) : 0;
     markdownHtml = html;
     if (mdRenderEl) {
       requestAnimationFrame(() => {
@@ -268,25 +278,45 @@
         }
       });
     }
+  }
+
+  /** Render markdown preview from `src` (or the live editor doc) while preserving scroll position
+   *  on live reloads and guarding async image resolution against stale overwrites.
+   *
+   *  When refreshing an already-rendered preview that has relative images, resolve the images
+   *  before swapping `markdownHtml` so broken image placeholders never collapse document height
+   *  and clamp `scrollTop`. On a fresh open (`markdownHtml === ''`), paint text immediately. */
+  function renderMarkdownPreview(src?: string) {
+    if (!markdownPreview) return;
+    const text = src ?? editorView?.state.doc.toString();
+    if (text === undefined) return;
+    const gen = ++markdownRenderGen;
+    const isLiveRefresh = markdownHtml.length > 0;
+    const html = marked.parse(text, { breaks: true, gfm: true }) as string;
     const basePath = editorFile.remote_path ?? editorFile.file_path;
     const remoteSsh = editorFile.is_remote && editorFile.remote_ssh_command ? editorFile.remote_ssh_command : null;
-    // Async: resolve relative images after initial render
-    resolveMarkdownImages(html, basePath, remoteSsh).then((resolved) => {
-      if (gen !== markdownRenderGen || !markdownPreview) return;
-      if (resolved !== html) {
-        const curTop = mdRenderEl?.scrollTop ?? scrollTop;
-        const curLeft = mdRenderEl?.scrollLeft ?? scrollLeft;
-        markdownHtml = resolved;
-        if (mdRenderEl) {
-          requestAnimationFrame(() => {
-            if (mdRenderEl && gen === markdownRenderGen) {
-              mdRenderEl.scrollTop = curTop;
-              mdRenderEl.scrollLeft = curLeft;
-            }
-          });
-        }
+    const needsImages = hasRelativeMarkdownImages(html, basePath);
+
+    if (!needsImages) {
+      applyMarkdownHtml(html, gen, isLiveRefresh);
+      return;
+    }
+
+    if (!isLiveRefresh) {
+      applyMarkdownHtml(html, gen, false);
+    }
+
+    const isStale = () => gen !== markdownRenderGen || !markdownPreview;
+    resolveMarkdownImages(html, basePath, remoteSsh, isStale).then((resolved) => {
+      if (isStale()) return;
+      if (isLiveRefresh || resolved !== html) {
+        applyMarkdownHtml(resolved, gen, true);
       }
-    }).catch(() => {});
+    }).catch(() => {
+      if (!isStale() && isLiveRefresh) {
+        applyMarkdownHtml(html, gen, true);
+      }
+    });
   }
 
   function toggleWordWrap() {
@@ -297,11 +327,11 @@
   }
 
   function toggleMarkdownPreview() {
-    markdownPreview = !markdownPreview;
     if (markdownPreview) {
-      renderMarkdownPreview();
+      clearMarkdownPreview();
     } else {
-      markdownRenderGen++;
+      markdownPreview = true;
+      renderMarkdownPreview();
     }
   }
 
@@ -705,9 +735,14 @@
         errorMsg = null;
         if (!isMarkdownFile(filePath)) {
           clearMarkdownPreview();
-        } else if (markdownPreview && mdRenderEl) {
-          mdRenderEl.scrollTop = 0;
-          mdRenderEl.scrollLeft = 0;
+        } else if (markdownPreview) {
+          // Different markdown file in a reused preview tab: paint fresh from top.
+          markdownHtml = '';
+          markdownRenderGen++;
+          if (mdRenderEl) {
+            mdRenderEl.scrollTop = 0;
+            mdRenderEl.scrollLeft = 0;
+          }
         }
 
         if (editorView) {
@@ -894,6 +929,7 @@
     // A start never stacks on another's listeners.
     dropListeners();
     if (isLocalFile) {
+      desiredWatchMode = 'local';
       try {
         // Check mtime first — file may have changed while tab was hidden
         const currentMtime = await getFileMtime(editorFile.file_path);
@@ -905,8 +941,11 @@
 
         // Start fs watcher
         await watchFile(tabId, editorFile.file_path);
-        if (gen !== watchGen) return;
-        watchingMode = 'local';
+        if (gen !== watchGen) {
+          // Superseded while `watchFile` was in flight: clean up if no newer local watch took over.
+          if (desiredWatchMode !== 'local') void unwatchFile(tabId).catch(() => {});
+          return;
+        }
         unlistenFileChanged = keepIfCurrent(gen, await listen(`file-changed-${tabId}`, async () => {
           try {
             const newMtime = await getFileMtime(editorFile.file_path);
@@ -922,6 +961,7 @@
         logError(`Failed to start file watcher: ${e}`);
       }
     } else if (editorFile.remote_ssh_command && editorFile.remote_path) {
+      desiredWatchMode = 'remote';
       try {
         // Check mtime via SSH — file may have changed while tab was hidden
         const currentMtime = await getRemoteFileMtime(editorFile.remote_ssh_command, editorFile.remote_path);
@@ -933,8 +973,11 @@
 
         // Register with backend polling task
         await watchRemoteFile(tabId, editorFile.remote_ssh_command, editorFile.remote_path);
-        if (gen !== watchGen) return;
-        watchingMode = 'remote';
+        if (gen !== watchGen) {
+          // Superseded while `watchRemoteFile` was in flight: clean up if no newer remote watch took over.
+          if (desiredWatchMode !== 'remote') void unwatchRemoteFile(tabId).catch(() => {});
+          return;
+        }
         unlistenFileChanged = keepIfCurrent(gen, await listen(`file-changed-${tabId}`, async () => {
           try {
             const newMtime = await getRemoteFileMtime(editorFile.remote_ssh_command!, editorFile.remote_path!);
@@ -962,11 +1005,11 @@
   async function stopWatching() {
     watchGen++;
     dropListeners();
-    const mode = watchingMode ?? (isLocalFile ? 'local' : 'remote');
-    watchingMode = null;
-    if (mode === 'local') {
+    const prevMode = desiredWatchMode;
+    desiredWatchMode = null;
+    if (prevMode === 'local') {
       try { await unwatchFile(tabId); } catch { /* ignore */ }
-    } else {
+    } else if (prevMode === 'remote') {
       try { await unwatchRemoteFile(tabId); } catch { /* ignore */ }
     }
   }
