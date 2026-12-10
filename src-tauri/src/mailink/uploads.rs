@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -72,17 +72,28 @@ struct Upload {
     at: Instant,
     /// By the host's `host_key`.
     remote: HashMap<String, RemoteCopy>,
+    /// Shared with every running copy, which outlives the entry: a send takes the entry out of
+    /// [`UPLOADS`] (and may put it back) while a copy runs, and a release removes it.
+    life: Arc<Life>,
+}
+
+/// What an upload and its running copies both read, wherever the entry is at the time.
+#[derive(Default)]
+struct Life {
     /// Copies running now. An upload a message is waiting on is never expired under it.
-    copying: usize,
-    /// Set when it is released or expired: a running copy stops and removes what it wrote.
-    cancelled: Arc<AtomicBool>,
+    copying: AtomicUsize,
+    /// Released or expired: a running copy stops, and a copy that finished anyway removes its
+    /// file from the host.
+    cancelled: AtomicBool,
 }
 
 static UPLOADS: LazyLock<Mutex<HashMap<String, Upload>>> = LazyLock::new(Default::default);
 
-/// Uploads still arriving, `(tab, bytes)` by id: counted against the per-chat cap and the free
-/// space, so parallel uploads can't each see room the others are about to take.
-static RECEIVING: LazyLock<Mutex<HashMap<String, (String, u64)>>> = LazyLock::new(Default::default);
+/// Uploads still arriving, `(tab, announced bytes, bytes written so far)` by id: counted against
+/// the per-chat cap and the free space, so parallel uploads can't each see room the others are
+/// about to take. Only the part not yet written is reserved: the rest already shows in the free
+/// space.
+static RECEIVING: LazyLock<Mutex<HashMap<String, (String, u64, Arc<AtomicU64>)>>> = LazyLock::new(Default::default);
 
 /// Releases an arriving upload's reservation however its handler ends.
 struct Receiving(String);
@@ -191,7 +202,7 @@ fn free_space(dir: &Path) -> Option<u64> {
 fn sweep() {
     let gone: Vec<Upload> = {
         let mut map = UPLOADS.lock();
-        let stale: Vec<String> = map.iter().filter(|(_, u)| u.copying == 0 && u.at.elapsed() > UNSENT_TTL).map(|(id, _)| id.clone()).collect();
+        let stale: Vec<String> = map.iter().filter(|(_, u)| u.life.copying.load(Ordering::SeqCst) == 0 && u.at.elapsed() > UNSENT_TTL).map(|(id, _)| id.clone()).collect();
         stale.into_iter().filter_map(|id| map.remove(&id)).collect()
     };
     for u in gone {
@@ -203,7 +214,7 @@ fn sweep() {
 /// Delete an unsent upload: the file here, and any copy of it on an ssh host (a running copy
 /// stops and removes its own partial file).
 fn discard(u: Upload) {
-    u.cancelled.store(true, Ordering::Relaxed);
+    u.life.cancelled.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_file(&u.path);
     let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
     for (host_key, copy) in u.remote {
@@ -276,28 +287,29 @@ pub(super) async fn post_upload(
     let _reserved = {
         let mut receiving = RECEIVING.lock();
         let waiting = UPLOADS.lock().values().filter(|u| u.tab_id == tab_id).count()
-            + receiving.values().filter(|(t, _)| *t == tab_id).count();
+            + receiving.values().filter(|(t, _, _)| *t == tab_id).count();
         if waiting >= MAX_PENDING_PER_TAB {
             return refuse(StatusCode::TOO_MANY_REQUESTS, "too_many_uploads",
                 format!("This chat already has {MAX_PENDING_PER_TAB} files waiting to be sent. Send them first."));
         }
-        let arriving: u64 = receiving.values().map(|(_, n)| n).sum();
-        if free_space(&dir).is_some_and(|free| free < len.saturating_add(arriving).saturating_add(DISK_MARGIN)) {
+        let still_to_come: u64 = receiving.values().map(|(_, n, written)| n.saturating_sub(written.load(Ordering::SeqCst))).sum();
+        if free_space(&dir).is_some_and(|free| free < len.saturating_add(still_to_come).saturating_add(DISK_MARGIN)) {
             return refuse(StatusCode::INSUFFICIENT_STORAGE, "no_space", "The computer doesn't have room for this file.".into());
         }
-        receiving.insert(id.clone(), (tab_id.clone(), len));
-        Receiving(id.clone())
+        let written = Arc::new(AtomicU64::new(0));
+        receiving.insert(id.clone(), (tab_id.clone(), len, written.clone()));
+        (Receiving(id.clone()), written)
     };
 
     let path = dir.join(file_name(&id, &name, ext));
-    if let Err(e) = receive(body, &path, len).await {
+    if let Err(e) = receive(body, &path, len, &_reserved.1).await {
         let _ = tokio::fs::remove_file(&path).await;
         log::warn!("[maiLink] upload for tab {tab_id} failed: {e}");
         return refuse(StatusCode::BAD_REQUEST, "incomplete_upload", format!("The upload didn't finish: {e}"));
     }
     log::info!("[maiLink] uploaded {len} bytes for tab {tab_id} → {}", path.display());
     UPLOADS.lock().insert(id.clone(), Upload {
-        tab_id: tab_id.clone(), path, ext, at: Instant::now(), remote: HashMap::new(), copying: 0, cancelled: Arc::default(),
+        tab_id: tab_id.clone(), path, ext, at: Instant::now(), remote: HashMap::new(), life: Arc::default(),
     });
 
     // An ssh tab: start the copy to the host now, while the phone writes its caption.
@@ -346,8 +358,9 @@ pub(super) async fn delete_upload(
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// Stream the request body to `path`: exactly `len` bytes, or an error.
-async fn receive(body: Body, path: &Path, len: u64) -> Result<(), String> {
+/// Stream the request body to `path`: exactly `len` bytes, or an error. `written` follows it, for
+/// the free-space check of uploads arriving beside it.
+async fn receive(body: Body, path: &Path, len: u64, written: &AtomicU64) -> Result<(), String> {
     let mut file = tokio::fs::File::create(path).await.map_err(|e| format!("can't write {}: {e}", path.display()))?;
     let mut stream = body.into_data_stream();
     let mut got: u64 = 0;
@@ -362,6 +375,7 @@ async fn receive(body: Body, path: &Path, len: u64) -> Result<(), String> {
             return Err(format!("more than the {len} bytes announced"));
         }
         file.write_all(&chunk).await.map_err(|e| format!("can't write {}: {e}", path.display()))?;
+        written.store(got, Ordering::SeqCst);
     }
     if got != len {
         return Err(format!("{got} of {len} bytes arrived"));
@@ -373,24 +387,31 @@ async fn receive(body: Body, path: &Path, len: u64) -> Result<(), String> {
 /// Copy an upload to an ssh host, once: a second caller waits for the running copy, and after a
 /// failed one starts it again.
 async fn remote_copy(id: &str, host_key: &str, ssh_args: &str) -> Result<String, String> {
-    let (done, local, ext, cancelled) = {
+    let (done, local, ext, life) = {
         let mut map = UPLOADS.lock();
         let u = map.get_mut(id).ok_or("the upload is gone")?;
-        u.copying += 1;
+        u.life.copying.fetch_add(1, Ordering::SeqCst);
         let copy = u.remote.entry(host_key.to_string()).or_insert_with(|| RemoteCopy { done: Arc::default(), ssh_args: ssh_args.to_string() });
-        (copy.done.clone(), u.path.clone(), u.ext, u.cancelled.clone())
+        (copy.done.clone(), u.path.clone(), u.ext, u.life.clone())
     };
     let result = done
         .get_or_try_init(|| async {
             let remote = remote_path_for(&local, ext);
-            push_file_remote(host_key, ssh_args, &local, &remote, &cancelled).await?;
+            push_file_remote(host_key, ssh_args, &local, &remote, &life.cancelled).await?;
+            // Released while its last bytes drained: `discard` saw no finished copy to remove.
+            if life.cancelled.load(Ordering::SeqCst) {
+                remove_remote(host_key, ssh_args, &remote).await;
+                return Err("the upload was released".to_string());
+            }
             log::info!("[maiLink] copied {} → {host_key}:{remote}", local.display());
             Ok::<_, String>(remote)
         })
         .await
         .cloned();
+    // Counted on the shared `Life`, so it comes down whether the entry is in the map, taken by a
+    // send, or put back after one.
+    life.copying.fetch_sub(1, Ordering::SeqCst);
     if let Some(u) = UPLOADS.lock().get_mut(id) {
-        u.copying -= 1;
         u.at = Instant::now();
     }
     result
@@ -426,7 +447,7 @@ async fn stream_to_host(host_key: &str, ssh_args: &str, local: &Path, remote_pat
         if n == 0 {
             break;
         }
-        if cancelled.load(Ordering::Relaxed) {
+        if cancelled.load(Ordering::SeqCst) {
             return Err("the upload was released".into());
         }
         tokio::time::timeout(IDLE_DEADLINE, stdin.write_all(&buf[..n]))
@@ -542,7 +563,7 @@ mod tests {
     }
 
     fn upload(tab: &str, path: PathBuf, at: Instant) -> Upload {
-        Upload { tab_id: tab.into(), path, ext: "mp3", at, remote: HashMap::new(), copying: 0, cancelled: Arc::default() }
+        Upload { tab_id: tab.into(), path, ext: "mp3", at, remote: HashMap::new(), life: Arc::default() }
     }
 
     #[test]
@@ -587,7 +608,9 @@ mod tests {
         let copying = dir.join("copying.mp3");
         std::fs::write(&copying, b"x").unwrap();
         let c = uuid::Uuid::new_v4().to_string();
-        UPLOADS.lock().insert(c.clone(), Upload { copying: 1, ..upload("t", copying.clone(), long_ago) });
+        let busy = upload("t", copying.clone(), long_ago);
+        busy.life.copying.store(1, Ordering::SeqCst);
+        UPLOADS.lock().insert(c.clone(), busy);
         sweep();
         assert!(!old.exists() && !UPLOADS.lock().contains_key(&a));
         assert!(new.exists() && UPLOADS.lock().contains_key(&b));
