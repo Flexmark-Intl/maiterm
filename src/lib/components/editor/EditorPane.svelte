@@ -347,18 +347,34 @@
 
   const ZOOM_STEPS = [10, 25, 50, 75, 100, 150, 200, 300, 400, 500];
 
-  let cursorX = $state(0);
-  let cursorY = $state(0);
-  let cursorVisible = $state(false);
+  // Non-reactive DOM refs/state for the custom zoom cursor so mousemove over large images
+  // stays pure GPU transform (`translate3d`) with zero Svelte updates, layout, or repaints.
+  let cursorEl = $state<HTMLDivElement | null>(null);
+  let cursorShown = false;
+  let lastCursorX = -1;
+  let lastCursorY = -1;
 
   function handleImageMouseMove(e: MouseEvent) {
-    cursorX = e.clientX;
-    cursorY = e.clientY;
-    cursorVisible = true;
+    const el = cursorEl;
+    if (!el) return;
+    const x = e.clientX;
+    const y = e.clientY;
+    if (!cursorShown || x !== lastCursorX || y !== lastCursorY) {
+      lastCursorX = x;
+      lastCursorY = y;
+      el.style.transform = `translate3d(${x - 10}px, ${y - 10}px, 0)`;
+    }
+    if (!cursorShown) {
+      cursorShown = true;
+      el.style.visibility = 'visible';
+    }
   }
 
   function handleImageMouseLeave() {
-    cursorVisible = false;
+    cursorShown = false;
+    lastCursorX = -1;
+    lastCursorY = -1;
+    if (cursorEl) cursorEl.style.visibility = 'hidden';
   }
 
   /** Compute the actual display percentage when in fit-to-window mode. */
@@ -1546,6 +1562,13 @@
     }
   });
 
+  // Hide custom zoom cursor if tab becomes hidden or leaves image view.
+  $effect(() => {
+    if (!visible || !imageDataUrl) {
+      handleImageMouseLeave();
+    }
+  });
+
   // Track Alt key for zoom-out cursor on image viewer
   $effect(() => {
     if (!imageDataUrl && !pdfDoc) return;
@@ -1675,27 +1698,26 @@
           bind:this={imageEl}
           src={imageDataUrl}
           alt={editorFile.file_path.split('/').pop() ?? 'image'}
+          decoding="async"
           onload={handleImageLoad}
           style="{imageZoom === 0 ? 'max-width: 100%; max-height: 100%;' : `width: ${imageNaturalWidth * imageZoom / 100}px; height: ${imageNaturalHeight * imageZoom / 100}px;`} object-fit: contain;"
         />
       </div>
     </div>
-    {#if cursorVisible}
-      <div class="zoom-cursor" style="left: {cursorX}px; top: {cursorY}px;">
-        <svg width="24" height="24" viewBox="0 0 24 24">
-          <circle cx="10" cy="10" r="6.5" fill="rgba(0,0,0,0.15)" stroke="#000" stroke-width="2.5" opacity=".3"/>
-          <circle cx="10" cy="10" r="6.5" fill="rgba(0,0,0,0.15)" stroke="#fff" stroke-width="1.5"/>
-          <line x1="15" y1="15" x2="22" y2="22" stroke="#000" stroke-width="2.5" stroke-linecap="round" opacity=".3"/>
-          <line x1="15" y1="15" x2="22" y2="22" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>
-          {#if altKeyHeld}
-            <line x1="7.5" y1="10" x2="12.5" y2="10" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>
-          {:else}
-            <line x1="7.5" y1="10" x2="12.5" y2="10" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>
-            <line x1="10" y1="7.5" x2="10" y2="12.5" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>
-          {/if}
-        </svg>
-      </div>
-    {/if}
+    <div class="zoom-cursor" bind:this={cursorEl}>
+      <svg width="24" height="24" viewBox="0 0 24 24">
+        <circle cx="10" cy="10" r="6.5" fill="rgba(0,0,0,0.15)" stroke="#000" stroke-width="2.5" opacity=".3"/>
+        <circle cx="10" cy="10" r="6.5" fill="rgba(0,0,0,0.15)" stroke="#fff" stroke-width="1.5"/>
+        <line x1="15" y1="15" x2="22" y2="22" stroke="#000" stroke-width="2.5" stroke-linecap="round" opacity=".3"/>
+        <line x1="15" y1="15" x2="22" y2="22" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>
+        {#if altKeyHeld}
+          <line x1="7.5" y1="10" x2="12.5" y2="10" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>
+        {:else}
+          <line x1="7.5" y1="10" x2="12.5" y2="10" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>
+          <line x1="10" y1="7.5" x2="10" y2="12.5" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>
+        {/if}
+      </svg>
+    </div>
   {:else if pdfDoc}
     <div class="pdf-preview">
       <div class="image-info-bar">
@@ -1978,6 +2000,7 @@
     padding: 16px;
     min-height: 0;
     cursor: none;
+    contain: layout paint;
     /* Center small images via margin auto on the img; large images scroll naturally */
   }
 
@@ -2061,10 +2084,13 @@
 
   .zoom-cursor {
     position: fixed;
+    left: 0;
+    top: 0;
     pointer-events: none;
     z-index: 9999;
-    transform: translate(-10px, -10px);
-    filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.5));
+    visibility: hidden;
+    will-change: transform;
+    contain: layout style paint;
   }
 
   /* PDF viewer */
