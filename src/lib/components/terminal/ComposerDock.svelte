@@ -131,6 +131,7 @@
 
   let isExpanded = $state(false);
   let dockEl = $state<HTMLDivElement | null>(null);
+  let maxDockHeightPx = $state<number | null>(null);
 
   function updateExpanded() {
     isExpanded = open && !!dockEl && dockEl.offsetHeight > baseHeightPx + 1;
@@ -383,43 +384,55 @@
 
   // Drop files onto the open dock → attachment chips. Same window-scoped Tauri
   // event the terminal uses (HTML5 drop is disabled under Tauri's dragDrop
-  // interception); bounds-checked against `dockEl` (which floats upward when
-  // expanded) while TerminalPane excludes `[data-composer-tab]` underneath.
+  // interception). Both ComposerDock and TerminalPane hit-test with
+  // `document.elementFromPoint(...)?.closest('[data-composer-tab]')` so their
+  // drop zones are exact complements even when occluded, clipped, or animating.
   let unlistenDragDrop: UnlistenFn | undefined;
   let dockResizeObserver: ResizeObserver | undefined;
   let lastDockWidth = 0;
+  let destroyed = false;
+  function hitsDock(pos: { x: number; y: number }): boolean {
+    if (!dockEl?.isConnected) return false;
+    const p = dropPointToCss(pos);
+    return document.elementFromPoint(p.x, p.y)?.closest('[data-composer-tab]') === dockEl;
+  }
   function onAttachedElsewhere(e: Event) {
     if ((e as CustomEvent<{ tabId: string }>).detail?.tabId !== tabId) return;
     attachments = attachmentsByTab.get(tabId) ?? [];
   }
   onMount(() => {
     window.addEventListener('composer-attachments-changed', onAttachedElsewhere);
-    if (dockEl) {
-      lastDockWidth = dockEl.clientWidth;
+    const columnEl = shellEl?.parentElement ?? null;
+    const syncColumnCap = () => {
+      const h = columnEl?.clientHeight ?? 0;
+      maxDockHeightPx = h > 0 ? h : null;
+    };
+    syncColumnCap();
+    if (dockEl || columnEl) {
+      lastDockWidth = dockEl?.clientWidth ?? 0;
       dockResizeObserver = new ResizeObserver(() => {
-        if (!dockEl) return;
-        const w = dockEl.clientWidth;
-        if (w !== lastDockWidth) {
-          lastDockWidth = w;
-          if (open && textareaEl) autogrow();
+        syncColumnCap();
+        if (dockEl) {
+          const w = dockEl.clientWidth;
+          if (w !== lastDockWidth) {
+            lastDockWidth = w;
+            if (open && textareaEl) autogrow();
+          }
         }
         updateExpanded();
       });
-      dockResizeObserver.observe(dockEl);
+      if (dockEl) dockResizeObserver.observe(dockEl);
+      if (columnEl) dockResizeObserver.observe(columnEl);
     }
     void (async () => {
-      unlistenDragDrop = await getCurrentWebview().onDragDropEvent((event) => {
+      const unlisten = await getCurrentWebview().onDragDropEvent((event) => {
         const { type } = event.payload;
         if (!open || !dockEl?.isConnected) { isDragOver = false; return; }
         if (type === 'over') {
-          const position = dropPointToCss(event.payload.position);
-          const rect = dockEl.getBoundingClientRect();
-          isDragOver = position.x >= rect.left && position.x <= rect.right &&
-                       position.y >= rect.top && position.y <= rect.bottom;
+          isDragOver = hitsDock(event.payload.position);
         } else if (type === 'drop') {
-          const wasOver = isDragOver;
           isDragOver = false;
-          if (!wasOver) return;
+          if (!hitsDock(event.payload.position)) return;
           const { paths } = event.payload;
           addAttachments(fromPaths(paths));
           textareaEl?.focus();
@@ -427,10 +440,13 @@
           isDragOver = false;
         }
       });
+      if (destroyed) unlisten();
+      else unlistenDragDrop = unlisten;
     })();
   });
 
   onDestroy(() => {
+    destroyed = true;
     clearRelease();
     persistDraft();
     dockResizeObserver?.disconnect();
@@ -452,6 +468,7 @@
   bind:this={shellEl}
   style:--composer-base="{baseHeightPx}px"
   style:--composer-input-base="{singleLineInputPx}px"
+  style:--composer-max-h={maxDockHeightPx ? `${maxDockHeightPx}px` : undefined}
 >
   <div
     class="composer-dock"
@@ -549,8 +566,12 @@
     left: 0;
     right: 0;
     bottom: 0;
-    z-index: 4;
+    /* Above in-pane terminal overlays (scrollbar 5, resume 5, WaitingCorner 6,
+       drop/search 10), below ServiceConsole (39/40) and menus/modals (1000). */
+    z-index: 11;
     min-height: var(--composer-base, 54px);
+    max-height: var(--composer-max-h, 75vh);
+    overflow-y: auto;
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -578,6 +599,7 @@
     display: flex;
     align-items: flex-end;
     gap: 8px;
+    flex-shrink: 0;
   }
 
   .composer-input {
@@ -585,7 +607,7 @@
     resize: none;
     overflow-y: auto;
     min-height: var(--composer-input-base, 30px);
-    max-height: 35vh;
+    max-height: min(35vh, max(var(--composer-input-base, 30px), calc(var(--composer-max-h, 75vh) - 21px)));
     padding: 6px 8px;
     background: var(--bg-dark);
     color: var(--fg);
