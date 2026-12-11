@@ -1388,7 +1388,8 @@
         const rect = containerRef.getBoundingClientRect();
         const over = (
           position.x >= rect.left && position.x <= rect.right &&
-          position.y >= rect.top && position.y <= rect.bottom
+          position.y >= rect.top && position.y <= rect.bottom &&
+          !document.elementFromPoint(position.x, position.y)?.closest('[data-composer-tab]')
         );
         // On first enter, detect SSH session — cache only the SSH command. Keep
         // the promise so a drop that races ahead of this resolving can await it.
@@ -1409,7 +1410,8 @@
         const rect = containerRef.getBoundingClientRect();
         if (
           position.x >= rect.left && position.x <= rect.right &&
-          position.y >= rect.top && position.y <= rect.bottom
+          position.y >= rect.top && position.y <= rect.bottom &&
+          !document.elementFromPoint(position.x, position.y)?.closest('[data-composer-tab]')
         ) {
           terminal.focus();
           void (async () => {

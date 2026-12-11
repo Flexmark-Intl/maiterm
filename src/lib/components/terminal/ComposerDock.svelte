@@ -122,10 +122,27 @@
     autogrow();
   }
 
+  // Resting 1-line dock height in px, kept constant in flex flow while open so
+  // extra lines and attachment chips float upward over the terminal without
+  // resizing TerminalPane or sending SIGWINCH to the running TUI:
+  // border-top (1) + dock vertical padding (20) + max(30, ceil(fontSize * 1.4) + input padding/border (14)).
+  const singleLineInputPx = $derived(Math.max(30, Math.ceil(preferencesStore.fontSize * 1.4) + 14));
+  const baseHeightPx = $derived(21 + singleLineInputPx);
+
+  let isExpanded = $state(false);
+  let dockEl = $state<HTMLDivElement | null>(null);
+
+  function updateExpanded() {
+    isExpanded = open && !!dockEl && dockEl.offsetHeight > baseHeightPx + 1;
+  }
+
   function autogrow() {
     if (!textareaEl) return;
     textareaEl.style.height = 'auto';
-    textareaEl.style.height = `${textareaEl.scrollHeight}px`;
+    // `box-sizing: border-box` excludes borders from `scrollHeight`; add 2px for top+bottom border.
+    const needed = Math.max(singleLineInputPx, textareaEl.scrollHeight + 2);
+    textareaEl.style.height = `${needed}px`;
+    updateExpanded();
   }
 
   function toggle() {
@@ -137,40 +154,66 @@
   // Explicit height animation: WebKit doesn't collapse a 0fr grid row below its
   // content min-content, and a transition:slide outro left orphaned DOM — so the
   // shell stays mounted and we animate its measured height by hand. While open
-  // the height is 'auto' so the textarea's autogrow resizes the dock naturally.
+  // the shell stays fixed at `var(--composer-base)` with `overflow: visible` so
+  // `.composer-dock` floats any extra lines upward over the terminal without
+  // changing `.terminal-area`'s height.
   //
   // Deliberately rAF-free: WKWebView pauses requestAnimationFrame in occluded
   // windows, so any rAF-dependent step would leave the dock in a wrong visual
   // state if toggled while the window is in the background. Synchronous reflow
-  // (offsetHeight) commits start values instead; only the cosmetic release to
-  // 'auto' uses transitionend with a timed fallback.
+  // (offsetHeight) commits start values instead; only the cosmetic release back
+  // to CSS sizing/overflow uses transitionend with a timed fallback.
   let animSeq = 0;
+  let releaseTimer: ReturnType<typeof setTimeout> | undefined;
+  let releaseCleanup: (() => void) | undefined;
+  function clearRelease() {
+    clearTimeout(releaseTimer);
+    releaseTimer = undefined;
+    releaseCleanup?.();
+    releaseCleanup = undefined;
+  }
   function setShellHeight(isOpen: boolean, animate: boolean) {
     const el = shellEl;
     if (!el) return;
     const seq = ++animSeq;
+    clearRelease();
+    const targetPx = `${baseHeightPx}px`;
     if (!animate) {
       el.style.transitionProperty = 'none';
-      el.style.height = isOpen ? 'auto' : '0px';
+      el.style.overflow = isOpen ? '' : 'hidden';
+      el.style.height = isOpen ? 'var(--composer-base)' : '0px';
       void el.offsetHeight; // flush so the height change doesn't animate
       el.style.transitionProperty = '';
+      updateExpanded();
       return;
     }
     if (isOpen) {
-      // Inline height is 0px (or mid-close px) — animate to content height,
-      // then release to auto so autogrow can resize the open dock.
-      const target = el.scrollHeight;
-      el.style.height = `${target}px`;
-      const release = () => {
-        el.removeEventListener('transitionend', release);
-        clearTimeout(timer);
-        if (seq === animSeq) el.style.height = 'auto';
+      // Inline height is 0px (or mid-close px) — clip during the slide-in, then
+      // hand height back to `var(--composer-base)` and release overflow so extra
+      // growth floats upward over the terminal.
+      el.style.overflow = 'hidden';
+      el.style.height = targetPx;
+      const release = (e?: TransitionEvent) => {
+        if (e && (e.target !== el || e.propertyName !== 'height')) return;
+        clearRelease();
+        if (seq === animSeq) {
+          el.style.height = 'var(--composer-base)';
+          el.style.overflow = '';
+          updateExpanded();
+        }
       };
-      const timer = setTimeout(release, 250);
+      releaseTimer = setTimeout(() => release(), 250);
       el.addEventListener('transitionend', release);
+      releaseCleanup = () => el.removeEventListener('transitionend', release);
     } else {
-      el.style.height = `${el.scrollHeight}px`;
-      void el.offsetHeight; // commit the explicit height before collapsing
+      // Collapse from the resting slot height back to 0px; clip any upward float
+      // so the dock slides smoothly away instead of lingering above the terminal.
+      isExpanded = false;
+      el.style.transitionProperty = 'none';
+      el.style.overflow = 'hidden';
+      el.style.height = targetPx;
+      void el.offsetHeight; // commit the explicit start height without animating
+      el.style.transitionProperty = '';
       el.style.height = '0px';
     }
   }
@@ -330,29 +373,47 @@
     }
   }
 
-  // Re-measure height when the component mounts with a restored draft.
+  // Re-measure height on mount with a restored draft, font changes, or attachment changes.
   $effect(() => {
+    void preferencesStore.fontSize;
+    void preferencesStore.fontFamily;
+    void attachments.length;
     if (open && textareaEl) autogrow();
   });
 
   // Drop files onto the open dock → attachment chips. Same window-scoped Tauri
   // event the terminal uses (HTML5 drop is disabled under Tauri's dragDrop
-  // interception); bounds-checked against the shell so the terminal's own drop
-  // zone above keeps its behavior.
+  // interception); bounds-checked against `dockEl` (which floats upward when
+  // expanded) while TerminalPane excludes `[data-composer-tab]` underneath.
   let unlistenDragDrop: UnlistenFn | undefined;
+  let dockResizeObserver: ResizeObserver | undefined;
+  let lastDockWidth = 0;
   function onAttachedElsewhere(e: Event) {
     if ((e as CustomEvent<{ tabId: string }>).detail?.tabId !== tabId) return;
     attachments = attachmentsByTab.get(tabId) ?? [];
   }
   onMount(() => {
     window.addEventListener('composer-attachments-changed', onAttachedElsewhere);
+    if (dockEl) {
+      lastDockWidth = dockEl.clientWidth;
+      dockResizeObserver = new ResizeObserver(() => {
+        if (!dockEl) return;
+        const w = dockEl.clientWidth;
+        if (w !== lastDockWidth) {
+          lastDockWidth = w;
+          if (open && textareaEl) autogrow();
+        }
+        updateExpanded();
+      });
+      dockResizeObserver.observe(dockEl);
+    }
     void (async () => {
       unlistenDragDrop = await getCurrentWebview().onDragDropEvent((event) => {
         const { type } = event.payload;
-        if (!open || !shellEl?.isConnected) { isDragOver = false; return; }
+        if (!open || !dockEl?.isConnected) { isDragOver = false; return; }
         if (type === 'over') {
           const position = dropPointToCss(event.payload.position);
-          const rect = shellEl.getBoundingClientRect();
+          const rect = dockEl.getBoundingClientRect();
           isDragOver = position.x >= rect.left && position.x <= rect.right &&
                        position.y >= rect.top && position.y <= rect.bottom;
         } else if (type === 'drop') {
@@ -370,17 +431,35 @@
   });
 
   onDestroy(() => {
+    clearRelease();
     persistDraft();
+    dockResizeObserver?.disconnect();
     unlistenDragDrop?.();
     window.removeEventListener('composer-attachments-changed', onAttachedElsewhere);
   });
 </script>
 
 <!-- Always mounted; see setShellHeight for why the open/close animation is
-     hand-rolled. inert blocks focus/input while collapsed. `data-composer-tab` marks an open
-     dock as a drop target for a drag out of Files (filetree/dnd.ts). -->
-<div class="composer-shell" class:open inert={!open} bind:this={shellEl} data-composer-tab={open ? tabId : undefined}>
-  <div class="composer-dock" class:drag-over={isDragOver}>
+     hand-rolled. While open the shell reserves only the 1-line base height in
+     flex flow and `.composer-dock` floats extra growth upward over the terminal.
+     inert blocks focus/input while collapsed. `data-composer-tab` marks the open
+     dock as a drop target for Files drags and excludes Finder drops from the
+     terminal underneath. -->
+<div
+  class="composer-shell"
+  class:open
+  inert={!open}
+  bind:this={shellEl}
+  style:--composer-base="{baseHeightPx}px"
+  style:--composer-input-base="{singleLineInputPx}px"
+>
+  <div
+    class="composer-dock"
+    class:expanded={isExpanded}
+    class:drag-over={isDragOver}
+    bind:this={dockEl}
+    data-composer-tab={open ? tabId : undefined}
+  >
     <AttachmentChips {attachments} onremove={removeAttachment} />
     <div class="composer-row">
       <!-- Everything that is not Send sits left of the input, so the right-hand button is
@@ -453,23 +532,46 @@
 
 <style>
   .composer-shell {
+    position: relative;
+    flex: none;
     height: 0;
     overflow: hidden;
     transition: height 160ms ease;
   }
 
+  .composer-shell.open {
+    height: var(--composer-base, 54px);
+    overflow: visible;
+  }
+
   .composer-dock {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 4;
+    min-height: var(--composer-base, 54px);
     display: flex;
     flex-direction: column;
     gap: 6px;
     padding: 10px 12px;
     background: var(--bg-medium);
     border-top: 1px solid var(--bg-light);
+    transition: box-shadow 140ms ease, border-top-color 140ms ease;
+  }
+
+  .composer-dock.expanded {
+    border-top-color: color-mix(in srgb, var(--accent) 30%, var(--bg-light));
+    box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.35);
   }
 
   .composer-dock.drag-over {
     background: var(--bg-light);
     box-shadow: inset 0 0 0 1px var(--accent);
+  }
+
+  .composer-dock.expanded.drag-over {
+    box-shadow: inset 0 0 0 1px var(--accent), 0 -8px 24px rgba(0, 0, 0, 0.35);
   }
 
   .composer-row {
@@ -482,7 +584,7 @@
     flex: 1;
     resize: none;
     overflow-y: auto;
-    min-height: 30px;
+    min-height: var(--composer-input-base, 30px);
     max-height: 35vh;
     padding: 6px 8px;
     background: var(--bg-dark);
