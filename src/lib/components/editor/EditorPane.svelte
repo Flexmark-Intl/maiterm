@@ -1562,9 +1562,9 @@
     }
   });
 
-  // Hide custom zoom cursor if tab becomes hidden or leaves image view.
+  // Hide custom zoom cursor if tab becomes hidden or `.zoom-cursor` is unmounted/inactive.
   $effect(() => {
-    if (!visible || !imageDataUrl) {
+    if (!visible || !imageDataUrl || errorMsg || loading || !cursorEl) {
       handleImageMouseLeave();
     }
   });
@@ -1711,8 +1711,11 @@
         <line x1="15" y1="15" x2="22" y2="22" stroke="#000" stroke-width="2.5" stroke-linecap="round" opacity=".3"/>
         <line x1="15" y1="15" x2="22" y2="22" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>
         {#if altKeyHeld}
+          <line x1="7.5" y1="10" x2="12.5" y2="10" stroke="#000" stroke-width="2.5" stroke-linecap="round" opacity=".3"/>
           <line x1="7.5" y1="10" x2="12.5" y2="10" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>
         {:else}
+          <line x1="7.5" y1="10" x2="12.5" y2="10" stroke="#000" stroke-width="2.5" stroke-linecap="round" opacity=".3"/>
+          <line x1="10" y1="7.5" x2="10" y2="12.5" stroke="#000" stroke-width="2.5" stroke-linecap="round" opacity=".3"/>
           <line x1="7.5" y1="10" x2="12.5" y2="10" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>
           <line x1="10" y1="7.5" x2="10" y2="12.5" stroke="#fff" stroke-width="1.5" stroke-linecap="round"/>
         {/if}
