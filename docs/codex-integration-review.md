@@ -80,7 +80,18 @@ were verified against the pre-test backup after restoration.
 
 The setup cache now invalidates earlier Codex writes for another spelling of the
 same SSH destination. A regression test covers switching between `ews@nova` and
-`-x -C ews@nova` on different ports. Retest the full reconnect on a rebuilt app.
+`-x -C ews@nova` on different ports. The rebuilt app passed that live retest.
+Launch used 28638 and reload used 28637. The production MCP URL and all nine
+hook commands followed the port change. Both tabs retained normal scrollback.
+The replacement tab held the original conversation ID and the old tab had no
+session. The operator saw the hook trust dialog on both launches. All six
+integration files were restored and compared with their backups.
+
+The subsequent fix removes the port from the hook commands. On the next build,
+allow for one review of the changed commands. Reload with a different tunnel
+port and verify that Codex keeps the same trusted definitions and SessionStart
+reaches the replacement tab. Verify the port in the MCP URL and hook traffic,
+since it no longer appears in hooks.json.
 Separate PTY checks on the host used temporary homes and the SSH settings writer.
 On both fresh launch and resume with a synthetic saved message, Codex 0.177.3
 entered the alternate screen once with Fullscreen and zero times with Scrollback.
@@ -134,12 +145,12 @@ as the review warned.
 **Fixed: the hook definition.** This was the part that actually broke things. The auth token was
 baked into the hook command, so every maiTerm launch produced a new definition, Codex marked it
 untrusted, and the hooks silently stopped running while the JSON merge kept reporting success.
-The command is now `bash "<shim>"` — no token, and locally no port — with the shim reading
+The local and SSH command is now `bash "<shim>"`, with the shim reading
 `$MAITERM_AUTH` / `$MAITERM_PORT` / `$MAITERM_TAB_ID` from the process, falling back to
 `~/.aiterm`. `MAITERM_AUTH` is now exported into local PTYs alongside the other two. Because the
 definition is identical for every instance and every launch, dev and prod share one trusted
-entry rather than fighting over it, and trust survives restarts. The remote form still bakes the
-tunnel port as `$1`: fixed for the life of the install, and not a secret.
+entry. SSH previously passed the tunnel port as `$1`. Port changes on reload
+changed every hook definition and triggered another trust review.
 
 `reassert_if_drifted` is implemented now that re-asserting cannot invalidate trust — the merge is
 idempotent, so an unchanged file is compared and not written. `unregister` finally uses its

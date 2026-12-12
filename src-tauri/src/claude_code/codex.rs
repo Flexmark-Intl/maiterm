@@ -7,7 +7,7 @@
 //!     with valid existing JSON. Malformed files are left untouched.
 //!   - `prompts/maiterm.md` — a tiny prompt reinforcing the initSession call.
 //!
-//! The hook COMMAND carries no token and no port locally, so every instance and every launch
+//! The hook COMMAND carries no token and no port, so every instance and every launch
 //! writes the identical definition — which is what lets Codex's hook trust survive a restart,
 //! and lets dev and prod share one entry. `reassert_if_drifted` repairs that definition every
 //! 30s; unregister leaves it alone while a sibling instance is still live.
@@ -139,7 +139,7 @@ impl Registrar for CodexRegistrar {
             let shim_str = shim_path.to_string_lossy().to_string();
             // Local install: no baked port — the shim uses the per-process $MAITERM_PORT (each
             // tab spawned by the owning maiTerm instance).
-            match edit_hooks_json(&hooks_path, true, |existing| Some(build_hooks_json(existing, &shim_str, None))) {
+            match edit_hooks_json(&hooks_path, true, |existing| Some(build_hooks_json(existing, &shim_str))) {
                 Ok(wrote) => wrote_hooks = wrote,
                 // Loud: an unparseable hooks.json means Codex reports nothing to maiTerm for
                 // the rest of the session, and we deliberately will not repair it by clobbering.
@@ -210,7 +210,7 @@ impl Registrar for CodexRegistrar {
         // Idempotent merge ⇒ equal means nothing drifted: no write, no trust churn
         // (`edit_hooks_json` writes only a changed value). Unparseable: the same rule as
         // install — never repair by clobbering.
-        match edit_hooks_json(&hooks_path, true, |existing| Some(build_hooks_json(existing, &shim_str, None))) {
+        match edit_hooks_json(&hooks_path, true, |existing| Some(build_hooks_json(existing, &shim_str))) {
             Ok(true) => log::info!("Codex reassert: repaired maiTerm hooks in {:?}", hooks_path),
             Ok(false) => {}
             Err(e) => log::error!("Codex reassert: not touching hooks — {}", e),
@@ -381,19 +381,13 @@ fn maiterm_hook_entry(command: &str, matcher: Option<&str>, timeout_secs: u64) -
     group
 }
 
-/// The exact command maiTerm's hook runs: the absolute shim path + the auth token as $1,
-/// and (for the SSH-remote install) the MCP port baked as $2 — the reverse-tunnel port
-/// is fixed for the bridge and authoritative even when the live shell lacks $MAITERM_PORT.
-/// Local installs pass `None` so the shim uses the per-process env port (unchanged bytes).
-#[allow(dead_code)]
-fn hook_command(shim_path: &str, port: Option<u16>) -> String {
+/// Codex trusts the exact command. SSH can renegotiate its port on every reload,
+/// so both local and remote shims read connection details from the tab environment.
+fn hook_command(shim_path: &str) -> String {
     // Preserve existing hook bytes for ordinary paths while keeping literal
     // shell characters in custom directory names inside the double quotes.
     let shim_path = shim_path.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`");
-    match port {
-        Some(p) => format!("bash \"{}\" \"{}\"", shim_path, p),
-        None => format!("bash \"{}\"", shim_path),
-    }
+    format!("bash \"{}\"", shim_path)
 }
 
 /// Merge maiTerm's command hooks into an existing (or absent) hooks.json value.
@@ -404,7 +398,7 @@ fn hook_command(shim_path: &str, port: Option<u16>) -> String {
 /// ```
 /// MERGE rule, per event:
 ///   - identify maiTerm's entry by its command containing `agent-hook.sh`;
-///   - if one already exists, REPLACE it (so the token updates) — exactly one survives;
+///   - if one already exists, REPLACE it — exactly one survives;
 ///   - otherwise APPEND ours;
 ///   - leave any NON-maiTerm entries in that event's array untouched.
 /// Other top-level keys in hooks.json are preserved.
@@ -412,7 +406,6 @@ fn hook_command(shim_path: &str, port: Option<u16>) -> String {
 fn build_hooks_json(
     existing: Option<serde_json::Value>,
     shim_path: &str,
-    port: Option<u16>,
 ) -> serde_json::Value {
     // Start from the existing doc (preserve other top-level keys) or a fresh object.
     let mut root = match existing {
@@ -420,7 +413,7 @@ fn build_hooks_json(
         _ => serde_json::json!({}),
     };
 
-    let command = hook_command(shim_path, port);
+    let command = hook_command(shim_path);
 
     // Ensure root.hooks is an object.
     let root_obj = root.as_object_mut().expect("root is an object");
@@ -546,9 +539,7 @@ pub fn render_codex_remote_artifacts(remote_port: u16, auth: &str) -> (String, S
     }
     let config_block = doc.to_string();
 
-    // Bake the tunnel port as the shim's $2 so the remote hook routes correctly even
-    // when the live shell (tmux/sudo) lacks $MAITERM_PORT.
-    let hooks = build_hooks_json(None, REMOTE_SHIM_PLACEHOLDER, Some(remote_port));
+    let hooks = build_hooks_json(None, REMOTE_SHIM_PLACEHOLDER);
     let hooks_json = serde_json::to_string(&hooks).unwrap_or_else(|_| "{}".to_string());
 
     let prompt = codex_prompt_body(name);
@@ -717,7 +708,7 @@ mod tests {
         let hooks = root.join("hooks.json");
         let prompt = root.join("prompts/maiterm.md");
         assert!(shim.is_file() && prompt.is_file());
-        let command = hook_command(&shim.to_string_lossy(), None);
+        let command = hook_command(&shim.to_string_lossy());
         let json = read_json(&hooks).unwrap().unwrap();
         assert_eq!(json["hooks"]["SessionStart"][0]["hooks"][0]["command"], command);
         let probe = std::process::Command::new("sh")
@@ -760,7 +751,7 @@ mod tests {
     fn build_hooks_json_from_empty_produces_every_registered_event() {
         let shim = "/home/u/.codex/hooks/agent-hook.sh";
         let auth = "TOKEN_ABC";
-        let v = build_hooks_json(None, shim, None);
+        let v = build_hooks_json(None, shim);
 
         let hooks = v.get("hooks").and_then(|h| h.as_object()).unwrap();
         assert_eq!(hooks.len(), CODEX_HOOK_EVENTS.len(), "every registered event present");
@@ -795,11 +786,11 @@ mod tests {
     #[test]
     fn build_hooks_json_is_idempotent() {
         let shim = "/home/u/.codex/hooks/agent-hook.sh";
-        let first = build_hooks_json(None, shim, None);
+        let first = build_hooks_json(None, shim);
 
         // Re-run feeding its own output back in: the result must be unchanged, which is what
         // lets the 30s reassert run forever without ever invalidating hook trust.
-        let second = build_hooks_json(Some(first.clone()), shim, None);
+        let second = build_hooks_json(Some(first.clone()), shim);
         assert_eq!(first, second, "re-running changes nothing");
 
         let hooks = second.get("hooks").and_then(|h| h.as_object()).unwrap();
@@ -826,7 +817,7 @@ mod tests {
             "someOtherTopLevel": { "keep": true }
         });
 
-        let v = build_hooks_json(Some(existing), shim, None);
+        let v = build_hooks_json(Some(existing), shim);
 
         // Top-level non-hooks key preserved.
         assert_eq!(v["someOtherTopLevel"]["keep"].as_bool(), Some(true));
@@ -847,7 +838,7 @@ mod tests {
     fn strip_maiterm_hooks_removes_only_ours_and_drops_empty_events() {
         let shim = "/home/u/.codex/hooks/agent-hook.sh";
         // Build with ours, plus inject a user Stop hook.
-        let mut v = build_hooks_json(None, shim, None);
+        let mut v = build_hooks_json(None, shim);
         v["hooks"]["Stop"].as_array_mut().unwrap().push(serde_json::json!({
             "hooks": [{ "type": "command", "command": "echo user-stop", "timeout": 10 }]
         }));
@@ -870,29 +861,22 @@ mod tests {
         // exact command string, so anything per-launch here (the auth token, formerly $1)
         // produced a new untrusted definition every restart and the hooks silently stopped
         // running (review C1). This also lets dev and prod share one trusted definition.
-        assert_eq!(hook_command(shim, None), format!("bash \"{}\"", shim));
-        // Remote form bakes the tunnel port as $1 — fixed for the life of the install, and
-        // not a secret. The token is read from the environment either way.
-        assert_eq!(hook_command(shim, Some(40123)), format!("bash \"{}\" \"{}\"", shim, 40123));
-
-        for cmd in [hook_command(shim, None), hook_command(shim, Some(40123))] {
-            assert!(!cmd.contains("TOK"), "no token in the definition: {cmd}");
-        }
+        assert_eq!(hook_command(shim), format!("bash \"{}\"", shim));
     }
 
     #[test]
     fn hook_definitions_are_identical_across_launches_with_different_tokens() {
         // The property that makes hook trust survive a restart, stated directly.
         let shim = "/h/.codex/hooks/agent-hook.sh";
-        let a = build_hooks_json(None, shim, None);
-        let b = build_hooks_json(None, shim, None);
+        let a = build_hooks_json(None, shim);
+        let b = build_hooks_json(None, shim);
         assert_eq!(a, b);
         let cmd = a["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap();
         assert_eq!(cmd, format!("bash \"{}\"", shim));
     }
 
     #[test]
-    fn render_codex_remote_artifacts_bakes_tunnel_port_and_placeholder() {
+    fn remote_hook_definitions_survive_tunnel_and_token_changes() {
         let (config_block, hooks_json, prompt) = render_codex_remote_artifacts(40123, "REMOTE_TOK");
 
         // config.toml block: streamable-HTTP /mcp url + http_headers (NOT bearer_token).
@@ -908,11 +892,11 @@ mod tests {
         assert!(config_block.contains("x-maiterm-authorization"), "auth via http_headers");
         assert!(!config_block.contains("bearer_token"), "no bearer_token for streamable_http");
 
-        // hooks.json subtree: shim placeholder (expanded on the remote) + baked port $2.
-        assert!(hooks_json.contains(REMOTE_SHIM_PLACEHOLDER), "carries the shim placeholder");
-        assert!(hooks_json.contains("40123"), "bakes the tunnel port as the shim arg");
-        // The remote definition carries no secret either — the tunnel port is fixed for the
-        // life of the install, so the remote hook command is stable too.
+        let (next_config, next_hooks, _) = render_codex_remote_artifacts(40124, "NEXT_TOK");
+        assert!(next_config.contains("http://127.0.0.1:40124/mcp"));
+        assert_eq!(hooks_json, next_hooks);
+        assert!(hooks_json.contains(REMOTE_SHIM_PLACEHOLDER));
+        assert!(!hooks_json.contains("40123"));
         assert!(!hooks_json.contains("REMOTE_TOK"), "no auth token in the hook definition");
 
         assert!(prompt.contains("initSession"), "prompt reinforces initSession");
@@ -962,7 +946,8 @@ mod tests {
         std::fs::write(&path, AGENT_HOOK_SHIM).ok()?;
         let mut cmd = Command::new("bash");
         // HOME points at an empty dir so the ~/.aiterm fallback finds nothing.
-        cmd.arg(&path).arg("TOKEN").env("HOME", &dir);
+        cmd.arg(&path).env("HOME", &dir)
+            .env_remove("MAITERM_PORT").env_remove("MAITERM_AUTH").env_remove("MAITERM_TAB_ID");
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -987,7 +972,7 @@ mod tests {
             assert_eq!(run_shim(payload, &[]).as_deref(), Some("{}"), "no port configured");
             // 9 is reserved/discard — nothing is listening, so curl fails fast.
             assert_eq!(
-                run_shim(payload, &[("MAITERM_PORT", "9"), ("MAITERM_TAB_ID", "tab-1")]).as_deref(),
+                run_shim(payload, &[("MAITERM_PORT", "9"), ("MAITERM_TAB_ID", "tab-1"), ("MAITERM_AUTH", "test")]).as_deref(),
                 Some("{}"),
                 "unreachable server"
             );

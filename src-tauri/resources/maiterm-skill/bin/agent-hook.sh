@@ -6,11 +6,7 @@
 # endpoint — the same endpoint Claude Code posts to over HTTP. Codex passes the hook
 # event as JSON on stdin.
 #
-# Args / env (set by maiTerm at install + PTY spawn):
-#   $1            (optional) the MCP server port baked at install time. Used for the
-#                 SSH-remote install, where the reverse-tunnel port is fixed for the
-#                 bridge and the live shell may lack $MAITERM_PORT (tmux/sudo/su). Local
-#                 installs omit it and rely on the per-process $MAITERM_PORT env var.
+# Environment supplied by the local PTY or SSH bridge:
 #   $MAITERM_PORT  the maiTerm MCP server port (live, per-process)
 #   $MAITERM_AUTH  the MCP auth token (live, per-process)
 #   $MAITERM_TAB_ID  the maiTerm tab this Codex session runs in
@@ -21,8 +17,7 @@
 # hooks silently stopped running until the user re-reviewed them in /hooks (review C1). The
 # command is now identical for every instance and every restart — which also means dev and
 # prod share one definition safely, since the port and token that distinguish them are read
-# per-process. A remote install still bakes the tunnel port: it is fixed for the life of the
-# install and carries no secret.
+# per-process. SSH tunnel ports can change on reload.
 #
 # The ?runtime=codex tag tells maiTerm's /hooks handler to normalize Codex's event
 # names/payload; ?tab_id routes the event to the right frontend tab. Output is a bare
@@ -36,8 +31,6 @@
 # instructions reach an agent that never calls initSession — including a resumed one,
 # which takes no turn until its human types.
 
-baked_port="${1:-}"
-
 # tmux / sudo / su don't inherit the maiTerm env vars. Fall back to the ~/.aiterm file
 # the bridge wrote (export MAITERM_TAB_ID / MAITERM_PORT / MAITERM_AUTH) so hooks still
 # route and authenticate correctly. Setup suppresses this file when this maiTerm sees
@@ -47,9 +40,7 @@ if [ -z "${MAITERM_TAB_ID:-}" ] || [ -z "${MAITERM_PORT:-}" ] || [ -z "${MAITERM
   [ -f "$HOME/.aiterm" ] && . "$HOME/.aiterm" 2>/dev/null || true
 fi
 
-# Prefer the install-baked port when present (SSH-remote: the tunnel port is fixed and
-# authoritative regardless of the live shell's env); otherwise use the live env port.
-port="${baked_port:-${MAITERM_PORT:-}}"
+port="${MAITERM_PORT:-}"
 token="${MAITERM_AUTH:-}"
 tab="${MAITERM_TAB_ID:-}"
 

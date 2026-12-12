@@ -1173,7 +1173,7 @@ pub fn get_mcp_port(state: tauri::State<'_, Arc<AppState>>) -> Option<u16> {
 }
 
 /// Why the SSH MCP bridge is off in this launch, or None. Its remote setup rewrites the host's
-/// `~/.codex/config.toml` and hooks with this instance's tunnel port and token, which would point
+/// `~/.codex/config.toml` with this instance's tunnel port and token, which would point
 /// the other maiTerms' agents on that host at an isolated instance (crate::instance).
 #[tauri::command]
 pub fn get_ssh_bridge_refusal() -> Result<Option<String>, String> {
@@ -1782,7 +1782,7 @@ where
     let cell = {
         let mut runs = SETUP_RUNS.lock();
         // Replay and foreground detection can spell one login differently. A
-        // Codex setup on either tunnel rewrites the same MCP URL and hook port.
+        // Codex setup on either tunnel rewrites the same MCP URL.
         // Invalidate the other spelling, but never share success across SSH
         // arguments: different ports or identities can reach different homes.
         if key.1 == "codex" {
