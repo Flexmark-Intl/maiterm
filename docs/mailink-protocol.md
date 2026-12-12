@@ -1064,7 +1064,9 @@ interface ChatDetail extends Chat {
                             // respondable:false) when no permission dialog is on screen at
                             // all — one of Claude's own dialogs; offer the key row. `/respond` matches `choice` against the rows on screen when
                             // the tap arrives and refuses (`stale`) a label they don't show.
-                            // Codex: always ["Yes","Yes, don't ask again","No"] (stable keys).
+                            // Codex: the choices supported by the visible menu, e.g.
+                            // ["Allow","Cancel"] for an MCP tool, or Yes, an optional
+                            // scoped grant and No for a command. Empty after dismissal.
                             // Echo a label verbatim; never assume a fixed list.
                             // v0.12, Claude's workspace-trust dialog (prompt_id
                             // "t_<tabId>_<digest of the folder>" — a card for one folder
@@ -1554,7 +1556,9 @@ shortcut; this guarantees it can't corrupt a TUI mid-prompt.
   on screen. A fixed 1/2/3 map once turned a tapped "Yes, don't ask again" into a rejection.
   Claude's `prompt_id` is `p_<tabId>_<digest of the dialog as drawn>`, so a dialog stacked
   under the one just answered, or a back-to-back ask, arrives under a NEW id (plain
-  `p_<tabId>` only while the screen can't be read). Codex keeps its stable letter keys. Keys go
+  `p_<tabId>` only while the screen can't be read). Codex uses the request sequence and
+  rechecks the live menu. Command prompts use shortcuts, including a prefix grant only
+  when offered. MCP forms submit by row number with no trailing Enter. Keys go
   in **without** bracketed paste (a single keypress, not a paste), and the app never hard-codes
   TUI key bindings. **`prompt_id` is
   the stale-guard** (multi-phone safety): the server only injects if `prompt_id` matches the

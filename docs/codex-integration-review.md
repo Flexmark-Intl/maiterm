@@ -48,6 +48,13 @@ selection and cancelling. Recheck both menu types when upgrading Codex. Partial
 menus and unknown layouts fail closed. A complete copy of the controls at the
 bottom of the live screen can still look like a real menu to a text reader.
 
+The response check found that Codex 0.177.3 ignored `y`, `a` and `n` on a two-row
+MCP form. In an isolated CLI test, selecting row 1 invoked the dummy tool even
+with row 2 highlighted. Row 2 cancelled. For a command, `y` and `n` worked, while
+the offered prefix grant took `p` and ignored `a`. maiLink now echoes the live
+choices through the existing label protocol. The desktop checks the label again
+before sending one key. A stale choice cannot turn into a broader grant.
+
 On a paired phone, approve one harmless manual request and deny another while the
 desktop is scrolled back. Check that each card clears, that only the approved command
 runs, and that automatic decisions leave no actionable card.

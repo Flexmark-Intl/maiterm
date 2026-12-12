@@ -2008,9 +2008,11 @@ pub(crate) fn tab_prompt_view(app: &AppState, tab_id: &str) -> Option<Value> {
             v["asked_at"] = json!(at);
         }
     } else {
-        if runtime != AgentRuntime::Codex {
-            v["options"] = json!(claude_permission_options(app, tab_id));
-        }
+        v["options"] = if runtime == AgentRuntime::Codex {
+            json!(codex_menu_for_tab(app, tab_id)?.labels())
+        } else {
+            json!(claude_permission_options(app, tab_id))
+        };
         let (tool, detail) = prompt_tool(app, tab_id, runtime);
         if let Some(t) = tool {
             v["tool"] = json!(t);
@@ -2205,17 +2207,16 @@ pub(crate) async fn respond_to_prompt(
             // review can settle an approval between the phone rendering it and the human tapping,
             // and the keystroke would then land in the composer of a working agent. Reported as
             // `stale` so the phone takes its existing "prompt went away" branch (review C7).
-            if runtime == AgentRuntime::Codex && !codex_approval_overlay_open(app, tab_id) {
-                log::info!("[maiLink] refusing permission keystroke for tab {tab_id}: no Codex approval overlay on screen");
-                return json!({ "ok": false, "reason": "stale",
-                    "detail": "that approval is no longer open in the terminal" });
-            }
             let choice = choice.unwrap_or("");
             // The row the choice names, as the dialog on screen words it (Claude only), or No
             // for an Esc: what the mod takes by meaning.
             let mut row_label: Option<String> = None;
             let key = if runtime == AgentRuntime::Codex {
-                codex_permission_key(choice).to_string()
+                let Some(key) = codex_menu_for_tab(app, tab_id).and_then(|menu| menu.key(choice)) else {
+                    return json!({ "ok": false, "reason": "stale",
+                        "detail": "that choice is no longer available in the Codex approval menu" });
+                };
+                key.to_string()
             } else {
                 // Claude's rows vary by request, so the choice is matched against the rows on
                 // screen NOW (mailink/permission.rs). A label the dialog doesn't show is refused,
@@ -5016,15 +5017,7 @@ const CODEX_APPROVAL_HEADERS: &[&str] = &[
 /// prompt id is what stops that window answering a LATER approval, and the overlay watcher /
 /// turn-boundary clear closes the window itself.
 pub(crate) fn codex_approval_overlay_open(app: &AppState, tab_id: &str) -> bool {
-    let Some(pty) = pty_for_tab(app, tab_id) else {
-        return false;
-    };
-    let registry = app.terminal_registry.read();
-    let Some(handle) = registry.get(&pty) else {
-        return false;
-    };
-    let text = crate::terminal::render::screen_text(&handle.term);
-    viewport_shows_codex_approval(&text)
+    codex_menu_for_tab(app, tab_id).is_some()
 }
 
 /// Whether Claude's workspace-trust dialog is open on this tab. For every automated path that
@@ -5193,10 +5186,41 @@ async fn send_keys(app: &Arc<AppState>, pty: &str, keys: &[&str]) -> Result<(), 
     Ok(())
 }
 
+#[derive(Debug)]
+struct CodexMenu(Vec<(String, char)>);
+
+impl CodexMenu {
+    fn labels(&self) -> Vec<&str> {
+        self.0.iter().map(|(label, _)| label.as_str()).collect()
+    }
+
+    fn key(&self, choice: &str) -> Option<char> {
+        let choice = choice.trim();
+        // The phone echoes the label. Older callers sent semantic aliases and
+        // 1/2/3 for once/session/deny, never the actual row numbers. In
+        // particular, a remembered prefix (p) is NOT a session grant (a).
+        match choice.to_ascii_lowercase().as_str() {
+            "1" | "yes" | "approve" | "allow" => self.0.first().map(|r| r.1),
+            "3" | "no" | "deny" | "cancel" => self.0.last().map(|r| r.1),
+            "2" => self.0.iter().find(|r| r.1 == 'a').map(|r| r.1),
+            _ => self.0.iter().find(|r| r.0 == choice).map(|r| r.1),
+        }
+    }
+}
+
+fn codex_menu_for_tab(app: &AppState, tab_id: &str) -> Option<CodexMenu> {
+    parse_codex_menu(&live_screen_text(app, tab_id)?)
+}
+
+#[cfg(test)]
+fn viewport_shows_codex_approval(text: &str) -> bool {
+    parse_codex_menu(text).is_some()
+}
+
 /// Match the bottom-most menu, including its focused row and footer. A pending
 /// PermissionRequest can still be in automatic review while tool output (even
 /// this source file) is visible above the composer. Captured with Codex 0.177.3.
-fn viewport_shows_codex_approval(text: &str) -> bool {
+fn parse_codex_menu(text: &str) -> Option<CodexMenu> {
     // Retain line boundaries for the menu markers. Ignore whitespace within
     // labels and footers because a narrow pane can wrap even in mid-word.
     fn row(line: &str) -> Option<(usize, bool, &str)> {
@@ -5208,14 +5232,14 @@ fn viewport_shows_codex_approval(text: &str) -> bool {
 
     let lines: Vec<_> = text.lines().collect();
     let Some(start) = lines.iter().rposition(|l| matches!(row(l), Some((1, _, _)))) else {
-        return false;
+        return None;
     };
     let mut options = Vec::<String>::new();
     let mut focused = 0;
     for &line in &lines[start..] {
         let part = if let Some((n, selected, label)) = row(line) {
             if n != options.len() + 1 {
-                return false;
+                return None;
             }
             focused += usize::from(selected);
             options.push(String::new());
@@ -5223,28 +5247,71 @@ fn viewport_shows_codex_approval(text: &str) -> bool {
         } else {
             line
         };
-        options.last_mut().unwrap().extend(part.split_whitespace());
+        let label = options.last_mut()?;
+        if !label.is_empty() && !part.trim().is_empty() {
+            label.push(' ');
+        }
+        label.push_str(part.trim());
     }
-    if focused != 1 || options.len() < 2 {
-        return false;
+    if focused != 1 || !(2..=9).contains(&options.len()) {
+        return None;
     }
-    let first = &options[0];
-    let last = options.last().unwrap();
+    let compact = |s: &str| s.split_whitespace().collect::<String>();
+    let first = compact(&options[0]);
+    let last = compact(options.last()?);
     if first.starts_with("Allow") && last.ends_with("entertosubmit|esctocancel") {
-        return (first.contains("Runthetoolandcontinue") || first.contains("Allowthisrequestandcontinue"))
-            && (last.starts_with("Cancel") || last.starts_with("Decline"));
+        // MCP forms ignore y/a/n. A digit submits that row immediately,
+        // regardless of which row is highlighted. Never follow it with Enter.
+        if !(first.starts_with("AllowRunthetoolandcontinue")
+            || first.starts_with("AllowAllowthisrequestandcontinue"))
+        {
+            return None;
+        }
+        let mut rows = vec![("Allow".to_string(), '1')];
+        for (i, row) in options.iter().enumerate().skip(1) {
+            let line = compact(row);
+            let label = if i == options.len() - 1 {
+                if line.starts_with("Cancel") {
+                    "Cancel"
+                } else if line.starts_with("Decline") {
+                    "Decline"
+                } else {
+                    return None;
+                }
+            } else if line.starts_with("Allowforthissession") {
+                "Allow for this session"
+            } else if line.starts_with("Alwaysallow") {
+                "Always allow"
+            } else {
+                continue;
+            };
+            rows.push((label.to_string(), char::from_digit((i + 1) as u32, 10)?));
+        }
+        return Some(CodexMenu(rows));
     }
     if !first.starts_with("Yes")
-        || !first.contains("(y)")
+        || !first.ends_with("(y)")
         || !last.starts_with("No")
         || !last.ends_with("Pressentertoconfirmoresctocancel")
     {
-        return false;
+        return None;
     }
     let above: String = lines[..start].iter().flat_map(|l| l.split_whitespace()).collect();
-    CODEX_APPROVAL_HEADERS
-        .iter()
-        .any(|h| above.contains(&h.split_whitespace().collect::<String>()))
+    if !CODEX_APPROVAL_HEADERS.iter().any(|h| above.contains(&compact(h))) {
+        return None;
+    }
+    let mut rows = vec![("Yes".to_string(), 'y')];
+    for row in &options[1..options.len() - 1] {
+        // Expose the scope exactly as displayed. Only a visible shortcut can
+        // authorize more than this one call.
+        if let Some((label, shortcut)) = row.rsplit_once(" (") {
+            if label.starts_with("Yes,") && matches!(shortcut, "a)" | "p)") {
+                rows.push((label.to_string(), shortcut.chars().next()?));
+            }
+        }
+    }
+    rows.push(("No".to_string(), 'n'));
+    Some(CodexMenu(rows))
 }
 
 /// The approval a Codex tab is currently gated on: prefers the oldest `announced` (on-screen)
@@ -5334,29 +5401,6 @@ fn current_prompt(app: &AppState, tab_id: &str) -> Option<(&'static str, String,
 fn question_prompt_id(app: &AppState, tab_id: &str) -> String {
     let at = pending_question_at_for_tab(app, tab_id).unwrap_or(0);
     format!("q_{tab_id}_{at}")
-}
-
-/// Map a permission `choice` to Codex's keystroke. (Claude's dialog is read off the screen
-/// instead: its rows vary by request, see mailink/permission.rs.)
-///
-/// The approval overlay is a VARIABLE-length list (2–5 options: approve / approve-for-prefix /
-/// approve-for-session / network-amendment / deny / decline depending on the request), where
-/// digit keys select by POSITION. Codex's default keymap letter shortcuts are stable regardless
-/// of option count (codex-rs tui/src/keymap.rs): y=approve, a=approve-for-session, n=decline
-/// ("No, and tell Codex what to do differently"). Digits from the phone are translated to those
-/// letters, never passed through.
-fn codex_permission_key(choice: &str) -> &'static str {
-    let c = choice.trim();
-    match c {
-        "1" => "y",
-        "2" => "a",
-        "3" => "n",
-        _ => match c.to_lowercase().as_str() {
-            "yes" | "approve" | "allow" => "y",
-            "yes, don't ask again" | "yes, and don't ask again" | "always" => "a",
-            _ => "n", // safe default: decline (returns control to the human)
-        },
-    }
 }
 
 /// Extract the `Authorization: Bearer <token>` value (empty string if absent).
@@ -7401,11 +7445,10 @@ fn build_chat_detail(app: &AppState, tab_id: &str) -> Option<Value> {
         // (`open_prompt` wants a permission dialog on screen): that card is not answerable
         // and offers no rows, so the phone shows the terminal and its key row, never a guessed
         // Yes that would press row 1 of whatever is up.
-        let claude_dialog = approval.is_none() && claude_dialog_on_screen(app, tab_id);
-        let respondable = match approval.as_ref() {
-            Some(_) => codex_approval_overlay_open(app, tab_id),
-            None => claude_dialog,
-        };
+        let codex = runtime == AgentRuntime::Codex.as_key();
+        let menu = approval.as_ref().and_then(|_| codex_menu_for_tab(app, tab_id));
+        let claude_dialog = !codex && claude_dialog_on_screen(app, tab_id);
+        let respondable = menu.is_some() || claude_dialog;
         let mut pp = json!({
             "prompt_id": permission_prompt_id(app, tab_id),
             "thread_id": tab_id,
@@ -7415,10 +7458,8 @@ fn build_chat_detail(app: &AppState, tab_id: &str) -> Option<Value> {
             // sits; any other row (don't ask again, auto mode) still goes in as its key.
             "delivery": if approval.is_none() && mod_ask_for_prompt(app, tab_id, "permission").is_some() { "agent" } else { "keys" },
             "text": text,
-            // Codex answers by its stable letter keys, so its three are always right. Claude's
-            // rows vary by request and are read off the screen.
-            "options": if runtime == AgentRuntime::Codex.as_key() {
-                json!(["Yes", "Yes, don't ask again", "No"])
+            "options": if let Some(menu) = menu {
+                json!(menu.labels())
             } else if claude_dialog {
                 json!(claude_permission_options(app, tab_id))
             } else {
@@ -8305,19 +8346,25 @@ mod tests {
     }
 
     #[test]
-    fn codex_permission_keys_are_its_stable_letters() {
-        // Digits are POSITIONAL in codex's variable-length overlay and must never pass through
-        // raw. (Claude's keys come from the rows on screen: mailink/permission.rs.)
-        assert_eq!(codex_permission_key("Yes"), "y");
-        assert_eq!(codex_permission_key("approve"), "y");
-        assert_eq!(codex_permission_key("Yes, don't ask again"), "a");
-        assert_eq!(codex_permission_key("always"), "a");
-        assert_eq!(codex_permission_key("No"), "n");
-        assert_eq!(codex_permission_key("1"), "y");
-        assert_eq!(codex_permission_key("2"), "a");
-        assert_eq!(codex_permission_key("3"), "n");
-        assert_eq!(codex_permission_key("5"), "n"); // unknown digit → safe decline
-        assert_eq!(codex_permission_key("whatever"), "n");
+    fn codex_permission_keys_match_the_offered_scope() {
+        let screen = format!("{}\n{COMMAND_MENU}", super::CODEX_APPROVAL_HEADERS[0]);
+        let menu = super::parse_codex_menu(&screen).unwrap();
+        let labels = menu.labels();
+        assert_eq!(labels.len(), 3);
+        assert!(labels[1].contains("commands that start with"));
+        assert_eq!(menu.key(labels[1]), Some('p'));
+        assert_eq!(menu.key("1"), Some('y'));
+        assert_eq!(menu.key("3"), Some('n'));
+        for stale in ["2", "always", "Yes, don't ask again", "5", "unknown", ""] {
+            assert_eq!(menu.key(stale), None);
+        }
+        let session = super::parse_codex_menu(&screen.replace("(p)", "(a)")).unwrap();
+        assert_eq!(session.key("2"), Some('a'));
+        let short = screen.lines().filter(|l| !l.contains("(p)")).collect::<Vec<_>>().join("\n").replace("3. No", "2. No");
+        let short = super::parse_codex_menu(&short).unwrap();
+        assert_eq!(short.labels(), ["Yes", "No"]);
+        assert_eq!(short.key(labels[1]), None);
+        assert_eq!(short.key("2"), None);
     }
 
     #[test]
@@ -8382,7 +8429,15 @@ mod tests {
         let menu = "  Field 1/1\n  Allow the fixture MCP server to\n  run tool \"sample\"?\n\
                         › 1. Allow   Run the tool and\n               continue\n\
                           2. Cancel  Cancel this tool call\n  enter to submit | esc to cancel";
-        assert!(open(menu));
+        let parsed = super::parse_codex_menu(menu).unwrap();
+        assert_eq!(parsed.labels(), ["Allow", "Cancel"]);
+        assert_eq!(parsed.key("Allow"), Some('1'));
+        assert_eq!(parsed.key("Cancel"), Some('2'));
+        assert_eq!(parsed.key("No"), Some('2'));
+        assert_eq!(parsed.key("2"), None);
+        assert_eq!(parsed.key("always"), None);
+        let moved = menu.replace("› 1.", "  1.").replace("2. Cancel", "› 2. Cancel");
+        assert_eq!(super::parse_codex_menu(&moved).unwrap().key("Allow"), Some('1'));
         assert!(open(
             &menu.replace("› 1.", "  1.").replace("2. Cancel", "› 2. Cancel")
         ));
