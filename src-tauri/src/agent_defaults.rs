@@ -98,6 +98,7 @@ impl Paths {
             .into_iter()
             .any(|(rt, _)| rt == crate::accounts::Runtime::Claude);
         let mut p = Self::under(&home);
+        p.codex = crate::claude_code::codex::local_home()?.join("config.toml");
         p.claude = claude_settings_in(&home, managed, crate::accounts::user_claude_root());
         Some(p)
     }

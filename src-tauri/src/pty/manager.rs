@@ -445,6 +445,12 @@ pub fn spawn_pty(
     // identity hook ran with no tab id and maiTerm never knew which tab a session was in — the
     // same trap as the accounts block below.
     cmd.env("MAITERM_TAB_ID", tab_id);
+    // A relative CODEX_HOME must resolve identically in every workspace.
+    if std::env::var_os("CODEX_HOME").is_some() {
+        if let Some(root) = crate::claude_code::codex::local_home() {
+            cmd.env("CODEX_HOME", root);
+        }
+    }
     // The MCP server port, so hooks scope to this maiTerm instance (prevents dev/prod
     // cross-talk when both are running).
     if let Some(port) = state.mcp_port.read().as_ref() {

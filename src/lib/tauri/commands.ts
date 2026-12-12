@@ -625,10 +625,10 @@ export interface OverlordTabFacts {
   model?: string;
   /** Unix-ms timestamp of the session's last REAL turn. */
   last_turn_ts?: number;
-  /** Unix-ms of the newest `git commit` tool call (Claude and Antigravity). */
+  /** Unix-ms of the newest confirmed `git commit` across all runtimes. */
   last_commit_ts?: number;
   /** Unix-ms of the newest compaction boundary (isCompactSummary / compact_boundary on Claude,
-   *  CHECKPOINT on Antigravity). */
+   *  compacted on Codex, CHECKPOINT on Antigravity). */
   last_compact_ts?: number;
   /** Current byte length of the append-only transcript file, used to anchor whole-second
    *  Antigravity (`agy`) reply lookups strictly past turns that already existed at send time. */
@@ -637,14 +637,14 @@ export interface OverlordTabFacts {
    *  (tracked, empty todos — Claude Code sweeps the files once all tasks are done) from
    *  "never tracked anything" (absent), which otherwise look identical. */
   tracked?: boolean;
-  /** The tab's runtime task/checklist list (Claude's task store / TodoWrite, or Antigravity's
+  /** The tab's runtime task/checklist list (Claude's task store / TodoWrite, Codex's `update_plan`, or Antigravity's
    *  `update_steps`). Read from Claude Code's own task store when available — the complete
    *  current list — else reconstructed from the transcript tail. Empty with `tracked: true`
    *  means every task was finished and swept. */
   todos?: OverlordTodoItem[];
   /** Where `todos` came from: 'store' is authoritative and complete; 'transcript' is
    *  whatever fit in the tail window (SSH tabs, whose store lives on the remote host, and
-   *  Antigravity `update_steps` checklists). */
+   *  Codex and Antigravity checklists). */
   todos_source?: 'store' | 'transcript';
   todos_ts?: number;
 }

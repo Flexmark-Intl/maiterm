@@ -1,5 +1,31 @@
 # Codex integration review
 
+## Local integration update, 2026-12-12
+
+Set `CODEX_HOME` in maiTerm's environment before starting the app. Local registration,
+hook repair and cleanup, MCP proxy operations, Agent Defaults, project relocation and
+rollout lookup use this directory. An unset or empty value selects `~/.codex`. A shell
+override made after starting maiTerm cannot redirect the running app's file readers.
+SSH setup still uses the remote host's paths.
+
+Overlord now reads three more signals from the available Codex rollout tail.
+
+- Commit rules use the timestamp of a matching tool result with Git's new commit
+  confirmation. A failed push can follow a successful commit. Quiet commits without
+  confirmation may be missed. Polling sees only the newest confirmed commit per tab.
+- The latest valid `update_plan` snapshot feeds the board. An empty plan closes live
+  imports. Steps match by normalized title, so renaming one retires the old import and
+  creates another. Manual and agent-created rows keep their owners and statuses.
+- A completed `compacted` record newer than the directive and its baseline releases
+  the context wait even while usage is stale. Low context usage still works independently.
+
+Isolated tests covered both local homes, hook repair, cleanup and simulated resume.
+Codex CLI 0.177.3 read both MCP configurations. Live connection and resume with a
+custom home remain to be verified. The historical approval results below predate
+new permission pushes observed during automatic review. Their cause is under investigation.
+
+## September review
+
 Reviewed 2026-09-07 against the repository, installed `codex-cli 0.153.4`, official
 documentation, and project memory. **All seven findings were addressed the same day.** Each
 section below now records what was verified, what changed, and what is still unproven — the

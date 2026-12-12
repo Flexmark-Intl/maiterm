@@ -458,7 +458,7 @@
 
     {@const x = status.codex}
     <section class="part">
-      {@render header('codex', 'Codex', '~/.codex/config.toml', x.installed)}
+      {@render header('codex', 'Codex', '${CODEX_HOME:-~/.codex}/config.toml', x.installed)}
       {#if isOpen('codex', x.installed)}
         <div class="rows">
           {@render message('codex', x.error)}

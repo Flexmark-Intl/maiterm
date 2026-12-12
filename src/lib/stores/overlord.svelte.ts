@@ -1,3 +1,6 @@
+import { contextBelowOrCompacted } from '$lib/overlord/compaction';
+import { reconcileChecklist } from '$lib/tasks/checklist';
+import { observeCommit } from '$lib/overlord/commit';
 import * as commands from '$lib/tauri/commands';
 import type { OverlordTabFacts } from '$lib/tauri/commands';
 import type {
@@ -39,7 +42,7 @@ import { recordHumanBlockerAnswer } from '$lib/hive/prompts';
 import { hivePrompts } from '$lib/stores/hivePrompts.svelte';
 import { summarizeBatch, type TabBatchRow, type TabBatchResult } from '$lib/stores/tabBatch';
 import { runInTarget } from '$lib/tasks/runIn';
-import { answerBlocker as answerBlockerText, dismissBlocker as dismissBlockerCheck, runPlace, RAN_IN_AGENT_NOTE, appendNote, findImportedDuplicate, isInFlight, isParked, isRetired, makeTask, normalizeTitle, statusFromAgent, type BlockerAnswer, type TaskRow } from '$lib/tasks/model';
+import { answerBlocker as answerBlockerText, dismissBlocker as dismissBlockerCheck, runPlace, RAN_IN_AGENT_NOTE, appendNote, isInFlight, isParked, isRetired, type BlockerAnswer, type TaskRow } from '$lib/tasks/model';
 import { error as logError, info as logInfo, warn as logWarn } from '@tauri-apps/plugin-log';
 import { listen } from '@tauri-apps/api/event';
 
@@ -66,8 +69,6 @@ const TURN_SETTLE_MS = 1500;
 /** After a human-fired step waited out a draft: how long since the last keystroke before it
  *  types, so a draft just SENT has its turn reported first (the prompt hook's latency). */
 const DRAFT_SEND_SETTLE_MS = 3000;
-/** A commit older than this at first observation never fires the commit event. */
-const COMMIT_FRESH_MS = 15 * 60_000;
 /** Quiet a terminal must have been before the agent may put it away. `stopped` means no AGENT
  *  process, which is also what a shell part-way through a build looks like — so recency of
  *  output and keystrokes is the discriminator, and the irreversible verb asks for more of it. */
@@ -645,7 +646,7 @@ function createOverlordStore() {
 
   // ── Engine bookkeeping (non-reactive) ───────────────────────────────────────
   const prevAgentState = new Map<string, AgentState | undefined>();
-  const prevCommitTs = new Map<string, number | undefined>();
+  const prevCommitTs = new Map<string, number>();
 
   /**
    * Edges waiting to be consumed, per tab.
@@ -1180,22 +1181,9 @@ function createOverlordStore() {
           if (directive.acked) return 'ok';
           break;
         }
-        case 'context_below': {
-          const f = facts.get(run.tabId);
-          // A fresh usage line only appears on the NEXT turn after /compact, so also
-          // accept a compaction boundary newer than the injection as proof it landed.
-          if (f?.context_pct !== undefined && f.context_pct < gate.pct) return 'ok';
-          if (
-            f?.last_compact_ts !== undefined &&
-            (f.last_compact_ts > directive.sentAt ||
-              (f.runtime === 'gemini' &&
-                f.last_compact_ts >= Math.floor(directive.sentAt / 1000) * 1000 &&
-                f.last_compact_ts !== directive.baselineCompactTs))
-          ) {
-            return 'ok';
-          }
+        case 'context_below':
+          if (contextBelowOrCompacted(facts.get(run.tabId), gate.pct, directive)) return 'ok';
           break;
-        }
         case 'idle_ms': {
           const lastOut = Math.max(terminalsStore.getLastOutputAt(run.tabId) ?? 0, directive.sentAt);
           if (Date.now() - lastOut >= gate.ms) return 'ok';
@@ -2451,7 +2439,7 @@ function createOverlordStore() {
   // ── Board rows (§11) — owned by the tasks store ────────────────────────────
   //
   // Overlord does not own task state; maiTerm does (docs/tasks.md). The engine is one
-  // writer among several — the human's panel, agents over MCP, and the Claude task-store
+  // writer among several — the human's panel, agents over MCP, and the runtime checklist
   // importer write the same rows. So every helper below goes through `tasksStore`, which
   // owns persistence: a mutation persists the workspace it touched, and there is no
   // separate "did the board change" bookkeeping to keep in sync.
@@ -2471,101 +2459,13 @@ function createOverlordStore() {
     return ws ? tasksStore.forWorkspace(ws.id).filter((t) => t.tab_id === tabId) : [];
   }
 
-  /** Every task finished: Claude Code sweeps the files, leaving a tracked-but-empty store.
-   *  Close out the tab's imported rows instead of leaving them frozen mid-flight — a
-   *  half-done row that nothing will ever update becomes a false "stale" card in a few days. */
-  function closeOutMirrorRows(tabId: string, now: number): boolean {
-    const ws = workspaceForTab(tabId);
-    if (!ws) return false;
-    const stamp = new Date(now).toISOString();
-    return tasksStore.mutate(ws.id, (list) => {
-      let changed = false;
-      const next = list.map((t) => {
-        // Parked rows are left alone: if a human shelved an imported task, closing it out
-        // as "done" would erase that decision and claim work happened that didn't.
-        if (t.origin === 'imported' && t.tab_id === tabId && isInFlight(t)) {
-          changed = true;
-          return { ...t, status: 'done' as TaskStatus, updated_at: stamp };
-        }
-        return t;
-      });
-      return changed ? next : null;
-    });
-  }
-
-  /** Import the tab's runtime task list into maiTerm's own store. One-way: rows are marked
-   *  `imported` and never written back to the runtime (docs/tasks.md §2). Matching is by
-   *  normalized title within the tab, which is also what keeps an agent that ALSO uses
-   *  createTasks from double-recording the same work. */
+  /** Only reconcile a known snapshot. An explicit empty list closes out imported rows. */
   function syncMirrorTasks(tabId: string, f: OverlordTabFacts, now: number): boolean {
-    if (!f.todos) return false;
     const ws = workspaceForTab(tabId);
-    if (!ws) return false;
+    const todos = f.todos ?? (f.tracked ? [] : undefined);
+    if (!ws || !todos) return false;
     const stamp = new Date(now).toISOString();
-    const items = f.todos.filter((i) => i?.content);
-    return tasksStore.mutate(ws.id, (list) => {
-      let changed = false;
-      const next = [...list];
-      for (const item of items) {
-        const status = statusFromAgent(item.status, item.blocked);
-        // Same dedup helper the MCP createTasks path uses — a tab running BOTH its own
-        // runtime todo list and createTasks must converge on one row, not record it twice.
-        // Grouping-agnostic on purpose: the runtime's list has no workstreams, but a
-        // human may have filed this row into one, and the importer must keep recognizing
-        // it or it re-imports the same task every tick.
-        const dup = findImportedDuplicate(next, item.content, tabId);
-        const idx = dup ? next.indexOf(dup) : -1;
-        if (idx >= 0) {
-          // The importer only ever drives rows it owns. Once a row belongs to the agent
-          // (createTasks) or the human, this must not touch its status: the runtime's
-          // private store is a stale copy the agent has been told to stop maintaining, so
-          // re-reading it every 5s would drag a task the agent just marked done — or the
-          // human just dragged to review — straight back to whatever the file still says.
-          if (next[idx].origin !== 'imported') continue;
-          // A RETIRED row is closed out and stays closed out, even though the importer owns
-          // it. The origin rule asks "who may drive this row"; this asks "is this row still
-          // running at all", and the runtime's private store cannot answer that — it is a
-          // stale file the agent was told to stop maintaining, so it still lists the item
-          // as pending. Without this the 5s tick drags a `dropped` row straight back to
-          // `todo`, which defeats the entire point of retracting one: the agent drops work
-          // it decided against and the board re-files it as live, forever. Same defect for
-          // `done`, where it re-opened a row somebody had just closed.
-          if (isRetired(next[idx].status)) continue;
-          // Reclaim a row this session left in the backlog when its previous tab closed.
-          // Without taking ownership back, every completion path stays out of reach —
-          // closeOutMirrorRows, the present-set sweep and tasksForTab are all tab-scoped —
-          // so the list would sit unassigned and "active" forever while the tab that owns
-          // it is simultaneously judged untracked and nagged to start a list.
-          const reclaimed = !next[idx].tab_id;
-          if (reclaimed || next[idx].status !== status) {
-            next[idx] = { ...next[idx], tab_id: tabId, status, updated_at: stamp };
-            changed = true;
-          }
-        } else {
-          next.push(makeTask({ title: item.content, status, tab_id: tabId, origin: 'imported' }, stamp));
-          changed = true;
-        }
-      }
-      // The runtime's list is authoritative for ITS OWN rows: an imported item that is no
-      // longer on it is finished as far as the agent is concerned. Only `imported` rows
-      // are swept — a human's or another agent's task must never vanish because some
-      // runtime rewrote its private list.
-      // Titles the runtime still lists — imported rows outside this set are finished.
-      const present = new Set(items.map((i) => normalizeTitle(i.content)));
-      for (let i = 0; i < next.length; i++) {
-        const t = next[i];
-        if (
-          t.origin === 'imported' &&
-          t.tab_id === tabId &&
-          isInFlight(t) &&
-          !present.has(t.normalized_title)
-        ) {
-          next[i] = { ...t, status: 'done' as TaskStatus, updated_at: stamp };
-          changed = true;
-        }
-      }
-      return changed ? next : null;
-    });
+    return tasksStore.mutate(ws.id, (list) => reconcileChecklist(list, tabId, todos, stamp));
   }
 
   /** Age out RETIRED rows so the board doesn't accumulate history — finished (`done`) and
@@ -2596,7 +2496,7 @@ function createOverlordStore() {
 
   // ── Scan & census: populating the board from what's already running ─────────
   //
-  // The board's automatic feeders are the agent itself (createTasks) and the Claude-store
+  // The board's automatic feeders are the agent itself (createTasks) and the runtime checklist
   // importer. A tab that has learned neither — a Codex tab that was never primed, a tab
   // working without recording anything — is invisible. Scanning closes that gap in two
   // deliberately separate phases:
@@ -3297,15 +3197,7 @@ function createOverlordStore() {
         } else {
           permissionSince.delete(tab.id);
         }
-        const prevCommit = prevCommitTs.get(tab.id);
-        const committed =
-          f?.last_commit_ts !== undefined &&
-          prevCommit !== undefined &&
-          f.last_commit_ts !== prevCommit &&
-          now - f.last_commit_ts < COMMIT_FRESH_MS;
-        if (f?.last_commit_ts !== undefined || prevCommit === undefined) {
-          prevCommitTs.set(tab.id, f?.last_commit_ts ?? 0);
-        }
+        const committed = observeCommit(prevCommitTs, tab.id, f?.last_commit_ts, now);
         // Hold both edges until a rule spends one or they age out — the guards almost
         // never pass on the same tick the edge appears (see `pendingEdges`).
         const edges = latchEdges(tab.id, now, turnEnded, committed);
@@ -3390,13 +3282,10 @@ function createOverlordStore() {
               `replyToOverlord kind:'ack'.`,
           );
         }
-        // Claude task-store importer — one-way, into maiTerm's own store.
-        if (f?.todos?.length) {
+        // Runtime checklist importer — one-way, into maiTerm's own store.
+        if (f?.todos || f?.tracked) {
           syncMirrorTasks(tab.id, f, now);
-          retirePlaceholderIfMirrored(tab.id);
-        } else if (f?.tracked) {
-          // Tracked but empty — the agent finished its whole list.
-          closeOutMirrorRows(tab.id, now);
+          if (f.todos?.length) retirePlaceholderIfMirrored(tab.id);
         }
         // 2) Rule evaluation
         for (const rule of rulesForWorkspace(ws.id)) {
@@ -4258,14 +4147,10 @@ function createOverlordStore() {
           if (!live) continue; // only tabs actually running an agent right now
           tabsSeen++;
           const f = facts.get(tab.id);
-          // Import whatever the runtime's own store holds first — free, and it is what
-          // makes a Claude tab that never learned our tools still land on the board.
-          if (f?.todos?.length) {
+          // Import the runtime checklist before classifying the tab.
+          if (f?.todos || f?.tracked) {
             syncMirrorTasks(tab.id, f, now);
-            if (f.todos_source === 'store') fromStore++;
-          } else if (f?.tracked) {
-            // Keeps a list and has finished everything on it — close out its imports.
-            closeOutMirrorRows(tab.id, now);
+            if (f.todos?.length && f.todos_source === 'store') fromStore++;
           }
           // Classification is against maiTerm's OWN tasks, not the runtime's store. That
           // is what makes "untracked" mean the same thing for Codex and Gemini (neither

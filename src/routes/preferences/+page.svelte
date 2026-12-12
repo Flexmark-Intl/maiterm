@@ -2287,9 +2287,9 @@
           <div>
             <label for="codex-ide">Enable Codex IDE integration</label>
             <p class="setting-hint">
-              Starts the local server for OpenAI Codex to communicate with maiTerm. On by
-              default; turn it off to leave Codex's config alone. This writes Codex's MCP config to
-              <code>~/.codex/config.toml</code> (Claude uses <code>~/.claude.json</code>).
+              Starts the local server for OpenAI Codex to communicate with maiTerm. This is on by
+              default. maiTerm writes its MCP entry to <code>$CODEX_HOME/config.toml</code>,
+              which defaults to <code>~/.codex/config.toml</code>.
             </p>
           </div>
           <button

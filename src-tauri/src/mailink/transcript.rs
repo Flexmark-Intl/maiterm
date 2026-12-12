@@ -8,7 +8,7 @@
 //! Three sources, dispatched by runtime (`turns_for` / `meta_for` / `mtime_for` /
 //! `last_turn_ts_for`):
 //!   * **Claude** — `~/.claude/projects/*/<session_id>.jsonl`, located by the unique session id.
-//!   * **Codex** — `~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<session_id>.jsonl` (codex-rs
+//!   * **Codex** — `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<ts>-<session_id>.jsonl` (codex-rs
 //!     appends to the same rollout on resume, so the path is stable per session id).
 //!   * **Antigravity (`agy`, `AgentRuntime::Gemini`)** —
 //!     `~/.gemini/antigravity-cli/brain/<session_id>/.system_generated/logs/transcript_full.jsonl`
@@ -113,16 +113,13 @@ const FACTS_TAIL_MAX_BYTES: u64 = TRANSCRIPT_TAIL_BYTES;
 struct TailFacts {
     last_turn_ts: Option<u64>,
     meta: Option<SessionMeta>,
-    /// Overlord signals (docs/overlord.md §5). Claude supplies all fields; Antigravity (`agy`)
-    /// supplies `last_commit_ts`, `todos`/`todos_ts` (from `update_steps`), `last_compact_ts`,
-    /// and `transcript_bytes`; Codex rollouts leave commit/todo/compact None.
-    /// Unix-ms of the newest confirmed `git commit` (`Bash` on Claude, `run_command` on `agy`).
+    /// Unix-ms of the newest confirmed `git commit` across all runtimes.
     last_commit_ts: Option<u64>,
-    /// The newest runtime checklist array (`TodoWrite` on Claude, `update_steps` on `agy`), + its timestamp.
+    /// The newest runtime checklist array (`TodoWrite`, `update_steps`, or `update_plan`), + its timestamp.
     todos: Option<Value>,
     todos_ts: Option<u64>,
     /// Unix-ms of the newest compaction boundary (`isCompactSummary` / `compact_boundary` on
-    /// Claude, `CHECKPOINT` on Antigravity `agy`). Lets the checkpoint ritual's `context_below`
+    /// Claude, `compacted` on Codex, `CHECKPOINT` on Antigravity `agy`). Lets the checkpoint ritual's `context_below`
     /// gate resolve immediately — a fresh usage line only appears on the NEXT turn after /compact.
     last_compact_ts: Option<u64>,
     /// Current byte length of the append-only transcript file (`md.len()`). Lets Overlord anchor
@@ -886,7 +883,7 @@ enum CommitOutcome {
 fn names_a_new_commit(text: &str) -> bool {
     text.lines().any(|line| {
         let Some(rest) = line.trim_start().strip_prefix('[') else { return false };
-        let Some(inner) = rest.split(']').next() else { return false };
+        let Some((inner, _)) = rest.split_once(']') else { return false };
         inner.contains(' ')
             && inner
                 .rsplit(' ')
@@ -1252,10 +1249,7 @@ pub fn claude_todo_store(session_id: &str) -> Option<Value> {
 
 /// Overlord signals from a session's transcript tail (docs/overlord.md §5): commit
 /// detection + runtime checklist mirror + compaction boundary + file byte length. Served from
-/// the same (mtime,len)-gated cache as the other tail facts. Claude supplies all fields;
-/// Antigravity (`agy`) supplies commit detection (`last_commit_ts`), checklist mirroring
-/// (`todos`/`todos_ts` from `update_steps`), compaction detection (`last_compact_ts`), and
-/// `transcript_bytes`; Codex returns only `transcript_bytes`.
+/// the same (mtime,len)-gated cache as the other tail facts.
 pub struct OverlordTailFacts {
     pub last_commit_ts: Option<u64>,
     pub todos: Option<Value>,
@@ -1655,7 +1649,7 @@ fn locate_jsonl_uncached(session_id: &str) -> Option<PathBuf> {
 // ─── Codex (rollout JSONL) ──────────────────────────────────────────────────────────────
 //
 // Codex writes one append-only rollout per session:
-// `~/.codex/sessions/YYYY/MM/DD/rollout-<file-ts>-<session_id>.jsonl` (codex-rs resumes append
+// `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<file-ts>-<session_id>.jsonl` (codex-rs resumes append
 // to the SAME file, so the path is stable for a session's lifetime). Lines are
 // `{timestamp, type, payload}`; the content we distill lives in `response_item` payloads:
 //   - `message` role assistant / `output_text` blocks → role "agent"
@@ -1676,13 +1670,13 @@ static CODEX_PATHS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, PathBuf
 /// Locate a codex rollout by session-id filename suffix, newest date first (recent sessions
 /// resolve after a couple of `read_dir`s).
 fn locate_codex_jsonl(session_id: &str) -> Option<PathBuf> {
+    let root = crate::claude_code::codex::local_home()?.join("sessions");
     let cache = CODEX_PATHS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     if let Some(p) = cache.lock().ok()?.get(session_id) {
-        if p.is_file() {
+        if p.starts_with(&root) && p.is_file() {
             return Some(p.clone());
         }
     }
-    let root = dirs::home_dir()?.join(".codex").join("sessions");
     let suffix = format!("-{session_id}.jsonl");
     for year in subdirs_desc(&root) {
         for month in subdirs_desc(&year) {
@@ -1839,11 +1833,174 @@ fn codex_session_meta(session_id: &str) -> Option<SessionMeta> {
     tail_facts(&path, codex_tail_facts).meta
 }
 
-/// Parse both cached facts (last real turn ts + meta) from one codex rollout tail.
+/// Match a shell invocation, not a search or echo containing the words "git commit".
+/// Also handle git -C <dir> and git -c <setting> in compound commands.
+fn codex_commit_command(cmd: &str) -> bool {
+    let mut quote = None;
+    let mut escaped = false;
+    cmd.split(|c: char| {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() {
+            if matches!(c, '\'' | '"') {
+                quote = Some(c);
+            } else {
+                return matches!(c, ';' | '&' | '|' | '\n');
+            }
+        }
+        false
+    }).any(|part| {
+        let mut words = part.split_whitespace();
+        if words.next().and_then(|w| w.rsplit('/').next()) != Some("git") {
+            return false;
+        }
+        loop {
+            match words.next() {
+                Some("-C" | "-c") => { words.next(); }
+                Some("commit") => return !words.any(|w| w == "--dry-run"),
+                _ => return false,
+            }
+        }
+    })
+}
+
+fn codex_calls_commit(p: &Value) -> bool {
+    match (p["type"].as_str(), p["name"].as_str()) {
+        (Some("function_call"), Some("exec_command" | "shell_command" | "shell")) => {
+            let Some(args) = p["arguments"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok())
+            else { return false };
+            let cmd = &args["command"];
+            if let Some(argv) = cmd.as_array() {
+                if argv.first().and_then(Value::as_str) == Some("git") {
+                    return argv.get(1).and_then(Value::as_str) == Some("commit")
+                        && !argv.iter().any(|w| w == "--dry-run");
+                }
+                return argv.iter().any(|arg| arg == "-c" || arg == "-lc")
+                    && argv.last().and_then(Value::as_str).is_some_and(codex_commit_command);
+            }
+            args["cmd"].as_str().or_else(|| cmd.as_str()).is_some_and(codex_commit_command)
+        }
+        // Code-mode tools wrap the command in JavaScript and return text blocks.
+        (Some("custom_tool_call"), Some("exec")) => p["input"].as_str().is_some_and(|js| {
+            js.split("tools.exec_command(").skip(1).any(|call| {
+                let Some((_, value)) = call.split_once("cmd") else { return false };
+                let Some(value) = value.trim_start().strip_prefix(':') else { return false };
+                let value = value.trim_start();
+                matches!(value.as_bytes().first(), Some(b'"' | b'\'' | b'`'))
+                    && codex_commit_command(&value[1..])
+            })
+        }),
+        _ => false,
+    }
+}
+
+/// Use the first matching result per call. A zero exit alone could be a dry run,
+/// and a nonzero exit could be a failed push after a successful commit.
+fn codex_last_commit_from_tail(tail: &str) -> Option<u64> {
+    let mut calls = HashMap::new();
+    let mut completed = std::collections::HashSet::new();
+    let mut latest = None;
+    for line in tail.lines() {
+        if !line.contains("response_item")
+            || !(line.contains("commit") || (!calls.is_empty() && line.contains("call_output")))
+        {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if v["type"] != "response_item" { continue }
+        let p = &v["payload"];
+        let Some(id) = p["call_id"].as_str().filter(|s| !s.is_empty()) else { continue };
+        if !completed.contains(id) && codex_calls_commit(p) {
+            calls.entry(id.to_owned()).or_insert(p["type"] == "custom_tool_call");
+            continue;
+        }
+        let custom = match p["type"].as_str() {
+            Some("function_call_output") => false,
+            Some("custom_tool_call_output") => true,
+            _ => continue,
+        };
+        if calls.get(id) != Some(&custom) { continue }
+        calls.remove(id);
+        completed.insert(id.to_owned());
+        let confirmed = |text: &str| {
+            // A code-mode text block may itself be a serialized exec result.
+            let result = serde_json::from_str::<Value>(text).ok();
+            names_a_new_commit(result.as_ref().and_then(|r| r["output"].as_str()).unwrap_or(text))
+        };
+        let landed = match &p["output"] {
+            Value::String(text) => confirmed(text),
+            Value::Array(parts) => parts.iter().filter_map(|b| b["text"].as_str()).any(confirmed),
+            _ => false,
+        };
+        if landed {
+            if let Some(ts) = v["timestamp"].as_str().map(rfc3339_to_ms).filter(|&t| t > 0) {
+                latest = latest.max(Some(ts as u64));
+            }
+        }
+    }
+    latest
+}
+
+/// Each update_plan replaces the entire checklist. Reject malformed snapshots
+/// as a unit so a broken step cannot accidentally retire unrelated board rows.
+/// An explicit empty plan is a valid snapshot and closes out previous imports.
+fn codex_todos_from_tail(tail: &str) -> (Option<Value>, Option<u64>) {
+    for line in tail.lines().rev().filter(|line| line.contains(r#""update_plan""#)) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let p = &v["payload"];
+        if v["type"] != "response_item" || p["type"] != "function_call" || p["name"] != "update_plan" {
+            continue;
+        }
+        let Some(args) = p["arguments"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok())
+        else { continue };
+        let Some(plan) = args["plan"].as_array() else { continue };
+        let items: Option<Vec<Value>> = plan.iter().map(|step| {
+            let content = step["step"].as_str()?.trim();
+            let status = step["status"].as_str()?;
+            if content.is_empty() || !matches!(status, "pending" | "in_progress" | "completed") {
+                return None;
+            }
+            Some(json!({ "content": content, "status": status }))
+        }).collect();
+        let Some(items) = items else { continue };
+        let ts = v["timestamp"].as_str().map(rfc3339_to_ms).filter(|&t| t > 0).map(|t| t as u64);
+        return (Some(Value::Array(items)), ts);
+    }
+    (None, None)
+}
+
+/// Codex writes a top-level compacted record on completion. Skip the replacement
+/// history in its payload, which can be much larger than the timestamp itself.
+fn codex_last_compact_from_tail(tail: &str) -> Option<u64> {
+    #[derive(serde::Deserialize)]
+    struct Record<'a> {
+        r#type: &'a str,
+        timestamp: &'a str,
+    }
+
+    tail.lines()
+        .filter(|line| line.contains(r#""compacted""#))
+        .filter_map(|line| serde_json::from_str::<Record<'_>>(line).ok())
+        .filter(|record| record.r#type == "compacted")
+        .map(|record| rfc3339_to_ms(record.timestamp))
+        .filter(|&ts| ts > 0)
+        .max()
+        .map(|ts| ts as u64)
+}
+
 fn codex_tail_facts(tail: &str) -> TailFacts {
+    let (todos, todos_ts) = codex_todos_from_tail(tail);
     TailFacts {
+        todos,
+        todos_ts,
         last_turn_ts: codex_last_turn_from_tail(tail),
         meta: codex_meta_from_tail(tail),
+        last_commit_ts: codex_last_commit_from_tail(tail),
+        last_compact_ts: codex_last_compact_from_tail(tail),
         ..TailFacts::default()
     }
 }
@@ -3855,6 +4012,85 @@ mod tests {
         std::fs::remove_file(&file).ok();
     }
 
+    fn cx_item(at: u8, id: &str, mut payload: Value) -> String {
+        payload["call_id"] = json!(id);
+        json!({"type":"response_item","timestamp":format!("2026-10-30T12:00:{at:02}.000Z"),
+            "payload": payload}).to_string()
+    }
+
+    #[test]
+    fn codex_plan_updates_replace_complete_and_clear_across_resume() {
+        let plan = |at, steps: Value| cx_item(at, "plan", json!({
+            "type":"function_call", "name":"update_plan",
+            "arguments":json!({"plan":steps}).to_string()
+        }));
+        let path = temp_jsonl("codex-plan");
+        let first = plan(1, json!([
+            {"step":" Read logs ", "status":"in_progress"},
+            {"step":"Fix", "status":"pending"}
+        ]));
+        std::fs::write(&path, &first).unwrap();
+        assert_eq!(tail_facts(&path, codex_tail_facts).todos, Some(json!([
+            {"content":"Read logs", "status":"in_progress"},
+            {"content":"Fix", "status":"pending"}
+        ])));
+        let edit = plan(2, json!([{"step":"Fix parser", "status":"completed"}]));
+        let resume = json!({"type":"session_meta","payload":{"id":"resumed"}}).to_string();
+        let bad = plan(3, json!([{"step":"broken","status":"unknown"}]));
+        let tail = format!("{first}\n{edit}\n{resume}\n{bad}\n{{");
+        std::fs::write(&path, &tail).unwrap();
+        let facts = tail_facts(&path, codex_tail_facts);
+        assert_eq!(facts.todos, Some(json!([{"content":"Fix parser","status":"completed"}])));
+        assert_eq!(facts.todos_ts, Some(rfc3339_to_ms("2026-10-30T12:00:02.000Z") as u64));
+        let clear = plan(4, json!([]));
+        std::fs::write(&path, format!("{tail}\n{clear}\n{resume}")).unwrap();
+        assert_eq!(tail_facts(&path, codex_tail_facts).todos, Some(json!([])));
+        std::fs::remove_file(path).unwrap();
+        let example = cx_item(5, "example", json!({"type":"message","content":first}));
+        assert_eq!(codex_todos_from_tail(&format!("{example}\n{bad}")), (None, None));
+    }
+
+    fn cx_shell(id: &str, cmd: &str) -> String {
+        cx_item(1, id, json!({"type":"function_call","name":"exec_command",
+            "arguments":json!({"cmd":cmd}).to_string()}))
+    }
+
+    #[test]
+    fn codex_commit_requires_a_matching_confirmation() {
+        let call = cx_shell("a", "git add . && git -C repo commit -m fix && git push");
+        let result = |at, id: &str, output: &str| cx_item(at, id,
+            json!({"type":"function_call_output","output":output}));
+        let landed = result(2, "a", "Process exited with code 1\nOutput:\n[main abc1234] fix\npush failed");
+        let ts = rfc3339_to_ms("2026-10-30T12:00:02.000Z") as u64;
+        let read = |lines: &[&str]| codex_tail_facts(&lines.join("\n")).last_commit_ts;
+        assert_eq!(read(&[&call]), None);
+        assert_eq!(read(&[&landed, &call]), None);
+        assert_eq!(read(&[&call, &result(2, "b", "[main abc1234] unrelated")]), None);
+        for output in ["rejected by user", "nothing to commit", "exit code 0", "[main abc1234"] {
+            assert_eq!(read(&[&call, &result(2, "a", output), &landed]), None);
+        }
+        for cmd in ["echo 'git commit'", "rg 'git commit'", "echo 'git add . && git commit -m demo'", "git commit --dry-run", "git log"] {
+            assert_eq!(read(&[&cx_shell("a", cmd), &landed]), None);
+        }
+        assert_eq!(read(&[&call, &landed, &call, &result(4, "a", "[main abc1234] replay")]), Some(ts));
+        let next = cx_shell("b", "git commit -m next");
+        assert_eq!(read(&[&call, &landed, &next, &result(3, "b", "denied")]), Some(ts));
+        assert_eq!(read(&[&call, &landed, &result(4, "a", "[main abc1234] replay")]), Some(ts));
+        assert_eq!(read(&[&call, &landed, &next, &result(5, "b", "[main 987abcd] next"),
+            &call, &landed]), Some(ts + 3000));
+    }
+
+    #[test]
+    fn codex_code_mode_commit_reads_serialized_exec_output() {
+        let call = cx_item(1, "a", json!({"type":"custom_tool_call","name":"exec",
+            "input":r#"text(await tools.exec_command({cmd: "git commit -m start"}))"#}));
+        let output = json!({"exit_code":0,"output":"[main (root-commit) 123abcd] start\n"}).to_string();
+        let result = cx_item(2, "a", json!({"type":"custom_tool_call_output",
+            "output":[{"type":"input_text","text":output}]}));
+        assert_eq!(codex_last_commit_from_tail(&format!("{call}\n{result}")),
+            Some(rfc3339_to_ms("2026-10-30T12:00:02.000Z") as u64));
+    }
+
     #[test]
     fn codex_tool_calls_become_markers() {
         let at = "2026-06-16T03:45:02.460Z";
@@ -3960,6 +4196,25 @@ mod tests {
     }
 
     #[test]
+    fn codex_compaction_uses_newest_complete_record_even_with_stale_usage() {
+        let noise = concat!(
+            r#"{"timestamp":"2026-10-31T17:11:00.000Z","type":"event_msg","payload":{"type":"compacted"}}"#, "\n",
+            r#"{"type":"compacted","timestamp":"invalid"}"#, "\n",
+            r#"{"type":"compacted"}"#, "\n",
+            r#"{"timestamp":"2026-10-31T17:12:00.000Z","type":"compacted","payload":"#,
+        );
+        assert_eq!(codex_tail_facts(noise).last_compact_ts, None);
+        let tail = concat!(
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":90000},"model_context_window":100000}}}"#, "\n",
+            r#"{"timestamp":"2026-10-31T17:10:48.109Z","type":"compacted","payload":{"replacement_history":[]}}"#, "\n",
+            r#"{"timestamp":"2026-10-31T17:08:31.970Z","type":"compacted","payload":{}}"#, "\n",
+        );
+        let facts = codex_tail_facts(&format!("{tail}{noise}"));
+        assert_eq!(facts.meta.unwrap().context_tokens, 90000);
+        assert_eq!(facts.last_compact_ts, Some(rfc3339_to_ms("2026-10-31T17:10:48.109Z") as u64));
+    }
+
+    #[test]
     fn codex_meta_parses_token_count_and_turn_context() {
         // Shapes verbatim from a real rollout (trimmed).
         let tail = concat!(
@@ -4048,16 +4303,16 @@ mod tests {
         }
     }
 
-    /// Machine-conditional smoke: when a real ~/.codex/sessions exists, the newest sizeable
+    /// Machine-conditional smoke: when a local Codex sessions directory exists, the newest sizeable
     /// rollout must parse into at least one turn and a usable meta. Skips silently elsewhere
     /// (same pattern as the openssl DER cross-check above).
     #[test]
     fn codex_real_rollout_smoke() {
-        let Some(root) = dirs::home_dir().map(|h| h.join(".codex").join("sessions")) else {
+        let Some(root) = crate::claude_code::codex::local_home().map(|h| h.join("sessions")) else {
             return;
         };
         if !root.is_dir() {
-            eprintln!("[codex smoke] no ~/.codex/sessions — skipped");
+            eprintln!("[codex smoke] no local Codex sessions — skipped");
             return;
         }
         // Newest-first walk; pick the first rollout that recorded a real turn. Size alone is no

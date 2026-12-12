@@ -59,7 +59,7 @@ impl Homes {
                 }
             }
         }
-        let codex = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".codex"));
+        let codex = crate::claude_code::codex::local_home()?;
         Some(Self { claude_projects: home.join(".claude/projects"), claude_json, claude_history, codex, gemini: home.join(".gemini") })
     }
 }

@@ -1,11 +1,11 @@
 //! Codex on-disk registration. Mirrors the Claude `lockfile.rs` machinery but for
-//! Codex's own config layout under `~/.codex/`:
-//!   - `~/.codex/config.toml` — `[mcp_servers.<name>]` with `url` + `http_headers`
+//! Codex's own config layout under `CODEX_HOME` (default `~/.codex`):
+//!   - `config.toml` — `[mcp_servers.<name>]` with `url` + `http_headers`
 //!     (format-preserving via toml_edit so the user's other keys/comments survive).
-//!   - `~/.codex/hooks/agent-hook.sh` — the bundled hook shim (executable).
-//!   - `~/.codex/hooks.json` — command hooks for every event in `CODEX_HOOK_EVENTS`, merged
-//!     with valid existing JSON (malformed-file preservation remains outstanding).
-//!   - `~/.codex/prompts/maiterm.md` — a tiny prompt reinforcing the initSession call.
+//!   - `hooks/agent-hook.sh` — the bundled hook shim (executable).
+//!   - `hooks.json` — command hooks for every event in `CODEX_HOOK_EVENTS`, merged
+//!     with valid existing JSON. Malformed files are left untouched.
+//!   - `prompts/maiterm.md` — a tiny prompt reinforcing the initSession call.
 //!
 //! The hook COMMAND carries no token and no port locally, so every instance and every launch
 //! writes the identical definition — which is what lets Codex's hook trust survive a restart,
@@ -15,12 +15,21 @@
 //! Wired into all_registrars(); enabled by prefs.codex_ide (default true).
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use toml_edit::DocumentMut;
 
 use crate::state::{AgentRuntime, Preferences};
 use super::lockfile::AGENT_HOOK_SHIM;
 use super::registrar::Registrar;
+
+/// All local consumers use the same root as the CLI. Resolve a relative
+/// override before a terminal changes to the workspace directory.
+pub(crate) fn local_home() -> Option<PathBuf> {
+    match std::env::var_os("CODEX_HOME").filter(|value| !value.is_empty()) {
+        Some(root) => std::path::absolute(root).ok(),
+        None => dirs::home_dir().map(|home| home.join(".codex")),
+    }
+}
 
 pub(crate) const CODEX_LAUNCH_SH: &str = include_str!("../../resources/codex/launch.sh");
 pub(crate) const CODEX_LOGIN_SH: &str = include_str!("../../resources/codex/login.sh");
@@ -81,11 +90,10 @@ impl Registrar for CodexRegistrar {
     }
 
     fn install(&self, port: u16, auth: &str, _workspace_folders: &[String], prefs: &Preferences) {
-        let Some(home) = dirs::home_dir() else {
+        let Some(codex_dir) = local_home() else {
             log::warn!("Codex install: could not determine home directory");
             return;
         };
-        let codex_dir = home.join(".codex");
         if let Err(e) = fs::create_dir_all(&codex_dir) {
             log::warn!("Codex install: failed to create {:?}: {}", codex_dir, e);
             return;
@@ -102,7 +110,7 @@ impl Registrar for CodexRegistrar {
         let mut wrote_hooks = false;
         let mut wrote_prompt = false;
 
-        // 1. MCP server entry in ~/.codex/config.toml (format-preserving).
+        // 1. MCP server entry in the local config.toml (format-preserving).
         let config_path = codex_dir.join("config.toml");
         // A refusal (a non-table `mcp_servers`) must not be followed by a write: the point of
         // refusing is to leave the user's file exactly as it was.
@@ -180,8 +188,7 @@ impl Registrar for CodexRegistrar {
         if !prefs.codex_hooks {
             return;
         }
-        let Some(home) = dirs::home_dir() else { return };
-        let codex_dir = home.join(".codex");
+        let Some(codex_dir) = local_home() else { return };
         let shim_path = codex_dir.join("hooks").join("agent-hook.sh");
         let hooks_path = codex_dir.join("hooks.json");
 
@@ -211,11 +218,10 @@ impl Registrar for CodexRegistrar {
     }
 
     fn unregister(&self, port: u16, _auth: &str) {
-        let Some(home) = dirs::home_dir() else {
+        let Some(codex_dir) = local_home() else {
             log::warn!("Codex unregister: could not determine home directory");
             return;
         };
-        let codex_dir = home.join(".codex");
         let name = mcp_name();
 
         // 1. Remove the [mcp_servers.<name>] table from config.toml (preserve the rest).
@@ -303,7 +309,7 @@ fn put_codex_mcp_entry(doc: &mut DocumentMut, name: &str, port: u16, auth: &str)
         None => {
             // `mcp_servers` exists and is not a table at all. Overwriting would destroy
             // whatever the user meant by it, so refuse and leave the file alone.
-            log::error!("Codex: ~/.codex/config.toml has a non-table `mcp_servers`; refusing to overwrite it");
+            log::error!("Codex: config.toml has a non-table `mcp_servers`; refusing to overwrite it");
             return false;
         }
     };
@@ -314,7 +320,7 @@ fn put_codex_mcp_entry(doc: &mut DocumentMut, name: &str, port: u16, auth: &str)
     {
         Some(t) => t,
         None => {
-            log::error!("Codex: ~/.codex/config.toml has a non-table `mcp_servers.{name}`; refusing to overwrite it");
+            log::error!("Codex: config.toml has a non-table `mcp_servers.{name}`; refusing to overwrite it");
             return false;
         }
     };
@@ -381,6 +387,9 @@ fn maiterm_hook_entry(command: &str, matcher: Option<&str>, timeout_secs: u64) -
 /// Local installs pass `None` so the shim uses the per-process env port (unchanged bytes).
 #[allow(dead_code)]
 fn hook_command(shim_path: &str, port: Option<u16>) -> String {
+    // Preserve existing hook bytes for ordinary paths while keeping literal
+    // shell characters in custom directory names inside the double quotes.
+    let shim_path = shim_path.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`");
     match port {
         Some(p) => format!("bash \"{}\" \"{}\"", shim_path, p),
         None => format!("bash \"{}\"", shim_path),
@@ -657,6 +666,88 @@ fn write_executable(path: &Path, contents: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The test process shares its environment with parallel tests. Give each
+    // root its own subprocess, including a private HOME for the fallback.
+    #[cfg(unix)]
+    #[test]
+    fn codex_home_round_trip() {
+        use crate::{agent_defaults, mailink::transcript};
+        const RUN: &str = "MAITERM_TEST_CODEX_ROOT";
+        let Some(sandbox) = std::env::var_os(RUN).map(PathBuf::from) else {
+            for custom in [false, true] {
+                let dir = std::env::temp_dir().join(format!("maiterm-codex-{}", uuid::Uuid::new_v4()));
+                fs::create_dir_all(&dir).unwrap();
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", "claude_code::codex::tests::codex_home_round_trip", "--nocapture"])
+                    .env(RUN, &dir).env("HOME", &dir).env("XDG_DATA_HOME", dir.join("data"))
+                    .env_remove("CLAUDE_CONFIG_DIR").env_remove("CODEX_HOME");
+                if custom {
+                    cmd.env("CODEX_HOME", dir.join("custom $root"));
+                }
+                let out = cmd.output().unwrap();
+                fs::remove_dir_all(&dir).unwrap();
+                assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                    "custom={custom}: {}", String::from_utf8_lossy(&out.stderr));
+            }
+            return;
+        };
+        assert_eq!(dirs::home_dir().unwrap(), sandbox);
+        assert!(crate::state::persistence::app_data_dir().unwrap().starts_with(&sandbox));
+        let custom = std::env::var_os("CODEX_HOME").is_some();
+        let root = sandbox.join(if custom { "custom $root" } else { ".codex" });
+        let other = sandbox.join(if custom { ".codex" } else { "custom $root" });
+        assert_eq!(local_home().unwrap(), root);
+        assert_eq!(crate::relocate::agents::Homes::real().unwrap().codex, root);
+        let prefs = Preferences { codex_hooks: true, ..Preferences::default() };
+        let paths = agent_defaults::Paths::real(&prefs).unwrap();
+        assert_eq!(paths.codex, root.join("config.toml"));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&paths.codex, "[mcp_servers.personal]\nurl = \"https://example.invalid/mcp\"\n").unwrap();
+        CodexRegistrar.install(51234, "test", &[], &prefs);
+        agent_defaults::set(&paths, agent_defaults::Runtime::Codex, "effort", Some("high")).unwrap();
+        assert_eq!(agent_defaults::status(&paths).codex.effort.as_deref(), Some("high"));
+        assert!(crate::mcp_proxy::entries::native_names().iter().any(|n| n == "personal"));
+        let config = read_document(&paths.codex).unwrap();
+        let server = &config["mcp_servers"][mcp_name()];
+        assert_eq!(server["url"].as_str(), Some("http://127.0.0.1:51234/mcp"));
+        assert_eq!(server["env_http_headers"]["x-maiterm-tab"].as_str(), Some("MAITERM_TAB_ID"));
+        assert_eq!(server["http_headers"]["x-maiterm-authorization"].as_str(), Some("test"));
+        let shim = root.join("hooks/agent-hook.sh");
+        let hooks = root.join("hooks.json");
+        let prompt = root.join("prompts/maiterm.md");
+        assert!(shim.is_file() && prompt.is_file());
+        let command = hook_command(&shim.to_string_lossy(), None);
+        let json = read_json(&hooks).unwrap().unwrap();
+        assert_eq!(json["hooks"]["SessionStart"][0]["hooks"][0]["command"], command);
+        let probe = std::process::Command::new("sh")
+            .args(["-c", &format!("set -- {command}; printf '%s' \"$2\"")]).output().unwrap();
+        assert_eq!(String::from_utf8(probe.stdout).unwrap(), shim.to_string_lossy());
+        fs::remove_file(&shim).unwrap();
+        fs::remove_file(&hooks).unwrap();
+        CodexRegistrar.reassert_if_drifted(51234, "test", &prefs);
+        assert!(shim.is_file() && hooks.is_file());
+
+        let day = root.join("sessions/2026/12/12");
+        fs::create_dir_all(&day).unwrap();
+        let rollout = day.join("rollout-2026-12-12T12-00-00-resumed.jsonl");
+        let usage = |n| serde_json::json!({"type":"event_msg","payload":{"type":"token_count",
+            "info":{"last_token_usage":{"total_tokens":n},"model_context_window":100000}}});
+        fs::write(&rollout, usage(1000).to_string()).unwrap();
+        let read = || transcript::meta_for(AgentRuntime::Codex, "resumed").unwrap().context_tokens;
+        assert_eq!(read(), 1000);
+        fs::write(&rollout, format!("{}\n{}", usage(1000), usage(2500))).unwrap();
+        assert_eq!(read(), 2500);
+
+        CodexRegistrar.unregister(51234, "test");
+        assert!(!shim.exists() && !prompt.exists());
+        assert!(!fs::read_to_string(&hooks).unwrap_or_default().contains("agent-hook.sh"));
+        let config = read_document(&paths.codex).unwrap();
+        assert!(config["mcp_servers"].get(mcp_name()).is_none());
+        assert!(config["mcp_servers"].get("personal").is_some());
+        assert_eq!(config["model_reasoning_effort"].as_str(), Some("high"));
+        assert!(!other.exists());
+    }
 
     fn count_maiterm_entries(event_arr: &serde_json::Value) -> usize {
         event_arr

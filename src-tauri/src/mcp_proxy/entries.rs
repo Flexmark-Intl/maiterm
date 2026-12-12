@@ -8,7 +8,7 @@
 //!
 //! - **Claude:** `mcpServers` in `~/.claude.json`, pushed into every managed account root the
 //!   way maiTerm's own entry is.
-//! - **Codex:** `[mcp_servers.<name>]` in `~/.codex/config.toml` (account roots symlink it), when
+//! - **Codex:** `[mcp_servers.<name>]` in `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`), when
 //!   the Codex integration is on.
 //! - **Antigravity (`agy`):** `mcpServers` in `~/.gemini/config/mcp_config.json`, stdio entries
 //!   invoking `mcp-stdio.sh --path /mcp/x/<name>` (so per-tab `$MAITERM_PORT`/`$MAITERM_AUTH`/
@@ -323,15 +323,15 @@ pub fn sync(port: u16, auth: &str, prefs: &Preferences) -> Collisions {
         }
     }
 
-    if let Some(home) = dirs::home_dir() {
-        let path = home.join(".codex").join("config.toml");
+    if let Some(codex_dir) = crate::claude_code::codex::local_home() {
+        let path = codex_dir.join("config.toml");
         let wanted: Vec<(String, String, toml_edit::Table)> = if prefs.codex_ide {
             servers.iter().map(|s| (entry_name(&s.id), s.id.clone(), codex_table(port, auth, &s.id))).collect()
         } else {
             vec![]
         };
         // No Codex here and nothing to write: don't create its config.
-        if path.exists() || !wanted.is_empty() && home.join(".codex").exists() {
+        if path.exists() || !wanted.is_empty() && codex_dir.exists() {
             // In the shared write lock (`codex::edit_document`): the Codex registrar and Agent
             // Defaults write this file too.
             let mut collisions = None;
@@ -340,9 +340,9 @@ pub fn sync(port: u16, auth: &str, prefs: &Preferences) -> Collisions {
                 collisions = Some(a.collisions);
                 a.changed
             }) {
-                Ok(true) => log::info!("[mcp-proxy] wrote {} entr{} into ~/.codex/config.toml", wanted.len(), if wanted.len() == 1 { "y" } else { "ies" }),
+                Ok(true) => log::info!("[mcp-proxy] wrote {} entr{} into {:?}", wanted.len(), if wanted.len() == 1 { "y" } else { "ies" }, path),
                 Ok(false) => {}
-                Err(e) => log::warn!("[mcp-proxy] ~/.codex/config.toml: {e}"),
+                Err(e) => log::warn!("[mcp-proxy] {path:?}: {e}"),
             }
             if let Some(c) = collisions {
                 found.codex = c;
@@ -453,8 +453,8 @@ pub fn native_names() -> Vec<String> {
             }
         }
     }
-    if let Some(home) = dirs::home_dir() {
-        if let Ok(doc) = crate::claude_code::codex::read_document(&home.join(".codex").join("config.toml")) {
+    if let Some(codex_dir) = crate::claude_code::codex::local_home() {
+        if let Ok(doc) = crate::claude_code::codex::read_document(&codex_dir.join("config.toml")) {
             if let Some(servers) = doc.get("mcp_servers").and_then(|s| s.as_table_like()) {
                 out.extend(servers.iter().filter(|(_, e)| !codex_marker(e).is_some_and(|m| ours_id(&m).is_some())).map(|(n, _)| n.to_string()));
             }
@@ -515,10 +515,10 @@ pub fn remove_all() {
             }
         }
     }
-    if let Some(home) = dirs::home_dir() {
-        let path = home.join(".codex").join("config.toml");
+    if let Some(codex_dir) = crate::claude_code::codex::local_home() {
+        let path = codex_dir.join("config.toml");
         if let Err(e) = crate::claude_code::codex::edit_document(&path, false, |doc| apply_codex(doc, &[]).changed) {
-            log::warn!("[mcp-proxy] ~/.codex/config.toml: {e}");
+            log::warn!("[mcp-proxy] {path:?}: {e}");
         }
     }
     if let Some(path) = crate::claude_code::agy::mcp_config_path() {
@@ -590,8 +590,8 @@ pub fn native_duplicates(url: &str) -> Vec<String> {
             out.extend(claude_duplicates(&root, url, home.as_deref()));
         }
     }
-    if let Some(home) = &home {
-        let path = home.join(".codex").join("config.toml");
+    if let Some(codex_dir) = crate::claude_code::codex::local_home() {
+        let path = codex_dir.join("config.toml");
         if let Ok(doc) = crate::claude_code::codex::read_document(&path) {
             out.extend(codex_duplicates(&doc, url));
         }
@@ -693,8 +693,8 @@ pub fn adopt_native(id: &str, url: &str) -> Result<Vec<String>, String> {
             removed.extend(gone);
         }
     }
-    if let Some(home) = dirs::home_dir() {
-        let path = home.join(".codex").join("config.toml");
+    if let Some(codex_dir) = crate::claude_code::codex::local_home() {
+        let path = codex_dir.join("config.toml");
         let mut gone = Vec::new();
         // A link to a missing config.toml is no Codex config to adopt from: skipped, as before,
         // rather than failing an adopt whose Claude half is already done.
