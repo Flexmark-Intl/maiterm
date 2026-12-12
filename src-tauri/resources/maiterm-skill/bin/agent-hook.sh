@@ -16,8 +16,8 @@
 # NEW, untrusted definition on every maiTerm launch: the JSON merge kept succeeding while the
 # hooks silently stopped running until the user re-reviewed them in /hooks (review C1). The
 # command is now identical for every instance and every restart — which also means dev and
-# prod share one definition safely, since the port and token that distinguish them are read
-# per-process. SSH tunnel ports can change on reload.
+# prod share one definition. SSH setup fills in the current tunnel port and an
+# instance fingerprint below, outside the command that Codex asks users to trust.
 #
 # The ?runtime=codex tag tells maiTerm's /hooks handler to normalize Codex's event
 # names/payload; ?tab_id routes the event to the right frontend tab. Output is a bare
@@ -31,12 +31,16 @@
 # instructions reach an agent that never calls initSession — including a resumed one,
 # which takes no turn until its human types.
 
+bridge_port=''
+bridge_digest=''
+bridge_node='__MAITERM_NODE__'
+fallback=0
 # tmux / sudo / su don't inherit the maiTerm env vars. Fall back to the ~/.aiterm file
 # the bridge wrote (export MAITERM_TAB_ID / MAITERM_PORT / MAITERM_AUTH) so hooks still
 # route and authenticate correctly. Setup suppresses this file when this maiTerm sees
-# multiple bridged tabs. Other instances' tabs are invisible to that gate; cross-instance
-# fallback remains unsafe (docs/codex-integration-review.md C1).
+# multiple bridged tabs. A different instance can also have written this file.
 if [ -z "${MAITERM_TAB_ID:-}" ] || [ -z "${MAITERM_PORT:-}" ] || [ -z "${MAITERM_AUTH:-}" ]; then
+  fallback=1
   [ -f "$HOME/.aiterm" ] && . "$HOME/.aiterm" 2>/dev/null || true
 fi
 
@@ -46,6 +50,25 @@ tab="${MAITERM_TAB_ID:-}"
 
 # Read the event payload from stdin regardless, so the pipe never blocks Codex.
 payload="$(cat)"
+
+# A tunnel-only reconnect cannot update an open shell. Use the new port for
+# that instance, but keep another live instance's complete environment intact.
+# Never move a saved tab identity to another port. A different tab from
+# the same instance shares the token and may have left that file behind.
+if [ -n "$bridge_port" ] && { [ "$fallback" = 1 ] || [ "$port" != "$bridge_port" ]; }; then
+  if [ "$fallback" = 1 ] && [ "$port" != "$bridge_port" ]; then
+    printf '{}'
+    exit 0
+  fi
+  digest="$(printf %s "$token" | python3 -I -c '# __MAITERM_NODE_CHECK__
+print(node, hashlib.sha256(sys.stdin.buffer.read()).hexdigest())' 2>/dev/null)" || digest=""
+  if [ "$digest" = "$bridge_node $bridge_digest" ] && [ -n "$bridge_node" ]; then
+    port="$bridge_port"
+  elif [ "$fallback" = 1 ] || [ -z "$digest" ]; then
+    printf '{}'
+    exit 0
+  fi
+fi
 
 # Only SessionStart asks for a reply. Matched on the raw payload rather than parsed: this
 # runs on every hook of every turn, and jq/python are not guaranteed to exist on a remote.

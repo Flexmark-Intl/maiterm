@@ -152,6 +152,20 @@ definition is identical for every instance and every launch, dev and prod share 
 entry. SSH previously passed the tunnel port as `$1`. Port changes on reload
 changed every hook definition and triggered another trust review.
 
+The SSH installer records the tunnel port and fingerprints of the remote host
+and instance token in the shim. The host check uses the host name and boot ID,
+plus the network namespace on Linux. A tunnel can move while an interactive
+shell keeps its previous exports. When ports differ, the shim uses Python 3
+in isolated mode to check the host and fingerprint before correcting the port.
+Without a boot ID the shim keeps live ports unchanged and skips saved fallback identities. A complete live
+environment belonging to another instance keeps its own port. An environment
+loaded from `~/.aiterm` must match both the installing instance and port.
+Only a complete live environment can follow a moved port. A shared account
+still cannot identify an environment-free process if a different tab or
+instance owns both the installed shim and the fallback file. If the fingerprint
+cannot be checked when needed, the hook skips delivery. The ordinary path
+with matching ports and a complete environment needs no Python process.
+
 `reassert_if_drifted` is implemented now that re-asserting cannot invalidate trust — the merge is
 idempotent, so an unchanged file is compared and not written. `unregister` finally uses its
 `port` argument: it leaves the shared hooks and shim alone while `another_maiterm_is_live(port)`,

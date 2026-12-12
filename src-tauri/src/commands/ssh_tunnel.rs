@@ -1380,7 +1380,29 @@ pub fn build_codex_setup_script(remote_port: u16, auth: String, tab_id: String, 
     let (config_block, hooks_json, prompt) =
         crate::claude_code::codex::render_codex_remote_artifacts(remote_port, &auth);
     let name = crate::state::agent_runtime::mcp_server_name(crate::state::AgentRuntime::Codex);
-    let shim = crate::claude_code::lockfile::AGENT_HOOK_SHIM;
+    // Reconnect may move the tunnel without updating the interactive shell.
+    // Keep connection details out of the trusted command and the token out of the shim.
+    use sha2::{Digest, Sha256};
+    // Use the same node check at installation and delivery. Hostnames can repeat
+    // across VMs sharing a home. Without a boot identity, keep live ports unchanged.
+    let node_check = r#"import hashlib,os,sys,subprocess
+try:
+    if sys.platform.startswith("linux"):
+        boot=open("/proc/sys/kernel/random/boot_id","rb").read().strip()
+        if boot:
+            boot+=os.fsencode(os.readlink("/proc/self/ns/net"))
+    elif sys.platform=="darwin":
+        boot=subprocess.check_output(["/usr/sbin/sysctl","-n","kern.bootsessionuuid"],stderr=subprocess.DEVNULL).strip()
+    else:
+        boot=b""
+except (OSError,subprocess.CalledProcessError):
+    boot=b""
+node=hashlib.sha256(os.fsencode(os.uname().nodename)+boot).hexdigest() if boot else ""
+"#;
+    let shim = crate::claude_code::lockfile::AGENT_HOOK_SHIM
+        .replace("# __MAITERM_NODE_CHECK__", node_check)
+        .replace("bridge_port=''", &format!("bridge_port='{remote_port}'"))
+        .replace("bridge_digest=''", &format!("bridge_digest='{:x}'", Sha256::digest(auth.as_bytes())));
 
     // Single-quote shell-var payloads (escape embedded single quotes the POSIX way).
     let q = |s: &str| s.replace('\'', "'\\''");
@@ -1410,10 +1432,13 @@ pub fn build_codex_setup_script(remote_port: u16, auth: String, tab_id: String, 
     lines.push("shim_abs=\"$HOME/.codex/hooks/agent-hook.sh\"".to_string());
     if hooks {
         // Hook shim — literal bytes via a quoted heredoc (no expansion of $1/$HOME/etc).
-        lines.push("cat > \"$shim_abs\" <<'MAITERM_CODEX_SHIM_EOF'".to_string());
+        // Two hosts can mount the same home. A port override belongs to the
+        // installing node, even when both tunnels share a maiTerm instance.
+        lines.push("shim_tmp=$(mktemp \"$shim_abs.XXXXXX\") || exit 1".into());
+        lines.push(format!(r#"python3 -I -c '{node_check}sys.stdout.write(sys.stdin.read().replace("__MAITERM_NODE__",node))' > "$shim_tmp" <<'MAITERM_CODEX_SHIM_EOF' || exit 1"#));
         lines.push(shim.trim_end().to_string());
         lines.push("MAITERM_CODEX_SHIM_EOF".to_string());
-        lines.push("chmod 755 \"$shim_abs\"".to_string());
+        lines.push("chmod 755 \"$shim_tmp\" && mv -f \"$shim_tmp\" \"$shim_abs\" || exit 1".to_string());
     }
     // Prompt.
     lines.push("cat > ~/.codex/prompts/maiterm.md <<'MAITERM_CODEX_PROMPT_EOF'".to_string());
@@ -2732,6 +2757,51 @@ mod tests {
         if let Some(a) = after_bad {
             assert_eq!(a, bad, "unparseable file untouched");
         }
+    }
+
+    #[test]
+    fn codex_remote_hook_recovers_moved_tunnel_and_checks_fallback_owner() {
+        let script = build_codex_setup_script(40123, "test-current".into(), "tab".into(), true);
+        let dir = std::env::temp_dir().join(format!("codex-port-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let install = &script[script.find("shim_tmp=$(mktemp").unwrap()..script.find("cat > ~/.codex/prompts/").unwrap()];
+        assert!(std::process::Command::new("sh").arg("-c").arg(install)
+            .env("shim_abs", dir.join("shim")).env("HOME", &dir).status().unwrap().success());
+        let shim = std::fs::read_to_string(dir.join("shim")).unwrap();
+        assert!(!shim.contains("test-current"));
+        std::fs::write(dir.join("hashlib.py"), "").unwrap();
+        let run = |shim: &str, auth: &str, fallback_port: Option<u16>| {
+            let mut cmd = std::process::Command::new("bash");
+            cmd.current_dir(&dir).env_clear().env("HOME", &dir).env("PATH", std::env::var_os("PATH").unwrap());
+            if let Some(port) = fallback_port {
+                std::fs::write(dir.join(".aiterm"), format!(
+                    "export MAITERM_PORT={port} MAITERM_TAB_ID=tab MAITERM_AUTH={auth}\n"
+                )).unwrap();
+            } else {
+                cmd.env("MAITERM_PORT", "40122").env("MAITERM_TAB_ID", "tab").env("MAITERM_AUTH", auth);
+            }
+            let out = cmd.arg("-c").arg(format!(
+                "curl() {{ printf '{{\"url\":\"%s\"}}' \"${{!#}}\"; }}\nexec <<< '{{\"hook_event_name\":\"SessionStart\"}}'\n{shim}"
+            )).output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let identified = !shim.contains("bridge_node=''");
+        let expected = if identified { ":40123/hooks" } else { ":40122/hooks" };
+        assert!(run(&shim, "test-current", None).contains(expected));
+        assert!(run(&shim, "test-other", None).contains(":40122/hooks"));
+        let fallback = run(&shim, "test-current", Some(40123));
+        if identified {
+            assert!(fallback.contains(":40123/hooks"));
+        } else {
+            assert_eq!(fallback, "{}");
+        }
+        assert_eq!(run(&shim, "test-other", Some(40123)), "{}");
+        assert_eq!(run(&shim, "test-current", Some(40122)), "{}");
+        let other_host = shim.replace("bridge_node='", "bridge_node='00");
+        assert!(run(&other_host, "test-current", None).contains(":40122/hooks"));
+        assert_eq!(run(&other_host, "test-current", Some(40123)), "{}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
