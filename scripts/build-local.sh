@@ -4,11 +4,11 @@
 #
 # A local deploy installs only the .app, so this builds only that: no DMG (whose Finder race
 # build-release.sh exists to retry), no updater .tar.gz (so no signing key needed), no
-# notarization. The checks run ALONGSIDE the release build instead of before it:
+# notarization. Checks overlap the release build instead of preceding it:
 #
-#   - npm run check   the frontend build (vite) does not type-check, so this is still needed
-#   - cargo test      in its own target dir: cargo locks a whole target dir, so sharing
-#                     src-tauri/target would make the tests wait for the release build
+#   - npm run check   alongside; the frontend build (vite) does not type-check
+#   - cargo test      compiled alongside, run after; in its own target dir, because cargo
+#                     locks a whole target dir, so sharing src-tauri/target would serialize
 #
 # No separate `cargo check`: the release build fails on every error it would catch.
 # Any failure exits non-zero, naming the step and its log. Nothing here deploys.
@@ -33,9 +33,15 @@ echo "logs: $LOGS"
 npm run check >"$LOGS/check.log" 2>&1 &
 check_pid=$!
 
-(cd src-tauri && CARGO_TARGET_DIR="$REPO/src-tauri/target/local-tests" cargo test --lib) \
-  >"$LOGS/test.log" 2>&1 &
-test_pid=$!
+run_tests() {
+  (cd src-tauri && CARGO_TARGET_DIR="$REPO/src-tauri/target/local-tests" cargo test --lib "$@")
+}
+
+# Only COMPILE the tests alongside the build. Running them there too was measured on
+# 2026-12-12 to slow the release compile from 2m30 to 5m02 (CPU contention), so the
+# suite itself runs after the build.
+run_tests --no-run >"$LOGS/test-build.log" 2>&1 &
+test_build_pid=$!
 
 npx tauri build --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}' \
   >"$LOGS/build.log" 2>&1
@@ -44,7 +50,8 @@ echo "build: exit $build_rc ($(( $(date +%s) - start ))s)"
 
 wait "$check_pid"; check_rc=$?
 echo "npm run check: exit $check_rc"
-wait "$test_pid"; test_rc=$?
+wait "$test_build_pid"
+run_tests >"$LOGS/test.log" 2>&1; test_rc=$?
 echo "cargo test: exit $test_rc ($(( $(date +%s) - start ))s)"
 
 fail=0
