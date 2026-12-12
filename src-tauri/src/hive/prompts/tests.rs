@@ -237,6 +237,22 @@ fn decision(asked_at: &str, options: &[(&str, bool)]) -> TaskBlocker {
     }
 }
 
+/// maiLink 0.37: a worker's files-to-compare question reaches the coordinator with each
+/// option's file, or it picks blind from labels.
+#[test]
+fn the_coordinator_is_shown_each_options_file() {
+    let mut b = decision("t", &[("Take 1", false), ("Take 2", true)]);
+    b.options[0].file = Some(crate::state::workspace::OptionFile { path: "/w/take1.wav".into(), asset_id: None, start_at: Some(42.0) });
+    b.options[1].file = Some(crate::state::workspace::OptionFile { path: "/w/take2.wav".into(), asset_id: None, start_at: None });
+    let view = PromptView { kind: KIND_BLOCKER.into(), blocker: Some(b), ..PromptView::default() };
+    let s = frame_body(&view);
+    assert!(s.contains("Take 1 [file /w/take1.wav, compare from 42 s]"), "{s}");
+    assert!(s.contains("Take 2 [file /w/take2.wav] (the worker recommends it)"), "{s}");
+    assert!(s.contains("name the chosen file's path"), "{s}");
+    let plain = PromptView { kind: KIND_BLOCKER.into(), blocker: Some(decision("t", &[("A", false), ("B", false)])), ..PromptView::default() };
+    assert!(!frame_body(&plain).contains("[file"), "ordinary options are unchanged");
+}
+
 /// A dialog read off a real screen, as `mailink::hive_prompt_view` builds the view.
 fn screen_view(screen: &str, tool: &str) -> PromptView {
     let d = permission::parse(screen).expect("a dialog");

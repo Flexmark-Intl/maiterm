@@ -428,8 +428,8 @@ pub fn resolve(asset_id: &str) -> Option<(AssetRecord, PathBuf)> {
     path.is_file().then_some((record, path))
 }
 
-/// Records by id, for serving the files on decision cards: ONE manifest read for a whole board,
-/// however many options carry a file. Unknown ids are simply absent.
+/// Records by id, for serving the files on a decision card: one manifest read per question,
+/// none for a question without files (empty `ids`). Unknown ids are simply absent.
 pub fn by_ids(ids: &std::collections::HashSet<&str>) -> std::collections::HashMap<String, AssetRecord> {
     if ids.is_empty() {
         return Default::default();
@@ -483,10 +483,18 @@ pub fn decision_record(asset_id: String, tab_id: &str, name: &str, bytes: u64, s
     }
 }
 
+/// Most bytes open questions may hold. Pinned files still count toward `MAX_STORE_BYTES`, so
+/// without a cap open questions could fill the store, and every file sent after that would be
+/// evicted the moment it was stored. With it, at least 6 GB stays for everything else.
+pub const MAX_PINNED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
 /// Record one question's newly copied files as ONE manifest write. `keep` are ids the same
-/// question reuses: pinned for this write, since the question naming them is not saved yet.
+/// question reuses: pinned for this write (the question naming them is not saved yet) and made
+/// newest, so the oldest-first eviction reaches them last in the moment before it is.
+///
+/// Refused, nothing written, when open questions would then hold more than `MAX_PINNED_BYTES`.
 pub fn record_decisions(new: &[AssetRecord], keep: &[String]) -> Result<(), String> {
-    if new.is_empty() {
+    if new.is_empty() && keep.is_empty() {
         return Ok(());
     }
     let mut pinned = pins();
@@ -494,9 +502,46 @@ pub fn record_decisions(new: &[AssetRecord], keep: &[String]) -> Result<(), Stri
     pinned.extend(keep.iter().cloned());
     let _guard = LOCK.lock().map_err(|_| "asset index lock poisoned".to_string())?;
     let mut records = load_unlocked();
+    let held: u64 = records.iter().filter(|r| r.available && pinned.contains(&r.asset_id)).map(|r| r.bytes).sum::<u64>()
+        + new.iter().map(|r| r.bytes).sum::<u64>();
+    if held > MAX_PINNED_BYTES {
+        return Err(format!(
+            "open questions would hold {} of files, over the {} kept for comparing. Answer or withdraw an older question with files, or offer smaller files",
+            human_bytes(held),
+            human_bytes(MAX_PINNED_BYTES)
+        ));
+    }
+    let now = super::now_ms();
+    for r in records.iter_mut().filter(|r| keep.contains(&r.asset_id)) {
+        r.ts = now;
+    }
     records.extend(new.iter().cloned());
     evict(&mut records, &pinned);
     save_unlocked(&records)
+}
+
+/// Delete decision files a call recorded and then never asked with (the window refused it):
+/// records and blobs. Ids still on an open question are left alone.
+pub fn forget_decisions(ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    let pinned = pins();
+    let Ok(_guard) = LOCK.lock() else { return };
+    let mut records = load_unlocked();
+    let before = records.len();
+    records.retain(|r| !(r.decision && ids.contains(&r.asset_id) && !pinned.contains(&r.asset_id)));
+    if records.len() == before {
+        return;
+    }
+    for id in ids.iter().filter(|id| !pinned.contains(*id)) {
+        if let Some(p) = blob_path(id) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    if let Err(e) = save_unlocked(&records) {
+        log::warn!("[maiLink] could not drop unused decision files from the manifest: {e}");
+    }
 }
 
 /// Extension → MIME, because maiTerm has no `mime_guess` and this does not justify one.
@@ -614,6 +659,24 @@ pub(crate) mod tests {
         assert_eq!(many.len(), MAX_RECORDS);
         assert_eq!(many[0].asset_id, "a0", "the pinned record is not trimmed");
         assert_eq!(many[1].asset_id, "a3", "the trim takes the next oldest instead");
+    }
+
+    #[test]
+    fn open_questions_cannot_hold_more_than_their_share_and_unused_copies_go() {
+        let _serial = MANIFEST_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        // Over the cap: refused before anything is written, so later sends keep their room.
+        let huge = decision_record("never-written".into(), "tab-cap-test", "big.mov", MAX_PINNED_BYTES + 1, None);
+        let before = revision();
+        assert!(record_decisions(&[huge], &[]).unwrap_err().contains("kept for comparing"));
+        assert_eq!(revision(), before, "nothing written");
+
+        // A copy whose call the window refused is forgotten: record and blob.
+        let (id, blob) = new_blob().unwrap();
+        std::fs::write(&blob, b"x").unwrap();
+        record_decisions(&[decision_record(id.clone(), "tab-cap-test", "a.png", 1, None)], &[]).unwrap();
+        assert!(resolve(&id).is_some());
+        forget_decisions(std::slice::from_ref(&id));
+        assert!(resolve(&id).is_none() && !blob.exists());
     }
 
     #[test]

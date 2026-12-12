@@ -512,9 +512,24 @@ fn frame_body(view: &PromptView) -> String {
                 } else if b.options.is_empty() {
                     s.push_str("No options: the answer is free text.\n");
                 } else {
-                    let opts: Vec<String> =
-                        b.options.iter().map(|o| format!("{}{}", one_line(&o.label, 120), if o.recommended { " (the worker recommends it)" } else { "" })).collect();
+                    // An option's file (maiLink 0.37) is what the choice IS: logo variants, takes.
+                    // Without the path the coordinator would pick blind from labels.
+                    let file = |o: &crate::state::workspace::BlockerOption| match &o.file {
+                        Some(f) => match f.start_at {
+                            Some(s) => format!(" [file {}, compare from {s} s]", one_line(&f.path, 400)),
+                            None => format!(" [file {}]", one_line(&f.path, 400)),
+                        },
+                        None => String::new(),
+                    };
+                    let opts: Vec<String> = b
+                        .options
+                        .iter()
+                        .map(|o| format!("{}{}{}", one_line(&o.label, 120), file(o), if o.recommended { " (the worker recommends it)" } else { "" }))
+                        .collect();
                     s.push_str(&format!("Options: {}\n", opts.join(" · ")));
+                    if b.options.iter().any(|o| o.file.is_some()) {
+                        s.push_str("The options are files to compare: open them before choosing, and name the chosen file's path in your answer.\n");
+                    }
                     if b.picks_many() {
                         s.push_str("It takes several: answer in words with which of these to do and which not.\n");
                     }

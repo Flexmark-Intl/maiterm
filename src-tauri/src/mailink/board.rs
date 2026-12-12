@@ -460,7 +460,9 @@ pub(crate) fn tab_change_keys(app: &AppState) -> HashMap<String, u64> {
                 t.awaiting_check.hash(h);
                 workstream_name(ws, t.workstream_id.as_deref()).hash(h);
                 titles.get(tab).copied().hash(h);
-                // A re-ask stamps a new asked_at; that is what the phone has to hear about.
+                // A re-ask stamps a new asked_at; that is what the phone has to hear about. It
+                // also covers the options' `asset`/`startAt` (0.37): they change only with a
+                // re-ask, and an open question's files are pinned, so `available` holds.
                 t.blocker.as_ref().map(|b| (&b.kind, &b.asked_at)).hash(h);
                 // `runIn`'s tab name, which a rename of THAT tab changes.
                 t.blocker.as_ref().and_then(|b| b.run_in.as_deref()).map(|id| (id, titles.get(id).copied())).hash(h);

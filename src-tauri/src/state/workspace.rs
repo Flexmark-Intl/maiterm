@@ -897,9 +897,10 @@ pub struct OptionFile {
     /// typed back, so the agent never maps an index back to a path.
     pub path: String,
     /// The maiLink asset the file was copied into when the question was asked
-    /// (`mailink/decision_files.rs`). `None` for a tab kept out of maiLink. Set only by maiTerm
-    /// in Rust: an agent-supplied id is stripped before staging, or an agent could put any
-    /// stored file (another tab's) on its card.
+    /// (`mailink/decision_files.rs`). `None` for a tab kept out of maiLink. Never the agent's:
+    /// an agent-supplied id is stripped before staging, or an agent could put any stored file
+    /// (another tab's) on its card. A row imported from another computer (share) may carry
+    /// that computer's id, which resolves to nothing here and is served as no file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset_id: Option<String>,
     /// Seconds into this file where the moment shared by all options starts, so an audio or

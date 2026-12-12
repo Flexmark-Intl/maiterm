@@ -5237,20 +5237,27 @@ async fn process_message(
 
                 // Files on a decision card's options are copied into the maiLink asset store
                 // here, before the window sees the call: it can't read an ssh host, and a file
-                // that can't be copied refuses the ask (mailink/decision_files.rs).
+                // that can't be copied refuses the ask (mailink/decision_files.rs). The time it
+                // took comes off the window's budget, so the two stay under the agent's own 60 s.
+                let staging_started = std::time::Instant::now();
+                let mut staged_files: Vec<String> = Vec::new();
                 if matches!(tool_name.as_str(), "createTasks" | "updateTasks")
                     && crate::mailink::decision_files::names_option_files(&arguments)
                 {
                     let tab = arguments.get("tabId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    if let Err(msg) = crate::mailink::decision_files::stage_blocker_files(state, &tab, &mut arguments).await {
-                        log::info!("{tool_name} refused for tab {}: {msg}", short_id(&tab, 8));
-                        let resp = JsonRpcResponse::success(
-                            id,
-                            serde_json::json!({ "content": [{ "type": "text", "text": msg }], "isError": true }),
-                        );
-                        return Some(serde_json::to_string(&resp).unwrap());
+                    match crate::mailink::decision_files::stage_blocker_files(state, &tab, &mut arguments).await {
+                        Ok(ids) => staged_files = ids,
+                        Err(msg) => {
+                            log::info!("{tool_name} refused for tab {}: {msg}", short_id(&tab, 8));
+                            let resp = JsonRpcResponse::success(
+                                id,
+                                serde_json::json!({ "content": [{ "type": "text", "text": msg }], "isError": true }),
+                            );
+                            return Some(serde_json::to_string(&resp).unwrap());
+                        }
                     }
                 }
+                let staging_took = if staged_files.is_empty() { Duration::ZERO } else { staging_started.elapsed() };
 
                 let queued = match &worker_verb_tab {
                     Some(tab) => Some(crate::hive::run::worker_service_verb(&tool_name, &arguments, tab, state, app_handle).await),
@@ -5333,6 +5340,7 @@ async fn process_message(
                             window_display,
                             call_started_at.elapsed().as_millis()
                         );
+                        crate::mailink::assets::forget_decisions(&staged_files);
                         let resp = JsonRpcResponse::error(
                             id,
                             -32603,
@@ -5344,11 +5352,18 @@ async fn process_message(
                         return Some(serde_json::to_string(&resp).unwrap());
                     }
 
-                    let timeout = frontend_tool_timeout(&tool_name);
+                    let timeout = frontend_tool_timeout(&tool_name)
+                        .saturating_sub(staging_took)
+                        .max(Duration::from_secs(10));
 
                     match tokio::time::timeout(timeout, rx).await {
                         Ok(Ok(result)) => {
                             guard.disarm();
+                            // The window refused the call: no question will ever show the files
+                            // staged for it. (A timeout keeps them: the window may still apply it.)
+                            if !staged_files.is_empty() && result.get("error").is_some() {
+                                crate::mailink::assets::forget_decisions(&staged_files);
+                            }
                             if trace_task {
                                 log::info!(
                                     "task-tool replied: {} req={} tab={} window={} elapsed={}ms",

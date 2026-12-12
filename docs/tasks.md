@@ -480,7 +480,7 @@ the human switches between; the desktop card shows each option's file name.
 - **The files are copied when the question is asked, in Rust** (`mailink/decision_files.rs`,
   called from `process_message` for createTasks/updateTasks before the window sees the call):
   local files with `fs::copy`, remote ones streamed from `ssh cat` over the bridge's socket,
-  one at a time and never into memory, at most 1 GB each and 40 s for the whole call. **A file
+  one at a time and never into memory, at most 1 GB each and 30 s for the whole call. **A file
   that can't be copied refuses the whole ask**, naming the file. An unchanged local file asked
   again reuses its copy (key: tab, path, size, mtime).
 - **`asset_id` is only maiTerm's.** Staging strips any the agent wrote before writing its own
@@ -488,9 +488,19 @@ the human switches between; the desktop card shows each option's file name.
   `parseBlocker` keeps it as `option.file.asset_id`.
 - **The copies are `decision` assets**: not chat turns, not in the Files list, and not evicted
   while their question is open (`assets::pins`, read from every blocked row, parked ones too).
+  Open questions may hold at most 4 GB (`MAX_PINNED_BYTES`) of the 10 GB store; an ask past
+  that is refused, or later sends would be evicted as soon as they were stored.
+- **A call the window refuses** (a question that lists its own choices, too many options…)
+  deletes the copies made for it (`assets::forget_decisions`), and a request dropped while
+  copying deletes what it had written. Remote files are copied again on each ask.
+- **Time:** staging may take 30 s, and the window then gets what is left of the task tools'
+  45 s, so the call still answers inside the agent's own 60 s.
 - **A tab kept out of maiLink** gets no copies; the question and the named paths stand.
-- **The answer typed back names the file**: `Answer: Take 3 (slower) — /m/take3.wav`, and the
-  same per line for pick-several. The log line keeps just the label.
+- **The human's answer typed back names the file**: `Answer: Take 3 (slower) — /m/take3.wav`,
+  and the same per line for pick-several. The log line keeps just the label.
+- **A Hive worker's question routed to its coordinator** shows the coordinator each option's
+  file (and where to compare from), and tells it to open them and name the chosen path in its
+  answer, which it writes in its own words.
 
 ### 3.1.3 A command for another agent's tab (2026-11-15)
 

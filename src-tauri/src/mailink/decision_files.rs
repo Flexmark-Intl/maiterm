@@ -30,8 +30,46 @@ use super::assets;
 use crate::state::AppState;
 
 /// The whole staging of one call. The agent's MCP client gives up at about 60 s, and the window
-/// still has to apply the call after this: past it the ask is refused with words to act on.
-const STAGE_DEADLINE: Duration = Duration::from_secs(40);
+/// still has to apply the call after this (server.rs gives it what is left of the task-tool
+/// budget): past it the ask is refused with words to act on.
+pub const STAGE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Blobs one call wrote, deleted on drop unless the call recorded them. A request dropped
+/// mid-staging (the agent cancelled, the app quit) drops this with it; blobs in no manifest
+/// are otherwise never counted or deleted. `cancelled` tells a local copy still running on the
+/// blocking pool to delete what it wrote when it finishes.
+#[derive(Default)]
+struct Created {
+    ids: Mutex<Vec<String>>,
+    cancelled: std::sync::atomic::AtomicBool,
+    recorded: std::sync::atomic::AtomicBool,
+}
+
+impl Created {
+    fn push(&self, id: &str) -> Result<(), String> {
+        self.ids.lock().map_err(|_| "staging lock poisoned".to_string())?.push(id.to_string());
+        Ok(())
+    }
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn discard(&self) {
+        self.cancelled.store(true, std::sync::atomic::Ordering::Release);
+        let ids = self.ids.lock().map(|v| v.clone()).unwrap_or_default();
+        assets::discard_blobs(ids.iter().map(String::as_str));
+    }
+}
+
+/// Discards on drop unless the staging recorded its files.
+struct DiscardOnDrop(Arc<Created>);
+
+impl Drop for DiscardOnDrop {
+    fn drop(&mut self) {
+        if !self.0.recorded.load(std::sync::atomic::Ordering::Acquire) {
+            self.0.discard();
+        }
+    }
+}
 
 /// Every option object in a createTasks (`tasks[].blocker.options[]`) or updateTasks
 /// (`updates[].blocker.options[]`) call.
@@ -108,7 +146,7 @@ fn too_big(len: u64) -> String {
 }
 
 /// A local file: reused when an unchanged copy (same tab, path, size, mtime) is still stored.
-fn stage_local(tab_id: &str, path: &str, created: &Mutex<Vec<String>>) -> Result<Staged, String> {
+fn stage_local(tab_id: &str, path: &str, created: &Created) -> Result<Staged, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("could not read it: {e}"))?;
     if !meta.is_file() {
         return Err(if meta.is_dir() { "that is a folder, not a file".into() } else { "that is not a regular file".into() });
@@ -125,8 +163,14 @@ fn stage_local(tab_id: &str, path: &str, created: &Mutex<Vec<String>>) -> Result
         return Ok(Staged { id: r.asset_id, record: None });
     }
     let (id, blob) = assets::new_blob()?;
-    created.lock().map_err(|_| "staging lock poisoned")?.push(id.clone());
-    let copied = std::fs::copy(path, &blob).map_err(|e| format!("could not copy it: {e}"))?;
+    created.push(&id)?;
+    let copied = std::fs::copy(path, &blob).map_err(|e| format!("could not copy it: {e}"));
+    if created.is_cancelled() {
+        // The request went away while this copy ran: its cleanup has already been and gone.
+        let _ = std::fs::remove_file(&blob);
+        return Err("the request was cancelled".into());
+    }
+    let copied = copied?;
     if copied > assets::MAX_FILE_BYTES {
         return Err(too_big(copied)); // it grew while being copied
     }
@@ -141,11 +185,11 @@ async fn stage_remote(
     host_key: &str,
     ssh_args: &str,
     path: &str,
-    created: &Mutex<Vec<String>>,
+    created: &Created,
 ) -> Result<Staged, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (id, blob) = assets::new_blob()?;
-    created.lock().map_err(|_| "staging lock poisoned")?.push(id.clone());
+    created.push(&id)?;
     let quoted = format!("'{}'", path.replace('\'', "'\\''"));
     let argv = crate::commands::ssh_tunnel::mux_argv(host_key, ssh_args, format!("cat < {quoted}"));
     let mut child = tokio::process::Command::new("ssh")
@@ -183,23 +227,26 @@ async fn stage_remote(
 }
 
 /// Stage every option file in an agent's createTasks / updateTasks call and write each option's
-/// `asset_id`. `Err` is the refusal the agent reads; nothing reaches the window then.
-pub async fn stage_blocker_files(state: &Arc<AppState>, tab_id: &str, args: &mut Value) -> Result<(), String> {
+/// `asset_id`. `Err` is the refusal the agent reads; nothing reaches the window then. `Ok` holds
+/// the ids this call newly copied: if the window then refuses the call, the caller hands them to
+/// `assets::forget_decisions`, since no question will ever show them.
+pub async fn stage_blocker_files(state: &Arc<AppState>, tab_id: &str, args: &mut Value) -> Result<Vec<String>, String> {
     let paths = validate(args)?;
     if paths.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     // A tab kept out of maiLink has no phone to compare on. The question still goes in, and the
     // answer still names each file.
     if !super::is_designated(state, tab_id) {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let target = crate::comms::staging_target_for_tab(state, tab_id);
     if matches!(target, crate::comms::StagingTarget::Unavailable) {
         return Err("This ssh tab has no live maiTerm bridge right now, so the option files can't be copied for the human to compare. Nothing was asked; try again once the tab's bridge is back.".into());
     }
 
-    let created: Arc<Mutex<Vec<String>>> = Arc::default();
+    let created: Arc<Created> = Arc::default();
+    let guard = DiscardOnDrop(Arc::clone(&created));
     let work = {
         let created = Arc::clone(&created);
         let tab = tab_id.to_string();
@@ -233,23 +280,15 @@ pub async fn stage_blocker_files(state: &Arc<AppState>, tab_id: &str, args: &mut
             STAGE_DEADLINE.as_secs()
         )),
     };
-    let discard = || {
-        let ids = created.lock().map(|v| v.clone()).unwrap_or_default();
-        assets::discard_blobs(ids.iter().map(String::as_str));
-    };
-    let staged = match result {
-        Ok(s) => s,
-        Err(e) => {
-            discard();
-            return Err(e);
-        }
-    };
+    // Any Err below drops `guard`, which deletes what this call wrote.
+    let staged = result?;
     let new: Vec<assets::AssetRecord> = staged.iter().filter_map(|(_, s)| s.record.clone()).collect();
     let reused: Vec<String> = staged.iter().filter(|(_, s)| s.record.is_none()).map(|(_, s)| s.id.clone()).collect();
     if let Err(e) = assets::record_decisions(&new, &reused) {
-        discard();
-        return Err(format!("The option files could not be recorded ({e}). Nothing was asked."));
+        return Err(format!("The option files could not be kept: {e}. Nothing was asked."));
     }
+    created.recorded.store(true, std::sync::atomic::Ordering::Release);
+    drop(guard);
     for o in option_objects(args) {
         let Some(path) = o.get("file").and_then(Value::as_str).map(str::to_string) else { continue };
         if let Some((_, s)) = staged.iter().find(|(p, _)| *p == path) {
@@ -257,7 +296,7 @@ pub async fn stage_blocker_files(state: &Arc<AppState>, tab_id: &str, args: &mut
         }
     }
     log::info!("[maiLink] staged {} decision file(s) for tab {tab_id} ({} copied, {} reused)", staged.len(), new.len(), reused.len());
-    Ok(())
+    Ok(new.into_iter().map(|r| r.asset_id).collect())
 }
 
 /// Whether a task-tool call names any option file (cheap check before anything async).
@@ -312,6 +351,28 @@ mod tests {
     }
 
     #[test]
+    fn a_dropped_staging_deletes_what_it_wrote() {
+        // A request dropped mid-staging leaves blobs in no manifest, which nothing would ever
+        // count or delete.
+        let created: Arc<Created> = Arc::default();
+        let (id, blob) = assets::new_blob().unwrap();
+        std::fs::write(&blob, b"partial").unwrap();
+        created.push(&id).unwrap();
+        drop(DiscardOnDrop(Arc::clone(&created)));
+        assert!(!blob.exists(), "deleted on drop");
+        assert!(created.is_cancelled(), "a copy still running deletes its own file when it ends");
+
+        let kept: Arc<Created> = Arc::default();
+        let (id, blob) = assets::new_blob().unwrap();
+        std::fs::write(&blob, b"whole").unwrap();
+        kept.push(&id).unwrap();
+        kept.recorded.store(true, std::sync::atomic::Ordering::Release);
+        drop(DiscardOnDrop(Arc::clone(&kept)));
+        assert!(blob.exists(), "a recorded staging keeps its files");
+        assets::discard_blobs([id.as_str()]);
+    }
+
+    #[test]
     fn a_local_file_is_copied_once_and_reused_while_unchanged() {
         let _serial = assets::tests::MANIFEST_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("maiterm-decision-{}", uuid::Uuid::new_v4()));
@@ -319,7 +380,7 @@ mod tests {
         let src = dir.join("take1.wav");
         std::fs::write(&src, b"RIFF....").unwrap();
         let path = src.to_string_lossy().to_string();
-        let created = Mutex::new(Vec::new());
+        let created = Created::default();
         let first = stage_local("tab-decision-test", &path, &created).unwrap();
         let rec = first.record.clone().expect("copied");
         assert!(rec.decision && rec.mime == "audio/wav" && rec.bytes == 8);
