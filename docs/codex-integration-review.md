@@ -21,8 +21,24 @@ Overlord now reads three more signals from the available Codex rollout tail.
 
 Isolated tests covered both local homes, hook repair, cleanup and simulated resume.
 Codex CLI 0.177.3 read both MCP configurations. Live connection and resume with a
-custom home remain to be verified. The historical approval results below predate
-new permission pushes observed during automatic review. Their cause is under investigation.
+custom home remain to be verified.
+
+### maiLink approval verification
+
+During automatic review on December 12, APNs accepted permission notifications for
+the test tab at 11:32:48 and 11:33:34 Costa Rica time. The watcher returned the tab
+to active at 11:33:35. Quoted approval text was visible in tool output. An Alacritty
+fixture confirmed that a quoted header alone passes the overlay check. This can
+explain the notifications, though the logs do not record the exact matching row.
+
+The same fixture confirmed that scrolling away from a live prompt keeps it detectable,
+scrolling back to a resolved prompt does not revive it, and clearing the screen after
+a simulated denial removes the match. The live-screen change in `38eaff4c` covers
+scrolling. The quoted-text defect is tracked separately in task `1d2e7272`.
+
+On a paired phone, approve one harmless manual request and deny another while the
+desktop is scrolled back. Check that each card clears, that only the approved command
+runs, and that automatic decisions leave no actionable card.
 
 ## September review
 
