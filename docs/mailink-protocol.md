@@ -2133,7 +2133,9 @@ so the contract is exercised, not just asserted.
   `isCompactSummary:true`, ~12k chars) that `is_system_noise` didn't catch and was leaking as a giant fake
   user message. Adds `fmt_tokens_k` (776k / 1.2M rounding).
 - **Codex + agent-prompts pass — DONE** (2026-07-02, four commits):
-  - **Runtime-aware `/respond` keystrokes.** Codex's approval overlay is a *variable-length*
+  - **Runtime-aware `/respond` keystrokes.** The July mapping below was superseded
+    in December by live menu matching. See the current `/respond` contract above.
+    Codex's approval overlay is a *variable-length*
     list (2–5 options) where digits select by POSITION — Claude's fixed `1/2/3` could land
     "No" on a "Yes, and don't ask again…" row. Codex answers now inject its stable default
     letter shortcuts (`y`=approve, `a`=approve-for-session, `n`=decline, per codex-rs
@@ -2308,7 +2310,7 @@ export interface Turn {
 }
 
 // kind:"terminal_snapshot" — emitted for tabs with no locatable JSONL (a pruned local session,
-// Gemini, a plain shell, or an SSH tab whose transcript mirror is unavailable — see below). It is a
+// a plain shell, Codex over SSH, or an SSH tab whose transcript mirror is unavailable). It is a
 // single system turn holding a raw scrape of the tab's live terminal grid (last ~40 rows,
 // newline-delimited, may contain TUI chrome), with a STABLE msg_id (`ctx_<tabId>`) that is
 // re-scraped on every GET. Render it preformatted (white-space: pre-wrap; overflow-wrap:
@@ -2316,14 +2318,14 @@ export interface Turn {
 // appended history. Older clients can sniff the `ctx_` msg_id prefix for the same signal. Dormant
 // tabs (no live PTY) omit it entirely → empty transcript → "no messages captured yet".
 //
-// SSH Claude tabs (v2 transcript mirror): the desktop mirrors the session's REMOTE JSONL into a
+// For Claude and Antigravity (agy) over SSH, the desktop mirrors the remote transcript into a
 // local shadow file (offset-tracked `tail` fetches mux'd over the SSH bridge tunnel's maiTerm-owned
 // ControlMaster socket; hook events are the fetch trigger, plus a slow keep-fresh tick while a WS
-// client is connected). With a healthy mirror an SSH Claude tab serves REAL distilled turns —
+// client is connected). With a healthy mirror these tabs serve distilled turns —
 // indistinguishable on the wire from a local tab (same GET shape, same `message` WS streaming, same
 // per-agent meta) — and the snapshot turn does not appear. If the mirror can't fetch (tunnel down,
 // bridge disabled), the tab degrades to exactly the snapshot fallback above. No client-side changes
-// are required either way. Codex/Gemini SSH tabs always use the snapshot path.
+// are required either way. Codex over SSH uses the snapshot path.
 
 // kind:"peer_message" — an agent-to-agent exchange (maiTerm Agent Bridge / Mesh Workspace),
 // surfaced so a peer conversation is visible in the thread instead of silently absent. Render as a

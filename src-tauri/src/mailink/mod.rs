@@ -6485,10 +6485,9 @@ fn build_transcript(app: &AppState, tab_id: &str, now: u64) -> Vec<Value> {
             }
         }
     }
-    // No transcript file resolvable — Claude included. This is the NORMAL case for every SSH
-    // tab (the session runs on the remote host, so its JSONL lives in the REMOTE
-    // ~/.claude/projects — most of Darryl's fleet) and for old local sessions Claude Code has
-    // pruned (cleanupPeriodDays). Field bug 2026-07-03: Claude used to return empty here "to
+    // Codex rollouts stay on the SSH host. Claude and agy also reach this fallback
+    // if their SSH mirror is unavailable or a local transcript has been pruned.
+    // Field bug 2026-07-03: Claude used to return empty here "to
     // avoid a scrape being misread", which blanked MOST of the inbox; the scrape is this tab's
     // own live PTY content (keyed via the LIVE tab→pty map, not the stale persisted tab.pty_id),
     // so showing it as a single system turn is strictly better than nothing. Dormant tabs have

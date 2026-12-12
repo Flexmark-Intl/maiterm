@@ -26,6 +26,16 @@ bound the same tab. The same thread and rollout reported 1,234 then 2,345 tokens
 from a loopback model fixture. Each exit cleared the session. The check used
 invocation-only hook trust and did not exercise the interactive trust dialog.
 
+### Local tab coordination
+
+The December 12 live test used the default Codex home. The original tab received
+one Mesh message. Its bridged fork registered a distinct conversation and received
+one direct message before reload and one after. Reload replaced the tab handle
+and retained the fork's conversation ID. The old handle disappeared from Mesh
+and the session registry. Each direct message received one reply. Claude and agy
+peers stayed visible throughout the test. Only the temporary Codex tabs received
+test messages.
+
 ### maiLink approval verification
 
 During automatic review on December 12, APNs accepted permission notifications for
