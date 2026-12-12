@@ -21,7 +21,7 @@ import { splitWords } from '$lib/utils/shellWords';
 import type { Tab } from '$lib/tauri/types';
 import { workspacesStore } from '$lib/stores/workspaces.svelte';
 import { terminalsStore } from '$lib/stores/terminals.svelte';
-import { enableBridge, isInteractiveSshSession } from '$lib/stores/sshMcpBridge.svelte';
+import { enableBridge, isInteractiveSshSession, waitForCodexDefaults } from '$lib/stores/sshMcpBridge.svelte';
 import { interpolateShell } from '$lib/stores/triggers.svelte';
 import { interpolateShellWith } from '$lib/triggers/shellInterpolate';
 import { beginRemoteAccount, type RemoteAccountHandoff } from '$lib/utils/remoteAccountToken';
@@ -227,6 +227,7 @@ async function replaySshOnce(tabId: string, o: Parameters<typeof replaySsh>[1]):
   if (gone()) return true;
   void commands.bindRemoteAccount(tabId).catch(() => {}); // maiLink §14
   const bridged = await enableBridge(tabId, sshCommand, ptyId, false, bakedPort).catch(() => false);
+  if (bridged && o.resume && workspacesStore.getTabRuntime(tabId) === 'codex') await waitForCodexDefaults(tabId);
   if (gone()) return true;
   if (o.unattended) {
     const fg = await commands.getPtyForegroundJob(ptyId).catch(() => null);

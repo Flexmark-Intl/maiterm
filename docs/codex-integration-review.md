@@ -19,9 +19,12 @@ Overlord now reads three more signals from the available Codex rollout tail.
 - A completed `compacted` record newer than the directive and its baseline releases
   the context wait even while usage is stale. Low context usage still works independently.
 
-Isolated tests covered both local homes, hook repair, cleanup and simulated resume.
-Codex CLI 0.177.3 read both MCP configurations. Live connection and resume with a
-custom home remain to be verified.
+Isolated tests covered both local homes, hook repair and cleanup. A separate Tauri
+backend with temporary app data and a custom Codex home ran Codex CLI 0.177.3
+through `exec` and `exec resume`. Both MCP connections and the real command hooks
+bound the same tab. The same thread and rollout reported 1,234 then 2,345 tokens
+from a loopback model fixture. Each exit cleared the session. The check used
+invocation-only hook trust and did not exercise the interactive trust dialog.
 
 ### maiLink approval verification
 
@@ -39,6 +42,35 @@ scrolling. The quoted-text defect is tracked separately in task `1d2e7272`.
 On a paired phone, approve one harmless manual request and deny another while the
 desktop is scrolled back. Check that each card clears, that only the approved command
 runs, and that automatic decisions leave no actionable card.
+
+### Codex telemetry over SSH
+
+On December 12, the first launch on `ews@nova` registered MCP, then the startup
+hook supplied the session ID, model and remote working directory. The first reload
+ran the CLI updater from 0.161.0 to 0.177.3 and exited. A second reload displayed
+the saved conversation, but the new tab had no MCP session. Its tunnel used 28636
+while the config and hook shim still specified 28637. All six integration files
+were verified against the pre-test backup after restoration.
+
+The setup cache now invalidates earlier Codex writes for another spelling of the
+same SSH destination. A regression test covers switching between `ews@nova` and
+`-x -C ews@nova` on different ports. Retest the full reconnect on a rebuilt app.
+Separate PTY checks on the host used temporary homes and the SSH settings writer.
+On both fresh launch and resume with a synthetic saved message, Codex 0.177.3
+entered the alternate screen once with Fullscreen and zero times with Scrollback.
+
+The MCP connection identifies the remote tab through `x-maiterm-tab`. An initial
+`mcp-<tab>` session is provisional. Check the hook-reported conversation ID after
+the first turn and again after reconnecting. Reload changes the tab ID and should
+retain the conversation ID. Hook events can supply working directory, model, agent
+state and tool activity independently of the rollout file.
+
+The SSH transcript mirror covers Claude and agy. Codex rollouts stay on the remote
+host. With no local rollout, maiLink can show a live terminal snapshot while the PTY
+exists. It cannot reconstruct individual turns from that snapshot. The local rollout
+reader also lacks the remote token counts, commit and compaction timestamps, and
+`update_plan` steps used by Overlord and the task importer. Direct MCP task updates
+do not depend on transcript mirroring.
 
 ## September review
 
@@ -335,8 +367,8 @@ trace, and source reading, and per project rule that is not evidence the phone f
   end to end; do not introduce a designed "go to desktop" fallback or status-note channel.
 - Keep fixes proportional to the small user base. Rewritten-on-spawn state generally
   needs a clean replacement, not dual-write migration machinery.
-- SSH transcript mirroring is currently Claude-only; Codex's snapshot fallback is
-  documented scope, not a newly discovered regression in this review.
+- SSH transcript mirroring covered Claude at the time of this review. It now also
+  covers agy. Codex still uses the snapshot fallback described above.
 
 ## Verification recorded
 

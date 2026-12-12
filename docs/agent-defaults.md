@@ -146,6 +146,13 @@ CLIs, and a wrong key is silently ignored.
 
 ## 4. Defaults maiTerm applies itself
 
+**Codex scrollback** is set once per Codex config file when the Codex integration
+and Agent Defaults are enabled. An unset screen choice or an existing local
+Scrollback choice is recorded for bridged hosts as `tui.fullscreen_transcript = false`.
+An explicit local Fullscreen choice or an already managed screen value is preserved.
+After that first check, changing the value or unticking the row sticks. Automatic
+Codex launches and resumes over SSH wait for the host settings write to finish.
+
 **Compaction window: 1,000,000 tokens** (Darryl, 2026-12-06) and **advisor: Fable** (2026-12-07,
 the most capable, since Claude refuses an advisor weaker than the main model; written with its flag
 bypass). Both go through `seed_ticked` (`seed_compact_window`, `seed_advisor`; markers

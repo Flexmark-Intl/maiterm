@@ -1781,6 +1781,16 @@ where
 {
     let cell = {
         let mut runs = SETUP_RUNS.lock();
+        // Replay and foreground detection can spell one login differently. A
+        // Codex setup on either tunnel rewrites the same MCP URL and hook port.
+        // Invalidate the other spelling, but never share success across SSH
+        // arguments: different ports or identities can reach different homes.
+        if key.1 == "codex" {
+            let target = port_book_key(&key.0);
+            runs.retain(|(host, kind), _| {
+                kind != "codex" || host == &key.0 || port_book_key(host) != target
+            });
+        }
         match runs.get(&key) {
             Some((h, cell)) if *h == hash => cell.clone(),
             // None yet, or another script of this kind since: this one runs (again).
@@ -2097,6 +2107,25 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(runs.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn codex_replay_repairs_a_port_written_under_another_ssh_spelling() {
+        let runs = AtomicUsize::new(0);
+        for (host, port) in [
+            ("-x -C codex-replay@example", 28636),
+            ("codex-replay@example", 28637),
+            ("-x -C codex-replay@example", 28636),
+            ("-x -C codex-replay@example", 28636),
+        ] {
+            let script = build_codex_setup_script(port, "test".into(), "tab".into(), true);
+            once_per_connection_run((host.into(), "codex".into()), script_hash(&script), || async {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            }).await.unwrap();
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        forget_setup_runs("-x -C codex-replay@example");
     }
 
     /// A run ssh itself failed (exit 255) or that errored is not recorded: the next tab retries.

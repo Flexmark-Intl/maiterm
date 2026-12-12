@@ -44,7 +44,7 @@
   import type { AgentRuntime } from '$lib/agents/types';
   import { createFilePathLinkProvider } from '$lib/utils/filePathDetector';
   import { openFileFromTerminal } from '$lib/utils/openFile';
-  import { enableBridge, disableBridge, hasBridge, getBridgeInfo, getBridgeStatus, buildUserSetupScript, isInteractiveSshSession, isRemoteShellForeground } from '$lib/stores/sshMcpBridge.svelte';
+  import { enableBridge, disableBridge, hasBridge, getBridgeInfo, getBridgeStatus, buildUserSetupScript, isInteractiveSshSession, isRemoteShellForeground, waitForCodexDefaults } from '$lib/stores/sshMcpBridge.svelte';
   import { claudeStateStore, resumeCommandFor } from '$lib/stores/agentState.svelte';
   import { hiveLaunchLine } from '$lib/hive/launch';
   import { fitAndSyncAllowed, wheelScrollsSlot, HIVE_PTY_COLS, HIVE_PTY_ROWS } from '$lib/hive/fixedSize';
@@ -1089,6 +1089,7 @@
             // account a phone is shown never depends on whether a phone was watching.
             void bindRemoteAccount(tabId).catch(() => {});
             await enableBridge(tabId, ctx.sshCommand!, ptyId, false, bakedPort).catch(() => {});
+            if (workspacesStore.getTabRuntime(tabId) === 'codex') await waitForCodexDefaults(tabId);
             typedBakedSsh = false;
             if (destroyed) return;
             if (splitCtx?.launchCommand) {

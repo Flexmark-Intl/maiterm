@@ -767,6 +767,35 @@ pub fn seed_advisor(p: &Paths) {
     seed_ticked(p, "advisor", "advisorModel", ADVISOR_SEED, "advisor");
 }
 
+/// An existing local Scrollback choice also needs recording for SSH. Settle once
+/// so unticking it later, clearing it or opting into Fullscreen sticks.
+pub fn seed_codex_scrollback(p: &Paths) {
+    let id = format!("codex_fullscreen {}", p.codex.display());
+    if !dir_exists(&p.codex) || seeded(&p.seeded).contains(&id) {
+        return;
+    }
+    let seed = || -> Result<(), String> {
+        let m = load_managed(&p.managed)?;
+        if !m.enabled {
+            return Ok(());
+        }
+        if !m.keys.contains_key("codex.fullscreen") {
+            match local_value(p, Runtime::Codex, "fullscreen")? {
+                None => { set(p, Runtime::Codex, "fullscreen", Some("false"))?; }
+                Some(Value::Bool(false)) => {}
+                Some(_) => return mark_seeded(&p.seeded, &id),
+            }
+            edit_managed(&p.managed, |m| {
+                m.keys.entry("codex.fullscreen".into()).or_insert(json!(false));
+            })?;
+        }
+        mark_seeded(&p.seeded, &id)
+    };
+    if let Err(e) = seed() {
+        log::warn!("Agent Defaults: Codex scrollback default not applied: {e}");
+    }
+}
+
 // ─── Which settings maiTerm manages (and carries to SSH hosts) ──────────
 
 /// The human's choice of which settings maiTerm sets, here and on every bridged SSH host
@@ -1487,6 +1516,34 @@ mod tests {
         set(&q, Runtime::Claude, "compact_window", None).unwrap();
         seed_compact_window(&q);
         assert!(json_at(&q.claude).get("autoCompactWindow").is_none());
+    }
+
+    #[test]
+    fn codex_scrollback_is_carried_once_and_explicit_choices_survive() {
+        for before in ["", "[tui]\nfullscreen_transcript = false\n"] {
+            let (_h, p) = scratch();
+            write(&p.codex, before);
+            seed_codex_scrollback(&p);
+            assert_eq!(local_value(&p, Runtime::Codex, "fullscreen").unwrap(), Some(json!(false)));
+            assert_eq!(load_managed(&p.managed).unwrap().keys["codex.fullscreen"], json!(false));
+            assert!(remote_script(&p).contains("fullscreen_transcript"));
+            manage(&p, Runtime::Codex, "fullscreen", false).unwrap();
+            set(&p, Runtime::Codex, "fullscreen", None).unwrap();
+            seed_codex_scrollback(&p);
+            assert!(remote_script(&p).is_empty());
+            assert_eq!(local_value(&p, Runtime::Codex, "fullscreen").unwrap(), None);
+        }
+        let (_h, p) = scratch();
+        write(&p.codex, "[tui]\nfullscreen_transcript = true\n");
+        seed_codex_scrollback(&p);
+        assert_eq!(local_value(&p, Runtime::Codex, "fullscreen").unwrap(), Some(json!(true)));
+        assert!(remote_script(&p).is_empty());
+        let (_h, p) = scratch();
+        write(&p.codex, "");
+        set_enabled(&p, false).unwrap();
+        seed_codex_scrollback(&p);
+        assert_eq!(fs::read_to_string(&p.codex).unwrap(), "");
+        assert!(load_managed(&p.managed).unwrap().keys.is_empty());
     }
 
     #[test]

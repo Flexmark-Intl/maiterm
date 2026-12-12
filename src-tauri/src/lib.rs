@@ -716,6 +716,15 @@ pub fn run() {
             claude_code::claude_mod::install();
 
             if let Some(setup) = claude_code::server::prepare_server(&app_state) {
+                // The registrar may just have created CODEX_HOME on first launch.
+                if instance::global_write_refusal().is_none() {
+                    let prefs = app_state.app_data.read().preferences.clone();
+                    if prefs.codex_ide {
+                        if let Some(paths) = agent_defaults::Paths::real(&prefs) {
+                            agent_defaults::seed_codex_scrollback(&paths);
+                        }
+                    }
+                }
                 let server_state = app_state.clone();
                 let server_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {

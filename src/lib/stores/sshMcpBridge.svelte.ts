@@ -424,6 +424,13 @@ export async function refreshProxyEntries(): Promise<void> {
  */
 const hostWrites = new Map<string, Promise<unknown>>();
 
+/** Codex reads its screen choice at startup. The tunnel can be ready before
+ * Agent Defaults has finished updating the remote config. */
+export async function waitForCodexDefaults(tabId: string): Promise<void> {
+  const bridge = bridgeStates.get(tabId);
+  if (bridge) await hostWrites.get(bridge.hostKey);
+}
+
 function noteHostWrites(hostKey: string, work: Promise<unknown>): void {
   // Joined with what is already there: two tabs connecting to one host both count.
   const done = Promise.all([hostWrites.get(hostKey), work.then(() => {}, () => {})]).then(() => {});
