@@ -228,7 +228,7 @@ fn decision(asked_at: &str, options: &[(&str, bool)]) -> TaskBlocker {
         kind: "decision".into(),
         question: "Redis or Postgres for sessions?".into(),
         context: Some("Both are in the stack.".into()),
-        options: options.iter().map(|(l, r)| BlockerOption { label: l.to_string(), detail: None, recommended: *r }).collect(),
+        options: options.iter().map(|(l, r)| BlockerOption { label: l.to_string(), detail: None, recommended: *r, file: None }).collect(),
         command: None,
         pick: None,
         run_in: None,

@@ -213,15 +213,28 @@ pub(crate) fn run_place(command: &str, carrier_is_claude: bool) -> Option<(RunPl
 /// as a list so it can still be answered in words. A 0.26 phone renders `pickContext` (the
 /// agent's own context) and `picks` as checkboxes, and answers with `options: [i, …]`.
 fn blocker_view(b: &crate::state::workspace::TaskBlocker, named: &dyn Fn(&str) -> String, claude: bool, run_in_title: Option<&str>) -> Value {
+    // v0.37: an option's file, as the `FileAsset` it was copied into (decision_files.rs), and
+    // where its shared moment starts. One manifest read per question that has files; none
+    // for the rest (`by_ids` returns at once on an empty set).
+    let files = super::assets::by_ids(&b.asset_ids().collect());
     let options: Vec<Value> = b
         .options
         .iter()
         .map(|o| {
-            json!({
+            let mut v = json!({
                 "label": named(&o.label),
                 "detail": o.detail.as_deref().map(named),
                 "recommended": o.recommended,
-            })
+            });
+            if let Some(f) = &o.file {
+                if let Some(asset) = f.asset_id.as_ref().and_then(|id| files.get(id)) {
+                    v["asset"] = json!(asset);
+                    if let Some(s) = f.start_at {
+                        v["startAt"] = json!(s);
+                    }
+                }
+            }
+            v
         })
         .collect();
     let context = b.context.as_deref().map(named);
@@ -942,7 +955,7 @@ mod tests {
     #[test]
     fn a_pick_several_question_reaches_an_older_phone_as_words() {
         use crate::state::workspace::{BlockerOption, TaskBlocker};
-        let opt = |l: &str, r: bool| BlockerOption { label: l.into(), detail: Some(format!("{l} costs")), recommended: r };
+        let opt = |l: &str, r: bool| BlockerOption { label: l.into(), detail: Some(format!("{l} costs")), recommended: r, file: None };
         let mut b = TaskBlocker {
             kind: "decision".into(),
             question: "Which changes should I make?".into(),
@@ -972,6 +985,45 @@ mod tests {
         assert_eq!(v["picks"], json!([]));
         assert_eq!(v["context"], "Found two problems.");
         assert_eq!(v["run"], Value::Null, "a decision has nothing to run");
+    }
+
+    /// v0.37: an option's file reaches the phone as the FileAsset it was copied into, with its
+    /// startAt; an option whose copy is unknown carries neither, rather than a dangling id.
+    #[test]
+    fn an_options_file_is_served_as_its_asset() {
+        use crate::state::workspace::{BlockerOption, OptionFile, TaskBlocker};
+        use super::super::assets;
+        let _serial = assets::tests::MANIFEST_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (id, blob) = assets::new_blob().unwrap();
+        std::fs::write(&blob, b"take").unwrap();
+        assets::record_decisions(&[assets::decision_record(id.clone(), "tab-board-test", "take1.wav", 4, None)], &[]).unwrap();
+        let opt = |l: &str, f: Option<OptionFile>| BlockerOption { label: l.into(), detail: None, recommended: false, file: f };
+        let mut b = TaskBlocker {
+            kind: "decision".into(),
+            question: "Which take?".into(),
+            context: None,
+            options: vec![
+                opt("Take 1", Some(OptionFile { path: "/m/take1.wav".into(), asset_id: Some(id.clone()), start_at: Some(42.0) })),
+                opt("Take 2", Some(OptionFile { path: "/m/take2.wav".into(), asset_id: Some("no-such-asset".into()), start_at: Some(38.0) })),
+                opt("Neither", None),
+            ],
+            command: None,
+            pick: None,
+            run_in: None,
+            asked_at: "t".into(),
+            asked_by: "agent".into(),
+        };
+        let same = |s: &str| s.to_string();
+        let v = blocker_view(&b, &same, true, None);
+        assert_eq!(v["options"][0]["asset"]["asset_id"], id.as_str());
+        assert_eq!(v["options"][0]["asset"]["mime"], "audio/wav");
+        assert_eq!(v["options"][0]["asset"]["decision"], true);
+        assert_eq!(v["options"][0]["startAt"], 42.0);
+        assert!(v["options"][1].get("asset").is_none() && v["options"][1].get("startAt").is_none());
+        assert!(v["options"][2].get("asset").is_none());
+        b.pick = Some("many".into());
+        assert_eq!(blocker_view(&b, &same, true, None)["picks"][0]["startAt"], 42.0, "picks carry them too");
+        assets::discard_blobs([id.as_str()]);
     }
 
     /// v0.27: where Run sends an action blocker's command (docs/tasks.md §3.1.2).
@@ -1035,7 +1087,7 @@ mod tests {
             kind: kind.into(),
             question: "Deploy now?".into(),
             context: None,
-            options: vec![crate::state::workspace::BlockerOption { label: "Yes".into(), detail: None, recommended: true }],
+            options: vec![crate::state::workspace::BlockerOption { label: "Yes".into(), detail: None, recommended: true, file: None }],
             command: None,
             pick: None,
             run_in: None,

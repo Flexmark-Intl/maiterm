@@ -873,7 +873,7 @@ mod tests {
             kind: kind.into(),
             question: "Redis or Postgres?".into(),
             context: Some("Both are\nin the stack.".into()),
-            options: options.iter().map(|(l, r)| BlockerOption { label: l.to_string(), detail: None, recommended: *r }).collect(),
+            options: options.iter().map(|(l, r)| BlockerOption { label: l.to_string(), detail: None, recommended: *r, file: None }).collect(),
             command: None,
             pick: None,
             run_in: None,

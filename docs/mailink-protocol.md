@@ -4,6 +4,28 @@
 > maiTerm **desktop** side (this repo) and the **maiLink mobile app** (separate codebase,
 > built collaboratively with the maiLink agent). Date: 2026-06-30.
 >
+> **v0.37 changelog** (2026-12-12). Additive: **compare and pick files on a decision card**. An
+> agent offers several files (logo variants, mixes of a song, video takes) as the options of one
+> decision, and the human compares them before picking one, or several on a `pick: "many"`.
+> - **`blocker.options[i]` and `blocker.picks[i]` may carry `asset?: FileAsset`** (§4.3, the
+>   existing shape, fetched with `GET /assets/{asset_id}` and its Range support) **and
+>   `startAt?: number`**: seconds into that file where the moment shared by every option
+>   starts, so an audio/video switcher keeps the same spot across takes. Absent on an ordinary
+>   option, and `startAt` never comes without `asset`.
+> - **The phone works out the compare from the assets' mimes**; there is no mode field. A mixed
+>   set (an image beside an mp3) gets the plain list. The mime table gained `flac`, `ogg`,
+>   `opus`, `aiff`/`aif` and `caf`.
+> - **These assets carry `decision: true`.** Like `inline`, they belong to the question: never a
+>   transcript `asset` turn, never in `GET /assets`. They are copied when the agent asks (a file
+>   that can't be copied refuses the ask, so a card never has an option with a missing file), and
+>   **eviction leaves them alone while the question is open**; after it is answered or dismissed
+>   they are evicted like any other file. `available` keeps its meaning.
+> - **Answering is unchanged** (`POST /tasks/{id}/answer` with `option` / `options`). The answer
+>   typed to the agent names each picked option's file path after its label.
+> - A 0.36 phone ignores both fields and answers by label, as before. Agents are told to put
+>   what differs in each label ("Take 3 (slower)"), not just the filename.
+> - A chat kept out of maiLink gets no assets; its question still goes in.
+>
 > **v0.36 changelog** (2026-12-10). Additive: **audio and video from the phone**. A file too big
 > for `POST /message`'s inline base64 is uploaded first, then named by the message.
 > - **`POST /chats/{tabId}/uploads`**: the raw bytes as the body, `Content-Type` the file's mime,
@@ -1227,7 +1249,10 @@ interface FileAsset {
   inline?: true;            // 0.18: fetched by POST /chats/{tabId}/image for an image an agent
                             //   showed by its path. Belongs to that message: never a transcript
                             //   `asset` turn, never in GET /assets. Absent on a sent file
-  source_key?: string;      // 0.18, inline only: maiTerm's dedupe key. Ignore it
+  source_key?: string;      // 0.18: maiTerm's dedupe key. Ignore it
+  decision?: true;          // 0.37: a file behind a decision card's option. Belongs to that
+                            //   question: never a transcript `asset` turn, never in GET /assets,
+                            //   kept from eviction while the question is open
 }
 // NO width, height, duration, or thumbnail endpoint, and none is coming. maiTerm has no image or
 // video decoder and should not acquire one. The phone plays a downloaded file from its own
@@ -1412,6 +1437,9 @@ interface MaitermTask {
     question: string;               // one line, answerable without scrolling back
     context: string | null;
     options: { label: string; detail: string | null; recommended: boolean }[];  // decision only; [] = free text
+    // 0.37. Each entry of `options` and `picks` may also carry `asset?: FileAsset`
+    // (`decision: true`, fetched with GET /assets/{asset_id}) and `startAt?: number`, seconds
+    // into that file where the moment shared by every option starts: compare and pick files.
     command: string | null;         // action only: the exact command the human has to run
     // 0.27. Where POST /tasks/{id}/run runs `command`: 'agent' (a `! …` line typed into the
     // agent's Claude tab; the question closes), 'tab' (a new terminal tab beside the agent on the
@@ -2790,6 +2818,7 @@ layer leaves no way back, so "the Overlord button does nothing and now its neigh
 | `0.34` | adds `ChatHive.progress` (`{ percent, note, at }`) on a Hive coordinator: the queen's progress estimate, absent until she sets one; a set or clear sends `chats_changed` |
 | `0.35` | adds `MaitermTask.awaitingCheck` and `POST /tasks/{id}/check` (§13.6.1): review for the human became Done with a check flag; `review` is only the agent's |
 | `0.36` | adds `POST /chats/{tabId}/uploads` and `DELETE /chats/{tabId}/uploads/{uploadId}` (audio and video, streamed to disk), `uploads` on `POST /message`, `maxUploadBytes` on the heartbeat, and `Message.attachments` on user turns |
+| `0.37` | adds `asset` (a `FileAsset` with `decision: true`) and `startAt` on `MaitermTask.blocker.options[]` / `picks[]`: compare and pick files on a decision card |
 
 **0.9 is the one lane addition a client cannot treat as optional.** `dropped` is retracted work —
 filed by mistake, superseded, decided against — and it arrives on rows the phone already renders,

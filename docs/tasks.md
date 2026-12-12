@@ -469,6 +469,29 @@ human-only like an answer: no MCP tool reaches it. The phone runs it through
 `POST /tasks/{id}/run` (docs/mailink-protocol.md, 0.27), served `blocker.run` so its button can
 say where; a tab it opens opens in the background.
 
+### 3.1.4 Files on a decision's options (2026-12-12, maiLink 0.37)
+
+An agent that wants the human to choose by looking or listening (logo variants, mixes, video
+takes) gives each option a `file`: an absolute path, on the host for an ssh tab, one file per
+option. `start_at` (seconds, audio/video) says where in that file the moment shared by all
+options starts. maiLink shows the images side by side and plays audio or video on one timeline
+the human switches between; the desktop card shows each option's file name.
+
+- **The files are copied when the question is asked, in Rust** (`mailink/decision_files.rs`,
+  called from `process_message` for createTasks/updateTasks before the window sees the call):
+  local files with `fs::copy`, remote ones streamed from `ssh cat` over the bridge's socket,
+  one at a time and never into memory, at most 1 GB each and 40 s for the whole call. **A file
+  that can't be copied refuses the whole ask**, naming the file. An unchanged local file asked
+  again reuses its copy (key: tab, path, size, mtime).
+- **`asset_id` is only maiTerm's.** Staging strips any the agent wrote before writing its own
+  (an agent could otherwise put another tab's stored file on its card). The window's
+  `parseBlocker` keeps it as `option.file.asset_id`.
+- **The copies are `decision` assets**: not chat turns, not in the Files list, and not evicted
+  while their question is open (`assets::pins`, read from every blocked row, parked ones too).
+- **A tab kept out of maiLink** gets no copies; the question and the named paths stand.
+- **The answer typed back names the file**: `Answer: Take 3 (slower) — /m/take3.wav`, and the
+  same per line for pick-several. The log line keeps just the label.
+
 ### 3.1.3 A command for another agent's tab (2026-11-15)
 
 A coordinator on a mesh asked the human to run a command meant for its peer (the peer's own

@@ -14,6 +14,9 @@
   import { blockerDrafts } from '$lib/stores/waiting.svelte';
   import { BLOCKER_LABEL, picksMany, runPlace } from '$lib/tasks/model';
   import { workspacesStore, tabDisplayName } from '$lib/stores/workspaces.svelte';
+
+  /** An option's file as the card names it (maiLink 0.37 compares them; here, just which one). */
+  const fileName = (p: string) => p.split('/').pop() || p;
   import { parseSshHost } from '$lib/stores/sshDisconnect.svelte';
   import { runInTarget } from '$lib/tasks/runIn';
   import { fmtAge } from '$lib/overlord/format';
@@ -270,6 +273,7 @@
             <span class="body">
               <b><TaskText text={o.label} of={task.id} links={false} />{#if o.recommended}<em>recommended</em>{/if}</b>
               {#if o.detail}<span><TaskText text={o.detail} of={task.id} links={false} /></span>{/if}
+              {#if o.file}<span>{fileName(o.file.path)}</span>{/if}
             </span>
           </label>
         {/each}
@@ -280,6 +284,7 @@
           <button class="opt" disabled={sending || held} onclick={(e) => { if (!secondClick(e)) answer(i); }}>
             <b><TaskText text={o.label} of={task.id} links={false} />{#if o.recommended}<em>recommended</em>{/if}</b>
             {#if o.detail}<span><TaskText text={o.detail} of={task.id} links={false} /></span>{/if}
+            {#if o.file}<span>{fileName(o.file.path)}</span>{/if}
           </button>
         {/each}
       </div>

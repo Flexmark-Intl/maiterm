@@ -111,6 +111,30 @@ describe('a blocker says what a Blocked task is waiting for', () => {
       if (r.ok) expect(r.message).toContain('Question: Deploy now?\nAnswer: Wait\nafter the release');
     });
 
+    it('names the picked file in the answer typed back, and keeps the log line short', () => {
+      const takes = withBlocker({
+        kind: 'decision',
+        question: 'Which take?',
+        options: [
+          { label: 'Take 1 (faster)', file: '/m/take1.wav', asset_id: 'a1', start_at: 42 },
+          { label: 'Take 3 (slower)', file: ' /m/take3.wav ', start_at: 38.5 },
+        ],
+      });
+      expect(takes.blocker.options?.[0].file).toEqual({ path: '/m/take1.wav', asset_id: 'a1', start_at: 42 });
+      expect(takes.blocker.options?.[1].file).toEqual({ path: '/m/take3.wav', start_at: 38.5 });
+      const r = answerBlocker(takes, { asked_at: at, option: 1 });
+      expect(r).toMatchObject({ ok: true, note: 'Decided: Take 3 (slower)' });
+      if (r.ok) expect(r.message).toContain('Answer: Take 3 (slower) — /m/take3.wav');
+      const many = withBlocker({ kind: 'decision', question: 'Which logos?', pick: 'many', options: [{ label: 'Blue', file: '/l/blue.png' }, { label: 'Red', file: '/l/red.png' }] });
+      const m = answerBlocker(many, { asked_at: at, options: [0] });
+      if (m.ok) expect(m.message).toContain('Do these:\n- Blue — /l/blue.png\nNot these:\n- Red — /l/red.png');
+    });
+
+    it('refuses a relative file, and a start_at without a file', () => {
+      expect(parseBlocker({ kind: 'decision', question: 'Q', options: [{ label: 'A', file: 'a.png' }, { label: 'B' }] }, 'agent').ok).toBe(false);
+      expect(parseBlocker({ kind: 'decision', question: 'Q', options: [{ label: 'A', start_at: 3 }, { label: 'B' }] }, 'agent').ok).toBe(false);
+    });
+
     it('refuses an answer to a question the agent has since replaced', () => {
       expect(answerBlocker(decision, { asked_at: '2026-09-26T00:00:00Z', option: 0 })).toMatchObject({ ok: false, reason: 'stale' });
     });

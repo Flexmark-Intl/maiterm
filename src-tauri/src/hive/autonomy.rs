@@ -194,8 +194,8 @@ pub fn offer_blocker(o: &Offer, asked_at: &str) -> TaskBlocker {
         question,
         context: Some(context.to_string()),
         options: vec![
-            BlockerOption { label: yes.into(), detail: None, recommended: true },
-            BlockerOption { label: no.into(), detail: None, recommended: false },
+            BlockerOption { label: yes.into(), detail: None, recommended: true, file: None },
+            BlockerOption { label: no.into(), detail: None, recommended: false, file: None },
         ],
         command: None,
         pick: None,

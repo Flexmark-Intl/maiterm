@@ -750,6 +750,10 @@ pub fn run() {
             // every shadow file forever.
             mailink::mirror::prune_stale_shadows();
 
+            // Files on an open decision card stay out of the asset store's eviction
+            // (mailink/decision_files.rs). Files are stored whether or not maiLink runs.
+            mailink::assets::register_pins(Arc::downgrade(&app_state));
+
             // The Hive run queue starts jobs through its windows from here on (docs/hive.md §6.8).
             hive::queue::install(app_state.clone(), app.handle().clone());
 

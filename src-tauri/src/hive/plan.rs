@@ -222,8 +222,8 @@ pub fn plan_blocker(goal: &str, a: &ProposeArgs, asked_at: &str) -> TaskBlocker 
         // Context renders as markdown: the blank line keeps the summary out of the last worker.
         context: Some(format!("{}\n\n{summary}", list.join("\n"))),
         options: vec![
-            BlockerOption { label: ANSWER_GO.into(), detail: Some("the queen starts exactly these".into()), recommended: true },
-            BlockerOption { label: ANSWER_CHANGE.into(), detail: Some("answer with what to change".into()), recommended: false },
+            BlockerOption { label: ANSWER_GO.into(), detail: Some("the queen starts exactly these".into()), recommended: true, file: None },
+            BlockerOption { label: ANSWER_CHANGE.into(), detail: Some("answer with what to change".into()), recommended: false, file: None },
         ],
         command: None,
         pick: None,

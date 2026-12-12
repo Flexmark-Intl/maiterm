@@ -5235,6 +5235,23 @@ async fn process_message(
                     }
                 }
 
+                // Files on a decision card's options are copied into the maiLink asset store
+                // here, before the window sees the call: it can't read an ssh host, and a file
+                // that can't be copied refuses the ask (mailink/decision_files.rs).
+                if matches!(tool_name.as_str(), "createTasks" | "updateTasks")
+                    && crate::mailink::decision_files::names_option_files(&arguments)
+                {
+                    let tab = arguments.get("tabId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    if let Err(msg) = crate::mailink::decision_files::stage_blocker_files(state, &tab, &mut arguments).await {
+                        log::info!("{tool_name} refused for tab {}: {msg}", short_id(&tab, 8));
+                        let resp = JsonRpcResponse::success(
+                            id,
+                            serde_json::json!({ "content": [{ "type": "text", "text": msg }], "isError": true }),
+                        );
+                        return Some(serde_json::to_string(&resp).unwrap());
+                    }
+                }
+
                 let queued = match &worker_verb_tab {
                     Some(tab) => Some(crate::hive::run::worker_service_verb(&tool_name, &arguments, tab, state, app_handle).await),
                     None => None,

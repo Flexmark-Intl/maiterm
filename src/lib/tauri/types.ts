@@ -480,6 +480,16 @@ export interface BlockerOption {
   label: string;
   detail?: string | null;
   recommended?: boolean;
+  /** state/workspace.rs `OptionFile`: the file the human compares this choice by (maiLink 0.37). */
+  file?: OptionFile | null;
+}
+
+/** The file behind a decision option. `asset_id` is set only by Rust's staging
+ *  (mailink/decision_files.rs), absent for a tab kept out of maiLink. */
+export interface OptionFile {
+  path: string;
+  asset_id?: string | null;
+  start_at?: number | null;
 }
 
 export interface TaskBlocker {

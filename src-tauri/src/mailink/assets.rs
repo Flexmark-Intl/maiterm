@@ -60,6 +60,56 @@ pub struct AssetRecord {
     /// image asked for again (every re-render) reuses this record instead of copying it again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_key: Option<String>,
+    /// A file behind a decision card's option (protocol 0.37, `decision_files.rs`). It belongs
+    /// to that question, so like `inline` it is never a transcript turn and never in the Files
+    /// list; `GET /assets/{id}` serves it, and eviction leaves it alone while the question is
+    /// open (`pins`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decision: bool,
+}
+
+impl AssetRecord {
+    /// Shown as a file the agent SENT: a transcript turn and a Files row.
+    fn is_sent(&self) -> bool {
+        !self.inline && !self.decision
+    }
+}
+
+/// Where the asset ids an open question holds come from. Registered once at startup by
+/// `register_pins` (it reads the app's task rows); absent in unit tests, where nothing is pinned.
+static PIN_SOURCE: std::sync::OnceLock<Box<dyn Fn() -> std::collections::HashSet<String> + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+pub fn set_pin_source(f: Box<dyn Fn() -> std::collections::HashSet<String> + Send + Sync>) {
+    let _ = PIN_SOURCE.set(f);
+}
+
+/// The asset ids eviction must keep. Read BEFORE `LOCK` is taken, never under it: the source
+/// reads app state, and a reader that held app state while waiting on `LOCK` would deadlock
+/// against a writer queued between the two.
+fn pins() -> std::collections::HashSet<String> {
+    PIN_SOURCE.get().map(|f| f()).unwrap_or_default()
+}
+
+/// Register the pin source from the app's tasks: every asset id on an open question, on live
+/// rows and on rows parked with an archived tab (a restored tab brings its question back).
+pub fn register_pins(app: std::sync::Weak<crate::state::AppState>) {
+    set_pin_source(Box::new(move || {
+        let Some(app) = app.upgrade() else { return Default::default() };
+        let data = app.app_data.read();
+        let mut ids = std::collections::HashSet::new();
+        for win in &data.windows {
+            for ws in &win.workspaces {
+                let parked = ws.archived_tabs.iter().flat_map(|t| t.archived_tasks.iter());
+                for task in ws.tasks.iter().chain(parked) {
+                    if let Some(b) = task.blocker.as_ref().filter(|_| task.status == "blocked") {
+                        ids.extend(b.asset_ids().map(str::to_string));
+                    }
+                }
+            }
+        }
+        ids
+    }));
 }
 
 fn assets_dir() -> Option<PathBuf> {
@@ -135,7 +185,11 @@ fn save_unlocked(records: &[AssetRecord]) -> Result<(), String> {
 /// disk churn to protect a case (an old file that is still being opened) that a timeline-shaped
 /// feature barely has. Eviction only clears `available`; the record stays so the row can say what
 /// happened instead of 404ing.
-fn evict(records: &mut Vec<AssetRecord>) {
+///
+/// `pinned`: assets an open question holds (`pins`). Neither pass touches them: a file evicted
+/// under an open compare would leave a question that can't be answered by looking. They still
+/// count toward the cap, so an over-cap store evicts other files instead.
+fn evict(records: &mut Vec<AssetRecord>, pinned: &std::collections::HashSet<String>) {
     let mut live: u64 = records.iter().filter(|r| r.available).map(|r| r.bytes).sum();
     if live > MAX_STORE_BYTES {
         // Oldest first.
@@ -145,7 +199,7 @@ fn evict(records: &mut Vec<AssetRecord>) {
             if live <= MAX_STORE_BYTES {
                 break;
             }
-            if !records[i].available {
+            if !records[i].available || pinned.contains(&records[i].asset_id) {
                 continue;
             }
             if let Some(p) = blob_path(&records[i].asset_id) {
@@ -161,13 +215,17 @@ fn evict(records: &mut Vec<AssetRecord>) {
     }
     if records.len() > MAX_RECORDS {
         records.sort_by_key(|r| r.ts);
-        let drop_count = records.len() - MAX_RECORDS;
-        for r in records.iter().take(drop_count) {
+        let mut drop_count = records.len() - MAX_RECORDS;
+        records.retain(|r| {
+            if drop_count == 0 || pinned.contains(&r.asset_id) {
+                return true;
+            }
+            drop_count -= 1;
             if let Some(p) = blob_path(&r.asset_id) {
                 let _ = std::fs::remove_file(p);
             }
-        }
-        records.drain(..drop_count);
+            false
+        });
     }
 }
 
@@ -242,17 +300,19 @@ pub fn store_batch(
             available: true,
             inline: false,
             source_key: None,
+            decision: false,
         });
     }
 
     if stored.is_empty() {
         return (stored, failed);
     }
+    let pinned = pins();
     match LOCK.lock() {
         Ok(_guard) => {
             let mut records = load_unlocked();
             records.extend(stored.iter().cloned());
-            evict(&mut records);
+            evict(&mut records, &pinned);
             if let Err(e) = save_unlocked(&records) {
                 // The blobs are written but unrecorded — say so per file rather than reporting a
                 // success the phone will never see.
@@ -281,7 +341,7 @@ pub fn list(limit: usize) -> Vec<AssetRecord> {
         Ok(g) => g,
         Err(_) => return Vec::new(),
     };
-    let mut records: Vec<AssetRecord> = load_unlocked().into_iter().filter(|r| !r.inline).collect();
+    let mut records: Vec<AssetRecord> = load_unlocked().into_iter().filter(AssetRecord::is_sent).collect();
     records.sort_by(|a, b| b.ts.cmp(&a.ts));
     records.truncate(limit);
     records
@@ -290,6 +350,7 @@ pub fn list(limit: usize) -> Vec<AssetRecord> {
 /// Store an image fetched for a message (`inline`), or hand back the one already stored under the
 /// same `source_key` while its bytes are still on disk. One manifest write, under the lock.
 pub fn store_inline(tab_id: &str, name: &str, bytes: Vec<u8>, source_key: &str) -> Result<AssetRecord, String> {
+    let pinned = pins();
     let _guard = LOCK.lock().map_err(|_| "asset index lock poisoned".to_string())?;
     let mut records = load_unlocked();
     if let Some(r) = records.iter().find(|r| r.inline && r.available && r.source_key.as_deref() == Some(source_key)) {
@@ -314,9 +375,10 @@ pub fn store_inline(tab_id: &str, name: &str, bytes: Vec<u8>, source_key: &str) 
         available: true,
         inline: true,
         source_key: Some(source_key.to_string()),
+        decision: false,
     };
     records.push(record.clone());
-    evict(&mut records);
+    evict(&mut records, &pinned);
     if let Err(e) = save_unlocked(&records) {
         let _ = std::fs::remove_file(&path);
         return Err(format!("could not record it: {e}"));
@@ -335,7 +397,7 @@ pub fn for_tab(tab_id: &str) -> Vec<AssetRecord> {
         Err(_) => return Vec::new(),
     };
     let mut records: Vec<AssetRecord> =
-        load_unlocked().into_iter().filter(|r| r.tab_id == tab_id && !r.inline).collect();
+        load_unlocked().into_iter().filter(|r| r.tab_id == tab_id && r.is_sent()).collect();
     records.sort_by_key(|r| r.ts);
     records
 }
@@ -347,7 +409,7 @@ pub fn by_tab() -> std::collections::HashMap<String, Vec<AssetRecord>> {
     let mut out: std::collections::HashMap<String, Vec<AssetRecord>> =
         std::collections::HashMap::new();
     let Ok(_guard) = LOCK.lock() else { return out };
-    let mut records: Vec<AssetRecord> = load_unlocked().into_iter().filter(|r| !r.inline).collect();
+    let mut records: Vec<AssetRecord> = load_unlocked().into_iter().filter(AssetRecord::is_sent).collect();
     records.sort_by_key(|r| r.ts);
     for r in records {
         out.entry(r.tab_id.clone()).or_default().push(r);
@@ -364,6 +426,77 @@ pub fn resolve(asset_id: &str) -> Option<(AssetRecord, PathBuf)> {
     }
     let path = blob_path(asset_id)?;
     path.is_file().then_some((record, path))
+}
+
+/// Records by id, for serving the files on decision cards: ONE manifest read for a whole board,
+/// however many options carry a file. Unknown ids are simply absent.
+pub fn by_ids(ids: &std::collections::HashSet<&str>) -> std::collections::HashMap<String, AssetRecord> {
+    if ids.is_empty() {
+        return Default::default();
+    }
+    let Ok(_guard) = LOCK.lock() else { return Default::default() };
+    load_unlocked().into_iter().filter(|r| ids.contains(r.asset_id.as_str())).map(|r| (r.asset_id.clone(), r)).collect()
+}
+
+/// A decision file already stored under `source_key` whose bytes are still on disk: a re-ask
+/// of the same question with an unchanged file reuses it rather than copying it again.
+pub fn find_decision(source_key: &str) -> Option<AssetRecord> {
+    let _guard = LOCK.lock().ok()?;
+    let r = load_unlocked().into_iter().find(|r| r.decision && r.available && r.source_key.as_deref() == Some(source_key))?;
+    blob_path(&r.asset_id).is_some_and(|p| p.is_file()).then_some(r)
+}
+
+/// A fresh asset id and the path its bytes go to, the directory made. The caller writes the
+/// file there, then records it with `record_decisions` (or removes it with `discard_blobs`).
+pub fn new_blob() -> Result<(String, PathBuf), String> {
+    let dir = assets_dir().ok_or("no data directory")?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create assets dir: {e}"))?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let path = blob_path(&id).ok_or("no data directory")?;
+    Ok((id, path))
+}
+
+/// Delete blobs written by `new_blob` that were never recorded.
+pub fn discard_blobs<'a>(ids: impl IntoIterator<Item = &'a str>) {
+    for id in ids {
+        if let Some(p) = blob_path(id) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// A decision file's record, before it is stored.
+pub fn decision_record(asset_id: String, tab_id: &str, name: &str, bytes: u64, source_key: Option<String>) -> AssetRecord {
+    AssetRecord {
+        batch_id: asset_id.clone(),
+        asset_id,
+        name: name.to_string(),
+        mime: mime_for(name).to_string(),
+        bytes,
+        ts: super::now_ms(),
+        tab_id: tab_id.to_string(),
+        caption: None,
+        available: true,
+        inline: false,
+        source_key,
+        decision: true,
+    }
+}
+
+/// Record one question's newly copied files as ONE manifest write. `keep` are ids the same
+/// question reuses: pinned for this write, since the question naming them is not saved yet.
+pub fn record_decisions(new: &[AssetRecord], keep: &[String]) -> Result<(), String> {
+    if new.is_empty() {
+        return Ok(());
+    }
+    let mut pinned = pins();
+    pinned.extend(new.iter().map(|r| r.asset_id.clone()));
+    pinned.extend(keep.iter().cloned());
+    let _guard = LOCK.lock().map_err(|_| "asset index lock poisoned".to_string())?;
+    let mut records = load_unlocked();
+    records.extend(new.iter().cloned());
+    evict(&mut records, &pinned);
+    save_unlocked(&records)
 }
 
 /// Extension → MIME, because maiTerm has no `mime_guess` and this does not justify one.
@@ -391,6 +524,11 @@ pub fn mime_for(name: &str) -> &'static str {
         "m4a" => "audio/mp4",
         "wav" => "audio/wav",
         "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "ogg" => "audio/ogg",
+        "opus" => "audio/opus",
+        "aiff" | "aif" => "audio/aiff",
+        "caf" => "audio/x-caf",
         "pdf" => "application/pdf",
         "txt" | "log" | "text" => "text/plain",
         "md" | "markdown" => "text/markdown",
@@ -428,7 +566,7 @@ pub fn human_bytes(n: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn rec(id: &str, ts: u64, bytes: u64, available: bool) -> AssetRecord {
@@ -444,7 +582,46 @@ mod tests {
             available,
             inline: false,
             source_key: None,
+            decision: false,
         }
+    }
+
+    /// Tests that read `revision()` or write the real manifest run one at a time: the revision
+    /// is process-wide, so another test's write between `before` and the check moves it.
+    pub(crate) static MANIFEST_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn none() -> std::collections::HashSet<String> {
+        Default::default()
+    }
+
+    #[test]
+    fn an_open_questions_files_survive_both_eviction_passes() {
+        // A file evicted under an open compare leaves a question nobody can answer by looking.
+        let pinned: std::collections::HashSet<String> = ["old".to_string()].into();
+        let mut records = vec![
+            rec("old", 1_000, MAX_STORE_BYTES, true),
+            rec("mid", 1_500, MAX_STORE_BYTES, true),
+            rec("new", 2_000, 1, true),
+        ];
+        evict(&mut records, &pinned);
+        assert!(records[0].available, "the pinned oldest file is kept");
+        assert!(!records[1].available, "the next oldest goes instead");
+
+        let mut many: Vec<AssetRecord> =
+            (0..MAX_RECORDS + 2).map(|i| rec(&format!("a{i}"), i as u64, 1, true)).collect();
+        let pinned: std::collections::HashSet<String> = ["a0".to_string()].into();
+        evict(&mut many, &pinned);
+        assert_eq!(many.len(), MAX_RECORDS);
+        assert_eq!(many[0].asset_id, "a0", "the pinned record is not trimmed");
+        assert_eq!(many[1].asset_id, "a3", "the trim takes the next oldest instead");
+    }
+
+    #[test]
+    fn decision_files_are_never_listed_as_sent_files() {
+        let mut r = rec("d", 1, 1, true);
+        assert!(r.is_sent());
+        r.decision = true;
+        assert!(!r.is_sent(), "a decision file is neither a transcript turn nor a Files row");
     }
 
     #[test]
@@ -456,7 +633,7 @@ mod tests {
             rec("old", 1_000, MAX_STORE_BYTES, true),
             rec("new", 2_000, MAX_STORE_BYTES, true),
         ];
-        evict(&mut records);
+        evict(&mut records, &none());
         assert_eq!(records.len(), 2, "records survive eviction");
         assert!(!records[0].available, "the oldest blob goes first");
         assert!(records[1].available, "the newest is kept");
@@ -469,7 +646,7 @@ mod tests {
         // dropped record produces no row rather than a row pointing at nothing.
         let mut records: Vec<AssetRecord> =
             (0..MAX_RECORDS + 5).map(|i| rec(&format!("a{i}"), i as u64, 1, true)).collect();
-        evict(&mut records);
+        evict(&mut records, &none());
         assert_eq!(records.len(), MAX_RECORDS);
         assert_eq!(records[0].asset_id, "a5", "the five oldest are gone");
     }
@@ -487,6 +664,7 @@ mod tests {
 
     #[test]
     fn a_whole_send_lands_in_one_manifest_write() {
+        let _serial = MANIFEST_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         // The defect this replaced: storing file-by-file bumped the revision per FILE, and the
         // batch renders as ONE transcript turn under one msg_id. The streamer emitted that turn
         // after file one and then skipped it as already-seen when files two and three arrived —
@@ -525,6 +703,7 @@ mod tests {
     fn a_send_that_stores_nothing_wakes_nobody() {
         // The revision is what the WS streamer polls. A call that stored nothing must not move
         // it, or every connected phone re-walks the roster for a change that isn't there.
+        let _serial = MANIFEST_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let before = revision();
         let (stored, failed) = store_batch("tab-empty-test", "batch-3", Vec::new(), None);
         assert!(stored.is_empty() && failed.is_empty());

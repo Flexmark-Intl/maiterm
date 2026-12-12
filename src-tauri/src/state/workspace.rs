@@ -884,6 +884,35 @@ pub struct BlockerOption {
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recommended: bool,
+    /// A file the human compares this choice by (maiLink 0.37, docs/tasks.md §3.1.4): logo
+    /// variants, mixes, video takes. `None` for an ordinary option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<OptionFile>,
+}
+
+/// The file behind a decision option.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OptionFile {
+    /// The agent's absolute path, on the tab's ssh host for an ssh tab. Named in the answer
+    /// typed back, so the agent never maps an index back to a path.
+    pub path: String,
+    /// The maiLink asset the file was copied into when the question was asked
+    /// (`mailink/decision_files.rs`). `None` for a tab kept out of maiLink. Set only by maiTerm
+    /// in Rust: an agent-supplied id is stripped before staging, or an agent could put any
+    /// stored file (another tab's) on its card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+    /// Seconds into this file where the moment shared by all options starts, so an audio or
+    /// video switcher lines take 1's verse at 0:42 up with take 2's at 0:38.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_at: Option<f64>,
+}
+
+impl TaskBlocker {
+    /// Every asset id this question's options hold: pinned against eviction while it is open.
+    pub fn asset_ids(&self) -> impl Iterator<Item = &str> {
+        self.options.iter().filter_map(|o| o.file.as_ref()?.asset_id.as_deref())
+    }
 }
 
 pub const BLOCKER_KINDS: &[&str] = &["decision", "action", "external"];
@@ -3283,7 +3312,7 @@ mod task_tests {
                 question: question.into(),
                 context: None,
                 options: (0..options)
-                    .map(|i| super::BlockerOption { label: format!("o{i}"), detail: None, recommended: false })
+                    .map(|i| super::BlockerOption { label: format!("o{i}"), detail: None, recommended: false, file: None })
                     .collect(),
                 command: None,
                 pick: None,

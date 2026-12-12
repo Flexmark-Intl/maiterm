@@ -373,8 +373,8 @@ pub fn criteria_blocker(goal: &str, criteria: &[String], asked_at: &str) -> Task
         // Context renders as markdown: the blank line keeps the closing sentence out of the last item.
         context: Some(format!("{}\n\nNo worker starts until you confirm them.", list.join("\n"))),
         options: vec![
-            BlockerOption { label: CRITERIA_CONFIRM.into(), detail: Some("the queen plans her workers against these".into()), recommended: true },
-            BlockerOption { label: CRITERIA_CHANGE.into(), detail: Some("answer with what to change".into()), recommended: false },
+            BlockerOption { label: CRITERIA_CONFIRM.into(), detail: Some("the queen plans her workers against these".into()), recommended: true, file: None },
+            BlockerOption { label: CRITERIA_CHANGE.into(), detail: Some("answer with what to change".into()), recommended: false, file: None },
         ],
         command: None,
         pick: None,

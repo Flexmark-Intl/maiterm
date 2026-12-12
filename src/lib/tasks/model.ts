@@ -293,7 +293,9 @@ export interface BlockerInput {
   kind?: string;
   question?: string;
   context?: string | null;
-  options?: { label?: string; detail?: string | null; recommended?: boolean }[];
+  /** `file` / `start_at`: maiLink 0.37. `asset_id` is never the agent's: Rust strips the
+   *  agent's and writes its own after copying the file (mailink/decision_files.rs). */
+  options?: { label?: string; detail?: string | null; recommended?: boolean; file?: string | null; start_at?: number | null; asset_id?: string | null }[];
   command?: string | null;
   pick?: string | null;
   /** A peer's name or handle; resolved to a tab id by the caller (`parseBlocker` only checks
@@ -410,16 +412,32 @@ export function parseBlocker(raw: BlockerInput, by: TaskNote['by'], now = new Da
     if (o && typeof o === 'object' && o.detail !== undefined && o.detail !== null && typeof o.detail !== 'string') {
       return { ok: false, detail: 'blocker.options[].detail must be a string.' };
     }
+    const path = typeof o?.file === 'string' ? o.file.trim() : '';
+    if (o?.file != null && !path.startsWith('/')) {
+      return { ok: false, detail: 'blocker.options[].file must be an absolute path to one file.' };
+    }
+    const startAt = o?.start_at;
+    if (startAt != null && !(typeof startAt === 'number' && Number.isFinite(startAt) && startAt >= 0 && path)) {
+      return { ok: false, detail: 'blocker.options[].start_at is seconds (0 or more) into that option\'s file, and needs a file.' };
+    }
     options.push({
       label: typeof o?.label === 'string' ? o.label.trim() : '',
       ...(typeof o?.detail === 'string' && o.detail.trim() ? { detail: o.detail.trim() } : {}),
       ...(o?.recommended ? { recommended: true } : {}),
+      ...(path
+        ? {
+            file: {
+              path,
+              ...(typeof o?.asset_id === 'string' && o.asset_id ? { asset_id: o.asset_id } : {}),
+              ...(typeof startAt === 'number' ? { start_at: startAt } : {}),
+            },
+          }
+        : {}),
     });
   }
   if (options.length && kind !== 'decision') {
     return { ok: false, detail: 'Only a decision blocker takes options.' };
-  }
-  if (options.some((o) => !o.label)) return { ok: false, detail: 'Every option needs a label.' };
+  }  if (options.some((o) => !o.label)) return { ok: false, detail: 'Every option needs a label.' };
   if (options.length > BLOCKER_OPTION_CAP) {
     return { ok: false, detail: `At most ${BLOCKER_OPTION_CAP} options.` };
   }
@@ -517,6 +535,12 @@ export function picksMany(b: Pick<TaskBlocker, 'kind' | 'pick' | 'options'>): bo
 
 /** A pick-several answer in words: every option is named as chosen or not, so the agent never
  *  has to infer the ones the human left unticked. */
+/** An option as the answer typed back names it: with its file's path (maiLink 0.37), so the
+ *  agent never maps a label back to a path. */
+function withFile(o: BlockerOption): string {
+  return o.file?.path ? `${o.label} — ${o.file.path}` : o.label;
+}
+
 export function pickedLines(labels: string[], picked: number[]): { note: string; message: string } {
   const yes = labels.filter((_, i) => picked.includes(i));
   const no = labels.filter((_, i) => !picked.includes(i));
@@ -562,18 +586,21 @@ export function answerBlocker(task: Task, answer: BlockerAnswer): AnswerResult {
       return { ok: false, reason: 'bad_answer', detail: 'That option is not one of the choices offered.' };
     }
     const lines = pickedLines(opts.map((o) => o.label), picked);
+    const named = pickedLines(opts.map(withFile), picked);
     return {
       ok: true,
       note: `Decided: ${lines.note}${text ? ` (${text})` : ''}`,
-      message: `[maiTerm] The human answered your question on ${ref}.\nQuestion: ${b.question}\n${lines.message}${text ? `\nThey added: ${text}` : ''}${close}`,
+      message: `[maiTerm] The human answered your question on ${ref}.\nQuestion: ${b.question}\n${named.message}${text ? `\nThey added: ${text}` : ''}${close}`,
     };
   }
   let choice: string | null = null;
+  let choiceNamed: string | null = null;
   if (answer.option !== undefined) {
     if (b.kind !== 'decision' || !Number.isInteger(answer.option) || !opts[answer.option]) {
       return { ok: false, reason: 'bad_answer', detail: 'That option is not one of the choices offered.' };
     }
     choice = opts[answer.option].label;
+    choiceNamed = withFile(opts[answer.option]);
   }
   if (b.kind === 'decision' && !choice && !text) {
     return { ok: false, reason: 'bad_answer', detail: many ? 'Tick the ones to do, or write an answer.' : opts.length ? 'Pick one of the options, or write an answer.' : 'Write an answer.' };
@@ -587,7 +614,7 @@ export function answerBlocker(task: Task, answer: BlockerAnswer): AnswerResult {
     return {
       ok: true,
       note: `Decided: ${said}${choice && text ? ` (${text})` : ''}`,
-      message: `[maiTerm] The human answered your question on ${ref}.\nQuestion: ${b.question}\nAnswer: ${said}${choice ? comment : ''}${close}`,
+      message: `[maiTerm] The human answered your question on ${ref}.\nQuestion: ${b.question}\nAnswer: ${choiceNamed ?? said}${choice ? comment : ''}${close}`,
     };
   }
   // Words with an action are an answer, not a "done": "no, can't" read as done told the agent
