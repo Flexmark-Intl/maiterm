@@ -244,6 +244,23 @@ behind tool search; Codex and Gemini load them all. Two consequences:
   `x-maiterm-tab`. A tab outside the scope gets an empty `tools/list`, and that is stable for the
   tab.
 
+### 4.4 SSH connection cost
+
+Tabs can share one SSH reverse forward while each open HTTP stream still uses
+a socket in the remote SSH session. The shared upstream catalog connection in
+§4.2 does not combine downstream subscriptions.
+
+On 2026-12-12, 20 Claude processes on nova2 each held 13 connections through
+one forward. All 260 sockets persisted across a 32-second sample. Of those,
+240 received only 36 or 54 bytes each, consistent with two or three 15-second
+SSE keepalives. The observed counts fit 11 proxy subscriptions per process,
+one primary maiTerm SSE stream and one inbox poll. The sample measured byte
+counts, not request paths. It did not capture the reported mass-resume peak.
+
+For capacity tests, measure steady connections per process and peak connections
+during concurrent resume separately. Check that tool-list changes still reach
+running agents when reducing the number of streams.
+
 ## 5. Signing in (OAuth)
 
 This follows the MCP authorization spec, 2025-11-25 revision, with 2025-06-18 servers handled
