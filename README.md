@@ -3,21 +3,30 @@
 <td><h1><a href="https://maiterm.dev/">maiTerm</a></h1>A terminal built for AI workflows — not AI built into a terminal.<br><a href="https://maiterm.dev/">Documentation & Screenshots</a></td>
 </tr></table>
 
-A terminal emulator built with Tauri 2 + Svelte 5, designed to make terminal-based AI workflows better and more organized. maiTerm is not "AI in a terminal" — there is no built-in LLM, no chat sidebar, no magic autocomplete. Instead, it's a proper terminal that understands what AI coding agents are doing and gives you the tools to manage them.
+A terminal for running AI coding agents, many at once, locally and over SSH. maiTerm is not "AI in a terminal": there is no built-in LLM, no chat sidebar, no magic autocomplete. It's a proper terminal that understands what your agents are doing and gives you the tools to run a fleet of them.
 
-Our initial focus is on **Claude Code** integrations:
+Works with **Claude Code**, **Codex** and **Antigravity** (`agy`).
 
-- **Real-time session tracking** — hooks report Claude's state (active, idle, needs permission) with live tab indicators
-- **Auto-resume** — automatically reconnects to your last Claude session when you open a tab, using hooks-captured session IDs
-- **Tab state awareness** — know at a glance which tabs have Claude thinking (pulsing dot), waiting for input (green dot), or needing permission (lock icon)
-- **Workspace organization** — group related Claude sessions by project; split panes to run multiple agents side by side
-- **Agent Bridge** — bridge two running Claude sessions (local + remote, or two related projects) so they collaborate directly while you stay the one making the calls
-- **Scrollback persistence** — full terminal state in SQLite survives restarts, so you never lose Claude's output
-- **SSH session cloning** — split into a second shell at the same remote CWD while Claude works in the first
-- **IDE integration** — MCP server with 25+ tools for file operations, diff review, editor control, notes, and multi-agent coordination
-- **SSH MCP bridge** — reverse SSH tunnel exposes local IDE tools to Claude Code running on remote servers
+### Built in Rust
 
-maiTerm is fully written by AI (Claude), with human engineering direction and architectural rails.
+About 60% of maiTerm is Rust: around 220,000 lines on Tauri 2. The terminal itself is [alacritty_terminal](https://github.com/alacritty/alacritty): Rust parses, buffers and keeps the scrollback, and xterm.js only paints the visible screen. The PTYs, the MCP server, the SSH bridge tunnels, hooks, the task store, the maiLink phone API and the file watchers all run in the Rust backend. Svelte 5 draws the UI on top.
+
+### What it does for agents
+
+- **Live agent state on every tab**: hooks report working, idle, needs permission or asking a question, and the tab shows it. Sessions resume on restart.
+- **Tasks**: every agent keeps its task list in maiTerm, with lanes, dependencies, run order and Auto-continue. Questions come to you as decision cards rather than lost terminal prompts.
+- **Workstream Loom**: one view of every agent in the window, with a composer and in-place answers to permissions, questions and decisions.
+- **Overlord**: a supervisor for each window that watches every tab against rules you set, nudges stalled agents and escalates what needs you.
+- **Meshes and bridges**: agents in linked workspaces message each other directly, every message stamped with who really sent it. Changes to who can talk to whom wait for your approval.
+- **Hive**: give a workspace a goal and a coordinator agent runs sandboxed workers on it.
+- **maiLink**: the companion app shows your agents' chats, answers their prompts and pushes alerts when one needs you.
+- **Follow-ups and watch scripts**: an agent schedules a prompt back into its own tab, for a time or for when a check passes, without spending a turn on each check.
+- **Workspace stack**: dev servers and other services as tabs maiTerm manages, which agents start, stop and read the output of.
+- **Managed accounts**: several Claude logins, each tab started under the right one, local and over SSH.
+- **Over SSH too**: a reverse tunnel gives agents on remote hosts the same hooks and the same 100+ MCP tools as local ones.
+- **Browser link and Apple Mail**: agents can read and drive Chrome tabs you link to them, and read (never send) your mail.
+
+maiTerm is written entirely by AI (Claude), with a human directing the engineering and setting the architecture.
 
 Runs on macOS, Windows, and Linux.
 
@@ -110,7 +119,7 @@ Triggers watch your terminal output for patterns — Claude asking a question, a
 - **Portal pattern** — editor survives split tree changes (same as terminals)
 
 ### Claude Code IDE Integration
-- **MCP server** — WebSocket, SSE, and Streamable HTTP transports expose 25+ tools to Claude Code CLI
+- **MCP server** — WebSocket, SSE, and Streamable HTTP transports expose 100+ tools to Claude Code, Codex and Antigravity
 - **Hooks integration** — HTTP lifecycle hooks (SessionStart/End, PreToolUse/PostToolUse, Stop, Notification, PreCompact) provide real-time session state tracking
 - **Tab indicators** — pulsing accent dot (Claude active/thinking), green dot (idle/waiting for input), lock icon (needs permission)
 - **Auto-resume** — hooks capture session IDs automatically; tabs resume Claude sessions on restart
