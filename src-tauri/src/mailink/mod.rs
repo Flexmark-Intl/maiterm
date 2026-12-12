@@ -4980,18 +4980,9 @@ fn claim_question_inject(tab_id: &str, prompt_id: &str) -> bool {
     }
 }
 
-/// The tab's currently-open prompt, as (kind, prompt_id, runtime). Mirrors what
-/// `build_chat_detail` synthesizes, so `/respond`'s stale-guard agrees with what the client was
-/// shown; the runtime picks the keystroke dialect for the answer injection.
-/// Header lines Codex's TUI prints directly above an OPEN approval overlay (read from the
-/// shipped codex-cli 0.153.4 binary). The option rows underneath vary in count and wording with
-/// the kind of request; these do not.
-///
-/// Three of them are PARAMETERIZED — Codex interpolates a host, a terminal name or a tool name
-/// into the line — so only the invariant fragment is listed. Missing one is not cosmetic: the
-/// card ships `respondable: false` and `respond_to_prompt` refuses, telling the human a live,
-/// blocking approval has gone away. An over-match is far cheaper, and cannot fire on its own
-/// anyway: respondability is only consulted when an approval is actually outstanding.
+/// Shell, edit, permission, terminal, network and tool prompts. Variable
+/// names and hosts leave only a stable fragment. Connector menus instead
+/// identify the operation in the description of their Allow row.
 const CODEX_APPROVAL_HEADERS: &[&str] = &[
     "Would you like to run the following command?",
     "Would you like to make the following edits?",
@@ -5005,10 +4996,6 @@ const CODEX_APPROVAL_HEADERS: &[&str] = &[
     "Do you want to approve network access to",
     // `{tool} needs your approval.` — the tool name comes FIRST, so only the tail is stable.
     "needs your approval.",
-    // Codex connector/app tool approvals use `"Allow {connector_name} to ...?"` headers with
-    // these option lines underneath (verified against codex-cli 0.172.0).
-    "Run the tool and continue",
-    "Allow this request and continue",
 ];
 
 /// Whether `tab_id`'s terminal is showing a Codex approval overlay RIGHT NOW.
@@ -5020,7 +5007,7 @@ const CODEX_APPROVAL_HEADERS: &[&str] = &[
 ///
 /// Reads the LIVE screen (`screen_text`), never scrollback: scrolling up must neither hide an
 /// open overlay nor revive one that has already scrolled off. FAILS CLOSED — no PTY, no terminal
-/// handle, or no header on screen all read as "not open", because the cost of a false negative is
+/// handle, or incomplete controls all read as "not open", because the cost of a false negative is
 /// a card the human answers in the terminal instead, and the cost of a false positive is a stray
 /// keystroke in a live agent.
 ///
@@ -5206,20 +5193,58 @@ async fn send_keys(app: &Arc<AppState>, pty: &str, keys: &[&str]) -> Result<(), 
     Ok(())
 }
 
-/// Does this viewport text contain a Codex approval header?
-///
-/// Whitespace is squashed out of both sides first. The TUI wraps its header to the pane width,
-/// and a narrow split pane can break it mid-word, so a plain substring test on the rendered rows
-/// misses exactly the case where a human is most likely reaching for their phone. The headers are
-/// long enough that ignoring whitespace costs nothing in precision.
+/// Match the bottom-most menu, including its focused row and footer. A pending
+/// PermissionRequest can still be in automatic review while tool output (even
+/// this source file) is visible above the composer. Captured with Codex 0.177.3.
 fn viewport_shows_codex_approval(text: &str) -> bool {
-    fn squash(s: &str) -> String {
-        s.chars().filter(|c| !c.is_whitespace()).collect()
+    // Retain line boundaries for the menu markers. Ignore whitespace within
+    // labels and footers because a narrow pane can wrap even in mid-word.
+    fn row(line: &str) -> Option<(usize, bool, &str)> {
+        let line = line.trim_start();
+        let selected = line.strip_prefix('›');
+        let (number, label) = selected.unwrap_or(line).trim_start().split_once(". ")?;
+        Some((number.parse().ok()?, selected.is_some(), label))
     }
-    let squashed = squash(text);
+
+    let lines: Vec<_> = text.lines().collect();
+    let Some(start) = lines.iter().rposition(|l| matches!(row(l), Some((1, _, _)))) else {
+        return false;
+    };
+    let mut options = Vec::<String>::new();
+    let mut focused = 0;
+    for &line in &lines[start..] {
+        let part = if let Some((n, selected, label)) = row(line) {
+            if n != options.len() + 1 {
+                return false;
+            }
+            focused += usize::from(selected);
+            options.push(String::new());
+            label
+        } else {
+            line
+        };
+        options.last_mut().unwrap().extend(part.split_whitespace());
+    }
+    if focused != 1 || options.len() < 2 {
+        return false;
+    }
+    let first = &options[0];
+    let last = options.last().unwrap();
+    if first.starts_with("Allow") && last.ends_with("entertosubmit|esctocancel") {
+        return (first.contains("Runthetoolandcontinue") || first.contains("Allowthisrequestandcontinue"))
+            && (last.starts_with("Cancel") || last.starts_with("Decline"));
+    }
+    if !first.starts_with("Yes")
+        || !first.contains("(y)")
+        || !last.starts_with("No")
+        || !last.ends_with("Pressentertoconfirmoresctocancel")
+    {
+        return false;
+    }
+    let above: String = lines[..start].iter().flat_map(|l| l.split_whitespace()).collect();
     CODEX_APPROVAL_HEADERS
         .iter()
-        .any(|h| squashed.contains(&squash(h)))
+        .any(|h| above.contains(&h.split_whitespace().collect::<String>()))
 }
 
 /// The approval a Codex tab is currently gated on: prefers the oldest `announced` (on-screen)
@@ -8316,26 +8341,103 @@ mod tests {
 
     // ─── Codex approval respondability (review C7) ───────────────────────────
 
+    const COMMAND_MENU: &str = "\
+    › 1. Yes, proceed (y)
+      2. Yes, and don't ask again for commands that start with `pwd` (p)
+      3. No, and tell Codex what to do differently (esc)
+
+      Press enter to confirm or esc to cancel";
+
     #[test]
-    fn codex_approval_header_is_found_even_when_the_pane_wrapped_it() {
-        use super::viewport_shows_codex_approval;
-        assert!(viewport_shows_codex_approval("  Would you like to run the following command?"));
-        // A narrow split pane wraps the header, and can break it mid-word. Matching the rendered
-        // rows literally would miss exactly the case where the human reaches for their phone.
-        assert!(viewport_shows_codex_approval("Would you like to run the fol\nlowing command?"));
-        assert!(viewport_shows_codex_approval("Would you like to make the following edits?"));
-        assert!(viewport_shows_codex_approval("Would you like to grant these permissions?"));
-        // The parameterized overlays. Missing these made a live network-access or named-terminal
-        // approval unanswerable from the phone, which the hardcoded `respondable: true` before
-        // the overlay gate never did.
-        assert!(viewport_shows_codex_approval("Would you like to send input to terminal build-2?"));
-        assert!(viewport_shows_codex_approval("Do you want to approve network access to \"api.example.com\"?"));
-        assert!(viewport_shows_codex_approval("apply_patch needs your approval."));
-        assert!(viewport_shows_codex_approval("Allow GitHub to create a pull request?\nRun the tool and continue"));
-        assert!(viewport_shows_codex_approval("Allow this request and continue"));
-        // Nothing open: an ordinary screen, and the agent merely TALKING about approvals.
-        assert!(!viewport_shows_codex_approval("$ ls -la\ntotal 0\n"));
-        assert!(!viewport_shows_codex_approval("I'll ask you to approve the following command."));
+    fn codex_approval_requires_live_options_and_footer_during_automatic_review() {
+        use super::viewport_shows_codex_approval as open;
+        for header in super::CODEX_APPROVAL_HEADERS {
+            assert!(!open(header));
+            assert!(!open(&format!("    {header:?},\n› Ask Codex to do anything")));
+            assert!(open(&format!("{header}\n{COMMAND_MENU}")));
+        }
+        let header = "Would you like to run the fol\nlowing command?";
+        let menu = format!("{header}\n  $ pwd\n{COMMAND_MENU}");
+        assert!(open(&menu));
+        assert!(open(
+            &menu
+                .replace("› 1.", "  1.")
+                .replace("  3.", "› 3.")
+                .replace("esc to cancel", "esc to\n cancel")
+        ));
+        assert!(!open(&menu.replace("›", " ")));
+        assert!(!open(&menu.replace("  2.", "› 2.")));
+        assert!(!open(&menu.replace("(y)", "")));
+        assert!(!open(&menu.replace("Press enter", "")));
+        assert!(!open(&format!("{menu}\n› Ask Codex to do anything")));
+        assert!(!open(COMMAND_MENU));
+        assert!(!open(&format!(
+            "{header}\n› 1. Yes\n  2. No\n  enter to submit | esc to cancel"
+        )));
+    }
+
+    #[test]
+    fn codex_connector_menu_requires_a_live_selection_and_submit_footer() {
+        use super::viewport_shows_codex_approval as open;
+        let menu = "  Field 1/1\n  Allow the fixture MCP server to\n  run tool \"sample\"?\n\
+                        › 1. Allow   Run the tool and\n               continue\n\
+                          2. Cancel  Cancel this tool call\n  enter to submit | esc to cancel";
+        assert!(open(menu));
+        assert!(open(
+            &menu.replace("› 1.", "  1.").replace("2. Cancel", "› 2. Cancel")
+        ));
+        assert!(open(&menu.replace("Run the tool and", "Allow this request and")));
+        for label in ["Run the tool and continue", "Allow this request and continue"] {
+            assert!(!open(label));
+            assert!(!open(&format!(
+                "  1. Allow {label}\n  2. Cancel\nenter to submit | esc to cancel"
+            )));
+        }
+        assert!(!open(&menu.replace("Run the tool and", "Read docs and")));
+        assert!(!open(&menu.replace("enter to submit", "")));
+        assert!(!open(&format!("{menu}\nWorking (esc to interrupt)")));
+    }
+
+    #[test]
+    fn codex_approval_follows_the_live_grid_through_scroll_and_dismissal() {
+        use crate::terminal::{
+            handle::TermDimensions,
+            render::{screen_text, viewport_text},
+        };
+        use alacritty_terminal::{
+            event::VoidListener,
+            grid::Scroll,
+            term::{Config, Term},
+        };
+        let size = TermDimensions { cols: 38, rows: 16 };
+        let mut term = Term::new(
+            Config {
+                scrolling_history: 100,
+                ..Config::default()
+            },
+            &size,
+            VoidListener,
+        );
+        let mut vte: alacritty_terminal::vte::ansi::Processor = Default::default();
+        let prompt = format!("{}\n{COMMAND_MENU}", super::CODEX_APPROVAL_HEADERS[0]).replace('\n', "\r\n");
+        let output = "ordinary result\r\n".repeat(16);
+        let open = super::viewport_shows_codex_approval;
+        vte.advance(&mut term, output.as_bytes());
+        vte.advance(&mut term, prompt.as_bytes());
+        term.scroll_display(Scroll::Delta(16));
+        assert!(open(&screen_text(&term)));
+        assert!(!open(&viewport_text(&term)));
+        term.scroll_display(Scroll::Bottom);
+        vte.advance(&mut term, b"\r\n");
+        vte.advance(&mut term, output.as_bytes());
+        term.scroll_display(Scroll::Delta(17));
+        assert!(!open(&screen_text(&term)));
+        assert!(open(&viewport_text(&term)));
+        term.scroll_display(Scroll::Bottom);
+        vte.advance(&mut term, prompt.as_bytes());
+        assert!(open(&screen_text(&term)));
+        vte.advance(&mut term, b"\x1b[2J\x1b[HConversation interrupted");
+        assert!(!open(&screen_text(&term)));
     }
 
     #[test]

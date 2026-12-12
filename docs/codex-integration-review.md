@@ -31,13 +31,22 @@ invocation-only hook trust and did not exercise the interactive trust dialog.
 During automatic review on December 12, APNs accepted permission notifications for
 the test tab at 11:32:48 and 11:33:34 Costa Rica time. The watcher returned the tab
 to active at 11:33:35. Quoted approval text was visible in tool output. An Alacritty
-fixture confirmed that a quoted header alone passes the overlay check. This can
+fixture confirmed that a quoted header alone passed the old overlay check. This can
 explain the notifications, though the logs do not record the exact matching row.
 
 The same fixture confirmed that scrolling away from a live prompt keeps it detectable,
 scrolling back to a resolved prompt does not revive it, and clearing the screen after
 a simulated denial removes the match. The live-screen change in `38eaff4c` covers
-scrolling. The quoted-text defect is tracked separately in task `1d2e7272`.
+scrolling. The detector now also requires a numbered menu with one focused row
+and the correct footer at the bottom of the live screen. Command approvals use
+Yes and No with a confirmation footer. Connector approvals use the Allow row's
+description, a cancellation or decline row and a submission footer. The hook,
+watcher, card and response guard all use the same detector.
+
+Codex CLI 0.177.3 PTY captures at 38 and 98 columns covered wrapping, moving the
+selection and cancelling. Recheck both menu types when upgrading Codex. Partial
+menus and unknown layouts fail closed. A complete copy of the controls at the
+bottom of the live screen can still look like a real menu to a text reader.
 
 On a paired phone, approve one harmless manual request and deny another while the
 desktop is scrolled back. Check that each card clears, that only the approved command
@@ -325,8 +334,8 @@ fragments read out of the 0.153.4 binary, three of them parameterized (`… send
 The first pass listed only four and missed those three, which turned a live network-access or
 named-terminal approval into one the phone refuses to answer — a REGRESSION, since before the
 gate every approval was answerable. A Codex TUI rewording does the same thing silently. If this
-recurs, prefer over-matching: respondability is only consulted when an approval is actually
-outstanding, so a false positive cannot fire on its own.
+recurs, capture the new controls before adjusting the detector. Automatic review
+can leave a pending request while ordinary tool output is on screen.
 
 Original source-confirmed state mismatch, kept for the record:
 - `normalize_hook_event()` maps every Codex `PermissionRequest` to a human-facing
