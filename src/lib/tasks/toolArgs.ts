@@ -93,7 +93,10 @@ export const UPDATE_TASK_ITEM_KEYS = new Set([
 export const WORKSTREAM_OP_KEYS = new Set(['name', 'rename_to', 'position']);
 export const DELETE_TASKS_KEYS = new Set(['tabId', 'ids', 'workstreams']);
 export const BLOCKER_KEYS = new Set(['kind', 'question', 'context', 'options', 'pick', 'command', 'run_in']);
-export const BLOCKER_OPTION_KEYS = new Set(['label', 'detail', 'recommended']);
+/** `file`/`start_at` are the agent's (maiLink 0.37); `asset_id` is never the agent's — Rust strips
+ *  any it wrote and sets its own after copying the file (`mailink/decision_files.rs`), so it is
+ *  always present on an option with a file by the time the window checks these. */
+export const BLOCKER_OPTION_KEYS = new Set(['label', 'detail', 'recommended', 'file', 'start_at', 'asset_id']);
 
 /** `tabId` is auto-injected by maiTerm and callers are told to omit it — valid when present,
  *  but never suggested as a fuzzy match for a mistyped business key. */

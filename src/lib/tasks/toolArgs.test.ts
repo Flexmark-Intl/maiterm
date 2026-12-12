@@ -148,6 +148,22 @@ describe('checkCreateTasksArgs', () => {
     ]);
   });
 
+  it('takes an option file as known, with the asset id Rust adds after copying it', () => {
+    const warnings = checkCreateTasksArgs({
+      tasks: [
+        {
+          title: 'Pick a take',
+          blocker: {
+            kind: 'decision',
+            question: 'Which take?',
+            options: [{ label: 'Take 1', file: '/m/t1.wav', start_at: 42, asset_id: 'a1' }],
+          },
+        },
+      ],
+    });
+    expect(warnings).toEqual([]);
+  });
+
   it('reports skipped items when mixed with valid ones, keeping true caller indices', () => {
     const warnings = checkCreateTasksArgs(
       {
