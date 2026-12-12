@@ -557,11 +557,15 @@ pub fn record_decisions(new: &[AssetRecord], keep: &[String], replacing: &[Strin
         return Ok(());
     }
     let pairs = pin_pairs();
+    // Other calls in flight hold their copies too: kept, and counted against the cap.
+    let held: Vec<String> = HELD.lock().map(|h| h.keys().cloned().collect()).unwrap_or_default();
     let mut pinned: std::collections::HashSet<String> = pairs.iter().map(|(_, id)| id.clone()).collect();
+    pinned.extend(held.iter().cloned());
     pinned.extend(new.iter().map(|r| r.asset_id.clone()));
     pinned.extend(keep.iter().cloned());
     let mut counted: std::collections::HashSet<String> =
         pairs.into_iter().filter(|(task, _)| !replacing.contains(task)).map(|(_, id)| id).collect();
+    counted.extend(held);
     counted.extend(keep.iter().cloned());
     let _guard = LOCK.lock().map_err(|_| "asset index lock poisoned".to_string())?;
     let mut records = load_unlocked();
@@ -709,6 +713,17 @@ pub(crate) mod tests {
         let before = revision();
         assert!(record_decisions(&[huge], &[], &[]).unwrap_err().contains("kept for comparing"));
         assert_eq!(revision(), before, "nothing written");
+
+        // Another call's copies, held in flight, count too (and so are never evicted by this one).
+        let (id, blob) = new_blob().unwrap();
+        std::fs::write(&blob, b"x").unwrap();
+        record_decisions(&[decision_record(id.clone(), "tab-cap-test", "a.png", 1, None)], &[], &[]).unwrap();
+        let mut other = Held::default();
+        other.add(&id);
+        let at_cap = decision_record("never-written-2".into(), "tab-cap-test", "b.mov", MAX_PINNED_BYTES, None);
+        assert!(record_decisions(&[at_cap], &[], &[]).is_err(), "the held byte tips it over");
+        drop(other);
+        discard_blobs([id.as_str()]);
 
     }
 
