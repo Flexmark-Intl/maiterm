@@ -41,13 +41,20 @@ pub const STAGE_DEADLINE: Duration = Duration::from_secs(30);
 #[derive(Default)]
 struct Created {
     ids: Mutex<Vec<String>>,
+    /// Every id this call has (new and reused), held from eviction until the call is answered.
+    held: Mutex<assets::Held>,
     cancelled: std::sync::atomic::AtomicBool,
     recorded: std::sync::atomic::AtomicBool,
 }
 
 impl Created {
+    /// A blob this call wrote: deleted if the call doesn't record it, and held meanwhile.
     fn push(&self, id: &str) -> Result<(), String> {
         self.ids.lock().map_err(|_| "staging lock poisoned".to_string())?.push(id.to_string());
+        self.hold(id)
+    }
+    fn hold(&self, id: &str) -> Result<(), String> {
+        self.held.lock().map_err(|_| "staging lock poisoned".to_string())?.add(id);
         Ok(())
     }
     fn is_cancelled(&self) -> bool {
@@ -160,6 +167,7 @@ fn stage_local(tab_id: &str, path: &str, created: &Created) -> Result<Staged, St
         .map(|b| format!("{b:02x}"))
         .collect();
     if let Some(r) = assets::find_decision(&key) {
+        created.hold(&r.asset_id)?;
         return Ok(Staged { id: r.asset_id, record: None });
     }
     let (id, blob) = assets::new_blob()?;
@@ -227,18 +235,19 @@ async fn stage_remote(
 }
 
 /// Stage every option file in an agent's createTasks / updateTasks call and write each option's
-/// `asset_id`. `Err` is the refusal the agent reads; nothing reaches the window then. `Ok` holds
-/// the ids this call newly copied: if the window then refuses the call, the caller hands them to
-/// `assets::forget_decisions`, since no question will ever show them.
-pub async fn stage_blocker_files(state: &Arc<AppState>, tab_id: &str, args: &mut Value) -> Result<Vec<String>, String> {
+/// `asset_id`. `Err` is the refusal the agent reads; nothing reaches the window then. `Ok` is
+/// the hold on the staged files: the caller keeps it until the window has answered the call,
+/// since until then no saved question names them. Copies the window never asks with (a refused
+/// row, a duplicate title) are simply unclaimed after that, and eviction takes them first.
+pub async fn stage_blocker_files(state: &Arc<AppState>, tab_id: &str, args: &mut Value) -> Result<assets::Held, String> {
     let paths = validate(args)?;
     if paths.is_empty() {
-        return Ok(Vec::new());
+        return Ok(assets::Held::default());
     }
     // A tab kept out of maiLink has no phone to compare on. The question still goes in, and the
     // answer still names each file.
     if !super::is_designated(state, tab_id) {
-        return Ok(Vec::new());
+        return Ok(assets::Held::default());
     }
     let target = crate::comms::staging_target_for_tab(state, tab_id);
     if matches!(target, crate::comms::StagingTarget::Unavailable) {
@@ -284,7 +293,18 @@ pub async fn stage_blocker_files(state: &Arc<AppState>, tab_id: &str, args: &mut
     let staged = result?;
     let new: Vec<assets::AssetRecord> = staged.iter().filter_map(|(_, s)| s.record.clone()).collect();
     let reused: Vec<String> = staged.iter().filter(|(_, s)| s.record.is_none()).map(|(_, s)| s.id.clone()).collect();
-    if let Err(e) = assets::record_decisions(&new, &reused) {
+    // The rows this call re-asks: their current questions' files stop counting against the cap.
+    let replacing: Vec<String> = args
+        .get("updates")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|r| r.get("blocker").is_some_and(|b| !b.is_null()))
+                .filter_map(|r| r.get("id").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Err(e) = assets::record_decisions(&new, &reused, &replacing) {
         return Err(format!("The option files could not be kept: {e}. Nothing was asked."));
     }
     created.recorded.store(true, std::sync::atomic::Ordering::Release);
@@ -296,7 +316,8 @@ pub async fn stage_blocker_files(state: &Arc<AppState>, tab_id: &str, args: &mut
         }
     }
     log::info!("[maiLink] staged {} decision file(s) for tab {tab_id} ({} copied, {} reused)", staged.len(), new.len(), reused.len());
-    Ok(new.into_iter().map(|r| r.asset_id).collect())
+    let held = created.held.lock().map(|mut h| std::mem::take(&mut *h)).unwrap_or_default();
+    Ok(held)
 }
 
 /// Whether a task-tool call names any option file (cheap check before anything async).
@@ -384,7 +405,7 @@ mod tests {
         let first = stage_local("tab-decision-test", &path, &created).unwrap();
         let rec = first.record.clone().expect("copied");
         assert!(rec.decision && rec.mime == "audio/wav" && rec.bytes == 8);
-        assets::record_decisions(&[rec], &[]).unwrap();
+        assets::record_decisions(&[rec], &[], &[]).unwrap();
         let again = stage_local("tab-decision-test", &path, &created).unwrap();
         assert!(again.record.is_none(), "unchanged file reuses the stored copy");
         assert_eq!(again.id, first.id);

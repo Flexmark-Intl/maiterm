@@ -489,10 +489,15 @@ the human switches between; the desktop card shows each option's file name.
 - **The copies are `decision` assets**: not chat turns, not in the Files list, and not evicted
   while their question is open (`assets::pins`, read from every blocked row, parked ones too).
   Open questions may hold at most 4 GB (`MAX_PINNED_BYTES`) of the 10 GB store; an ask past
-  that is refused, or later sends would be evicted as soon as they were stored.
-- **A call the window refuses** (a question that lists its own choices, too many options…)
-  deletes the copies made for it (`assets::forget_decisions`), and a request dropped while
-  copying deletes what it had written. Remote files are copied again on each ask.
+  that is refused, or later sends would be evicted as soon as they were stored. The rows a
+  call re-asks don't count against it.
+- **Unclaimed copies go first.** Rust copies before the window decides and can't see every way
+  a call ends (a refused row inside `updateTasks`, a duplicate title on `createTasks`), so it
+  doesn't try: a decision copy no open question names (answered, refused, replaced) is the
+  first thing eviction takes, before any file the human was sent. While a call is in flight its
+  copies are held (`assets::Held`, until the window answers), since the window saves the
+  question only after it is called. A request dropped while copying deletes what it wrote.
+  Remote files are copied again on each ask.
 - **Time:** staging may take 30 s, and the window then gets what is left of the task tools'
   45 s, so the call still answers inside the agent's own 60 s.
 - **A tab kept out of maiLink** gets no copies; the question and the named paths stand.

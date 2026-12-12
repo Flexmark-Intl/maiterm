@@ -5239,14 +5239,16 @@ async fn process_message(
                 // here, before the window sees the call: it can't read an ssh host, and a file
                 // that can't be copied refuses the ask (mailink/decision_files.rs). The time it
                 // took comes off the window's budget, so the two stay under the agent's own 60 s.
+                // `_staged` holds the copies from eviction until this handler returns, i.e. the
+                // window has answered: no saved question names them before then.
                 let staging_started = std::time::Instant::now();
-                let mut staged_files: Vec<String> = Vec::new();
+                let mut _staged: Option<crate::mailink::assets::Held> = None;
                 if matches!(tool_name.as_str(), "createTasks" | "updateTasks")
                     && crate::mailink::decision_files::names_option_files(&arguments)
                 {
                     let tab = arguments.get("tabId").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     match crate::mailink::decision_files::stage_blocker_files(state, &tab, &mut arguments).await {
-                        Ok(ids) => staged_files = ids,
+                        Ok(held) => _staged = Some(held),
                         Err(msg) => {
                             log::info!("{tool_name} refused for tab {}: {msg}", short_id(&tab, 8));
                             let resp = JsonRpcResponse::success(
@@ -5257,7 +5259,7 @@ async fn process_message(
                         }
                     }
                 }
-                let staging_took = if staged_files.is_empty() { Duration::ZERO } else { staging_started.elapsed() };
+                let staging_took = if _staged.is_some() { staging_started.elapsed() } else { Duration::ZERO };
 
                 let queued = match &worker_verb_tab {
                     Some(tab) => Some(crate::hive::run::worker_service_verb(&tool_name, &arguments, tab, state, app_handle).await),
@@ -5340,7 +5342,6 @@ async fn process_message(
                             window_display,
                             call_started_at.elapsed().as_millis()
                         );
-                        crate::mailink::assets::forget_decisions(&staged_files);
                         let resp = JsonRpcResponse::error(
                             id,
                             -32603,
@@ -5359,11 +5360,6 @@ async fn process_message(
                     match tokio::time::timeout(timeout, rx).await {
                         Ok(Ok(result)) => {
                             guard.disarm();
-                            // The window refused the call: no question will ever show the files
-                            // staged for it. (A timeout keeps them: the window may still apply it.)
-                            if !staged_files.is_empty() && result.get("error").is_some() {
-                                crate::mailink::assets::forget_decisions(&staged_files);
-                            }
                             if trace_task {
                                 log::info!(
                                     "task-tool replied: {} req={} tab={} window={} elapsed={}ms",

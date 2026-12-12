@@ -75,20 +75,70 @@ impl AssetRecord {
     }
 }
 
-/// Where the asset ids an open question holds come from. Registered once at startup by
-/// `register_pins` (it reads the app's task rows); absent in unit tests, where nothing is pinned.
-static PIN_SOURCE: std::sync::OnceLock<Box<dyn Fn() -> std::collections::HashSet<String> + Send + Sync>> =
-    std::sync::OnceLock::new();
+/// One open question's hold on a file: (task id, asset id).
+type Pin = (String, String);
 
-pub fn set_pin_source(f: Box<dyn Fn() -> std::collections::HashSet<String> + Send + Sync>) {
+/// Where the files open questions hold come from. Registered once at startup by
+/// `register_pins` (it reads the app's task rows); absent in unit tests, where nothing is pinned.
+static PIN_SOURCE: std::sync::OnceLock<Box<dyn Fn() -> Vec<Pin> + Send + Sync>> = std::sync::OnceLock::new();
+
+pub fn set_pin_source(f: Box<dyn Fn() -> Vec<Pin> + Send + Sync>) {
     let _ = PIN_SOURCE.set(f);
 }
 
-/// The asset ids eviction must keep. Read BEFORE `LOCK` is taken, never under it: the source
-/// reads app state, and a reader that held app state while waiting on `LOCK` would deadlock
-/// against a writer queued between the two.
-fn pins() -> std::collections::HashSet<String> {
+/// Every open question's hold on a file. Read BEFORE `LOCK` is taken, never under it: the
+/// source reads app state, and a reader that held app state while waiting on `LOCK` would
+/// deadlock against a writer queued between the two.
+fn pin_pairs() -> Vec<Pin> {
     PIN_SOURCE.get().map(|f| f()).unwrap_or_default()
+}
+
+/// The asset ids eviction must keep: every open question's, and those a call in flight has
+/// just staged (`Held`).
+fn pins() -> std::collections::HashSet<String> {
+    let mut ids: std::collections::HashSet<String> = pin_pairs().into_iter().map(|(_, id)| id).collect();
+    if let Ok(held) = HELD.lock() {
+        ids.extend(held.keys().cloned());
+    }
+    ids
+}
+
+/// Decision files a createTasks/updateTasks call staged, held until the window has answered
+/// it. Until then no saved question names them (the window saves its rows after it is
+/// called), and eviction takes unclaimed decision files first. Counted per id: two calls may
+/// reuse one copy.
+static HELD: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A call's hold on the files it staged, released on drop: when the call's handler has its
+/// answer from the window, however it ends.
+#[derive(Default)]
+pub struct Held(Vec<String>);
+
+impl Held {
+    /// Hold one more id, from the moment staging has it (a reused copy included: its old
+    /// question may be answered, which would leave it first in line for eviction).
+    pub fn add(&mut self, id: &str) {
+        if let Ok(mut held) = HELD.lock() {
+            *held.entry(id.to_string()).or_default() += 1;
+        }
+        self.0.push(id.to_string());
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Ok(mut held) = HELD.lock() {
+            for id in &self.0 {
+                if let Some(n) = held.get_mut(id) {
+                    *n -= 1;
+                    if *n == 0 {
+                        held.remove(id);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Register the pin source from the app's tasks: every asset id on an open question, on live
@@ -97,18 +147,18 @@ pub fn register_pins(app: std::sync::Weak<crate::state::AppState>) {
     set_pin_source(Box::new(move || {
         let Some(app) = app.upgrade() else { return Default::default() };
         let data = app.app_data.read();
-        let mut ids = std::collections::HashSet::new();
+        let mut pins = Vec::new();
         for win in &data.windows {
             for ws in &win.workspaces {
                 let parked = ws.archived_tabs.iter().flat_map(|t| t.archived_tasks.iter());
                 for task in ws.tasks.iter().chain(parked) {
                     if let Some(b) = task.blocker.as_ref().filter(|_| task.status == "blocked") {
-                        ids.extend(b.asset_ids().map(str::to_string));
+                        pins.extend(b.asset_ids().map(|id| (task.id.clone(), id.to_string())));
                     }
                 }
             }
         }
-        ids
+        pins
     }));
 }
 
@@ -189,12 +239,18 @@ fn save_unlocked(records: &[AssetRecord]) -> Result<(), String> {
 /// `pinned`: assets an open question holds (`pins`). Neither pass touches them: a file evicted
 /// under an open compare would leave a question that can't be answered by looking. They still
 /// count toward the cap, so an over-cap store evicts other files instead.
+///
+/// **A decision file no open question holds goes first**, before anything the human was sent:
+/// its question was answered, or its call was refused by the window, or a re-ask replaced it.
+/// Rust copies the files before the window decides and can't see every way a call ends (a
+/// refused row inside an `updateTasks`, a duplicate title), so rather than track each call's
+/// copies, any copy no question names is simply the cheapest thing to lose.
 fn evict(records: &mut Vec<AssetRecord>, pinned: &std::collections::HashSet<String>) {
     let mut live: u64 = records.iter().filter(|r| r.available).map(|r| r.bytes).sum();
     if live > MAX_STORE_BYTES {
-        // Oldest first.
+        // Unclaimed decision files first, then oldest first.
         let mut order: Vec<usize> = (0..records.len()).collect();
-        order.sort_by_key(|&i| records[i].ts);
+        order.sort_by_key(|&i| (!records[i].decision, records[i].ts));
         for i in order {
             if live <= MAX_STORE_BYTES {
                 break;
@@ -490,19 +546,26 @@ pub const MAX_PINNED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Record one question's newly copied files as ONE manifest write. `keep` are ids the same
 /// question reuses: pinned for this write (the question naming them is not saved yet) and made
-/// newest, so the oldest-first eviction reaches them last in the moment before it is.
+/// newest, so eviction reaches them last in the moment before it is.
 ///
 /// Refused, nothing written, when open questions would then hold more than `MAX_PINNED_BYTES`.
-pub fn record_decisions(new: &[AssetRecord], keep: &[String]) -> Result<(), String> {
+/// `replacing`: the task ids this call re-asks. Their current questions' files are about to
+/// stop being held, so they don't count against the cap (a re-ask of six takes would otherwise
+/// be counted twice and refused).
+pub fn record_decisions(new: &[AssetRecord], keep: &[String], replacing: &[String]) -> Result<(), String> {
     if new.is_empty() && keep.is_empty() {
         return Ok(());
     }
-    let mut pinned = pins();
+    let pairs = pin_pairs();
+    let mut pinned: std::collections::HashSet<String> = pairs.iter().map(|(_, id)| id.clone()).collect();
     pinned.extend(new.iter().map(|r| r.asset_id.clone()));
     pinned.extend(keep.iter().cloned());
+    let mut counted: std::collections::HashSet<String> =
+        pairs.into_iter().filter(|(task, _)| !replacing.contains(task)).map(|(_, id)| id).collect();
+    counted.extend(keep.iter().cloned());
     let _guard = LOCK.lock().map_err(|_| "asset index lock poisoned".to_string())?;
     let mut records = load_unlocked();
-    let held: u64 = records.iter().filter(|r| r.available && pinned.contains(&r.asset_id)).map(|r| r.bytes).sum::<u64>()
+    let held: u64 = records.iter().filter(|r| r.available && counted.contains(&r.asset_id)).map(|r| r.bytes).sum::<u64>()
         + new.iter().map(|r| r.bytes).sum::<u64>();
     if held > MAX_PINNED_BYTES {
         return Err(format!(
@@ -520,29 +583,6 @@ pub fn record_decisions(new: &[AssetRecord], keep: &[String]) -> Result<(), Stri
     save_unlocked(&records)
 }
 
-/// Delete decision files a call recorded and then never asked with (the window refused it):
-/// records and blobs. Ids still on an open question are left alone.
-pub fn forget_decisions(ids: &[String]) {
-    if ids.is_empty() {
-        return;
-    }
-    let pinned = pins();
-    let Ok(_guard) = LOCK.lock() else { return };
-    let mut records = load_unlocked();
-    let before = records.len();
-    records.retain(|r| !(r.decision && ids.contains(&r.asset_id) && !pinned.contains(&r.asset_id)));
-    if records.len() == before {
-        return;
-    }
-    for id in ids.iter().filter(|id| !pinned.contains(*id)) {
-        if let Some(p) = blob_path(id) {
-            let _ = std::fs::remove_file(p);
-        }
-    }
-    if let Err(e) = save_unlocked(&records) {
-        log::warn!("[maiLink] could not drop unused decision files from the manifest: {e}");
-    }
-}
 
 /// Extension → MIME, because maiTerm has no `mime_guess` and this does not justify one.
 ///
@@ -662,21 +702,47 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn open_questions_cannot_hold_more_than_their_share_and_unused_copies_go() {
+    fn open_questions_cannot_hold_more_than_their_share() {
         let _serial = MANIFEST_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         // Over the cap: refused before anything is written, so later sends keep their room.
         let huge = decision_record("never-written".into(), "tab-cap-test", "big.mov", MAX_PINNED_BYTES + 1, None);
         let before = revision();
-        assert!(record_decisions(&[huge], &[]).unwrap_err().contains("kept for comparing"));
+        assert!(record_decisions(&[huge], &[], &[]).unwrap_err().contains("kept for comparing"));
         assert_eq!(revision(), before, "nothing written");
 
-        // A copy whose call the window refused is forgotten: record and blob.
-        let (id, blob) = new_blob().unwrap();
-        std::fs::write(&blob, b"x").unwrap();
-        record_decisions(&[decision_record(id.clone(), "tab-cap-test", "a.png", 1, None)], &[]).unwrap();
-        assert!(resolve(&id).is_some());
-        forget_decisions(std::slice::from_ref(&id));
-        assert!(resolve(&id).is_none() && !blob.exists());
+    }
+
+    #[test]
+    fn a_call_in_flight_holds_its_copies_until_it_is_answered() {
+        // Before the window saves the question nothing names these copies, and unclaimed
+        // decision files are evicted first. Two calls reusing one copy hold it twice.
+        let mut a = Held::default();
+        let mut b = Held::default();
+        a.add("held-test-1");
+        b.add("held-test-1");
+        assert!(pins().contains("held-test-1"));
+        drop(a);
+        assert!(pins().contains("held-test-1"), "still held by the other call");
+        drop(b);
+        assert!(!pins().contains("held-test-1"));
+    }
+
+    #[test]
+    fn an_unclaimed_decision_file_goes_before_anything_the_human_was_sent() {
+        // A decision copy no open question holds (answered, refused, replaced) is the cheapest
+        // thing to lose, even when it is newer than the sent file.
+        let mut sent = rec("sent", 1_000, MAX_STORE_BYTES - 10, true);
+        sent.decision = false;
+        let mut stale = rec("stale", 2_000, MAX_STORE_BYTES, true);
+        stale.decision = true;
+        let mut held = rec("held", 3_000, 1, true);
+        held.decision = true;
+        let mut records = vec![sent, stale, held];
+        let pinned: std::collections::HashSet<String> = ["held".to_string()].into();
+        evict(&mut records, &pinned);
+        assert!(records[0].available, "the sent file stays");
+        assert!(!records[1].available, "the unclaimed decision copy goes first");
+        assert!(records[2].available, "an open question's file stays");
     }
 
     #[test]

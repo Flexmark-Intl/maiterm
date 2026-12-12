@@ -998,7 +998,7 @@ mod tests {
         let _serial = assets::tests::MANIFEST_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let (id, blob) = assets::new_blob().unwrap();
         std::fs::write(&blob, b"take").unwrap();
-        assets::record_decisions(&[assets::decision_record(id.clone(), "tab-board-test", "take1.wav", 4, None)], &[]).unwrap();
+        assets::record_decisions(&[assets::decision_record(id.clone(), "tab-board-test", "take1.wav", 4, None)], &[], &[]).unwrap();
         let opt = |l: &str, f: Option<OptionFile>| BlockerOption { label: l.into(), detail: None, recommended: false, file: f };
         let mut b = TaskBlocker {
             kind: "decision".into(),

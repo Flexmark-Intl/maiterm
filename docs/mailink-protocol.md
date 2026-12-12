@@ -19,7 +19,7 @@
 >   transcript `asset` turn, never in `GET /assets`. They are copied when the agent asks (a file
 >   that can't be copied refuses the ask, so a card never has an option with a missing file), and
 >   **eviction leaves them alone while the question is open**; after it is answered or dismissed
->   they are evicted like any other file. `available` keeps its meaning.
+>   they are the first files evicted. `available` keeps its meaning.
 > - **Answering is unchanged** (`POST /tasks/{id}/answer` with `option` / `options`). The answer
 >   typed to the agent names each picked option's file path after its label.
 > - A 0.36 phone ignores both fields and answers by label, as before. Agents are told to put
