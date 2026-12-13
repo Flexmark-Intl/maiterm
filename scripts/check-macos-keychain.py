@@ -21,7 +21,7 @@ def check(signed, profile, leaf):
         problems.append(f"expected signed {APP_ID}={GROUP} and {TEAM_ID}={TEAM}")
     # With no explicit groups the application identifier is the default.
     # This probe deliberately does not share credentials with another app.
-    if signed.get(GROUPS, []) not in ([], [GROUP]):
+    if GROUPS in signed and signed[GROUPS] != [GROUP]:
         problems.append("unexpected signed Keychain access group")
     if not profile:
         return problems + ["missing Contents/embedded.provisionprofile"]
@@ -53,15 +53,26 @@ def audit(app):
     codesign = "/usr/bin/codesign"
     run(codesign, "--verify", "--strict", "-R=" + requirement, app)
     print(f"Verified Developer ID signature for {BUNDLE} under team {TEAM}", flush=True)
-    with tempfile.TemporaryDirectory() as tmp:
-        prefix = pathlib.Path(tmp) / "cert"
-        raw = run(codesign, "-d", "--entitlements", "-", "--xml", f"--extract-certificates={prefix}", app)
-        leaf = (prefix.parent / "cert0").read_bytes()
     path = app / "Contents/embedded.provisionprofile"
     # Profile metadata is a diagnostic. macOS validates the actual entitlement
     # grant at launch, including the authoritative DER representation.
     profile = plistlib.loads(run("/usr/bin/security", "cms", "-D", "-i", path)) if path.is_file() else None
-    return check(plistlib.loads(raw) if raw else {}, profile, leaf)
+    info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    executable = app / "Contents/MacOS" / info["CFBundleExecutable"]
+    arches = run("/usr/bin/lipo", "-archs", executable).decode().split()
+    if not arches:
+        return ["no executable architectures found"]
+    # Verification defaults to all slices, but display defaults to just one.
+    problems = []
+    for arch in arches:
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = pathlib.Path(tmp) / "cert"
+            raw = run(codesign, "-d", "--architecture", arch, "--entitlements", "-", "--xml",
+                      f"--extract-certificates={prefix}", app)
+            leaf = (prefix.parent / "cert0").read_bytes()
+        issues = check(plistlib.loads(raw) if raw else {}, profile, leaf)
+        problems.extend(f"{arch}: {issue}" for issue in issues)
+    return problems
 
 
 def self_test():
@@ -73,7 +84,7 @@ def self_test():
     assert not check({**signed, GROUPS: [GROUP]}, profile, b"test")
     assert check(signed, None, b"test")
     assert check(signed, profile, b"other")
-    for change in [{APP_ID: TEAM + ".other"}, {TEAM_ID: "OTHER"}, {GROUPS: ["shared"]}]:
+    for change in [{APP_ID: TEAM + ".other"}, {TEAM_ID: "OTHER"}, {GROUPS: []}, {GROUPS: ["shared"]}]:
         assert check({**signed, **change}, profile, b"test")
     for change in [dict(Platform=["iOS"]), dict(ProvisionsAllDevices=False), dict(TeamIdentifier=["OTHER"]),
                    dict(ExpirationDate=datetime.datetime(2000, 1, 1)), dict(Entitlements={})]:
@@ -91,6 +102,6 @@ if __name__ == "__main__":
             sys.exit(f"Unable to verify bundle or profile ({exc})")
         if issues:
             sys.exit("\n".join(issues))
-        print(f"Expected private group {GROUP}. Verify access in a disposable login.")
+        print(f"Expected private group {GROUP}. Verify access in an authorized test login.")
     else:
         sys.exit("usage: check-macos-keychain.py path/to/maiTerm.app | --self-test")

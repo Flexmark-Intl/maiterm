@@ -74,8 +74,9 @@ if args == ["self-test"] {
 require(args.count == 2 && ["seed", "verify", "wait-lock", "clean"].contains(args[0]),
         "expected self-test or MODE UUID")
 guard let run = UUID(uuidString: args[1]) else { exit(2) }
-require(ProcessInfo.processInfo.environment["MAITERM_DISPOSABLE_LOGIN"] == NSUserName(),
-        "only run in a disposable macOS test login")
+let approved = ProcessInfo.processInfo.environment["MAITERM_KEYCHAIN_PROBE_RUN"]
+require(approved.flatMap(UUID.init(uuidString:)) == run,
+        "authorize this synthetic run by UUID")
 require(Bundle.main.bundleIdentifier == "com.aiterm.app" &&
         FileManager.default.fileExists(atPath: Bundle.main.bundlePath + "/Contents/embedded.provisionprofile"),
         "provisioned probe bundle required")
@@ -137,12 +138,20 @@ if args[0] == "clean" {
 } else {
     for i in 0..<count { require(read(i) == .verified, "read \(i)") }
     if args[0] == "wait-lock" {
-        print("Lock the disposable session now. Waiting up to 120 seconds for access to stop.")
-        let deadline = ProcessInfo.processInfo.systemUptime + 120
-        while read(0) == .verified && ProcessInfo.processInfo.systemUptime < deadline {
+        print("Lock the test session now. Waiting up to 120 seconds for access to stop.")
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(120))
+        while true {
+            let state = read(0)
+            require(clock.now < deadline, "timed out waiting for locked access")
+            if state == .locked { break }
+            require(state == .verified, "record disappeared before lock")
             Thread.sleep(forTimeInterval: 0.5)
         }
-        for i in 0..<count { require(read(i) == .locked, "expected interaction denied for \(i)") }
+        for i in 1..<count {
+            require(read(i) == .locked, "expected interaction denied for \(i)")
+            require(clock.now < deadline, "timed out checking locked access")
+        }
     }
 }
 print("Build \(build) \(args[0]) passed for \(count) synthetic records")

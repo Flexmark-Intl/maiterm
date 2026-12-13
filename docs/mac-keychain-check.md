@@ -1,11 +1,14 @@
 # macOS Data Protection Keychain verification
 
-**2026-12-13 · Awaiting the macOS Developer ID profile and a disposable test login.**
+**2026-12-13 · Signing verified. Unlocked runtime checks pending.**
 The installed maiTerm 3.25.0 passed strict signature verification for Flexmark
 International LLC (`DZW3HRLJUU`) and `com.aiterm.app`. It had no embedded profile
 or signed application identifier. The six Flexmark profiles found in the local
-profile directories covered mobile platforms only. Leave production on the
-existing backend until the signed test passes.
+profile directories covered mobile platforms only. Flexmark now has the
+explicit App ID `com.aiterm.app` and a **maiTerm Developer ID** macOS profile
+expiring 2044-12-08. Its certificate matches the installed app's signing leaf.
+The profile stays outside the repository. Leave production on the existing
+backend until the signed test passes.
 
 Apple's [TN3137](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains)
 explains why the protected store follows the macOS login and the app's
@@ -26,10 +29,18 @@ macOS checks the actual grant at launch, as described in
 
 Two different Swift binaries compiled on Apple silicon. Both passed offline
 classification of 11 synthetic responses, including incorrect access groups,
-cloud sync, wrong values, locked, missing and unentitled results. No live
-Keychain records were accessed. Signed restart, upgrade, lock and prompt
-behavior are **unverified**. The fixture tests Apple's SecItem API directly.
-Repeat with the Rust adapter before rollout.
+cloud sync, wrong values, locked, missing and unentitled results. A simulated
+universal bundle with a missing Intel app identifier failed the per-slice check.
+
+## Signed results
+
+On macOS 27.2.1 arm64 both temporary app bundles passed strict Developer ID
+signature checks, certificate and profile matching, entitlement checks and
+launch. With the console confirmed locked, the first device-only synthetic
+insert returned `errSecInteractionNotAllowed` (-25308) before any item was
+created. This verifies locked write refusal only. Successful reads, restart,
+upgrade, locked reads, recovery and cleanup are pending. The fixture exercises
+Apple's SecItem API directly. Repeat with the Rust adapter before rollout.
 
 ```sh
 python3 scripts/check-macos-keychain.py --self-test
@@ -39,7 +50,7 @@ python3 scripts/check-macos-keychain.py /Applications/maiTerm.app
 ## Build two disposable fixtures
 
 Run from the repo root using Bash. Keep the fixtures outside the installed
-app. Only the self-test mode is suitable for a normal login.
+app. The self-test mode makes no Keychain calls.
 
 ```bash
 set -e
@@ -62,7 +73,7 @@ for variant in A B; do
 done
 ```
 
-## Signed test still required
+## Sign and run the probe
 
 On the signing Mac, set `PROFILE` to a Flexmark **macOS Developer ID** profile
 covering this app and signing certificate. Keep the signing identity on that
@@ -82,28 +93,36 @@ for app in "$work/A.app" "$work/B.app"; do
 done
 ```
 
-In a **disposable graphical macOS login only**, set `work` to the directory
-holding the bundles and explicitly set `MAITERM_DISPOSABLE_LOGIN` to the
-disposable account's short name. This is an operator confirmation. It does
-not create isolation. Use a fresh UUID and retain it for cleanup.
+Use a disposable graphical macOS login or one whose owner explicitly approved
+this synthetic check. Set `work` to the directory holding the bundles. The
+probe only addresses `org.maiterm.synthetic.protected.<UUID>` with accounts
+`synthetic-0` through `synthetic-10`. The UUID confirmation prevents
+unintended runs. It does not isolate the login. Retain the UUID for cleanup.
 
 ```bash
 set -e
 run=$(uuidgen)
+export MAITERM_KEYCHAIN_PROBE_RUN="$run"
 echo "$run"
 "$work/A.app/Contents/MacOS/Probe" seed "$run"
 "$work/A.app/Contents/MacOS/Probe" verify "$run"
 "$work/B.app/Contents/MacOS/Probe" verify "$run"
 "$work/B.app/Contents/MacOS/Probe" wait-lock "$run"
-# After unlocking
+```
+
+Unlock the test session. Once the previous test has reported success,
+run the following commands separately in the same shell.
+
+```bash
 "$work/B.app/Contents/MacOS/Probe" verify "$run"
 "$work/B.app/Contents/MacOS/Probe" clean "$run"
+unset MAITERM_KEYCHAIN_PROBE_RUN
 ```
 
 Record OS version, each command result and any prompts. Creation omits the
 group. Reads require the private group, device-only unlocked access, disabled
 sync and the exact synthetic value for every record. Each invocation starts a
-fresh process. Lock the disposable session when prompted by `wait-lock` and
+fresh process. Have the operator lock the session when prompted by `wait-lock` and
 let it observe access denial before unlocking. The test requires
 `errSecInteractionNotAllowed` on all 11 reads. Record a timeout or a different
 status as a failed check and investigate before proceeding. If a step fails,
