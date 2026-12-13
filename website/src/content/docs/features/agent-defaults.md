@@ -16,18 +16,20 @@ There's a part per agent, headed with the file it edits. A part whose agent isn'
 | Agent | File | Settings |
 |-------|------|----------|
 | **Claude Code** | `~/.claude/settings.json` | **Advisor**, **Default model**, **Effort** (one row per model, since Claude keeps effort per model), **Compaction window**, **Keep transcripts (days)** |
-| **Codex** | `~/.codex/config.toml` | **Default model**, **Reasoning effort**, **Approvals reviewer**, **Screen** |
+| **Codex** | `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`) | **Default model**, **Reasoning effort**, **Approvals reviewer**, **Screen** |
 | **Antigravity** | `~/.gemini/antigravity-cli/settings.json` | **Agent mode**, **Thinking**, **Messages sent while it works** |
 
 Every control has **Agent's default**, which removes the setting from the file rather than writing today's default, so when the agent's own default changes, you get the new one. maiTerm touches only the keys this section offers; everything else in the file is kept, and a Codex `config.toml` keeps its layout and comments. Antigravity's model and effort aren't kept in its settings file, so they aren't offered.
 
 Codex's **Screen** is **Scrollback** or **Fullscreen** (`[tui] fullscreen_transcript`). Fullscreen, Codex's default, takes over the whole terminal on the alternate screen, so nothing of the conversation reaches the terminal's own history: you can't scroll back through it, search it or keep it across a restart. **Scrollback** runs Codex inline, so its conversation stays in the tab's history like any other output.
 
+<a id="codex-screen"></a>Where nothing sets Codex's screen, maiTerm sets **Scrollback**, once per Codex config file, while the Codex integration and this section are on. It ticks the row, so your SSH hosts get it too. A Scrollback you had already chosen is ticked the same way; a Fullscreen you had chosen is left alone, and once it's applied an untick or a change sticks.
+
 With your own `CLAUDE_CONFIG_DIR` and no [managed accounts](/features/accounts/), the Claude part edits the `settings.json` your tabs actually read. With managed accounts, one file reaches every account.
 
 ## Only what you tick
 
-maiTerm changes **only the settings you tick**. Each row has a tick; unticked, its control is read-only and maiTerm never changes that setting, here or on a host. Ticking records what the file holds now and writes nothing. The two defaults maiTerm sets itself where nothing is set, the [advisor](#the-advisor) and the [compaction window](#compaction-window-the-whole-1m), tick their own rows. **maiTerm sets the ticked settings**, at the top, turns the whole section off without forgetting your ticks.
+maiTerm changes **only the settings you tick**. Each row has a tick; unticked, its control is read-only and maiTerm never changes that setting, here or on a host. Ticking records what the file holds now and writes nothing. The defaults maiTerm sets itself where nothing is set, the [advisor](#the-advisor), the [compaction window](#compaction-window-the-whole-1m) and Codex's [Scrollback](#codex-screen), tick their own rows. **maiTerm sets the ticked settings**, at the top, turns the whole section off without forgetting your ticks.
 
 The section reads each file every time you open it, so a value you change with the agent's own `/config` shows here. If it differs from what maiTerm has recorded for your hosts, the row says so and offers to **give hosts this machine's** value.
 

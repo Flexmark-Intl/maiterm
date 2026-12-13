@@ -27,7 +27,7 @@ maiTerm's terminal does its heavy lifting in Rust: alacritty_terminal handles VT
 
 ## Composer Dock
 
-A terminal gives you one line to type on — which is miserable for composing a long, careful prompt for a coding agent. The composer dock fixes that: a free-form, auto-growing text area docked below the terminal where Enter inserts newlines and `Cmd+Enter` sends. Press `Esc` to hop back to the terminal, `Cmd+Shift+C` to toggle the dock.
+A terminal gives you one line to type on — which is miserable for composing a long, careful prompt for a coding agent. The composer dock fixes that: a free-form, auto-growing text area docked below the terminal where Enter inserts newlines and `Cmd+Enter` sends. Press `Esc` to hop back to the terminal, `Cmd+Shift+C` to toggle the dock. The dock takes one line's height under the terminal; as your prompt grows past that, the extra lines and any attachments float up over the terminal instead of shrinking it, so the agent's screen isn't resized and repainted while you write.
 
 Sending is smarter than a paste. The composer checks what the foreground app actually supports: when it speaks bracketed paste (Claude Code, Codex, zsh, modern readline), your multi-line text arrives as a single submission with the line breaks intact; for older shells it falls back to sending line by line. Either way, what you wrote is what gets run.
 

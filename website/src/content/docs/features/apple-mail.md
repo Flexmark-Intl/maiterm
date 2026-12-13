@@ -13,7 +13,7 @@ It's **read-only**. Agents can never send, reply, move, flag or delete anything,
 
 **Preferences → Mail → Let agents read Apple Mail** is off until you turn it on, and only you can: no agent can switch it on for itself.
 
-- **Full Disk Access.** macOS keeps Mail's files private, so maiTerm itself needs Full Disk Access, whatever the agent's own shell has. The section says when it's missing, with **Open Privacy Settings** to get there and **Check again** for when you're back.
+- **Full Disk Access.** macOS keeps Mail's files private, so maiTerm itself needs Full Disk Access, whatever the agent's own shell has. The section says when it's missing, with **Open Privacy Settings** to get there and **Check again** for when you're back. maiTerm is signed by Flexmark International LLC from v3.25.0, and macOS ties this permission to the signer, so after updating from an earlier version you may need to turn it on again.
 - **Accounts agents may read.** Every Mail account is listed with its message count, and none is readable until you tick it. An account you add to Mail later isn't readable until you tick it too.
 
 An agent that was already running when you switched Mail on sees the tools after its tab reloads.

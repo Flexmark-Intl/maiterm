@@ -44,7 +44,7 @@ Each server shows its state — **Connected** with a tool count, **Needs a sign-
 
 - **Sign in** / **Sign in again**, or **Replace token**.
 - **Refresh** reads the tool list again; **Tools** shows it.
-- **Workspaces** limits the server to the workspaces you tick. None ticked means every workspace. An agent in any other workspace sees the server with no tools.
+- **Workspaces** limits the server to the workspaces you tick, from a grid you can narrow with **Filter workspaces…**. With more than one window open, workspaces are grouped by window, and two with the same name are told apart by their window's name. None ticked means every workspace. An agent in any other workspace sees the server with no tools.
 - A switch to turn it off without removing it.
 - **Move to maiTerm**, when the same server is also installed directly in an agent (see below).
 - **Remove**. Agents stop seeing it in new sessions and maiTerm forgets the sign-in. The service itself isn't told, so revoke maiTerm's access there too if you want it gone.

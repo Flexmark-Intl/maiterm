@@ -65,6 +65,10 @@ Moving the task out of Blocked by any other route — a drag on the board, **Set
 
 When an agent asks which of several changes to make, the options come as checkboxes, with the ones it recommends already ticked, and one **Send** answers them all. The agent is told which options you chose and which you didn't, so leaving one unticked is an answer too. A question has to be a question: one that lists its own choices in its text — *(a) … (b) …* — or runs past 200 characters is refused, and the agent is told to put the choices in the options and the background in the context, where you can read them.
 
+### Choosing between files
+
+When the choice is between files — logo variants, mixes of a song, takes of a video — each option can carry the file itself (and, for audio or video, a moment to start from). maiTerm copies the files when the question is asked, from an SSH host too, so the agent rewriting them afterwards can't change what you're comparing; a file it can't copy, or one over 1 GB, refuses the question and the agent is told which file and why. On the desktop each option names its file. In [maiLink](/features/mailink/), images sit side by side and audio or video plays on one timeline you can switch between, each take starting at the same moment. Your answer tells the agent which file you picked, by its path.
+
 ### Run
 
 When a card for something only you can do carries a command, **Run** runs it for you. A one-line `! …` command for a Claude Code agent is typed into the agent's own tab, where Claude Code runs it as a shell command and the agent sees the output, so the question closes. A busy agent doesn't stop it: Claude Code queues the line and runs it when its turn ends. It's refused rather than held while a dialog is open in its tab, or while you have a draft there or are typing in it. Anything else opens a new tab beside the agent, in its folder and on its SSH host if it has one, where a `sudo` can ask for your password; press **I've done it** once it has finished. A second **Run** of the same question within 30 seconds, while its tab is still open, is refused, so a retried tap doesn't run the command twice.
@@ -236,7 +240,7 @@ When *you* delete a row, the owning agent is told — otherwise it would restate
 
 Every agent tab is told about the list when its session starts, resumes, forks or compacts — including *if you already have a task or todo list for this project, move it here*. That clause matters because resume, fork and compaction are exactly when an agent is mid-project holding a live list: without it, adoption would wait for the agent's next multi-step job and everything already in flight would stay invisible. Finished items are left behind rather than migrated, so a fresh board doesn't fill with history.
 
-For Claude Code and Antigravity there's a second, free route while [Overlord](/features/overlord/) is on: maiTerm reads the runtime's own checklist (Claude Code's task list, Antigravity's plan steps) one-way and mirrors it in, marked as imported. A tab that never learns the tools still shows up. Nothing is ever written back, and an imported row is never allowed to overwrite work you or an agent edited directly.
+For Claude Code, Codex and Antigravity there's a second, free route while [Overlord](/features/overlord/) is on: maiTerm reads the runtime's own checklist (Claude Code's task list, Codex's plan, Antigravity's plan steps) one-way and mirrors it in, marked as imported. A tab that never learns the tools still shows up. Nothing is ever written back, and an imported row is never allowed to overwrite work you or an agent edited directly.
 
 ## Archiving carries the work with the tab
 

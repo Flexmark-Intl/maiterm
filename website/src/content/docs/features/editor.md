@@ -20,6 +20,7 @@ maiTerm includes a full-featured code editor built on CodeMirror 6, living along
 - **Close protection** — inline confirm for unsaved changes
 - **File watching** — editor tabs detect external changes on both local files (fs events) and remote files over SSH (stat polling). Clean buffers auto-reload; dirty buffers show a conflict banner with Reload, Overwrite, Dismiss, or Merge
 - **Merge conflicts** — when a file changes while you have unsaved edits, open an inline MergeView to reconcile: disk content on the left (read-only), your edits on the right (editable). Apply puts the merged result back without saving
+- **Markdown preview** — a Markdown file's **Preview markdown** button (the eye) shows it rendered, with its relative images; it re-renders by itself when the file changes on disk, and keeps your place when images reload
 - **Copy path** — right-click an editor tab for **Copy Full Path** (the local path, or the real remote path for SSH files). SSH files also offer **Copy Local Copy Path** — see [Remote Files](#remote-files)
 
 ## Quick Open
