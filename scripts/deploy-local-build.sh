@@ -11,7 +11,8 @@
 # relaunch, and it can read the log below to confirm the outcome.
 #
 # USAGE (returns immediately after detaching):
-#   scripts/deploy-local-build.sh [SRC_APP]
+#   scripts/deploy-local-build.sh [--no-relaunch] [SRC_APP]
+#     --no-relaunch  install only; the running maiTerm keeps going, the next launch is new
 #     SRC_APP  path to the newly-built .app
 #              (default: src-tauri/target/release/bundle/macos/maiTerm.app)
 #
@@ -34,6 +35,14 @@ if [[ "${1:-}" == "$DETACH_FLAG" ]]; then
   DETACHED=1; shift
 else
   DETACHED=0
+fi
+
+# --no-relaunch: install the new bundle but leave the running maiTerm alone, so the next
+# time it is launched it is the new build. Runs synchronously: nothing quits, so there
+# is nothing to detach from.
+NO_RELAUNCH=0
+if [[ "${1:-}" == "--no-relaunch" ]]; then
+  NO_RELAUNCH=1; shift
 fi
 
 SRC="${1:-$REPO/src-tauri/target/release/bundle/macos/$APP_NAME.app}"
@@ -99,6 +108,35 @@ if [[ "$DETACHED" != "1" ]]; then
       exit 1
     fi
   fi
+  if (( NO_RELAUNCH )); then
+    # The running maiTerm keeps executing from its bundle's files whatever their path, so
+    # the old bundle is MOVED aside (same volume: a rename, the inodes the process holds
+    # stay put) rather than deleted, and kept until no process runs from it: anything it
+    # opens by path later (a resource, its own binary) must still be there.
+    PARK="$HOME/Library/Caches/$(basename "$(dirname "$LOG")")/parked-apps"
+    mkdir -p "$PARK"
+    for old in "$PARK"/*.app; do
+      [[ -d "$old" ]] || continue
+      if ! lsof -t "$old/Contents/MacOS/$PROC_NAME" >/dev/null 2>&1; then rm -rf "$old"; fi
+    done
+    STAGE="$DEST.new.$$"
+    rm -rf "$STAGE"
+    ditto "$SRC" "$STAGE" || { rm -rf "$STAGE"; echo "ERROR: copy failed, nothing installed" >&2; exit 1; }
+    if ! codesign --verify --strict "$STAGE" >/dev/null 2>&1; then
+      rm -rf "$STAGE"; echo "ERROR: staged copy fails signature check, nothing installed" >&2; exit 1
+    fi
+    if [[ -d "$DEST" ]]; then
+      mv "$DEST" "$PARK/$APP_NAME-$(date +%Y%m%d-%H%M%S).app"
+    fi
+    mv "$STAGE" "$DEST"
+    xattr -dr com.apple.quarantine "$DEST" >/dev/null 2>&1 || true
+    LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    [[ -x "$LSREGISTER" ]] && "$LSREGISTER" -f "$DEST" >/dev/null 2>&1 || true
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] installed $SRC -> $DEST without relaunching (old bundle parked in $PARK)" | tee -a "$LOG"
+    echo "The running maiTerm is unchanged; the next launch runs the new build."
+    exit 0
+  fi
+
   # Detach synchronously via fork + POSIX::setsid() + pipe ack before the parent exits:
   # - `fork()` guarantees the child is not a process group leader, so `setsid()` never fails EPERM;
   # - the parent waits on the pipe until AFTER `setsid()`, `SIGHUP=IGNORE`, and stdio redirects
