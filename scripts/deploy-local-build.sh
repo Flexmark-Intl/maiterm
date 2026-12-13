@@ -50,6 +50,28 @@ DEST="/Applications/$APP_NAME.app"
 LOG="$HOME/Library/Logs/com.aiterm.app/maiterm-deploy.log"
 mkdir -p "$(dirname "$LOG")"
 
+# Serialize both writers even across checkouts. The parent directory stays
+# put across the swap. Keep its descriptor open until launch/rollback ends.
+lock_install() {
+  exec 9<"$(dirname "$DEST")"
+  perl -MFcntl=:flock -e 'flock(STDIN, LOCK_EX | LOCK_NB)
+    or die "Cannot lock install directory (another deploy running?): $!\n"' <&9
+}
+
+promote_stage() {
+  local previous="$1"
+  if [[ -d "$DEST" ]]; then
+    mv "$DEST" "$previous"
+  fi
+  if ! mv "$STAGE" "$DEST"; then
+    echo "ERROR: could not install $STAGE" >&2
+    if [[ ! -e "$DEST" && -d "$previous" ]]; then
+      mv "$previous" "$DEST"
+    fi
+    exit 1
+  fi
+}
+
 # ---- self-detach: the swap must outlive the maiTerm PTY that launched it ----
 if [[ "$DETACHED" != "1" ]]; then
   # Validate synchronously so the caller sees a bad/missing build immediately.
@@ -109,6 +131,7 @@ if [[ "$DETACHED" != "1" ]]; then
     fi
   fi
   if (( NO_RELAUNCH )); then
+    lock_install
     # The running maiTerm keeps executing from its bundle's files whatever their path, so
     # the old bundle is MOVED aside (same volume: a rename, the inodes the process holds
     # stay put) rather than deleted, and kept until no process runs from it: anything it
@@ -125,10 +148,9 @@ if [[ "$DETACHED" != "1" ]]; then
     if ! codesign --verify --strict "$STAGE" >/dev/null 2>&1; then
       rm -rf "$STAGE"; echo "ERROR: staged copy fails signature check, nothing installed" >&2; exit 1
     fi
-    if [[ -d "$DEST" ]]; then
-      mv "$DEST" "$PARK/$APP_NAME-$(date +%Y%m%d-%H%M%S).app"
-    fi
-    mv "$STAGE" "$DEST"
+    parked="$PARK/$APP_NAME-$(date +%Y%m%d-%H%M%S)-$$.app"
+    while [[ -e "$parked" || -L "$parked" ]]; do parked="${parked%.app}-$RANDOM.app"; done
+    promote_stage "$parked"
     xattr -dr com.apple.quarantine "$DEST" >/dev/null 2>&1 || true
     LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
     [[ -x "$LSREGISTER" ]] && "$LSREGISTER" -f "$DEST" >/dev/null 2>&1 || true
@@ -173,6 +195,7 @@ if [[ "$DETACHED" != "1" ]]; then
 fi
 
 # ---- detached body ----
+lock_install
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 log "=== maiTerm deploy: $SRC -> $DEST ==="
 
@@ -243,10 +266,7 @@ sleep 3
 log "swapping in (keep a .bak until launch succeeds)…"
 BACKUP="$DEST.bak"
 rm -rf "$BACKUP"
-if [[ -d "$DEST" ]]; then
-  mv "$DEST" "$BACKUP"
-fi
-mv "$STAGE" "$DEST"
+promote_stage "$BACKUP"
 
 log "clearing quarantine (local build; belt-and-suspenders)…"
 xattr -dr com.apple.quarantine "$DEST" >/dev/null 2>&1 || true
@@ -264,7 +284,7 @@ LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchS
 log "launching…"
 LAUNCHED=0
 for attempt in 1 2 3 4 5; do
-  if open "$DEST"; then LAUNCHED=1; break; fi
+  if open "$DEST" 9<&-; then LAUNCHED=1; break; fi
   log "  launch attempt $attempt failed — retrying in 3s"
   sleep 3
 done
@@ -276,6 +296,6 @@ else
   log "ERROR: launch failed after 5 attempts — restoring backup"
   rm -rf "$DEST"
   [[ -d "$BACKUP" ]] && mv "$BACKUP" "$DEST"
-  open "$DEST" >/dev/null 2>&1 || true
+  open "$DEST" 9<&- >/dev/null 2>&1 || true
   log "=== restored previous build ==="
 fi
