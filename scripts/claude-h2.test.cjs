@@ -150,3 +150,40 @@ test('tab isolation, approvals, cancelled SSE, dropped calls and reconnect', { t
   assert.equal((await request(client, '/mcp/x/test', 'DELETE')).statusCode, 204);
   assert.equal(calls, 4);
 });
+
+test('tunnel loss midway through an event aborts the response', { timeout: 5000 }, async t => {
+  let tunnel;
+  const f = await fixture(t, true, (req, res) => {
+    if (req.url === '/sse') {
+      tunnel = req.stream.session;
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: {"partial":');
+    } else {
+      res.end('reconnected');
+    }
+  });
+  const client = await f.client('tab');
+  const response = await request(client, '/sse');
+  await once(response, 'data');
+  const completion = read(response);
+  tunnel.destroy();
+  await assert.rejects(completion);
+  assert.equal(response.complete, false);
+  assert.equal(await read(await request(client, '/hooks/inbox')), 'reconnected');
+});
+
+test('an early rejection completes while a chunked upload is still open', { timeout: 3000 }, async t => {
+  const f = await fixture(t, true, (req, res) => {
+    req.once('data', () => res.writeHead(413).end('too big'));
+  });
+  const { port } = await f.client('tab');
+  const req = http.request({
+    host: '127.0.0.1', port, path: '/hooks', method: 'POST',
+    headers: { [auth]: 'fixture' },
+  });
+  t.after(() => req.destroy());
+  req.write('partial upload');
+  const [res] = await once(req, 'response');
+  assert.equal(res.statusCode, 413);
+  assert.equal(await read(res), 'too big');
+});

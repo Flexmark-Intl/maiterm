@@ -58,9 +58,10 @@ function relay(port, auth, tab) {
       if (res.headersSent) res.destroy();
       else res.writeHead(502).end();
     }
-    let stream;
+    let session, stream;
     try {
-      stream = connect().request(out, { endStream: false });
+      session = connect();
+      stream = session.request(out, { endStream: false });
     } catch {
       return failed();
     }
@@ -75,7 +76,13 @@ function relay(port, auth, tab) {
       if (res.destroyed || res.writableEnded) return;
       res.writeHead(status, fields);
       res.flushHeaders();
-      stream.pipe(res);
+      // Complete the response independently of the upload (e.g. early 413).
+      // Tunnel loss can also emit readable 'end', even with rstCode zero.
+      stream.once('end', () => {
+        if (session.destroyed || stream.rstCode) failed();
+        else if (!res.destroyed && !res.writableEnded) res.end();
+      });
+      stream.pipe(res, { end: false });
     });
     req.pipe(stream);
   });

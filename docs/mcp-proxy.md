@@ -289,7 +289,7 @@ at the simulated forward. No load was sent to nova2.
 | 20 simulated clients, subscriptions and inbox polls | 260 | 20 |
 | Same clients plus 11 simultaneous calls each | 480 | 20 |
 | Same clients plus 12 simultaneous requests each | 500 | 20 |
-| 8 Claude 2.1.346 processes, peak during simultaneous resume, two runs | 131–146 | 8 |
+| 8 Claude 2.1.346 processes, peak during simultaneous resume, four runs | 131–146 | 8 |
 
 Run `node --test scripts/claude-h2.test.cjs` for the first three rows. The
 last synthetic wave deliberately overlaps all requests to reach 25 per
