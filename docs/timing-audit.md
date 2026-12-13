@@ -490,7 +490,7 @@ when the machine is slow.
 | `commands/ssh_tunnel.rs:105` | prod | `cm_master_alive`: `ssh -O check` under a 3 s timeout; a timeout reads as "master not alive" | C |  |
 | `commands/ssh_tunnel.rs:225` | prod | A dropped-tunnel breadcrumb is honoured only while < 30 min old (RECLAIM_BREADCRUMB_TTL) | C — TTL on `Instant`; not injected, tests backdate (see 1830) |  |
 | `commands/ssh_tunnel.rs:341` | prod | `ssh_capture` kills its ssh after `secs` (10 s from callers) → None | D |  |
-| `commands/ssh_tunnel.rs:421` | prod | `tend_tunnel` re-asks the master every 20 s to forward owed remote ports until all bound or the tunnel pid is gone | C — retry interval; tunnel death could be an event; no tests |  |
+| `commands/ssh_tunnel.rs` | prod | `tend_tunnel` retries owed ports via the master after 20, 40, 80 and 160 s, then every 300 s until bound or the master exits | C — bounded retry interval covered by a scheduling test |  |
 | `commands/ssh_tunnel.rs:766` | prod | Reclaim backoff sleeps 2, 5, 10 s (RECLAIM_BACKOFF_SECS) before re-asking for the lost remote port, hoping the remote sshd has reaped the dropped session, then walks to another port | C — retry backoff; `port_attempt_plan` is unit-tested without sleeping, the sleeps are not injectable | ⚠ sleep-and-hope in prod: an sshd that reaps later than ~17 s moves the port and strands every agent on the host |
 | `commands/ssh_tunnel.rs:1396` | prod | SSH setup script bounded at 30 s → "SSH setup timed out" | D — child not `kill_on_drop`; a timeout leaks the ssh |  |
 | `commands/ssh_tunnel.rs:1451` | prod | `probe_ssh_host` gives ssh 25 s to log in and run `true`; a timeout answers "not reachable" | D |  |

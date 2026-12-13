@@ -114,3 +114,36 @@ export function quoteWord(w: string): string {
 export function joinWords(words: readonly string[]): string {
   return words.map(quoteWord).join(' ');
 }
+
+/** Reverse-forward identity for cleaned args. Twin of ssh_words::bridge_key.
+ * Never use this as the argv for an interactive connection. */
+export function sshBridgeKey(args: string): string {
+  const spans = parseWordSpans(args);
+  if (!spans) return args.trim();
+  const words = spans.map(w => w.value);
+  const out: string[] = [];
+  let dest = false;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (w === '--' || (dest && (!w.startsWith('-') || w === '-'))) {
+      out.push(...words.slice(i));
+      break;
+    }
+    if (!w.startsWith('-') || w === '-') {
+      out.push(w);
+      dest = true;
+      continue;
+    }
+    const flags = w.slice(1);
+    const arg = flags.search(/[bceilmopBDEFIJLOPQRSwW]/);
+    const kept = (arg < 0 ? flags : flags.slice(0, arg)).replace(/[xCtT]/g, '');
+    if (arg < 0) {
+      if (kept) out.push('-' + kept);
+    } else {
+      out.push('-' + kept + flags[arg]);
+      if (arg + 1 < flags.length) out.push(flags.slice(arg + 1));
+      else if (i + 1 < words.length) out.push(words[++i]);
+    }
+  }
+  return joinWords(out);
+}

@@ -1043,7 +1043,23 @@ priming/configuration work described in the review.
 
 **Port allocation:** `ssh -v -R 0:...` lets SSH pick a free remote port. The `-v` flag is required because ControlMaster mux clients print nothing without it. Port parsed from both stdout and stderr (direct connections use stderr, mux clients use stderr with `-v`). Uses `tokio::select!` to read both streams concurrently.
 
-**ControlMaster mux:** The tunnel is the **master of a maiTerm-owned socket** (`~/.maiterm/cm[-dev]/<host_key>.sock`, see `cm_socket_path` in `ssh_tunnel.rs`) — never of the user's `~/.ssh/master-*` namespace (a maiTerm connection owning the user's socket once broke their own `ssh <host>` when it died: "Session open refused by peer"). No `ControlPersist`, so the socket lives and dies with the tunnel process we track by pid; ssh unlinks it on master exit and `cleanup_cm_socket` covers kills/crashes, plus a stale-file sweep before each spawn (a leftover file makes `ControlMaster=yes` silently degrade to non-mux). Short-lived maiTerm clients — SSH transcript-mirror fetches (`mailink/mirror.rs`), future scp image sends — mux over it with `ControlMaster=no` for ~tens-of-ms re-auth-free commands, falling back to independent BatchMode connections when the socket is dead. Setup commands (`ssh_run_setup`) stay fully independent (`ControlPath=none`). Windows: no ControlMaster support — the tunnel runs as a plain independent connection.
+**Tunnel identity** uses `ssh_words::bridge_key` and its frontend twin `sshBridgeKey`.
+The cleaned SSH arguments remain available for launching each tab. Compression, X11-off
+and tty flags can vary between launch and foreground detection. Other options, argument
+values and their order stay in the key. Always use the same key for tunnel start, lookup,
+detach, reconnect, setup and socket selection. The destination-only port book predicts a
+port for a new connection. A live bridge takes precedence only on a matching route.
+
+**Forward diagnostics** appear in the app log under `SSH forward`. Correlate the app
+process ID (`instance`), SSH destination (`target`), route hash and master PID.
+`mode=login` starts a new tunnel process. `mode=reuse` joins the live forward.
+`mode=mux-old-port` asks that master for an additional listener via `ssh -O forward`.
+After an immediate attempt, unanswered old ports retry after 20, 40, 80 and 160 seconds,
+then every five minutes while the master lives. A failed start suppresses another full
+walk for three seconds. A reconnect round stops at the first failed tunnel setup if
+there is no live tunnel. A late process exit can only remove its own entry.
+
+**ControlMaster mux:** The tunnel is the **master of a maiTerm-owned socket** (`~/.maiterm/cm[-dev]/<app-pid>-<route-hash>.sock`, see `cm_socket_path` in `ssh_tunnel.rs`) — never of the user's `~/.ssh/master-*` namespace (a maiTerm connection owning the user's socket once broke their own `ssh <host>` when it died: "Session open refused by peer"). No `ControlPersist`, so the socket lives and dies with the tunnel process we track by pid; ssh unlinks it on master exit and `cleanup_cm_socket` covers kills/crashes, plus a stale-file sweep before each spawn (a leftover file makes `ControlMaster=yes` silently degrade to non-mux). Short-lived maiTerm clients — SSH transcript-mirror fetches (`mailink/mirror.rs`), future scp image sends — mux over it with `ControlMaster=no` for ~tens-of-ms re-auth-free commands, falling back to independent BatchMode connections when the socket is dead. Setup commands (`ssh_run_setup`) stay fully independent (`ControlPath=none`). Windows: no ControlMaster support — the tunnel runs as a plain independent connection.
 
 **Bridge status UI:** Reactive `$state` Map in `sshMcpBridge.svelte.ts` drives a bolt icon in TerminalTabs (green=connected, dim/fg-dim=pending, dim=failed). Failure dispatches an in-app notification via `notificationDispatch`.
 

@@ -388,6 +388,14 @@ pub fn same_host(a: &str, b: &str) -> bool {
     connect_args(a) == connect_args(b)
 }
 
+/// Match Files and other live tunnel consumers without changing the spelling
+/// of a saved watch approval. The frontend counterpart is sameSshHost.
+pub(crate) fn same_bridge(a: &str, b: &str) -> bool {
+    let key = |s: &str| crate::util::ssh_words::bridge_key(&connect_args(s));
+    let want = key(a);
+    !want.is_empty() && want == key(b)
+}
+
 /// ssh switches that change how a connection behaves, never where it goes or as whom: X11,
 /// compression, verbosity, tty, agent forwarding, no-command, background, GSSAPI.
 const INERT_SWITCHES: &str = "xXCvqTtYyAakKgNnfs";

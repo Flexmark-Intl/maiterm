@@ -26,6 +26,7 @@ describe('connectArgs', () => {
 
 describe('sameSshHost', () => {
   it('matches the place, a stored command and a live one for one host', () => {
+    expect(sameSshHost('ews@nova', 'ssh -x -C ews@nova')).toBe(true);
     expect(sameSshHost('ews@nova', 'ssh -t ews@nova')).toBe(true);
     expect(sameSshHost('-p 2222 ews@nova', 'ssh -t -p 2222 ews@nova')).toBe(true);
     // A split or restore of an ssh tab, as the process table shows it.

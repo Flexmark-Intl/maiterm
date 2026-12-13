@@ -38,6 +38,54 @@ pub fn split(s: &str) -> Vec<String> {
     parse(s).unwrap_or_else(|| s.split_whitespace().map(str::to_string).collect())
 }
 
+/// Identity for maiTerm's reverse forward, never a replacement for the actual argv.
+/// Ignore only X11-off, compression and tty switches. Preserve option order, repeated
+/// identities, jump routes and opaque arguments (including a literal "-C" after -i).
+/// The TypeScript twin is sshBridgeKey. Inputs are cleaned args without the program.
+pub fn bridge_key(args: &str) -> String {
+    let Some(words) = parse(args) else { return args.trim().to_string() };
+    let mut out = Vec::new();
+    let mut iter = words.iter();
+    let mut dest = false;
+    while let Some(word) = iter.next() {
+        if word == "--" {
+            out.push(word.clone());
+            out.extend(iter.cloned());
+            break;
+        }
+        let Some(flags) = word.strip_prefix('-').filter(|s| !s.is_empty()) else {
+            out.push(word.clone());
+            if dest {
+                out.extend(iter.cloned());
+                break;
+            }
+            dest = true;
+            continue;
+        };
+        let mut kept = String::from("-");
+        for (i, ch) in flags.char_indices() {
+            if crate::watch::SSH_ARG_FLAGS.contains(ch) {
+                kept.push(ch);
+                out.push(std::mem::take(&mut kept));
+                let rest = &flags[i + 1..];
+                if !rest.is_empty() {
+                    out.push(rest.to_string());
+                } else if let Some(value) = iter.next() {
+                    out.push(value.clone());
+                }
+                break;
+            }
+            if !"xCtT".contains(ch) {
+                kept.push(ch);
+            }
+        }
+        if kept.len() > 1 {
+            out.push(kept);
+        }
+    }
+    join(out)
+}
+
 /// Like `split`, keeping each word's byte span in `s` so kept words can preserve their quoting.
 pub fn split_spans(s: &str) -> Vec<WordSpan> {
     parse_spans(s).unwrap_or_else(|| {

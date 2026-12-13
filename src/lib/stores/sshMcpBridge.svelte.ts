@@ -12,7 +12,7 @@
 import { remoteCodexAlias } from '$lib/tauri/codexShell';
 import claudeRelay from '../../../src-tauri/resources/claude-h2.cjs?raw';
 import * as commands from '$lib/tauri/commands';
-import { splitWords } from '$lib/utils/shellWords';
+import { splitWords, sshBridgeKey } from '$lib/utils/shellWords';
 import { preferencesStore } from '$lib/stores/preferences.svelte';
 import { dispatch } from '$lib/stores/notificationDispatch';
 import { error as logError, info as logInfo } from '@tauri-apps/plugin-log';
@@ -108,10 +108,11 @@ function queueReconnect(tabId: string): void {
   // the correction on a tab that needs it.
   injectedEnvPort.delete(tabId);
   bridgeStates = new Map(bridgeStates.set(tabId, { ...st, remotePort: 0, status: 'reconnecting', error: undefined }));
-  let host = downHosts.get(st.hostKey);
+  const key = sshBridgeKey(st.hostKey);
+  let host = downHosts.get(key);
   if (!host) {
     host = { tabs: new Map(), attempt: 0, running: false };
-    downHosts.set(st.hostKey, host);
+    downHosts.set(key, host);
   }
   host.tabs.set(tabId, st.ptyId);
   // An exhausted entry (see the give-up branch) getting a fresh tunnel-down means some
@@ -119,7 +120,7 @@ function queueReconnect(tabId: string): void {
   // it earns a fresh budget rather than one attempt and an immediate give-up.
   if (host.attempt >= RECONNECT_DELAYS_MS.length) host.attempt = 0;
   // One timer per host: the tunnel-down events for its tabs arrive within milliseconds.
-  if (!host.timer && !host.running) scheduleHostReconnect(st.hostKey);
+  if (!host.timer && !host.running) scheduleHostReconnect(key);
 }
 
 function scheduleHostReconnect(hostKey: string, overrideDelayMs?: number): void {
@@ -166,7 +167,7 @@ async function attemptHostReconnect(hostKey: string): Promise<void> {
       const st = bridgeStates.get(tabId);
       // A tab whose state now names a different host has moved on; whatever bridged it
       // there owns it. Rebuilding it here would re-point it at the host it left.
-      if (!st || st.hostKey !== hostKey || st.status === 'connected') { host.tabs.delete(tabId); continue; }
+      if (!st || sshBridgeKey(st.hostKey) !== hostKey || st.status === 'connected') { host.tabs.delete(tabId); continue; }
       if (ptyId && !(await isRemoteShellForeground(ptyId))) {
         bridgeStates.delete(tabId);
         bridgeStates = new Map(bridgeStates);
@@ -188,10 +189,17 @@ async function attemptHostReconnect(hostKey: string): Promise<void> {
       first = false;
       // Re-check right before spending the connection: an earlier tab's await is a window
       // in which this one can be torn down or re-bridged elsewhere.
-      if (bridgeStates.get(tabId)?.hostKey !== hostKey) continue;
+      const args = bridgeStates.get(tabId)?.hostKey;
+      if (!args || sshBridgeKey(args) !== hostKey) continue;
       // freshSsh=false: we did not watch this shell connect, so nothing is typed into it —
       // the remote already carries its env, and on an agent tab a write would land in chat.
-      try { await enableBridge(tabId, hostKey, ptyId); } catch { /* recorded as 'failed' */ }
+      try { await enableBridge(tabId, args, ptyId); } catch { /* recorded as 'failed' */ }
+      // A failed tunnel is shared by the whole group. Wait for the next
+      // scheduled round instead of doing a full port walk per remaining tab.
+      // A failed setup on a live tunnel only affects this tab.
+      if (bridgeStates.get(tabId)?.status === 'failed' && !await commands.getSshTunnel(args).catch(() => null)) {
+        break;
+      }
     }
 
     // Count successes explicitly. Emptiness is NOT success: as each tab's ssh dies its
@@ -202,7 +210,7 @@ async function attemptHostReconnect(hostKey: string): Promise<void> {
     let connected = 0;
     for (const tabId of [...host.tabs.keys()]) {
       const s = bridgeStates.get(tabId);
-      if (!s || s.hostKey !== hostKey) { host.tabs.delete(tabId); continue; }
+      if (!s || sshBridgeKey(s.hostKey) !== hostKey) { host.tabs.delete(tabId); continue; }
       if (s.status === 'connected') { host.tabs.delete(tabId); connected += 1; }
     }
     if (host.tabs.size === 0) {
@@ -217,7 +225,7 @@ async function attemptHostReconnect(hostKey: string): Promise<void> {
       // show it as what it is rather than flashing red on every pass.
       for (const tabId of host.tabs.keys()) {
         const s = bridgeStates.get(tabId);
-        if (s && s.hostKey === hostKey) bridgeStates.set(tabId, { ...s, status: 'reconnecting' });
+        if (s && sshBridgeKey(s.hostKey) === hostKey) bridgeStates.set(tabId, { ...s, status: 'reconnecting' });
       }
       bridgeStates = new Map(bridgeStates);
       scheduleHostReconnect(hostKey);
@@ -285,7 +293,7 @@ function extractHostKey(sshArgs: string): string {
 function isSharedHost(hostKey: string, excludeTabId: string): boolean {
   for (const [id, state] of bridgeStates) {
     if (id === excludeTabId) continue;
-    if (state.hostKey === hostKey && state.status !== 'failed') return true;
+    if (sshBridgeKey(state.hostKey) === sshBridgeKey(hostKey) && state.status !== 'failed') return true;
   }
   return false;
 }
@@ -383,6 +391,15 @@ function proxyMergeLines(): string[] {
   ];
 }
 
+/** One original SSH command per live route, even across alternate spellings. */
+function connectedHosts(): string[] {
+  const hosts = new Map<string, string>();
+  for (const b of bridgeStates.values()) {
+    if (b.status === 'connected') hosts.set(sshBridgeKey(b.hostKey), b.hostKey);
+  }
+  return [...hosts.values()];
+}
+
 /**
  * Merge the current proxied servers into every host bridged now (`mcp-proxy-entries-changed`),
  * so a server added or switched on in maiTerm reaches ssh hosts at once rather than at their
@@ -390,9 +407,8 @@ function proxyMergeLines(): string[] {
  * window doing the same is harmless.
  */
 export async function refreshProxyEntries(): Promise<void> {
-  const hosts = new Set<string>();
-  for (const b of bridgeStates.values()) if (b.status === 'connected') hosts.add(b.hostKey);
-  if (hosts.size === 0) return;
+  const hosts = connectedHosts();
+  if (hosts.length === 0) return;
   const claudeOn = preferencesStore.claudeCodeIde && preferencesStore.claudeCodeIdeSsh;
   const geminiOn = preferencesStore.geminiIde && preferencesStore.geminiIdeSsh;
   if (!claudeOn && !geminiOn) return;
@@ -405,7 +421,7 @@ export async function refreshProxyEntries(): Promise<void> {
     parts.push(await commands.buildAgyProxyRefreshScript());
   }
   const script = parts.join('\n');
-  await Promise.all([...hosts].map(async (host) => {
+  await Promise.all(hosts.map(async (host) => {
     // The host key IS the ssh args (`extractHostKey`), so a bridge this window adopted from
     // another (a tab moved between windows) is reachable as well as one it set up itself.
     try {
@@ -429,10 +445,11 @@ const hostWrites = new Map<string, Promise<unknown>>();
  * Agent Defaults has finished updating the remote config. */
 export async function waitForCodexDefaults(tabId: string): Promise<void> {
   const bridge = bridgeStates.get(tabId);
-  if (bridge) await hostWrites.get(bridge.hostKey);
+  if (bridge) await hostWrites.get(sshBridgeKey(bridge.hostKey));
 }
 
-function noteHostWrites(hostKey: string, work: Promise<unknown>): void {
+function noteHostWrites(args: string, work: Promise<unknown>): void {
+  const hostKey = sshBridgeKey(args);
   // Joined with what is already there: two tabs connecting to one host both count.
   const done = Promise.all([hostWrites.get(hostKey), work.then(() => {}, () => {})]).then(() => {});
   hostWrites.set(hostKey, done);
@@ -464,9 +481,8 @@ export function refreshAgentDefaults(): Promise<void> {
   agentDefaultsRun = (async () => {
     do {
       agentDefaultsAgain = false;
-      const hosts = new Set<string>();
-      for (const b of bridgeStates.values()) if (b.status === 'connected') hosts.add(b.hostKey);
-      if (hosts.size === 0) continue;
+      const hosts = connectedHosts();
+      if (hosts.length === 0) continue;
       let script: string;
       try {
         script = await commands.buildAgentDefaultsSetupScript();
@@ -475,8 +491,8 @@ export function refreshAgentDefaults(): Promise<void> {
         continue;
       }
       if (!script.trim()) continue;
-      await Promise.all([...hosts].map((host) => {
-        const before = hostWrites.get(host);
+      await Promise.all(hosts.map((host) => {
+        const before = hostWrites.get(sshBridgeKey(host));
         const run = (async () => {
           await before;
           try {

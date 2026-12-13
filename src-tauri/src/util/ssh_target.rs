@@ -201,7 +201,7 @@ fn tunnel_socket(ssh_command: &str, state: &crate::state::AppState) -> Option<St
 /// editor's command is read from, while its tunnel was keyed by the stored, cleaned command.
 /// The option says how that session was started, not where it goes.
 fn matching_tunnel<'a>(ssh_command: &str, keys: &'a [String]) -> Option<&'a String> {
-    let connect = |c: &str| crate::watch::connect_args(&without_control_master(&without_program(c)));
+    let connect = |c: &str| super::ssh_words::bridge_key(&crate::watch::connect_args(&without_control_master(&without_program(c))));
     let want = connect(ssh_command);
     if want.is_empty() {
         return None;
@@ -390,6 +390,7 @@ mod tests {
         // `sshArgsOf`); the tunnel was keyed by the stored, cleaned command.
         let keys = vec!["other@host".to_string(), "ews@nova".to_string()];
         let ps = "-t -o ControlMaster=no ews@nova export MAITERM_TAB_ID=x; cd /a && exec $SHELL -l";
+        assert_eq!(matching_tunnel("ssh -x -C ews@nova", &keys).map(String::as_str), Some("ews@nova"));
         assert_eq!(matching_tunnel(ps, &keys).map(String::as_str), Some("ews@nova"));
         assert_eq!(matching_tunnel("ssh -oControlMaster=no ews@nova", &keys).map(String::as_str), Some("ews@nova"));
         // And the other way round: a tunnel started from a raw ps line, a hand-typed command.

@@ -290,13 +290,14 @@ pub struct AppState {
     pub ide_connected: RwLock<bool>,
     pub ide_notify_tx: parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
     pub mcp_shutdown: parking_lot::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
-    // SSH MCP tunnels: keyed by host_key (user@host)
+    // SSH MCP tunnels: keyed by ssh_words::bridge_key (route including identity and port)
     pub ssh_tunnels: RwLock<HashMap<String, SshTunnel>>,
     // Per-host single-flight locks for tunnel establishment: an app restart re-bridges
     // many tabs at once, often to the same server — serialize same-host starts so the
-    // first caller spawns the tunnel and the rest reuse it. Keyed by host_key.
+    // first caller spawns the tunnel and the rest reuse it. Remember a recent failure
+    // so waiters do not repeat the entire port walk for every tab.
     pub ssh_tunnel_start_locks:
-        parking_lot::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+        parking_lot::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<Option<std::time::Instant>>>>>,
     // Remote file watchers (SSH stat polling): keyed by tab_id
     pub remote_file_watchers: RwLock<HashMap<String, RemoteFileWatch>>,
     // SSH transcript mirror fetch coalescing: keyed by session_id

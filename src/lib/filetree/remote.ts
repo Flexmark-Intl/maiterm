@@ -9,7 +9,7 @@
  * `connectArgs` keeps, read as ssh's getopt reads them (a port of `watch::parse_ssh`).
  */
 import { sshArgsOf } from '$lib/tauri/commands';
-import { joinWords, splitWords } from '$lib/utils/shellWords';
+import { joinWords, splitWords, sshBridgeKey } from '$lib/utils/shellWords';
 
 /** ssh's options that take an argument (OpenSSH's getopt string), as `watch.rs` has them. */
 const SSH_ARG_FLAGS = 'bceilmopBDEFIJLOPQRSwW';
@@ -59,7 +59,7 @@ export function connectArgs(cmd: string | null | undefined): string {
 /** Two ssh spellings reach the same host (and port, user and options). */
 export function sameSshHost(a: string | null | undefined, b: string | null | undefined): boolean {
   const x = connectArgs(a);
-  return x !== '' && x === connectArgs(b);
+  return x !== '' && sshBridgeKey(x) === sshBridgeKey(connectArgs(b));
 }
 
 /** A machine's short name, for comparing what OSC 7 says with what the host's helper says:

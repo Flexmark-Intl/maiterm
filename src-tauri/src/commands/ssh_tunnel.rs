@@ -3,6 +3,7 @@ use std::sync::Arc;
 use tauri::Emitter;
 
 use crate::state::AppState;
+use crate::util::ssh_words::bridge_key;
 
 /// The maiTerm-owned ControlMaster socket for a bridge host. The tunnel becomes the master;
 /// short-lived clients (transcript-mirror fetches, scp) mux over it with `ControlMaster=no`
@@ -21,11 +22,10 @@ pub fn cm_socket_path(host_key: &str) -> Option<std::path::PathBuf> {
         None => "cm".to_string(),
     };
     let dir = dirs::home_dir()?.join(".maiterm").join(flavor);
-    let safe: String = host_key
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@') { c } else { '_' })
-        .collect();
-    Some(dir.join(format!("{safe}.sock")))
+    let key = bridge_key(host_key);
+    // A lossy filename used to give distinct routes the same socket. Include
+    // the process so two live maiTerm instances cannot unlink each other's master.
+    Some(dir.join(format!("{}-{:016x}.sock", std::process::id(), script_hash(&key))))
 }
 
 /// Create the socket dir (0700) and clear any stale socket file so `ControlMaster=yes`
@@ -407,6 +407,18 @@ async fn evict_dead_holder(host_key: &str, ssh_args: &str, port: u16) -> bool {
     verdict == "evicted"
 }
 
+/// A stable correlation label across attempts within one app run. Keep SSH option
+/// values (identity paths, proxy commands, etc.) out of the attempt log.
+fn forward_label(key: &str) -> String {
+    format!("instance={} target={} route={:016x}", std::process::id(), crate::watch::host_label(key), script_hash(key))
+}
+
+/// Keep retrying for long-running agents, but cap the steady rate at one
+/// request per owed port every five minutes. A new master starts fresh.
+fn recovery_delay(round: usize) -> u64 {
+    [20, 40, 80, 160].get(round).copied().unwrap_or(300)
+}
+
 /// After a tunnel is up: learn which remote process holds it, and win back any port its
 /// agents were left on. Runs for as long as that tunnel process does.
 #[cfg(unix)]
@@ -431,18 +443,26 @@ fn tend_tunnel(host_key: String, ssh_args: String, local_port: u16, remote_port:
 
         // Owed ports: ask the master for each until it has them all or the tunnel is gone.
         let mut bound: Vec<u16> = Vec::new();
-        loop {
+        let mut round = 0usize;
+        while is_process_alive(tunnel_pid) {
             let wanted: Vec<u16> = owed_besides(&host_key, remote_port)
                 .into_iter()
                 .filter(|p| !bound.contains(p))
                 .collect();
-            if wanted.is_empty() || !is_process_alive(tunnel_pid) {
+            if wanted.is_empty() {
                 return;
             }
+            let delay = recovery_delay(round);
             for port in wanted {
+                if !is_process_alive(tunnel_pid) {
+                    return;
+                }
                 let spec = format!("{port}:127.0.0.1:{local_port}");
                 let prefix = vec!["-o".to_string(), sock_arg.clone(), "-O".to_string(), "forward".to_string(), "-R".to_string(), spec];
-                if matches!(ssh_capture(prefix, &ssh_args, &[], 10).await, Some((true, _))) {
+                let ok = matches!(ssh_capture(prefix, &ssh_args, &[], 10).await, Some((true, _)));
+                log::info!("SSH forward mode=mux-old-port {} master={tunnel_pid} live={remote_port} requested={port} success={ok} retry_secs={}",
+                    forward_label(&host_key), if ok { 0 } else { delay });
+                if ok {
                     bound.push(port);
                     log::info!(
                         "SSH tunnel: {host_key} serves remote port {port} again beside {remote_port} — \
@@ -450,7 +470,8 @@ fn tend_tunnel(host_key: String, ssh_args: String, local_port: u16, remote_port:
                     );
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            round = round.saturating_add(1);
+            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
         }
     });
 }
@@ -728,6 +749,33 @@ pub struct SshTunnelInfo {
     pub host_key: String,
 }
 
+async fn route_gate(state: &AppState, key: &str) -> tokio::sync::OwnedMutexGuard<Option<std::time::Instant>> {
+    let gate = state.ssh_tunnel_start_locks.lock().entry(key.to_string()).or_default().clone();
+    gate.lock_owned().await
+}
+
+fn join_tunnel(state: &AppState, key: &str, tab: &str, master_alive: bool) -> Option<SshTunnelInfo> {
+    let mut tunnels = state.ssh_tunnels.write();
+    let tunnel = tunnels.get_mut(key)?;
+    if !master_alive && !is_process_alive(tunnel.pid) {
+        return None;
+    }
+    tunnel.tab_ids.insert(tab.to_string());
+    log::info!("SSH forward mode=reuse {} master={} live={} tabs={}",
+        forward_label(key), tunnel.pid, tunnel.remote_port, tunnel.tab_ids.len());
+    Some(SshTunnelInfo { tunnel_id: key.into(), remote_port: tunnel.remote_port, host_key: key.into() })
+}
+
+/// Only the exiting master owns its entry. A replacement may have already
+/// inherited its tabs by the time the old child.wait() task is scheduled.
+fn take_exited(state: &AppState, key: &str, pid: u32) -> Option<crate::state::app_state::SshTunnel> {
+    let mut tunnels = state.ssh_tunnels.write();
+    if tunnels.get(key)?.pid != pid {
+        return None;
+    }
+    tunnels.remove(key)
+}
+
 /// Start a reverse SSH tunnel to expose the local MCP server on a remote host.
 /// Spawns `ssh -N -o ExitOnForwardFailure=yes -R 0:127.0.0.1:{local_port} {ssh_args}`.
 /// Parses the allocated remote port from stderr output.
@@ -744,59 +792,56 @@ pub async fn start_ssh_tunnel(
     if let Some(why) = ssh_bridge_refusal() {
         return Err(why);
     }
-    // Serialize same-host starts (single-flight): an app restart re-bridges dozens of
-    // tabs at once, many to the same server. Without this they all pass the exists-check
-    // below before any has stored an entry, and every tab spawns its own redundant
-    // tunnel with its own remote port. With it, the first caller establishes the tunnel
-    // and the rest fall into the reuse paths.
-    let start_lock = {
-        let mut locks = state.ssh_tunnel_start_locks.lock();
-        locks.entry(host_key.clone()).or_default().clone()
-    };
-    let _start_guard = start_lock.lock().await;
+    let host_key = bridge_key(&host_key);
+    if bridge_key(&ssh_args) != host_key {
+        return Err("SSH tunnel target does not match its arguments".into());
+    }
+    start_or_join(&state, &host_key, &ssh_args, &tab_id, || {
+        establish_tunnel(app, state.inner().clone(), ssh_args.clone(), host_key.clone(), tab_id.clone(), local_port)
+    }).await
+}
 
-    // Fast path: a tracked tunnel whose process is still alive.
-    {
-        let mut tunnels = state.ssh_tunnels.write();
-        if let Some(tunnel) = tunnels.get_mut(&host_key) {
-            if is_process_alive(tunnel.pid) {
-                tunnel.tab_ids.insert(tab_id);
-                return Ok(SshTunnelInfo {
-                    tunnel_id: host_key.clone(),
-                    remote_port: tunnel.remote_port,
-                    host_key,
-                });
-            }
+async fn start_or_join<F, Fut>(
+    state: &AppState, host_key: &str, ssh_args: &str, tab_id: &str, establish: F,
+) -> Result<SshTunnelInfo, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<SshTunnelInfo, String>>,
+{
+    let mut failed = route_gate(state, host_key).await;
+    if let Some(info) = join_tunnel(state, host_key, tab_id, false) {
+        return Ok(info);
+    }
+    let has_entry = state.ssh_tunnels.read().contains_key(host_key);
+    if has_entry && cm_master_alive(host_key, ssh_args).await {
+        if let Some(info) = join_tunnel(state, host_key, tab_id, true) {
+            return Ok(info);
         }
     }
-
-    // Tracked entry with a dead pid is often NOT a dead tunnel: a CM mux client exits as
-    // soon as the master holds its forwarding. Ask the master directly before respawning.
-    let has_entry = state.ssh_tunnels.read().contains_key(&host_key);
-    if has_entry && cm_master_alive(&host_key, &ssh_args).await {
-        let mut tunnels = state.ssh_tunnels.write();
-        if let Some(tunnel) = tunnels.get_mut(&host_key) {
-            tunnel.tab_ids.insert(tab_id);
-            return Ok(SshTunnelInfo {
-                tunnel_id: host_key.clone(),
-                remote_port: tunnel.remote_port,
-                host_key,
-            });
-        }
+    // Shorter than the frontend's first scheduled retry. A burst of waiters
+    // shares a failed port walk just as it shares a successful connection.
+    if failed.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(3)) {
+        return Err("SSH tunnel recently failed for this route. Retry shortly.".into());
     }
+    let result = establish().await;
+    *failed = result.is_err().then(std::time::Instant::now);
+    result
+}
 
-    // Genuinely stale (or first start for this host): replace the entry, but carry its
-    // tab_ids over — dropping them silently strips those tabs of every tunnel-keyed
-    // feature (comms attachment staging, maiLink image sends).
-    // The port that entry held is kept too: it is what a reconnect has to win back, and what
-    // the tabs riding on it already told their agents to use.
-    let (inherited_tab_ids, previous_port): (std::collections::HashSet<String>, Option<u16>) = {
-        let mut tunnels = state.ssh_tunnels.write();
-        tunnels
-            .remove(&host_key)
-            .map(|t| (t.tab_ids, Some(t.remote_port)))
-            .unwrap_or_default()
-    };
+async fn establish_tunnel(
+    app: tauri::AppHandle,
+    state: Arc<AppState>,
+    ssh_args: String,
+    host_key: String,
+    tab_id: String,
+    local_port: u16,
+) -> Result<SshTunnelInfo, String> {
+    // Keep a stale entry until replacement succeeds. If this start fails,
+    // the queued exit monitor must still notify the original tabs.
+    let previous = state.ssh_tunnels.read().get(&host_key).map(|t| (t.remote_port, t.tab_ids.len()));
+    if previous.is_some() {
+        forget_setup_runs(&host_key);
+    }
 
     // Ask for this install's own remote port, walking to the next candidate if something
     // already holds it, and finally letting the remote choose (`-R 0:`) so a run of
@@ -805,15 +850,11 @@ pub async fn start_ssh_tunnel(
     let preferred = preferred_remote_port(&host_key);
 
     // What we lost, if anything. The breadcrumb is the load-bearing source here — see
-    // `DroppedTunnel` for why the entry we just removed is almost always absent — but a
+    // `DroppedTunnel` for why the previous entry is almost always absent — but a
     // surviving entry is authoritative when there is one.
     let dropped = peek_dropped_tunnel(&host_key);
-    let lost_port = previous_port.or_else(|| dropped.as_ref().map(|d| d.remote_port));
-    let stranded_tabs = if inherited_tab_ids.is_empty() {
-        dropped.as_ref().map_or(0, |d| d.tab_count)
-    } else {
-        inherited_tab_ids.len()
-    };
+    let lost_port = previous.map(|p| p.0).or_else(|| dropped.as_ref().map(|d| d.remote_port));
+    let stranded_tabs = previous.map(|p| p.1).or_else(|| dropped.as_ref().map(|d| d.tab_count)).unwrap_or(0);
 
     // Reclaim, not walk, when tabs were riding on the port we lost: their running agents
     // cannot follow us anywhere else (see REMOTE_PORT_BASE). A first connect, or a drop with
@@ -838,7 +879,8 @@ pub async fn start_ssh_tunnel(
             tokio::time::sleep(tokio::time::Duration::from_secs(wait_secs)).await;
         }
         let cmd_args = build_tunnel_args(&host_key, &ssh_args, local_port, listen);
-        log::info!("Starting SSH tunnel: ssh {}", cmd_args.join(" "));
+        log::info!("SSH forward mode=login {} local={local_port} requested={} reclaim={}",
+            forward_label(&host_key), listen.unwrap_or(0), reclaim_port.is_some() && listen == reclaim_port);
 
         let mut child = tokio::process::Command::new("ssh")
             .args(&cmd_args)
@@ -897,7 +939,7 @@ pub async fn start_ssh_tunnel(
     // The drop this attempt was answering is now resolved, whichever port we ended on.
     clear_dropped_tunnel(&host_key);
 
-    log::info!("SSH tunnel established: {} → remote port {}", host_key, remote_port);
+    log::info!("SSH forward mode=established {} master={pid} live={remote_port}", forward_label(&host_key));
 
     // Losing the port after all is a mass outage for the agents on this host, not a detail.
     // Nothing downstream can see it — the tabs reconnect, the tunnel reports healthy, and the
@@ -924,9 +966,7 @@ pub async fn start_ssh_tunnel(
     tend_tunnel(host_key.clone(), ssh_args.clone(), local_port, remote_port, pid);
 
     // Store the tunnel (don't store the Child — we track by PID).
-    // Merge, never blind-insert: N tabs bridging the same host at once (typical right
-    // after an app restart) all pass the exists-check above before any has stored, and
-    // a plain insert() would leave only the last writer's tab_id in the entry.
+    // Preserve existing tabs if we beat the exit monitor to the route gate.
     {
         let mut tunnels = state.ssh_tunnels.write();
         let entry = tunnels
@@ -940,7 +980,7 @@ pub async fn start_ssh_tunnel(
             });
         entry.pid = pid;
         entry.remote_port = remote_port;
-        entry.tab_ids.extend(inherited_tab_ids);
+        entry.ssh_args = ssh_args.clone();
         entry.tab_ids.insert(tab_id);
     }
 
@@ -953,40 +993,22 @@ pub async fn start_ssh_tunnel(
     // that was already dead, which is how a leaked tunnel stayed invisible. With
     // ControlPersist forced off we own the master and it does not fork, so an exit — clean
     // or not — means the forwarding is gone and the tabs on it need to hear about it.
-    let state_clone = state.inner().clone();
+    let state_clone = state.clone();
     let hk = host_key.clone();
     let app_clone = app.clone();
     tokio::spawn(async move {
         let status = child.wait().await;
         let exit_ok = status.map(|s| s.success()).unwrap_or(false);
-        {
-            log::info!(
-                "SSH tunnel process for {} exited {} — dropping the tunnel",
-                hk,
-                if exit_ok { "cleanly" } else { "with an error" }
-            );
-            cleanup_cm_socket(&hk);
-            forget_setup_runs(&hk);
-            let tab_ids: Vec<String> = {
-                let mut tunnels = state_clone.ssh_tunnels.write();
-                if let Some(tunnel) = tunnels.remove(&hk) {
-                    let lost_port = tunnel.remote_port;
-                    let ids: Vec<String> = tunnel.tab_ids.into_iter().collect();
-                    // Leave the breadcrumb BEFORE this scope ends: the entry we are deleting is
-                    // the last record of which port these tabs' agents are pinned to, and the
-                    // reconnect this emit is about to trigger arrives long after it is gone.
-                    if !ids.is_empty() {
-                        note_tunnel_dropped(&hk, lost_port, ids.len());
-                    }
-                    ids
-                } else {
-                    vec![]
-                }
-            };
-            // Notify frontend so bridge indicators update in real-time
-            for tid in &tab_ids {
-                let _ = app_clone.emit(&format!("ssh-tunnel-down-{}", tid), ());
-            }
+        let _gate = route_gate(&state_clone, &hk).await;
+        let Some(tunnel) = take_exited(&state_clone, &hk, pid) else { return };
+        log::info!("SSH forward mode=exit {} master={pid} clean={exit_ok}", forward_label(&hk));
+        cleanup_cm_socket(&hk);
+        forget_setup_runs(&hk);
+        if !tunnel.tab_ids.is_empty() {
+            note_tunnel_dropped(&hk, tunnel.remote_port, tunnel.tab_ids.len());
+        }
+        for tid in &tunnel.tab_ids {
+            let _ = app_clone.emit(&format!("ssh-tunnel-down-{}", tid), ());
         }
     });
 
@@ -1004,6 +1026,8 @@ pub async fn detach_ssh_tunnel(
     host_key: String,
     tab_id: String,
 ) -> Result<(), String> {
+    let host_key = bridge_key(&host_key);
+    let _gate = route_gate(&state, &host_key).await;
     let should_kill = {
         let mut tunnels = state.ssh_tunnels.write();
         if let Some(tunnel) = tunnels.get_mut(&host_key) {
@@ -1023,6 +1047,7 @@ pub async fn detach_ssh_tunnel(
     if let Some(pid) = should_kill {
         kill_process(pid);
         cleanup_cm_socket(&host_key);
+        forget_setup_runs(&host_key);
         // No tab is left on this host, so no agent of ours is left holding an old port:
         // stop keeping listeners open on a range other installs draw from.
         owed_ports().lock().remove(&host_key);
@@ -1039,7 +1064,7 @@ pub fn get_ssh_tunnel(
     host_key: String,
 ) -> Option<SshTunnelInfo> {
     let tunnels = state.ssh_tunnels.read();
-    tunnels.get(&host_key).map(|t| SshTunnelInfo {
+    tunnels.get(&bridge_key(&host_key)).map(|t| SshTunnelInfo {
         tunnel_id: t.host_key.clone(),
         remote_port: t.remote_port,
         host_key: t.host_key.clone(),
@@ -1214,17 +1239,13 @@ pub fn get_remote_bridge_env(
     host_key: String,
 ) -> Option<RemoteBridgeEnv> {
     let auth = state.mcp_auth.read().clone()?;
-    let key = port_book_key(&host_key);
-    let live = state
-        .ssh_tunnels
-        .read()
-        .values()
-        .find(|t| port_book_key(&t.host_key) == key)
+    let key = bridge_key(&host_key);
+    let live = state.ssh_tunnels.read().get(&key)
         .map(|t| t.remote_port);
     let data = state.app_data.read();
     Some(RemoteBridgeEnv {
         codex: data.preferences.codex_ide && data.preferences.codex_ide_ssh,
-        port: live.unwrap_or_else(|| preferred_remote_port(&host_key)),
+        port: live.unwrap_or_else(|| preferred_remote_port(&key)),
         auth,
     })
 }
@@ -1726,7 +1747,7 @@ pub fn build_agy_proxy_refresh_script() -> String {
 const HOST_SSH_CONCURRENCY: usize = 3;
 
 fn host_key_of(ssh_args: &str) -> String {
-    ssh_args.trim().trim_start_matches("ssh ").trim().to_string()
+    bridge_key(ssh_args.trim().trim_start_matches("ssh ").trim())
 }
 
 static HOST_PERMITS: std::sync::LazyLock<
@@ -2068,6 +2089,69 @@ mod tests {
     use super::*;
 
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn simultaneous_spellings_share_one_master_and_survive_a_late_exit() {
+        let state = Arc::new(AppState::new());
+        let starts = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for n in 0..60 {
+            let state = state.clone();
+            let starts = starts.clone();
+            tasks.push(tokio::spawn(async move {
+                let args = ["-x -C user@fixture", "user@fixture", "-txC user@fixture"][n % 3];
+                let key = bridge_key(args);
+                let tab = n.to_string();
+                start_or_join(&state, &key, args, &tab, || async {
+                    starts.fetch_add(1, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    state.ssh_tunnels.write().insert(key.clone(), crate::state::app_state::SshTunnel {
+                        pid: std::process::id(), remote_port: 28711, ssh_args: args.into(),
+                        host_key: key.clone(), tab_ids: Default::default(),
+                    });
+                    Ok(join_tunnel(&state, &key, &tab, false).unwrap())
+                }).await.unwrap().remote_port
+            }));
+        }
+        for task in tasks {
+            assert_eq!(task.await.unwrap(), 28711);
+        }
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert!(take_exited(&state, "user@fixture", std::process::id() + 1).is_none());
+        let live = take_exited(&state, "user@fixture", std::process::id()).unwrap();
+        assert_eq!(live.tab_ids.len(), 60);
+    }
+
+    #[tokio::test]
+    async fn a_failed_walk_is_shared_only_until_the_next_retry() {
+        let state = AppState::new();
+        let starts = AtomicUsize::new(0);
+        let key = "fail@fixture";
+        let fail = || async {
+            starts.fetch_add(1, Ordering::SeqCst);
+            Err("no route".to_string())
+        };
+        for _ in 0..10 {
+            assert!(start_or_join(&state, key, key, "tab", fail).await.is_err());
+        }
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        *route_gate(&state, key).await = Some(std::time::Instant::now() - std::time::Duration::from_secs(5));
+        assert!(start_or_join(&state, key, key, "tab", fail).await.is_err());
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        assert_eq!((0..6).map(recovery_delay).collect::<Vec<_>>(), [20, 40, 80, 160, 300, 300]);
+    }
+
+    #[test]
+    fn bridge_identity_keeps_routes_and_opaque_option_values_distinct() {
+        assert_eq!(bridge_key("-xCp2222 -i 'my key' user@host"), "-p 2222 -i 'my key' user@host");
+        assert_eq!(bridge_key("-i -C -x user@host"), "-i -C user@host");
+        for other in ["root@host", "-p 2222 user@host", "-J jump user@host", "-i key user@host",
+            "-F config user@host", "-o HostName=other user@host", "-l root user@host", "-4 user@host"] {
+            assert_ne!(bridge_key(other), "user@host");
+            assert_eq!(bridge_key(&bridge_key(other)), bridge_key(other));
+        }
+        assert_ne!(bridge_key("-i a -i b user@host"), bridge_key("-i b -i a user@host"));
+    }
 
     /// 60 tabs on one login connecting at once: one run, the rest join it; a later tab skips
     /// it; after the tunnel drops, the next connect runs it once more.
@@ -2828,12 +2912,13 @@ mod tests {
     fn cm_socket_path_is_sanitized_and_short() {
         let p = cm_socket_path("ews@nova").expect("home dir");
         let s = p.to_string_lossy();
-        assert!(s.ends_with("ews@nova.sock"));
+        assert_eq!(p, cm_socket_path("-x -C ews@nova").unwrap());
         assert!(s.contains("/.maiterm/cm"), "lives in the maiTerm-owned namespace: {s}");
         // Hostile chars can't traverse or break the ssh option value.
         let odd = cm_socket_path("user@host with/slash:port").unwrap();
         let name = odd.file_name().unwrap().to_string_lossy().into_owned();
-        assert_eq!(name, "user@host_with_slash_port.sock");
+        assert!(name.ends_with(".sock") && !name.contains('/'));
+        assert_ne!(odd, cm_socket_path("user@host_with_slash_port").unwrap());
         // macOS caps sun_path at 104 bytes — a realistic host key must fit.
         assert!(s.len() < 104, "socket path too long for macOS: {} bytes", s.len());
     }

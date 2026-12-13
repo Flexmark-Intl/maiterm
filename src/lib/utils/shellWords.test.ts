@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { joinWords, parseWordSpans, quoteWord, splitWords } from './shellWords';
+import { joinWords, parseWordSpans, quoteWord, splitWords, sshBridgeKey } from './shellWords';
 
 /** Words a whitespace split mangles, as `ssh_words::HARD_WORDS` has them in Rust. */
 export const HARD_WORDS = [
@@ -73,5 +73,24 @@ describe('shell words', () => {
     // A code point outside the BMP is two UTF-16 units: the offsets stay right after it.
     const e = "'😀 x' b";
     expect(parseWordSpans(e)!.map(w => e.slice(w.start, w.end))).toEqual(["'😀 x'", 'b']);
+  });
+});
+
+describe('reverse forward identity', () => {
+  it('groups equivalent interactive and replay spellings', () => {
+    for (const args of ['-x -C user@host', 'user@host -C', '-txC user@host', 'user@host']) {
+      expect(sshBridgeKey(args)).toBe('user@host');
+    }
+    expect(sshBridgeKey("-xCp2222 -i 'my key' user@host")).toBe("-p 2222 -i 'my key' user@host");
+    expect(sshBridgeKey('-i -C -x user@host')).toBe('-i -C user@host');
+  });
+
+  it('preserves different destinations and option arguments', () => {
+    for (const other of ['root@host', '-p 2222 user@host', '-J jump user@host', '-i key user@host',
+      '-F config user@host', '-o HostName=other user@host', '-l root user@host', '-4 user@host']) {
+      expect(sshBridgeKey(other)).not.toBe('user@host');
+      expect(sshBridgeKey(sshBridgeKey(other))).toBe(sshBridgeKey(other));
+    }
+    expect(sshBridgeKey('-i a -i b user@host')).not.toBe(sshBridgeKey('-i b -i a user@host'));
   });
 });
