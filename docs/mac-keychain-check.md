@@ -1,14 +1,14 @@
 # macOS Data Protection Keychain verification
 
-**2026-12-13 · Signing verified. Unlocked runtime checks pending.**
+**2026-12-13 · Flexmark signing, restart and upgrade verified with 11 synthetic items.**
 The installed maiTerm 3.25.0 passed strict signature verification for Flexmark
 International LLC (`DZW3HRLJUU`) and `com.aiterm.app`. It had no embedded profile
 or signed application identifier. The six Flexmark profiles found in the local
 profile directories covered mobile platforms only. Flexmark now has the
 explicit App ID `com.aiterm.app` and a **maiTerm Developer ID** macOS profile
 expiring 2044-12-08. Its certificate matches the installed app's signing leaf.
-The profile stays outside the repository. Leave production on the existing
-backend until the signed test passes.
+The profile stays outside the repository. Production still uses the existing
+backend. Verify the Rust adapter and the packaged app before switching.
 
 Apple's [TN3137](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains)
 explains why the protected store follows the macOS login and the app's
@@ -38,9 +38,23 @@ On macOS 27.2.1 arm64 both temporary app bundles passed strict Developer ID
 signature checks, certificate and profile matching, entitlement checks and
 launch. With the console confirmed locked, the first device-only synthetic
 insert returned `errSecInteractionNotAllowed` (-25308) before any item was
-created. This verifies locked write refusal only. Successful reads, restart,
-upgrade, locked reads, recovery and cleanup are pending. The fixture exercises
-Apple's SecItem API directly. Repeat with the Rust adapter before rollout.
+created.
+
+After unlock, build A created 11 synthetic items without specifying a group.
+All 11 values and attributes matched on initial read, in a fresh build A
+process and in the separately signed build B upgrade. Each read required
+`DZW3HRLJUU.com.aiterm.app`, device-only access while unlocked and disabled
+sync. Authentication UI was disabled throughout. These results cover new
+items using Apple's SecItem API under the same team and app identifier.
+Existing file-based Keychain items may still require approval during migration.
+
+The first two-minute read check timed out without observing denied access.
+On a second run the console lock flag changed from unlocked to locked and
+all 11 reads returned `errSecInteractionNotAllowed`. A verification attempt
+while the console still reported locked stopped before cleanup. Once the
+console reported unlocked, build B read all 11 values again, deleted each
+verified synthetic item and confirmed that every lookup returned
+`errSecItemNotFound`.
 
 ```sh
 python3 scripts/check-macos-keychain.py --self-test
