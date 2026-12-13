@@ -82,7 +82,7 @@
   const view = $derived(loomStore.deckView);
 
   // ── Fleet derivation ────────────────────────────────────────────────────────
-  const boardWorkspaces = $derived(workspacesStore.workspaces.filter((w) => !w.overlord && !w.overlord_exempt));
+  const boardWorkspaces = $derived(overlordStore.visibility.workspaces.filter((w) => !w.overlord && !w.overlord_exempt));
 
   interface FleetUnit {
     tab: Tab;
@@ -140,7 +140,6 @@
     if (!visible) return lastFleet;
     const units: FleetUnit[] = [];
     for (const ws of boardWorkspaces) {
-      if (ws.suspended) continue;
       for (const pane of ws.panes) {
         for (const tab of pane.tabs) {
           if ((tab.tab_type ?? 'terminal') !== 'terminal' || !tab.runtime || tab.overlord_exempt) continue;
@@ -172,7 +171,7 @@
     void now;
     if (!visible) return lastSupervisorBlocked; // see `fleet`
     lastSupervisorBlocked = null;
-    const ws = workspacesStore.workspaces.find((w) => w.overlord);
+    const ws = overlordStore.visibility.workspaces.find((w) => w.overlord);
     if (!ws) return null;
     for (const pane of ws.panes) {
       for (const tab of pane.tabs) {
@@ -230,12 +229,7 @@
     for (const u of fleet) {
       if (u.state === 'permission') out.push({ sev: 2, id: `perm-${u.tab.id}`, type: 'permission', u });
       else if ((u.pct ?? 0) >= pressurePct(u.tab.id)) out.push({ sev: 3, id: `ctx-${u.tab.id}`, type: 'pressure', u });
-      // `loaded` gates this, not just dormancy. A tab in a suspended or never-opened
-      // workspace has no mounted pane, so nothing can probe it, classify it or type into
-      // it — it would raise a permanent card that describes a problem and offers nothing,
-      // one per agent tab in the window. It isn't unready; it isn't loaded, which is what
-      // a suspended workspace means. Opening the workspace mounts the pane and the card
-      // appears with a remedy that works.
+      // A never-opened pane has no terminal to probe or recover.
       else if (u.state === 'dormant' && u.loaded && !spentIds.has(u.tab.id)) {
         out.push({ sev: 5, id: `dead-${u.tab.id}`, type: 'unready', u });
       }

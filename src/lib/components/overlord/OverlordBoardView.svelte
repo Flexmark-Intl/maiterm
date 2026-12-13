@@ -44,7 +44,7 @@
 
   /** The Overlord workspace is excluded, so nothing here may ever WRITE to it — a task
    *  filed there is invisible to this board forever (see `createStream`). */
-  const boardWorkspaces = $derived(workspacesStore.workspaces.filter((w) => !w.overlord));
+  const boardWorkspaces = $derived(overlordStore.visibility.workspaces.filter((w) => !w.overlord));
 
   /** Whether "Send" has anywhere to send to — see the button's own note. */
   const hasAgent = $derived(overlordStore.hasAgentTab);
@@ -89,7 +89,6 @@
     key: string;
     wsId: string;
     wsName: string;
-    suspended: boolean;
     streamId: string | null;
     /** null means the workspace's unfiled tasks — real work, just not named yet. */
     name: string | null;
@@ -130,7 +129,6 @@
             key: `${ws.id}|${bucketKey}`,
             wsId: ws.id,
             wsName: ws.name,
-            suspended: !!ws.suspended,
             streamId,
             name: streamId ? (tasksStore.workstream(ws.id, streamId)?.name ?? 'Unnamed') : null,
             lanes: emptyLanes(),
@@ -173,7 +171,7 @@
   const everything = $derived.by<StreamEntry>(() => {
     const e: StreamEntry = {
       key: EVERYTHING,
-      wsId: '', wsName: '', suspended: false, streamId: null, name: null,
+      wsId: '', wsName: '', streamId: null, name: null,
       lanes: emptyLanes(),
       open: 0, parked: 0, done: 0, dropped: 0, blocked: 0, active: 0, stale: 0, total: 0,
     };
@@ -527,17 +525,12 @@
    *  destination explicitly, rather than one that guesses where retracted work resumes. */
   const DROPPED_WHY = 'Retracted — drag it back into a lane to put it in play again.';
 
-  /** Shared with the panel via `explainBlocked`, so the two surfaces cannot drift back into
-   *  telling the reader different things about the same held row. */
+  // Hidden dependencies still block work. Don't expose their titles or owners.
+  const visibleIds = $derived(new Set(overlordStore.tasks.map((t) => t.id)));
   function waitingWhy(t: TaskRow): string {
-    return (
-      explainBlocked(t, tasksStore.allInWindow, workspacesStore.parkedTaskIds, (id) => {
-        const held = workspacesStore.parkedTasks.get(id);
-        return held
-          ? { title: held.task.title, status: held.task.status, tab_id: held.tabId, tab_name: held.tabName }
-          : undefined;
-      }) ?? 'Waiting on an unfinished prerequisite.'
-    );
+    const fallback = 'Waiting on an unfinished prerequisite.';
+    if (t.blocked_by?.some((id) => !visibleIds.has(id))) return fallback;
+    return explainBlocked(t, tasksStore.allInWindow, workspacesStore.parkedTaskIds) ?? fallback;
   }
 
   function laneTone(l: TaskStatus): string {
@@ -622,9 +615,8 @@
 
       {#each rail as e, i (e.key)}
         {#if i === 0 || rail[i - 1].wsId !== e.wsId}
-          <div class="rail-ws" class:dimmed={e.suspended}>
+          <div class="rail-ws">
             <span class="ov-label">{e.wsName}</span>
-            {#if e.suspended}<span class="ov-chip">suspended</span>{/if}
             <span class="rail-ws-rule"></span>
           </div>
         {/if}
@@ -637,7 +629,6 @@
           <button
             class="row"
             class:on={selected === e.key}
-            class:dimmed={e.suspended}
             class:drop={dragRow === e.key && draggingWs === e.wsId}
             class:deny={dragRow === e.key && draggingWs !== null && draggingWs !== e.wsId}
             data-stream-key={e.key}
@@ -979,7 +970,6 @@
     gap: 7px;
     padding: 13px 2px 5px;
   }
-  .rail-ws.dimmed { opacity: 0.55; }
   .rail-ws-rule { flex: 1; height: 1px; background: var(--ov-hair); }
   .rail-ws:first-child { padding-top: 4px; }
 
@@ -1002,7 +992,6 @@
     background: color-mix(in srgb, var(--ov-live) 13%, transparent);
     border-color: color-mix(in srgb, var(--ov-live) 40%, transparent);
   }
-  .row.dimmed { opacity: 0.55; }
   /* A drop that would cross projects is refused, so it must never look accepted. */
   .row.drop {
     background: color-mix(in srgb, var(--ov-live) 20%, transparent);

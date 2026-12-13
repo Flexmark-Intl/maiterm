@@ -81,7 +81,7 @@
   const streams = $derived.by<Stream[]>(() => {
     const out: Stream[] = [];
     for (const w of workspaces) {
-      const list = tasksStore.forWorkspace(w.id);
+      const list = tasksStore.forWorkspace(w.id).filter((t) => byId.has(t.id));
       const groups = new Map<string, Task[]>();
       for (const t of list) {
         const k = t.workstream_id ?? '';
@@ -338,7 +338,13 @@
             <b>Waiting on {deps.length} task{deps.length === 1 ? '' : 's'}</b>
             <ul>
               {#each deps as d (d.id)}
-                <li><button onclick={() => loomStore.select(d.id)}>{d.title ?? 'a task parked with an archived tab'}</button> · {d.status ? laneName(d.status) : 'parked'}</li>
+                <li>
+                  {#if byId.has(d.id)}
+                    <button onclick={() => loomStore.select(d.id)}>{d.title}</button> · {d.status ? laneName(d.status) : 'parked'}
+                  {:else}
+                    An unfinished prerequisite
+                  {/if}
+                </li>
               {/each}
             </ul>
             <span class="hint">It starts on its own when the last one finishes.</span>

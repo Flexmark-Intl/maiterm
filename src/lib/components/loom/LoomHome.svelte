@@ -30,10 +30,8 @@
   }
   let { active }: Props = $props();
 
-  /** Every awake workspace but the Overlord's own: it is the supervisor, not the work. "Awake"
-   *  is the sidebar's rule (`workspaceIsLive`, a live PTY), not the `suspended` flag, which
-   *  stays clear on a workspace whose tabs were parked one by one. Waking one brings it back. */
-  const all = $derived(workspacesStore.workspaces.filter((w) => !w.overlord && workspaceIsLive(w)));
+  /** Apply the sidebar liveness check after excluding parked tabs and workspaces. */
+  const all = $derived(overlordStore.visibility.workspaces.filter((w) => !w.overlord && workspaceIsLive(w)));
   const scoped = $derived(
     loomStore.workspaceFilter ? all.filter((w) => w.id === loomStore.workspaceFilter) : all,
   );
@@ -42,7 +40,7 @@
     const f = loomStore.workspaceFilter;
     if (f && !all.some((w) => w.id === f)) loomStore.setWorkspaceFilter(null);
   });
-  const tasks = $derived(scoped.flatMap((w) => tasksStore.forWorkspace(w.id)));
+  const tasks = $derived(scoped.flatMap((w) => tasksStore.forWorkspace(w.id).filter((t) => overlordStore.visibility.includes(t.tab_id))));
 
   /** Ages and the quiet rule move with the clock, not only with the data. */
   let now = $state(Date.now());
@@ -54,13 +52,11 @@
   });
 
   const summary = $derived(summarize(tasks, now, workspacesStore.parkedTaskIds, tasksStore.allInWindow));
-  /** Watch scripts waiting to be allowed: the other half of the Decisions queue. NOT limited to
-   *  awake workspaces, unlike the tasks: a script is a question put to the human, and a parked
-   *  workspace's is still waiting — its notification opens this view, which must show it
-   *  (review of d56ac45). Only an explicit workspace filter narrows it. */
-  const approvals = $derived(
-    followUpsStore.pendingApprovals.filter((a) => !loomStore.workspaceFilter || a.workspaceId === loomStore.workspaceFilter),
-  );
+  // Leave parked questions pending in their source stores until resume.
+  const approvals = $derived(followUpsStore.pendingApprovals.filter((a) =>
+    !a.archived && overlordStore.visibility.includes(a.tabId, a.workspaceId) &&
+    (!loomStore.workspaceFilter || a.workspaceId === loomStore.workspaceFilter)));
+  const requests = $derived(agentRequestsStore.pending.filter((r) => overlordStore.visibility.includes(r.tab_id)));
   const scripts = $derived(approvals.length);
   /** Programs waiting on the human via OSC 7501 (`state=blocked`), in scope. */
   const blockedPrograms = $derived.by(() => {
@@ -79,9 +75,9 @@
     return out;
   });
   // Agent requests and Overlord rule changes are app-wide (a restart, a mesh change, a
-  // supervision rule), so no filter hides them.
+  // supervision rule). They follow visibility but ignore the workspace picker.
   const decisions = $derived(
-    decisionsQueue(tasks).length + scripts + blockedPrograms.length + agentRequestsStore.pending.length + (overlordStore.pendingRuleChanges ? 1 : 0),
+    decisionsQueue(tasks).length + scripts + blockedPrograms.length + requests.length + (overlordStore.pendingRuleChanges ? 1 : 0),
   );
   /** Agents stopped at a permission prompt, in scope. */
   const permissions = $derived(
@@ -131,7 +127,7 @@
     {:else if loomStore.mode === 'weave'}
       <LoomView workspaces={scoped} {tasks} {now} multi={scoped.length > 1} />
     {:else}
-      <DecisionsView workspaces={scoped} {tasks} {approvals} {blockedPrograms} />
+      <DecisionsView workspaces={scoped} {tasks} {approvals} {requests} {blockedPrograms} />
     {/if}
   </div>
 </section>

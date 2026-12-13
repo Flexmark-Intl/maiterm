@@ -16,7 +16,6 @@
   import BlockerCard from '$lib/components/tasks/BlockerCard.svelte';
   import ScriptApprovalCard from '$lib/components/followUps/ScriptApprovalCard.svelte';
   import AgentRequestCard from '$lib/components/agentRequests/AgentRequestCard.svelte';
-  import { agentRequestsStore } from '$lib/stores/agentRequests.svelte';
   import { programStatusStore } from '$lib/stores/programStatus.svelte';
   import { blockedKindLabel, type ProgramTabStatus } from '$lib/programStatus/model';
   import type { PendingApproval } from '$lib/stores/followUps.svelte';
@@ -31,13 +30,12 @@
   interface Props {
     workspaces: Workspace[];
     tasks: Task[];
-    /** Watch scripts waiting to be allowed, already scoped by LoomHome (see there: not limited
-     *  to awake workspaces). */
+    requests: AgentRequest[];
     approvals: PendingApproval[];
     /** Terminal programs waiting on user input via OSC 7501 (`state=blocked`). */
     blockedPrograms?: BlockedProgramItem[];
   }
-  let { workspaces, tasks, approvals, blockedPrograms = [] }: Props = $props();
+  let { workspaces, tasks, approvals, requests, blockedPrograms = [] }: Props = $props();
 
   type Item =
     | { kind: 'task'; at: number; task: Task }
@@ -65,7 +63,7 @@
       ...decisionsQueue(tasks).map((task): Item => ({ kind: 'task', at: Date.parse(task.blocker!.asked_at), task })),
       ...approvals.map((approval): Item => ({ kind: 'script', at: Date.parse(approval.followUp.created_at), approval })),
       ...blockedPrograms.map((program): Item => ({ kind: 'program', at: program.status.updatedAt, program })),
-      ...agentRequestsStore.pending.map((request): Item => ({ kind: 'request', at: request.requested_at, request })),
+      ...requests.map((request): Item => ({ kind: 'request', at: request.requested_at, request })),
       ...(batch ? [{ kind: 'rules', at: overlordStore.pendingRuleChangesAt, batch } as Item] : []),
     ].sort((a, b) => a.at - b.at);
   });
@@ -103,8 +101,9 @@
   }
   /** Outcome lines by task id. An answered card leaves the queue, so the receipt is kept here
    *  and shown in a short list of what was just answered. */
-  let answered = $state<{ id: string; title: string; text: string }[]>([]);
+  let answered = $state<{ tabId?: string | null; workspaceId?: string; id: string; title: string; text: string }[]>([]);
 
+  const receipts = $derived(answered.filter((a) => overlordStore.visibility.includes(a.tabId, a.workspaceId)));
   function streamName(t: Task): string {
     for (const w of workspaces) {
       if (tasksStore.find(w.id, t.id)) {
@@ -117,9 +116,9 @@
 </script>
 
 <div class="decisions">
-  {#if answered.length}
+  {#if receipts.length}
     <div class="answered">
-      {#each answered as a (a.id)}
+      {#each receipts as a (a.id)}
         <p><b>{a.title}</b> · {a.text}</p>
       {/each}
     </div>
@@ -137,7 +136,7 @@
         <BlockerCard
           task={t}
           variant="card"
-          onnote={(text) => (answered = [{ id: t.id, title: t.title, text }, ...answered.filter((a) => a.id !== t.id)].slice(0, 5))}
+          onnote={(text) => (answered = [{ tabId: t.tab_id, workspaceId: tasksStore.findAnywhere(t.id)?.workspaceId, id: t.id, title: t.title, text }, ...answered.filter((a) => a.id !== t.id)].slice(0, 5))}
         />
         <div class="actions">
           <button onclick={() => loomStore.show('weave', t.id)}>Show in the weave</button>
@@ -157,7 +156,7 @@
         <RuleChangeCard
           batch={b}
           {listChangedAt}
-          onnote={(text) => (answered = [{ id: b.id, title: 'Overlord rule changes', text }, ...answered.filter((x) => x.id !== b.id)].slice(0, 5))}
+          onnote={(text) => (answered = [{ tabId: b.tabId, id: b.id, title: 'Overlord rule changes', text }, ...answered.filter((x) => x.id !== b.id)].slice(0, 5))}
         />
       </article>
     {:else if item.kind === 'program'}
@@ -188,14 +187,14 @@
         <AgentRequestCard
           request={r}
           {listChangedAt}
-          onnote={(text) => (answered = [{ id: r.id, title: r.summary, text }, ...answered.filter((x) => x.id !== r.id)].slice(0, 5))}
+          onnote={(text) => (answered = [{ tabId: r.tab_id, id: r.id, title: r.summary, text }, ...answered.filter((x) => x.id !== r.id)].slice(0, 5))}
         />
       </article>
     {:else}
       {@const a = item.approval}
       <article class="card">
         <div class="who">
-          <span>{a.tabName}{a.archived ? ' (archived)' : ''}</span>
+          <span>{a.tabName}</span>
           <span>watch script</span>
           <span>waiting {fmtAge(a.followUp.created_at)}</span>
         </div>
@@ -203,15 +202,12 @@
           tabId={a.tabId}
           followUp={a.followUp}
           {listChangedAt}
-          onnote={(text) => (answered = [{ id: a.followUp.id, title: a.followUp.due.label ?? 'Watch script', text }, ...answered.filter((x) => x.id !== a.followUp.id)].slice(0, 5))}
+          onnote={(text) => (answered = [{ tabId: a.tabId, id: a.followUp.id, title: a.followUp.due.label ?? 'Watch script', text }, ...answered.filter((x) => x.id !== a.followUp.id)].slice(0, 5))}
         />
-        {#if !a.archived}
-          <!-- An archived tab can't be opened or talked to until it is restored. -->
-          <div class="actions">
-            <button onclick={() => { loomStore.openChat(a.tabId); loomStore.show('focus'); }}>Talk to the agent</button>
-            <button onclick={() => void navigateToTab(a.tabId)}>Open the tab</button>
-          </div>
-        {/if}
+        <div class="actions">
+          <button onclick={() => { loomStore.openChat(a.tabId); loomStore.show('focus'); }}>Talk to the agent</button>
+          <button onclick={() => void navigateToTab(a.tabId)}>Open the tab</button>
+        </div>
       </article>
     {/if}
   {:else}

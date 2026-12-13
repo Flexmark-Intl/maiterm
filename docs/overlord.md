@@ -1462,6 +1462,20 @@ on.** Widening them should require opening Preferences by hand.
 
 ## 11. Board & GUI
 
+### Which tabs appear
+
+Triage, Loom, Board, Ledger, sidebar badges and the maiLink Overlord mirror share
+`overlord/visibility.ts`. A suspended workspace hides every child, even a child
+that still has a terminal instance. Individual suspension and archive hide the tab
+and its assigned tasks. A saved PTY id without a mounted or spawning terminal can
+also mean a cancelled restore. Unassigned work remains visible in active projects.
+
+The filter does not edit the task list, ledger or recovery inventory. Hidden
+dependencies still block work. The last scan keeps each tab's contribution so
+its totals follow membership changes. A supervisor pull only consumes visible
+escalations. The phone remembers held alert ids privately to avoid another push
+on resume. Explicit lifecycle tools can still locate and restore parked sessions.
+
 ### The board is on the phone too (2026-09-08)
 
 maiLink carries the board and the four things a human does to it — dismiss an escalation, approve

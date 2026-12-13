@@ -12,7 +12,6 @@
 <script lang="ts">
   import { AGENT_RULE_GUARDS, overlordStore } from '$lib/stores/overlord.svelte';
   import { preferencesStore } from '$lib/stores/preferences.svelte';
-  import { workspacesStore } from '$lib/stores/workspaces.svelte';
   import type { OverlordRuleChange, PendingRuleChangeBatch } from '$lib/stores/overlord.svelte';
   import type { OverlordRule } from '$lib/tauri/types';
   import { describeCondition, describeGate, guardsForCondition, ruleWarnings } from '$lib/overlord/format';
@@ -53,8 +52,8 @@
   }
 
   function wsName(id: string): string {
-    for (const w of workspacesStore.workspaces) if (w.id === id) return w.name;
-    return id.slice(0, 8);
+    for (const w of overlordStore.visibility.workspaces) if (w.id === id) return w.name;
+    return 'unavailable workspace';
   }
 
   /**

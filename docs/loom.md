@@ -52,8 +52,8 @@ The Loom works with the engine off: it is the human's view, not supervision.
   kind, merged oldest-first with the blockers, and counted in the Decisions badge and "need
   you". They are not tasks: `followUpsStore.pendingApprovals` reads them off the follow-ups, and
   `components/followUps/ScriptApprovalCard.svelte` answers them — maiTerm acts on Allow / Don't
-  allow itself, nothing is typed to the agent. Unlike the tasks they are NOT limited to awake
-  workspaces (a parked workspace's script still waits, and its notification opens this view).
+  allow itself, nothing is typed to the agent. Pending scripts on suspended or archived
+  tabs stay in the follow-up store until their tab returns to the deck.
   The card's 1.5 s guard also runs from its own mount and from the queue's last change
   (`listChangedAt`): scripts can be inserted above the card being read, which blockers never
   are.
@@ -87,12 +87,11 @@ The Loom works with the engine off: it is the human's view, not supervision.
 
 ## Scope
 
-Every active workspace in the window but the Overlord's own, or one picked from the filter
-chips. Suspended workspaces are left out: activate one and it appears. "Active" is the
-sidebar's rule (`workspace/liveness.ts` `workspaceIsLive`: a terminal tab with a live PTY),
-not the `suspended` flag. The flag stays clear on a workspace whose tabs were suspended one by
-one, or that was clicked without resuming anything, and filtering on it listed every one of
-those.
+Loom uses the shared Overlord visibility filter (see `overlord.md` §11).
+It also applies the sidebar's `workspaceIsLive` check to the workspace chips,
+chats and tasks. A suspended workspace hides even live children. Suspending
+one tab hides its work while its neighbours stay visible. The workspace picker
+narrows the view further. App-wide approvals still respect tab visibility.
 
 ## Focus
 
@@ -220,8 +219,8 @@ tab whose agent asked.
   (on the Overlord tab that proposed them). Tasks with no tab stay Loom-only.
 - **A notice opens the card, not the Loom** (`waitingStore.openOnTab`): an agent request, a
   watch script or a rule-change batch goes to its tab and opens the corner card on it. Only
-  where no corner can show it (a tab archived, in a suspended workspace or a mesh shown as a
-  stage; scripts waiting in several tabs) does the notice open the Decisions instead.
+  where no corner can show it does the notice open Decisions instead. A suspended or
+  archived source has to be resumed or restored before its card appears there.
 - **`WaitingCorner`** (`components/tasks/WaitingCorner.svelte`) sits in each pane's terminal
   area for the active tab. It is a pill in the lower right (orange; red when something is an
   `action`), and a click opens a card stack. The cards are the same `BlockerCard`,

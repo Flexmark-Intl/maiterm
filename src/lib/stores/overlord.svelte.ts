@@ -1,3 +1,4 @@
+import { overlordVisibility, visibleScan, type ScanRow } from '$lib/overlord/visibility';
 import { contextBelowOrCompacted } from '$lib/overlord/compaction';
 import { reconcileChecklist } from '$lib/tasks/checklist';
 import { observeCommit } from '$lib/overlord/commit';
@@ -625,8 +626,22 @@ function createOverlordStore() {
   let recentLedger = $state<OverlordLedgerEntry[]>([]);
   let running = $state(false);
   let agentReports = $state<Map<string, AgentReport>>(new Map());
-  let lastScan = $state<ScanSummary | null>(null);
+  let lastScan = $state<{ at: number; rows: ScanRow[]; asked?: string[] } | null>(null);
   let scanning = $state(false);
+  // This projection is shared by the deck, sidebar and maiLink. Keep the raw
+  // tree and queues for lifecycle operations, including resume and restore.
+  const visible = $derived.by(() => {
+    void terminalsStore.instanceVersion;
+    return overlordVisibility(workspacesStore.workspaces, (id) =>
+      !!terminalsStore.get(id) || terminalsStore.isSpawning(id));
+  });
+  const visibleProposals = $derived(proposals.filter((p) => visible.includes(p.tabId, p.workspaceId)));
+  const visibleEscalations = $derived(escalations.filter((e) => {
+    // Unassigned handoffs have no tab. Resolve their project from the task.
+    const owner = !e.tabId && e.taskId ? tasksStore.findAnywhere(e.taskId) : null;
+    return visible.includes(owner?.task.tab_id ?? e.tabId, owner?.workspaceId ?? e.workspaceId);
+  }));
+  const currentScan = $derived(lastScan && visibleScan(lastScan, visible.includes));
   let pendingRuleChanges = $state<PendingRuleChangeBatch | null>(null);
   /** When the pending batch was proposed (ms): its place among what waits on the human, and
    *  the card's click guard. Kept off the batch, which the phone is sent as it is. */
@@ -1363,6 +1378,7 @@ function createOverlordStore() {
   function rulesForPhone(): { id: string; name: string; enabled: boolean; appliesTo: string[] }[] {
     const byWorkspace = new Map<string, string[]>();
     for (const { tab, ws } of agentTabs()) {
+      if (!visible.includes(tab.id)) continue;
       const tabs = byWorkspace.get(ws.id);
       if (tabs) tabs.push(tab.id);
       else byWorkspace.set(ws.id, [tab.id]);
@@ -1385,11 +1401,12 @@ function createOverlordStore() {
 
   /** Terminal tabs in this window's Overlord workspace, if it has one. */
   function overlordWorkspaceTabIds(): string[] {
-    const ws = workspacesStore.workspaces.find((w) => w.overlord);
+    const ws = visible.workspaces.find((w) => w.overlord);
     if (!ws) return [];
     return ws.panes.flatMap((p) => p.tabs.filter((t) => (t.tab_type ?? 'terminal') === 'terminal').map((t) => t.id));
   }
 
+  let stopWatchingVisibility: (() => void) | undefined;
   let mirrorTimer: ReturnType<typeof setTimeout> | null = null;
   function publishMirror() {
     mirrorTimer = null;
@@ -1405,8 +1422,10 @@ function createOverlordStore() {
       // `toAgent` is desktop routing (§9.1.2), not part of the phone's `Escalation` — kept off
       // the wire, where any new field is a protocol change (docs/mailink-protocol.md §13.5).
       escalations: s.humanEscalations.map(({ toAgent: _toAgent, ...e }) => e),
+      // Private ring baseline. Resuming a tab must not push old alerts again.
+      __seen_escalations: escalations.filter((e) => !AGENT_ONLY_ESCALATIONS.has(e.kind)).map((e) => e.id),
       proposals: s.proposals,
-      agentReports: [...agentReports.values()],
+      agentReports: [...agentReports.values()].filter((report) => visible.includes(report.tabId)),
       outstandingDirectives: s.outstandingDirectives,
       ritualProgress: s.ritualProgress,
       spentTabs: s.spentTabs,
@@ -1907,7 +1926,8 @@ function createOverlordStore() {
           if (!inst) return;
           // What the PULL will actually hand over — board-only kinds are not in it. Counting
           // the raw unread list promised the agent items `listEscalations` then withheld.
-          const unread = escalations.filter((e) => !e.read && deliverableToAgent(e));
+          const unread = visibleEscalations.filter((e) => !e.read && deliverableToAgent(e));
+          if (!unread.some((e) => unNudged.has(e.id))) return;
           const n = unread.length;
           // Word it for what's actually queued: calling a tab's answer an "escalation" makes
           // the agent open it braced for a problem.
@@ -1917,7 +1937,7 @@ function createOverlordStore() {
           try {
             // Held for a draft: the next tick nudges again.
             if (await deliverPrompt(tab.id, inst.ptyId, `${what} — call listEscalations.`, () => noDraft(tab.id, true))) {
-              unNudged.clear();
+              for (const e of unread) unNudged.delete(e.id);
             }
           } catch (e) {
             logError(`overlord: wake nudge failed: ${e}`);
@@ -1979,7 +1999,7 @@ function createOverlordStore() {
   /** The ruleset rendered as the agent's standing doctrine — one document driving both
    *  the engine and the agent's judgment, so they can't drift apart (§9.2). */
   function buildDoctrine(): string {
-    const wsName = (id: string) => workspacesStore.workspaces.find((w) => w.id === id)?.name ?? id.slice(0, 8);
+    const wsName = (id: string) => visible.workspaces.find((w) => w.id === id)?.name ?? 'unavailable workspace';
     const ruleLines = preferencesStore.overlordRules
       .filter((r) => r.enabled)
       .map((r) => {
@@ -2444,11 +2464,14 @@ function createOverlordStore() {
   // owns persistence: a mutation persists the workspace it touched, and there is no
   // separate "did the board change" bookkeeping to keep in sync.
 
-  /** Every task in this window, tagged with its workspace — the board's flat view. */
+  /** Every visible task, tagged with its workspace — the board's flat view. */
   function allTasks(): TaskRow[] {
     const out: TaskRow[] = [];
-    for (const ws of workspacesStore.workspaces) {
-      for (const t of tasksStore.forWorkspace(ws.id)) out.push({ ...t, workspace_id: ws.id });
+    for (const ws of visible.workspaces) {
+      if (ws.overlord) continue;
+      for (const t of tasksStore.forWorkspace(ws.id)) {
+        if (visible.includes(t.tab_id)) out.push({ ...t, workspace_id: ws.id });
+      }
     }
     return out;
   }
@@ -2719,7 +2742,7 @@ function createOverlordStore() {
 
   /** The triage worklist, shared by the run-all button's label and the run itself. */
   function triageJobs(): { proposalIds: string[] } {
-    return { proposalIds: proposals.map((p) => p.id) };
+    return { proposalIds: visibleProposals.map((p) => p.id) };
   }
 
   /** The enabled `context_pct` rules in this tab's scope. */
@@ -3323,25 +3346,25 @@ function createOverlordStore() {
   return {
     get running() { return running; },
     get facts() { return facts; },
-    /** Flat board view: every task in this window, tagged with its workspace. */
+    get visibility() { return visible; },
     get tasks(): TaskRow[] { return allTasks(); },
-    get proposals() { return proposals; },
-    get escalations() { return escalations; },
+    get proposals() { return visibleProposals; },
+    get escalations() { return visibleEscalations; },
     /** Escalations addressed to the HUMAN. Anything that counts or badges "waiting on you"
      *  must read this, not `escalations` — an agent-only row lit the sidebar's urgent badge
      *  with a tooltip saying an item was waiting, while the deck deliberately showed nothing
      *  and offered no way to clear it. */
     get humanEscalations() {
-      return escalations.filter((e) => !AGENT_ONLY_ESCALATIONS.has(e.kind));
+      return visibleEscalations.filter((e) => !AGENT_ONLY_ESCALATIONS.has(e.kind));
     },
-    get recentLedger() { return recentLedger; },
+    get recentLedger() { return recentLedger.filter((e) => visible.includes(e.tab_id, e.workspace_id)); },
     /** tabId of any in-flight ritual's target, for board display. */
-    get activeRituals() { void liveVersion; return [...rituals.keys()]; },
-    get outstandingDirectives() { void liveVersion; return [...outstanding.values()]; },
+    get activeRituals() { void liveVersion; return [...rituals.keys()].filter((id) => visible.includes(id)); },
+    get outstandingDirectives() { void liveVersion; return [...outstanding.values()].filter((d) => visible.includes(d.tabId)); },
     /** Live ritual progress per tab — what the deck renders as "step 2/3". */
     get ritualProgress(): { tabId: string; ruleName: string; step: number; steps: number; startedAt: number }[] {
       void liveVersion;
-      return [...rituals.values()].map((r) => ({
+      return [...rituals.values()].filter((r) => visible.includes(r.tabId)).map((r) => ({
         tabId: r.tabId, ruleName: r.ruleName, step: r.stepIndex + 1, steps: r.stepCount, startedAt: r.startedAt,
       }));
     },
@@ -3376,6 +3399,12 @@ function createOverlordStore() {
       // schedule it sooner. Both funnel through the same changed-check, so this is cheap.
       ticker = setInterval(() => { void tick().then(scheduleMirror, scheduleMirror); }, TICK_MS);
       running = true;
+      stopWatchingVisibility = $effect.root(() => {
+        $effect(() => {
+          void visible;
+          scheduleMirror();
+        });
+      });
       logInfo('overlord: engine started');
       scheduleMirror();
     },
@@ -3384,6 +3413,7 @@ function createOverlordStore() {
       if (ticker) clearInterval(ticker);
       ticker = null;
       running = false;
+      stopWatchingVisibility?.();
       for (const run of rituals.values()) run.aborted = true;
       // Tell the phone the engine is off rather than leaving a `running: true` snapshot to age.
       if (mirrorTimer) clearTimeout(mirrorTimer);
@@ -3426,7 +3456,7 @@ function createOverlordStore() {
       // Unread only — re-delivering handled escalations makes the agent re-resolve
       // day-old timeouts. Read ones stay on the board until the human dismisses them.
       // Board-only kinds are never handed over at all (see BOARD_ONLY_ESCALATIONS).
-      const out = ($state.snapshot(escalations) as OverlordEscalation[]).filter(
+      const out = ($state.snapshot(visibleEscalations) as OverlordEscalation[]).filter(
         (e) => !e.read && deliverableToAgent(e),
       );
       // Drop delivered replies rather than marking them read. Read escalations linger on
@@ -3438,10 +3468,11 @@ function createOverlordStore() {
       // receipt, and marking one here would be a receipt for a delivery that did not
       // happen — which the human's own surfaces read as "seen": the sidebar badge is the
       // one thing telling them the deck has something on it.
+      const delivered = new Set(out.map((e) => e.id));
       escalations = escalations
-        .filter((e) => !(AGENT_ONLY_ESCALATIONS.has(e.kind) && !e.read))
-        .map((e) => (e.read || !deliverableToAgent(e) ? e : { ...e, read: true }));
-      unNudged.clear(); // delivered by the pull itself; no doorbell owed
+        .filter((e) => !delivered.has(e.id) || !AGENT_ONLY_ESCALATIONS.has(e.kind))
+        .map((e) => delivered.has(e.id) ? { ...e, read: true } : e);
+      for (const id of delivered) unNudged.delete(id);
       return out;
     },
     dismissEscalation(id: string) {
@@ -4110,18 +4141,18 @@ function createOverlordStore() {
      *  button reads this so it can say why it is disabled instead of accepting a handoff
      *  nothing will ever collect. */
     get hasAgentTab(): boolean {
-      return hasOverlordAgentTab();
+      return visible.workspaces.some((w) => w.overlord && w.panes.some((p) => p.tabs.some((t) => t.runtime)));
     },
 
     get agentReports() { return agentReports; },
-    get lastScan() { return lastScan; },
+    get lastScan() { return currentScan; },
     get scanning() { return scanning; },
     clearScan() { lastScan = null; },
 
     /** ADOPT pass — populate the board from every currently-running agent tab. Free,
      *  silent, and safe to run as often as you like. Returns what it found. */
     async scanWorkspaces(): Promise<ScanSummary> {
-      if (scanning) return lastScan ?? { at: Date.now(), tabsSeen: 0, mirrored: 0, fromStore: 0, adopted: 0, finished: 0, silent: [] };
+      if (scanning) return currentScan ?? { at: Date.now(), tabsSeen: 0, mirrored: 0, fromStore: 0, adopted: 0, finished: 0, silent: [] };
       scanning = true;
       try {
         const pairs = agentTabs();
@@ -4135,22 +4166,22 @@ function createOverlordStore() {
           }
         }
         const now = Date.now();
-        let mirrored = 0, fromStore = 0, adopted = 0, finished = 0, tabsSeen = 0, changed = false;
-        const silent: string[] = [];
+        const rows: ScanRow[] = [];
         for (const { tab, ws } of pairs) {
           // The Overlord workspace is excluded from every board surface, so a row created
           // for the supervisor's own agent would be invisible — and asking it "what are
           // you working on" is a category error. Rules still evaluate against it (§9.3:
           // the checkpoint rule applies to Overlord too); only the board does not.
-          if (ws.overlord) continue;
+          if (ws.overlord || !visible.includes(tab.id)) continue;
           const live = claudeStateStore.getState(tab.id);
           if (!live) continue; // only tabs actually running an agent right now
-          tabsSeen++;
+          const row: ScanRow = { tabId: tab.id };
+          rows.push(row);
           const f = facts.get(tab.id);
           // Import the runtime checklist before classifying the tab.
           if (f?.todos || f?.tracked) {
             syncMirrorTasks(tab.id, f, now);
-            if (f.todos?.length && f.todos_source === 'store') fromStore++;
+            if (f.todos?.length && f.todos_source === 'store') row.fromStore = true;
           }
           // Classification is against maiTerm's OWN tasks, not the runtime's store. That
           // is what makes "untracked" mean the same thing for Codex and Gemini (neither
@@ -4162,23 +4193,22 @@ function createOverlordStore() {
           const tracked = tasksForTab(tab.id).filter((t) => t.origin !== 'overlord' && !isParked(t.status));
           if (tracked.length) {
             retirePlaceholderIfMirrored(tab.id);
-            if (tracked.every((t) => isRetired(t.status))) finished++;
-            else mirrored++;
-            changed = true;
+            row.tracked = tracked.every((t) => isRetired(t.status)) ? 'finished' : 'mirrored';
             continue;
           }
           // Nothing tracked — stand up (or refresh) one row for the tab itself, titled
           // with the tab name until the tab tells us something better.
           const outcome = adoptRow(tab.id, tab.name, live.state);
-          if (outcome !== 'skipped') changed = true;
-          if (outcome === 'created') adopted++;
+          row.adopted = outcome === 'created';
           if (outcome === 'skipped') continue; // finished by hand, or not boardable
           const askedAt = Number(getVariables(tab.id)?.get(TRACK_ASK_VAR) ?? 0);
-          if (now - askedAt >= TRACK_ASK_COOLDOWN_MS) silent.push(tab.id);
+          if (now - askedAt >= TRACK_ASK_COOLDOWN_MS) row.silent = true;
         }
-        lastScan = { at: now, tabsSeen, mirrored, fromStore, adopted, finished, silent };
+        lastScan = { at: now, rows };
+        const summary = visibleScan(lastScan, visible.includes);
+        const { tabsSeen, mirrored, fromStore, adopted, finished, silent } = summary;
         logInfo(`overlord: scan — ${tabsSeen} running tabs, ${mirrored} tracking work (${fromStore} imported from a runtime store), ${finished} finished, ${adopted} adopted, ${silent.length} untracked`);
-        return lastScan;
+        return summary;
       } finally {
         scanning = false;
       }
@@ -4190,10 +4220,12 @@ function createOverlordStore() {
      *  for it). Skips anything busy, guarded, or asked recently. */
     async askTabsToTrack(tabIds: string[]): Promise<{ asked: number; skipped: number }> {
       const step = { kind: 'process' as const, text: TRACK_REQUEST_TEXT };
-      let asked = 0, skipped = 0;
+      const scan = lastScan;
+      const recipients: string[] = [];
+      let skipped = 0;
       for (const tabId of tabIds) {
         // Never interrogate the supervisor's own agent (its row wouldn't render anyway).
-        if (!isBoardableTab(tabId)) { skipped++; continue; }
+        if (!visible.includes(tabId) || !isBoardableTab(tabId)) { skipped++; continue; }
         const askedAt = Number(getVariables(tabId)?.get(TRACK_ASK_VAR) ?? 0);
         if (Date.now() - askedAt < TRACK_ASK_COOLDOWN_MS) { skipped++; continue; }
         if (outstanding.has(tabId) || rituals.has(tabId)) {
@@ -4229,10 +4261,11 @@ function createOverlordStore() {
         });
         ledger(tabId, null, 'human', 0, step, 'sent');
         await setVariable(tabId, TRACK_ASK_VAR, String(Date.now()));
-        asked++;
+        recipients.push(tabId);
         await sleep(400); // stagger so a wide sweep doesn't hammer every PTY at once
       }
-      if (lastScan) lastScan = { ...lastScan, silent: [], asked };
+      const asked = recipients.length;
+      if (scan && lastScan === scan) scan.asked = recipients;
       logInfo(`overlord: track request — asked ${asked}, skipped ${skipped}`);
       return { asked, skipped };
     },
@@ -4520,7 +4553,7 @@ function createOverlordStore() {
       const now = Date.now();
       const out: SpentTab[] = [];
       for (const { tab } of agentTabs()) {
-        if (retireGuard(tab.id)) continue;
+        if (!visible.includes(tab.id) || retireGuard(tab.id)) continue;
 
         const tasks = tasksForTab(tab.id);
         if (!tasks.length) continue;
@@ -4811,7 +4844,7 @@ function createOverlordStore() {
         for (let w = 0; w < waves && !triageCancelled; w++) {
           for (const job of jobs.slice(w * batch, (w + 1) * batch)) {
             if (triageCancelled) break;
-            const label = proposals.find((p) => p.id === job)?.ruleName ?? 'proposal';
+            const label = visibleProposals.find((p) => p.id === job)?.ruleName ?? 'proposal';
             triageRun = { ...triageRun!, wave: w + 1, phase: 'running', resumeAt: null, label };
 
             let ok = false;
@@ -4824,7 +4857,7 @@ function createOverlordStore() {
               // "Send it" refuses it: the proposal is still true, it just can't be typed
               // until the human answers, and firing it would hold that tab's ritual slot
               // for the whole waitInjectable cap while counting here as sent.
-              const p = proposals.find((x) => x.id === job);
+              const p = visibleProposals.find((x) => x.id === job);
               const rule = p && preferencesStore.overlordRules.find((r) => r.id === p.ruleId);
               if (p && rule && !rituals.has(p.tabId) && !permissionBlocks(rule, p.tabId) && proposalStillHolds(p, Date.now())) {
                 proposals = proposals.filter((x) => x.id !== p.id);
@@ -4858,7 +4891,7 @@ function createOverlordStore() {
       return { sent, skipped };
     },
 
-    get pendingRuleChanges() { return pendingRuleChanges; },
+    get pendingRuleChanges() { return visible.includes(pendingRuleChanges?.tabId) ? pendingRuleChanges : null; },
     get pendingRuleChangesAt() { return pendingRuleChangesAt; },
 
     isOverlordAgentTab,

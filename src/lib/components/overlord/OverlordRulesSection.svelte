@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { overlordVisibility } from '$lib/overlord/visibility';
   import { slide } from 'svelte/transition';
   import { preferencesStore } from '$lib/stores/preferences.svelte';
   import { DEFAULT_OVERLORD_RULES, seedDefaultOverlordRules } from '$lib/overlord/defaults';
@@ -98,15 +99,23 @@
   // All workspaces across windows, for scope chips (preferences is its own window, so
   // the per-window workspacesStore is empty here).
   let allWorkspaces = $state<{ id: string; name: string }[]>([]);
-  commands.getAppData().then((data) => {
-    allWorkspaces = data.windows.flatMap((w) =>
-      w.workspaces.filter((ws) => !ws.overlord).map((ws) => ({ id: ws.id, name: ws.name })),
-    );
-  }).catch(() => {});
+  $effect(() => {
+    // Preferences has no terminal registry. Use persisted suspension markers
+    // across windows and refresh when returning from another window.
+    const refresh = () => commands.getAppData().then((data) => {
+      allWorkspaces = data.windows.flatMap((w) =>
+        overlordVisibility(w.workspaces, () => true).workspaces
+          .filter((ws) => !ws.overlord).map((ws) => ({ id: ws.id, name: ws.name })),
+      );
+    }).catch(() => {});
+    void refresh();
+    window.addEventListener('focus', refresh);
+    return () => window.removeEventListener('focus', refresh);
+  });
 
   const rules = $derived(preferencesStore.overlordRules);
   const activeCount = $derived(rules.filter((r) => r.enabled).length);
-  const wsName = (id: string) => allWorkspaces.find((w) => w.id === id)?.name ?? id.slice(0, 8);
+  const wsName = (id: string) => allWorkspaces.find((w) => w.id === id)?.name ?? 'unavailable workspace';
 
   function setRules(next: OverlordRule[]) { preferencesStore.setOverlordRules(next); }
 

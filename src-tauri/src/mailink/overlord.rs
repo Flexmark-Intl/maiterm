@@ -62,7 +62,12 @@ pub(crate) fn publish(app: &AppState, label: &str, mut snapshot: Value) {
     // about hidden tabs. This is the ring baseline: an id known here is not "new" next time,
     // even if the gate hid it meanwhile — otherwise making a tab unavailable and available
     // again re-pushed everything still open about it.
-    let all_ids: Vec<String> = escalation_ids(&snapshot).into_iter().collect();
+    let mut all_ids = escalation_ids(&snapshot);
+    // The desktop hides suspended rows before publication. Remember their ids
+    // across that gap, without exposing them in served snapshots or ringing.
+    if let Some(ids) = snapshot[SEEN].as_array() {
+        all_ids.extend(ids.iter().filter_map(|id| id.as_str().map(str::to_owned)));
+    }
 
     if let Some(obj) = snapshot.as_object_mut() {
         for key in TAB_SCOPED {
@@ -332,6 +337,18 @@ mod tests {
         publish(&fresh, "main", json!({ "escalations": [esc("e1", &shown2)] }));
         let v3 = snapshots(&fresh)["windows"][0]["version"].as_u64().unwrap();
         assert!(v3 >= v2 && v3 > 10_000_000, "clock-seeded: a restart never hands the phone a smaller version");
+    }
+
+    #[test]
+    fn suspension_does_not_repeat_an_escalation_on_resume() {
+        let (app, shown, _) = fixture();
+        let open = json!({ "escalations": [esc("held", &shown)] });
+        publish(&app, "main", open.clone());
+        assert_eq!(take_pending_rings(&app).len(), 1);
+        publish(&app, "main", json!({ "escalations": [], "__seen_escalations": ["held"] }));
+        assert!(!snapshots(&app).to_string().contains("held"));
+        publish(&app, "main", open);
+        assert!(take_pending_rings(&app).is_empty());
     }
 
     #[test]
