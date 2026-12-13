@@ -11,6 +11,7 @@
   import { listen } from '@tauri-apps/api/event';
   import Button from '$lib/components/ui/Button.svelte';
   import StatusDot from '$lib/components/ui/StatusDot.svelte';
+  import Tooltip from '$lib/components/Tooltip.svelte';
   import * as commands from '$lib/tauri/commands';
   import { SERVER_NAME_RE, startSignIn, suggestServerName } from '$lib/mcp/addServer';
   import {
@@ -321,17 +322,19 @@
               {#if chips.length > 0}
                 <div class="scope-chips">
                   {#each chips as chip (chip.id)}
-                    <span class="scope-chip" class:missing={chip.missing}>
-                      <span class="scope-chip-label" title={chip.label}>{chip.label}</span>
-                      {#if chip.hive}<span class="ws-badge">Hive</span>{/if}
-                      <button
-                        type="button"
-                        class="scope-chip-x"
-                        aria-label={`Remove ${chip.label}`}
-                        disabled={busyId === s.id}
-                        onclick={() => setScope(s, toggleWorkspaceId(s.workspaces, chip.id))}
-                      >×</button>
-                    </span>
+                    <Tooltip text={chip.label}>
+                      <span class="scope-chip" class:missing={chip.missing}>
+                        <span class="scope-chip-label">{chip.label}</span>
+                        {#if chip.hive}<span class="ws-badge">Hive</span>{/if}
+                        <button
+                          type="button"
+                          class="scope-chip-x"
+                          aria-label={`Remove ${chip.label}`}
+                          disabled={busyId === s.id}
+                          onclick={() => setScope(s, toggleWorkspaceId(s.workspaces, chip.id))}
+                        >×</button>
+                      </span>
+                    </Tooltip>
                   {/each}
                 </div>
               {/if}
@@ -368,7 +371,9 @@
                     <div class="scope-group">
                       {#if showWindowHeaders}
                         <div class="scope-group-head">
-                          <span class="scope-group-title" title={group.windowLabel}>{group.windowLabel}</span>
+                          <Tooltip text={group.windowLabel}>
+                            <span class="scope-group-title">{group.windowLabel}</span>
+                          </Tooltip>
                           <button
                             type="button"
                             class="scope-link"
@@ -380,20 +385,22 @@
                       <div class="scope-grid">
                         {#each group.workspaces as ws (ws.id)}
                           {@const checked = selectedSet.has(ws.id)}
-                          <label class="ws-tile" class:selected={checked} title={ws.name}>
-                            <input
-                              type="checkbox"
-                              {checked}
-                              disabled={busyId === s.id}
-                              onchange={(e) => {
-                                // Keep DOM checkbox synced with authoritative `s.workspaces` if the IPC fails.
-                                e.currentTarget.checked = checked;
-                                setScope(s, toggleWorkspaceId(s.workspaces, ws.id));
-                              }}
-                            />
-                            <span class="ws-name">{ws.name}</span>
-                            {#if ws.hive}<span class="ws-badge">Hive</span>{/if}
-                          </label>
+                          <Tooltip text={ws.name} block>
+                            <label class="ws-tile" class:selected={checked}>
+                              <input
+                                type="checkbox"
+                                {checked}
+                                disabled={busyId === s.id}
+                                onchange={(e) => {
+                                  // Keep DOM checkbox synced with authoritative `s.workspaces` if the IPC fails.
+                                  e.currentTarget.checked = checked;
+                                  setScope(s, toggleWorkspaceId(s.workspaces, ws.id));
+                                }}
+                              />
+                              <span class="ws-name">{ws.name}</span>
+                              {#if ws.hive}<span class="ws-badge">Hive</span>{/if}
+                            </label>
+                          </Tooltip>
                         {/each}
                       </div>
                     </div>
@@ -403,7 +410,11 @@
             </div>
           {:else}
             {@const summary = summarizeScope(s.workspaces, windows)}
-            <p class="sub" title={summary.full}>Workspaces: {summary.short}</p>
+            <p class="sub">
+              <Tooltip text={summary.full !== summary.short ? summary.full : ''}>
+                <span>Workspaces: {summary.short}</span>
+              </Tooltip>
+            </p>
           {/if}
 
           {#if confirmAdopt === s.id}
@@ -819,6 +830,10 @@
     justify-content: space-between;
   }
 
+  .scope-group-head > :global(.tooltip-wrapper) {
+    min-width: 0;
+  }
+
   .scope-group-title {
     color: var(--fg-dim);
     font-size: 0.68rem;
@@ -844,6 +859,7 @@
     color: var(--fg);
     cursor: pointer;
     display: flex;
+    flex: 1;
     font-size: 0.76rem;
     gap: 6px;
     min-width: 0;
