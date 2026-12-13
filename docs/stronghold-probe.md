@@ -25,9 +25,11 @@ in the login Keychain. No existing maiTerm item was read or migrated.
 
 Reads count calls to `Entry::get_secret`, excluding cleanup. The interrupted
 attempt reached the prompt before the process could print its final counter.
-No password was supplied. The window remained visible after process exit.
-This does not test Always Allow persistence, count any further prompts after
-approval, or eliminate one-time reads of old items during migration.
+The window remained visible after process exit. The operator later reported
+approving the prompt for the second executable (`replacement`). The probe
+did not receive that result. This does not test Always Allow persistence,
+count further prompts after approval, or eliminate one-time reads of old
+items during migration.
 
 ## Why hold adoption
 

@@ -43,13 +43,14 @@ fn main() {
         assert_eq!(unsafe { SecKeychainSetUserInteractionAllowed(0) }, 0);
     }
     let service = format!("org.maiterm.sandbox.stronghold.{profile}");
-    let entry = || keyring::Entry::new(&service, "synthetic-only").unwrap();
+    let entry = || keyring::Entry::new(&service, "synthetic-only");
     let name = format!("{profile}.snapshot");
     let path = Path::new(&name);
     if mode == "clean" {
-        assert!(entry().get_secret().unwrap() == KEY);
-        entry().delete_credential().unwrap();
-        assert!(matches!(entry().get_secret(), Err(keyring::Error::NoEntry)));
+        let item = entry().unwrap();
+        assert!(item.get_secret().unwrap() == KEY);
+        item.delete_credential().unwrap();
+        assert!(matches!(item.get_secret(), Err(keyring::Error::NoEntry)));
         return;
     }
     if mode == "bench" {
@@ -90,24 +91,26 @@ fn main() {
                     move || {
                         ready.wait();
                         let shared = db.get_or_init(|| {
-                            let e = entry();
+                            // A panic leaves OnceLock empty, letting each waiter retry the OS read.
+                            let e = entry().map_err(|_| "entry unavailable")?;
                             reads.fetch_add(1, SeqCst);
                             let key = match e.get_secret() {
                                 Err(keyring::Error::NoEntry) if seed => {
-                                    e.set_secret(&KEY)?;
+                                    e.set_secret(&KEY).map_err(|_| "create failed")?;
                                     KEY.to_vec()
                                 }
                                 Ok(k) if !seed && k == KEY => k,
-                                Err(err) => return Err(err),
-                                _ => panic!("unexpected probe item"),
+                                Err(_) => return Err("read failed"),
+                                _ => return Err("unexpected probe item"),
                             };
-                            let held = Stronghold::new(path, key).unwrap();
+                            let held =
+                                Stronghold::new(path, key).map_err(|_| "snapshot open failed")?;
                             let client = if seed {
                                 held.create_client(b"mcp")
                             } else {
                                 held.load_client(b"mcp")
                             }
-                            .unwrap();
+                            .map_err(|_| "client initialization failed")?;
                             Ok((held, client))
                         });
                         let Ok((_, client)) = shared else {
@@ -129,15 +132,16 @@ fn main() {
             .map(|job| job.join().unwrap() as usize)
             .sum::<usize>()
     });
-    assert_eq!(reads.load(SeqCst), 1);
+    let reads = reads.load(SeqCst);
     println!(
-        "{mode} reads=1 verified={success}/{COUNT} elapsed_us={}",
+        "{mode} reads={reads} verified={success}/{COUNT} elapsed_us={}",
         start.elapsed().as_micros()
     );
     let (held, _) = db.into_inner().unwrap().unwrap_or_else(|err| {
-        eprintln!("probe keyring error: {err}");
+        eprintln!("probe error: {err}");
         std::process::exit(2)
     });
+    assert_eq!(reads, 1);
     assert_eq!(success, COUNT);
     if seed {
         let before = Instant::now();
