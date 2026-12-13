@@ -49,26 +49,43 @@ pub(crate) fn statusline_files() -> [(&'static str, String); 3] {
 /// Claude's IDE lockfiles are absent when users enable only Codex. Keep this
 /// empty lock file across launches so everyone locks the same inode.
 fn statusline_skill(home: &Path, unregister: Option<u16>) -> Result<(), String> {
-    static LEASES: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<PathBuf, fs::File>>> =
+    type Leases = std::collections::HashMap<PathBuf, (PathBuf, fs::File)>;
+    static LEASES: std::sync::LazyLock<parking_lot::Mutex<Leases>> =
         std::sync::LazyLock::new(Default::default);
     let mut leases = LEASES.lock();
+    let skills = home.join("skills");
+    let lock = ".maiterm-statusline.lock";
     if let Some(port) = unregister {
-        let Some(file) = leases.remove(home) else { return Ok(()) };
-        file.unlock().map_err(|e| e.to_string())?;
-        // Older builds have only the Claude IDE lockfile.
-        if file.try_lock().is_ok() && !super::lockfile::another_maiterm_is_live(port) {
-            publish_statusline(home, true).map_err(|e| e.to_string())?;
+        // Release the lease, then open the cleanup target's actual lock.
+        // A renamed directory can carry the original lock away with it.
+        // A Claude-only instance can also be the last one out.
+        let parent = match leases.remove(home) {
+            Some((parent, _)) => parent,
+            None if skills.is_dir() => skills.canonicalize().map_err(|e| e.to_string())?,
+            None => return Ok(()),
+        };
+        if super::lockfile::another_maiterm_is_live(port) {
+            return Ok(());
+        }
+        let file = match fs::OpenOptions::new().read(true).write(true).open(parent.join(lock)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        };
+        if file.try_lock().is_ok() {
+            publish_statusline(&parent, true).map_err(|e| e.to_string())?;
         }
         return Ok(());
     }
-    if !leases.contains_key(home) {
-        fs::create_dir_all(home.join("skills")).map_err(|e| e.to_string())?;
-        let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
-            .open(home.join("skills/.maiterm-statusline.lock")).map_err(|e| e.to_string())?;
-        file.lock_shared().map_err(|e| e.to_string())?;
-        leases.insert(home.to_owned(), file);
-    }
-    publish_statusline(home, false).map_err(|e| e.to_string())
+    fs::create_dir_all(&skills).map_err(|e| e.to_string())?;
+    // Use the same resolved directory for the lease, install and cleanup,
+    // even if the skills symlink is later pointed at another home.
+    let parent = skills.canonicalize().map_err(|e| e.to_string())?;
+    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(parent.join(lock)).map_err(|e| e.to_string())?;
+    file.lock_shared().map_err(|e| e.to_string())?;
+    leases.insert(home.to_owned(), (parent.clone(), file));
+    publish_statusline(&parent, false).map_err(|e| e.to_string())
 }
 
 // Only complete, unmodified bundles can be replaced or removed.
@@ -93,8 +110,7 @@ fn managed_digest(dir: &Path) -> std::io::Result<Option<String>> {
     Ok(Some(current))
 }
 
-fn publish_statusline(home: &Path, remove: bool) -> std::io::Result<()> {
-    let parent = home.join("skills");
+fn publish_statusline(parent: &Path, remove: bool) -> std::io::Result<()> {
     let dir = parent.join("maiterm-statusline");
     let files = statusline_files();
     let expected = if dir.try_exists()? {
@@ -122,7 +138,13 @@ fn publish_statusline(home: &Path, remove: bool) -> std::io::Result<()> {
                 fs::write(slot.join(name), contents)?;
             }
         }
-        let Some(expected) = expected else { return fs::rename(&slot, &dir) };
+        let Some(expected) = expected else {
+            if let Err(e) = fs::rename(&slot, &dir) {
+                discard_bundle(&slot, &files[2].1)?;
+                return Err(e);
+            }
+            return Ok(());
+        };
         replace_statusline(&dir, &slot, &expected, remove)
     })();
     // A failed rollback may leave user files here. Never sweep the stage.
@@ -823,12 +845,45 @@ fn write_executable(path: &Path, contents: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    fn check_statusline_cleanup() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let home = root.join("home");
+        let first = root.join("first");
+        let second = root.join("second");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir(&first).unwrap();
+        std::os::unix::fs::symlink(&first, home.join("skills")).unwrap();
+        statusline_skill(&home, None).unwrap();
+        publish_statusline(&second, false).unwrap();
+        fs::remove_file(home.join("skills")).unwrap();
+        std::os::unix::fs::symlink(&second, home.join("skills")).unwrap();
+        statusline_skill(&home, Some(51234)).unwrap();
+        assert!(!first.join("maiterm-statusline").exists());
+        assert!(second.join("maiterm-statusline").is_dir());
+        fs::File::create(second.join(".maiterm-statusline.lock")).unwrap();
+        statusline_skill(&home, Some(51235)).unwrap();
+        assert!(!second.join("maiterm-statusline").exists());
+        statusline_skill(&home, None).unwrap();
+        fs::rename(&second, root.join("moved")).unwrap();
+        let peer = root.join("peer");
+        fs::create_dir_all(&second).unwrap();
+        fs::create_dir(&peer).unwrap();
+        std::os::unix::fs::symlink(&second, peer.join("skills")).unwrap();
+        statusline_skill(&peer, None).unwrap();
+        statusline_skill(&home, Some(51234)).unwrap();
+        assert!(second.join("maiterm-statusline").is_dir());
+        statusline_skill(&peer, Some(51235)).unwrap();
+        assert!(!second.join("maiterm-statusline").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn statusline_swap_preserves_changes_during_staging() {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let dir = root.join("skills/maiterm-statusline");
         let stage = root.join("skills/.stage");
-        publish_statusline(&root, false).unwrap();
+        publish_statusline(&root.join("skills"), false).unwrap();
         fs::create_dir(&stage).unwrap();
         let digest = managed_digest(&dir).unwrap().unwrap();
         fs::write(dir.join("setup.py"), "edited").unwrap();
@@ -872,6 +927,7 @@ mod tests {
             return;
         };
         assert_eq!(dirs::home_dir().unwrap(), sandbox);
+        check_statusline_cleanup();
         assert!(crate::state::persistence::app_data_dir().unwrap().starts_with(&sandbox));
         let custom = std::env::var_os("CODEX_HOME").is_some();
         let root = sandbox.join(if custom { "custom $root" } else { ".codex" });

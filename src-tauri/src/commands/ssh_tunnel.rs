@@ -1473,7 +1473,7 @@ node=hashlib.sha256(os.fsencode(os.uname().nodename)+boot).hexdigest() if boot e
     }
     // The skill follows the remote setup shell's CODEX_HOME. Never run its
     // helper here: opting into the layout is an independent user action.
-    lines.push("python3 -I - <<'MAITERM_CODEX_STATUSLINE_EOF' || echo 'maiTerm could not install the optional Codex status line skill' >&2".into());
+    lines.push("python3 -I - <<'MAITERM_CODEX_STATUSLINE_EOF' || echo 'maiterm: could not install the optional Codex status line skill' >&2".into());
     lines.push(format!("files = {}", serde_json::to_string(&crate::claude_code::codex::statusline_files()).unwrap()));
     lines.push(r#"import hashlib, os, pathlib, sys, tempfile
 root = pathlib.Path(os.environ.get("CODEX_HOME") or pathlib.Path.home() / ".codex")
@@ -1523,7 +1523,11 @@ try:
     for name, text in files:
         (slot / name).write_bytes(text.encode())
     if not existing:
-        slot.rename(folder)
+        try:
+            slot.rename(folder)
+        except OSError:
+            discard(files[2][1])
+            raise
     else:
         try:
             exchange()
@@ -1541,7 +1545,7 @@ try:
         discard(current)
 finally:
     if os.path.lexists(slot):
-        print("Codex skill staging files retained at", slot, file=sys.stderr)
+        print("maiterm: Codex skill staging files retained at", slot, file=sys.stderr)
     else:
         stage.rmdir()
 MAITERM_CODEX_STATUSLINE_EOF"#.into());
