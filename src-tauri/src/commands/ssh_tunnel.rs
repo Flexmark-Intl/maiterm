@@ -527,12 +527,12 @@ fn save_remote_port_book(book: &RemotePortBook) {
     }
 }
 
-/// SSH short flags that take a following argument (`man ssh`), so the host token can be
-/// found without mistaking a flag's value for it.
-const SSH_FLAGS_WITH_ARG: &[&str] = &[
-    "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q",
-    "-R", "-S", "-W", "-w",
-];
+/// The first argument-taking switch owns the rest of its cluster. Only
+/// consume another word if that switch was last (`-vp 22` versus `-vp22`).
+fn consumes_next(token: &str) -> bool {
+    let Some(flags) = token.strip_prefix('-') else { return false };
+    flags.find(|c| crate::watch::SSH_ARG_FLAGS.contains(c)).is_some_and(|i| i + 1 == flags.len())
+}
 
 /// The key this host is remembered under: the `user@host` token alone, not the whole arg
 /// string. The two paths that need to agree see different strings for the same host — the
@@ -547,9 +547,12 @@ pub(crate) fn port_book_key(host_key: &str) -> String {
     let words = crate::util::ssh_words::split(host_key);
     let mut tokens = words.iter().map(String::as_str);
     while let Some(token) = tokens.next() {
+        if token == "--" {
+            return tokens.next().unwrap_or(host_key.trim()).to_string();
+        }
         if token.starts_with('-') {
             // `-p 2222` consumes its value; `-p2222` and `-oKey=Val` carry it inline.
-            if token.len() == 2 && SSH_FLAGS_WITH_ARG.contains(&token) {
+            if consumes_next(token) {
                 tokens.next();
             }
             continue;
@@ -589,7 +592,7 @@ pub(crate) fn ssh_command_target(cmd: &str) -> String {
                 tokens.next();
                 continue;
             }
-            if token.len() == 2 && SSH_FLAGS_WITH_ARG.contains(&token) {
+            if consumes_next(token) {
                 tokens.next();
             }
             continue;
@@ -764,6 +767,25 @@ fn join_tunnel(state: &AppState, key: &str, tab: &str, master_alive: bool) -> Op
     log::info!("SSH forward mode=reuse {} master={} live={} tabs={}",
         forward_label(key), tunnel.pid, tunnel.remote_port, tunnel.tab_ids.len());
     Some(SshTunnelInfo { tunnel_id: key.into(), remote_port: tunnel.remote_port, host_key: key.into() })
+}
+
+/// Keep all attached tabs. The caller already receives the new port directly.
+fn install_tunnel(
+    state: &AppState, key: &str, ssh_args: String, caller: String, pid: u32, port: u16,
+) -> Vec<String> {
+    let mut tunnels = state.ssh_tunnels.write();
+    let entry = tunnels.entry(key.to_string()).or_insert_with(|| crate::state::app_state::SshTunnel {
+        pid, remote_port: port, host_key: key.to_string(), tab_ids: Default::default(), ssh_args: String::new(),
+    });
+    let mut rejoin = Vec::new();
+    if entry.remote_port != port {
+        rejoin.extend(entry.tab_ids.iter().filter(|id| **id != caller).cloned());
+    }
+    entry.pid = pid;
+    entry.remote_port = port;
+    entry.ssh_args = ssh_args;
+    entry.tab_ids.insert(caller);
+    rejoin
 }
 
 /// Only the exiting master owns its entry. A replacement may have already
@@ -965,23 +987,11 @@ async fn establish_tunnel(
     }
     tend_tunnel(host_key.clone(), ssh_args.clone(), local_port, remote_port, pid);
 
-    // Store the tunnel (don't store the Child — we track by PID).
-    // Preserve existing tabs if we beat the exit monitor to the route gate.
-    {
-        let mut tunnels = state.ssh_tunnels.write();
-        let entry = tunnels
-            .entry(host_key.clone())
-            .or_insert_with(|| crate::state::app_state::SshTunnel {
-                pid,
-                remote_port,
-                host_key: host_key.clone(),
-                tab_ids: Default::default(),
-                ssh_args: ssh_args.clone(),
-            });
-        entry.pid = pid;
-        entry.remote_port = remote_port;
-        entry.ssh_args = ssh_args.clone();
-        entry.tab_ids.insert(tab_id);
+    // If we replaced a dead master before its monitor ran, the monitor
+    // will stand down. Rejoin inherited tabs on a port move so their UI and
+    // trigger variables follow the live port without typing into agent PTYs.
+    for tid in install_tunnel(&state, &host_key, ssh_args, tab_id, pid, remote_port) {
+        let _ = app.emit(&format!("ssh-tunnel-down-{tid}"), ());
     }
 
     // Spawn background task to monitor the process and clean up on exit.
@@ -2122,6 +2132,19 @@ mod tests {
         assert_eq!(live.tab_ids.len(), 60);
     }
 
+    #[test]
+    fn port_move_rejoins_inherited_tabs_only() {
+        let state = AppState::new();
+        let key = "user@fixture";
+        let install = |tab: &str, pid, port| install_tunnel(&state, key, key.into(), tab.into(), pid, port);
+        assert!(install("first", 1, 28711).is_empty());
+        assert!(install("second", 1, 28711).is_empty());
+        assert_eq!(install("second", 2, 28712), ["first"]);
+        assert!(take_exited(&state, key, 1).is_none());
+        assert!(install("first", 3, 28712).is_empty());
+        assert_eq!(take_exited(&state, key, 3).unwrap().tab_ids.len(), 2);
+    }
+
     #[tokio::test]
     async fn a_failed_walk_is_shared_only_until_the_next_retry() {
         let state = AppState::new();
@@ -2139,6 +2162,19 @@ mod tests {
         assert!(start_or_join(&state, key, key, "tab", fail).await.is_err());
         assert_eq!(starts.load(Ordering::SeqCst), 2);
         assert_eq!((0..6).map(recovery_delay).collect::<Vec<_>>(), [20, 40, 80, 160, 300, 300]);
+    }
+
+    #[test]
+    fn target_survives_clustered_options_before_and_after_normalization() {
+        for flags in ["-vp2222", "-vp 2222", "-Ben0", "-Pwork", "-i/tmp/keyp", "-o 'Port=22'", "--"] {
+            for dest in ["alice@one", "alice@two"] {
+                let raw = format!("{flags} {dest}");
+                for args in [raw.clone(), bridge_key(&raw)] {
+                    assert_eq!(port_book_key(&args), dest, "{args}");
+                    assert_eq!(ssh_command_target(&format!("ssh {args}")), dest, "{args}");
+                }
+            }
+        }
     }
 
     #[test]

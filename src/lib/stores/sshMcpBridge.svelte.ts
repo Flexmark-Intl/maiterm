@@ -168,10 +168,11 @@ async function attemptHostReconnect(hostKey: string): Promise<void> {
       // A tab whose state now names a different host has moved on; whatever bridged it
       // there owns it. Rebuilding it here would re-point it at the host it left.
       if (!st || sshBridgeKey(st.hostKey) !== hostKey || st.status === 'connected') { host.tabs.delete(tabId); continue; }
-      if (ptyId && !(await isRemoteShellForeground(ptyId))) {
-        bridgeStates.delete(tabId);
-        bridgeStates = new Map(bridgeStates);
-        host.tabs.delete(tabId);
+      if (st.status !== 'pending' && ptyId && !(await isRemoteShellForeground(ptyId))) {
+        // A replacement master may have inherited this tab. Release its
+        // reference too, unless another path took over during the probe.
+        if (bridgeStates.get(tabId) !== st) continue;
+        await disableBridge(tabId);
         logInfo(`SSH MCP bridge: not reconnecting tab ${tabId} — its ssh session is gone`);
       }
     }
@@ -240,6 +241,15 @@ async function attemptHostReconnect(hostKey: string): Promise<void> {
     // burned during a long sleep leave the tabs exactly where they were before this
     // scheduler existed, with nothing for the wake to pull forward. A wake resets the
     // budget; so does a fresh tunnel-down (see queueReconnect).
+    // A shared failure can end the round before some tabs get a turn.
+    // Finish those indicators too, leaving independent pending starts alone.
+    for (const tabId of host.tabs.keys()) {
+      const s = bridgeStates.get(tabId);
+      if (s?.status === 'reconnecting' && sshBridgeKey(s.hostKey) === hostKey) {
+        bridgeStates.set(tabId, { ...s, status: 'failed' });
+      }
+    }
+    bridgeStates = new Map(bridgeStates);
     const [firstTab] = host.tabs.keys();
     dispatch('MCP bridge down',
       `Could not reconnect to ${hostKey} after ${host.attempt} attempts — ${host.tabs.size} tab(s) affected`,
@@ -955,8 +965,7 @@ async function enableBridgeInner(tabId: string, sshArgs: string, ptyId?: string,
     const authToken = await commands.getMcpAuth();
     if (!localPort || !authToken) {
       logError('Cannot enable SSH MCP bridge: MCP server not running');
-      bridgeStates.delete(tabId);
-      bridgeStates = new Map(bridgeStates);
+      if ((bridgeEpoch.get(tabId) ?? 0) === epoch) await disableBridge(tabId);
       await account?.abandon('maiTerm’s own MCP server is not running');
       return false;
     }

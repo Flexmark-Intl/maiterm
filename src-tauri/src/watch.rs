@@ -37,7 +37,7 @@ mod remote;
 /// Returned: the tunnel's own key (its ControlMaster socket is named by it) and the args to
 /// connect with — `connect_args`, never the tunnel's whole command line.
 ///
-/// The same spelling first; failing that, any tunnel that reaches the same place as the same
+/// Prefer exact spelling, then the bridge key (keeps option order), then a route to the same place as the same
 /// user (`same_route`). A watch keeps the spelling its tab had when it was created, and a tab's
 /// ssh command can change under it: a reconnect, or a fix to how maiTerm spells it. When a
 /// `alias ssh='ssh -x -C'` stopped growing saved commands (2026-11-18), every watch created over
@@ -48,6 +48,7 @@ fn tunnel_args(state: &AppState, host: &str) -> Option<(String, String)> {
     tunnels
         .values()
         .find(|t| same_host(&t.host_key, host))
+        .or_else(|| tunnels.values().find(|t| same_bridge(&t.host_key, host)))
         .or_else(|| tunnels.values().find(|t| same_route(&t.host_key, host)))
         .map(|t| (t.host_key.clone(), connect_args(&t.ssh_args)))
 }
@@ -1421,6 +1422,19 @@ mod tests {
             key.into(),
             crate::state::app_state::SshTunnel { pid: 1, remote_port: 1, host_key: key.into(), tab_ids: Default::default(), ssh_args: key.into() },
         );
+    }
+
+    #[test]
+    fn normalized_watch_prefers_the_route_with_the_original_option_order() {
+        let state = AppState::new();
+        let routes = ["-o HostName=a -o HostName=b alias", "-o HostName=b -o HostName=a alias"];
+        for route in routes {
+            tunnel(&state, route);
+        }
+        for route in routes {
+            let stored = format!("-C {route}");
+            assert_eq!(tunnel_args(&state, &stored).unwrap().0, route);
+        }
     }
 
     /// The root@eca DDoS watch (2026-11-18): created while `alias ssh='ssh -x -C'` grew the tab's
