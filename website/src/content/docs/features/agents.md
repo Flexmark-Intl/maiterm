@@ -353,6 +353,23 @@ For Claude Code, maiTerm installs a skill that gives your agent fast slash-comma
 
 It also ships a recommended **status line** for Claude Code and Antigravity. Run `/maiterm-statusline` (not Claude Code's own `/statusline`, which copies your shell prompt) and your agent installs a compact status line showing host · cwd · git branch · model · reasoning effort · context usage. The installer renders a live colored preview first, only writes a `statusline-command.sh` and the `statusLine` setting for each agent it finds on the machine (`~/.claude/` for Claude Code, `~/.gemini/antigravity-cli/` for Antigravity) (it's idempotent — safe to re-run), and tells you if `jq` is missing instead of leaving a broken line. It works on local sessions and on SSH-bridged hosts.
 
+### Codex status line
+
+In Codex, type `$maiterm-statusline` to preview the layout, or select it from
+`/skills`. To save it for future sessions, enter `$maiterm-statusline apply`.
+The layout shows the current directory, Git branch, model with reasoning effort
+and percentage of live context used. It omits the cumulative token total.
+
+To try it for the current session, enter this directly in Codex.
+
+```text
+/statusline current-dir git-branch model-with-reasoning context-used
+```
+
+maiTerm installs the skill locally and during SSH setup. Installing the skill
+leaves your footer alone. Applying the preset requires Python 3 and changes only
+`tui.status_line`. You can customize it later with `/statusline`.
+
 ## Dev/Production Isolation
 
 Dev builds register as `maiterm-dev` (with display name "maiTermDev"), so development and production instances don't interfere with each other.

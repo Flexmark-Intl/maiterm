@@ -1,5 +1,27 @@
 # Codex integration review
 
+## Native Codex status line
+
+Use `$maiterm-statusline` for a preview, or `$maiterm-statusline apply` to save
+the preset. The session-only command is
+`/statusline current-dir git-branch model-with-reasoning context-used`.
+The preview uses example values. It omits cumulative `used-tokens` so the
+context percentage is the only usage figure.
+
+Local registration and the remote SSH setup shell each use their own
+`${CODEX_HOME:-$HOME/.codex}/skills/maiterm-statusline`. A remote override
+must be visible to the non-interactive setup shell. The other SSH artifacts
+still use their existing locations. Local cleanup leaves the skill in place
+while another instance is live. SSH disconnects leave shared files installed.
+Run `python3 -I "${CODEX_HOME:-$HOME/.codex}/skills/maiterm-statusline/setup.py" --remove-skill`
+on a remote host for explicit cleanup. Neither cleanup resets the user's
+preference. A later connection can install the skill again.
+
+Codex CLI 0.177.3 found the skill via `skills/list` in default and custom
+homes. The helper reads the user layer's version and writes a single key
+through `config/value/write`. Run `python3 scripts/test-codex-statusline.py`
+to check preview, repeat application and malformed TOML with the installed CLI.
+
 ## Local integration update, 2026-12-12
 
 Set `CODEX_HOME` in maiTerm's environment before starting the app. Local registration,

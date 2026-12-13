@@ -1471,6 +1471,32 @@ node=hashlib.sha256(os.fsencode(os.uname().nodename)+boot).hexdigest() if boot e
         lines.push("MAITERM_CODEX_SHIM_EOF".to_string());
         lines.push("chmod 755 \"$shim_tmp\" && mv -f \"$shim_tmp\" \"$shim_abs\" || exit 1".to_string());
     }
+    // The skill follows the remote setup shell's CODEX_HOME. Never run its
+    // helper here: opting into the layout is an independent user action.
+    lines.push("python3 -I - <<'MAITERM_CODEX_STATUSLINE_EOF' || echo 'maiTerm could not install the optional Codex status line skill' >&2".into());
+    lines.push(format!("files = {}", serde_json::to_string(&crate::claude_code::codex::statusline_files()).unwrap()));
+    lines.push(r#"import hashlib, os, pathlib, tempfile
+root = pathlib.Path(os.environ.get("CODEX_HOME") or pathlib.Path.home() / ".codex")
+folder = root / "skills" / "maiterm-statusline"
+if folder.is_symlink():
+    raise SystemExit(0)
+if folder.exists():
+    paths = [folder / name for name, _ in files]
+    if any(p.is_symlink() or not p.is_file() for p in paths):
+        raise SystemExit(0)
+    current = hashlib.sha256(paths[0].read_bytes() + paths[1].read_bytes()).hexdigest()
+    if current != paths[2].read_text() or current == files[2][1]:
+        raise SystemExit(0)
+else:
+    try:
+        folder.mkdir(parents=True)
+    except FileExistsError:
+        raise SystemExit(0)
+for name, text in files:
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
+        tmp.write(text.encode())
+    os.replace(tmp.name, folder / name)
+MAITERM_CODEX_STATUSLINE_EOF"#.into());
     // Prompt.
     lines.push("cat > ~/.codex/prompts/maiterm.md <<'MAITERM_CODEX_PROMPT_EOF'".to_string());
     lines.push(prompt.trim_end().to_string());
@@ -2884,7 +2910,7 @@ mod tests {
         let script = build_codex_setup_script(40123, "test-current".into(), "tab".into(), true);
         let dir = std::env::temp_dir().join(format!("codex-port-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
-        let install = &script[script.find("shim_tmp=$(mktemp").unwrap()..script.find("cat > ~/.codex/prompts/").unwrap()];
+        let install = &script[script.find("shim_tmp=$(mktemp").unwrap()..script.find("python3 -I - <<").unwrap()];
         assert!(std::process::Command::new("sh").arg("-c").arg(install)
             .env("shim_abs", dir.join("shim")).env("HOME", &dir).status().unwrap().success());
         let shim = std::fs::read_to_string(dir.join("shim")).unwrap();
@@ -2922,6 +2948,54 @@ mod tests {
         assert!(run(&other_host, "test-current", None).contains(":40122/hooks"));
         assert_eq!(run(&other_host, "test-current", Some(40123)), "{}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_statusline_ssh_install_respects_home_and_user_edits() {
+        use std::fs;
+        let script = build_codex_setup_script(40123, "fixture".into(), "tab".into(), false);
+        let start = script.find("python3 -I - <<'MAITERM_CODEX_STATUSLINE_EOF'").unwrap();
+        let setup = &script[start..script.find("cat > ~/.codex/prompts/").unwrap()];
+        for custom in [false, true] {
+            let home = std::env::temp_dir().join(format!("codex-footer-{}", uuid::Uuid::new_v4()));
+            let root = home.join(if custom { "codex $home" } else { ".codex" });
+            let dir = root.join("skills/maiterm-statusline");
+            fs::create_dir_all(&root).unwrap();
+            let original = "[tui]\nstatus_line = [\"used-tokens\"]\nfullscreen_transcript = false\n";
+            fs::write(root.join("config.toml"), original).unwrap();
+            let install = || {
+                let mut cmd = Command::new("sh");
+                cmd.arg("-c").arg(setup).env("HOME", &home).env_remove("CODEX_HOME");
+                if custom {
+                    cmd.env("CODEX_HOME", &root);
+                }
+                assert!(cmd.status().unwrap().success());
+            };
+            install();
+            install();
+            for (name, text) in crate::claude_code::codex::statusline_files() {
+                assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), text);
+            }
+            let run = |arg: &str| Command::new("python3").arg("-I").arg(dir.join("setup.py"))
+                .args(arg.split_whitespace()).env("HOME", &home).env("CODEX_HOME", &root).output().unwrap();
+            let preview = run("");
+            assert!(preview.status.success());
+            let out = String::from_utf8(preview.stdout).unwrap();
+            assert!(out.contains("context-used") && !out.contains("used-tokens"));
+            assert!(run("--remove-skill").status.success());
+            assert!(!dir.exists());
+            install();
+            fs::write(dir.join("SKILL.md"), "custom").unwrap();
+            install();
+            assert!(!run("--remove-skill").status.success());
+            assert_eq!(fs::read_to_string(dir.join("SKILL.md")).unwrap(), "custom");
+            assert_eq!(fs::read_to_string(root.join("config.toml")).unwrap(), original);
+            if custom {
+                assert!(!home.join(".codex").exists());
+            }
+            fs::remove_dir_all(home).unwrap();
+        }
     }
 
     #[test]

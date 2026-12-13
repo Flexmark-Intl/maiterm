@@ -5,6 +5,7 @@
 //!   - `hooks/agent-hook.sh` — the bundled hook shim (executable).
 //!   - `hooks.json` — command hooks for every event in `CODEX_HOOK_EVENTS`, merged
 //!     with valid existing JSON. Malformed files are left untouched.
+//!   - `skills/maiterm-statusline/` — opt-in native footer settings.
 //!   - `prompts/maiterm.md` — a tiny prompt reinforcing the initSession call.
 //!
 //! The hook COMMAND carries no token and no port, so every instance and every launch
@@ -33,6 +34,61 @@ pub(crate) fn local_home() -> Option<PathBuf> {
 
 pub(crate) const CODEX_LAUNCH_SH: &str = include_str!("../../resources/codex/launch.sh");
 pub(crate) const CODEX_LOGIN_SH: &str = include_str!("../../resources/codex/login.sh");
+
+/// A shared skill, independent of hooks. Install the preset instructions only.
+/// The helper changes tui.status_line exclusively on explicit --apply.
+pub(crate) fn statusline_files() -> [(&'static str, String); 3] {
+    use sha2::{Digest, Sha256};
+    let skill = include_str!("../../resources/codex/maiterm-statusline/SKILL.md");
+    let setup = include_str!("../../resources/codex/maiterm-statusline/setup.py");
+    let digest = Sha256::new().chain_update(skill).chain_update(setup).finalize();
+    [("SKILL.md", skill.into()), ("setup.py", setup.into()), (".maiterm.sha256", format!("{digest:x}"))]
+}
+
+fn statusline_skill(home: &Path, remove: bool) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let dir = home.join("skills/maiterm-statusline");
+    let files = statusline_files();
+    if dir.is_symlink() {
+        return Ok(());
+    }
+    if dir.exists() {
+        // A user-provided skill of the same name, or a locally edited copy,
+        // belongs to the user. The same ownership check gates upgrades and removal.
+        let mut digest = Sha256::new();
+        for (name, _) in &files[..2] {
+            let path = dir.join(name);
+            if path.is_symlink() || !path.is_file() {
+                return Ok(());
+            }
+            digest.update(fs::read(path).map_err(|e| e.to_string())?);
+        }
+        let marker = dir.join(files[2].0);
+        let current = format!("{:x}", digest.finalize());
+        if marker.is_symlink() || fs::read_to_string(marker).ok().as_ref() != Some(&current) {
+            return Ok(());
+        }
+        if remove {
+            for (name, _) in files {
+                fs::remove_file(dir.join(name)).map_err(|e| e.to_string())?;
+            }
+            let _ = fs::remove_dir(dir); // never remove unrelated files
+            return Ok(());
+        }
+        if current == files[2].1 {
+            return Ok(());
+        }
+    } else if remove {
+        return Ok(());
+    } else {
+        fs::create_dir_all(home.join("skills")).map_err(|e| e.to_string())?;
+        fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    }
+    for (name, contents) in files {
+        atomic_write(&dir.join(name), &contents)?;
+    }
+    Ok(())
+}
 
 /// Ensure `<app_data_dir>/codex-launch.sh` exists and matches the bundled launcher script.
 /// Written lazily on PTY spawn as well as during `CodexRegistrar::install` so the first tabs
@@ -156,6 +212,10 @@ impl Registrar for CodexRegistrar {
             remove_our_hooks(&hooks_path, &shim_path);
         }
 
+        if let Err(e) = statusline_skill(&codex_dir, false) {
+            log::warn!("Codex status line skill install failed: {e}");
+        }
+
         // 4. Minimal prompt reinforcing the MCP initSession instruction. Non-critical.
         let prompts_dir = codex_dir.join("prompts");
         if let Err(e) = fs::create_dir_all(&prompts_dir) {
@@ -238,6 +298,9 @@ impl Registrar for CodexRegistrar {
         if super::lockfile::another_maiterm_is_live(port) {
             log::info!("Codex unregister: another maiTerm is live — leaving the shared hooks and shim in place");
         } else {
+            if let Err(e) = statusline_skill(&codex_dir, true) {
+                log::warn!("Codex status line skill cleanup failed: {e}");
+            }
             remove_our_hooks(
                 &codex_dir.join("hooks.json"),
                 &codex_dir.join("hooks").join("agent-hook.sh"),
@@ -707,6 +770,9 @@ mod tests {
         let shim = root.join("hooks/agent-hook.sh");
         let hooks = root.join("hooks.json");
         let prompt = root.join("prompts/maiterm.md");
+        let skill = root.join("skills/maiterm-statusline");
+        assert!(skill.join("SKILL.md").is_file() && skill.join("setup.py").is_file());
+        assert!(config.get("tui").is_none());
         assert!(shim.is_file() && prompt.is_file());
         let command = hook_command(&shim.to_string_lossy());
         let json = read_json(&hooks).unwrap().unwrap();
@@ -731,6 +797,7 @@ mod tests {
         assert_eq!(read(), 2500);
 
         CodexRegistrar.unregister(51234, "test");
+        assert!(!skill.exists());
         assert!(!shim.exists() && !prompt.exists());
         assert!(!fs::read_to_string(&hooks).unwrap_or_default().contains("agent-hook.sh"));
         let config = read_document(&paths.codex).unwrap();
