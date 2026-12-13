@@ -404,7 +404,7 @@ async fn client_for(server: &ProxyServer, redirect_uri: &str) -> Result<(String,
     let plan = server.oauth.clone().unwrap_or(Value::Null);
     // A client id the human supplied is used as is, on any redirect.
     if let Some(id) = plan.get("manual_client_id").and_then(Value::as_str) {
-        return Ok((id.to_string(), manual_client_secret(&server.id).await, false));
+        return Ok((id.to_string(), manual_client_secret(&server.id).await?, false));
     }
     // The document's URL is the client id: a public client, nothing registered, nothing stored.
     if uses_metadata_document(&plan) {
@@ -413,7 +413,7 @@ async fn client_for(server: &ProxyServer, redirect_uri: &str) -> Result<(String,
     if plan.get("redirect_uri").and_then(Value::as_str) == Some(redirect_uri) {
         if let Some(id) = plan.get("client_id").and_then(Value::as_str) {
             // Its secret, if any, travels with the tokens issued to it.
-            let secret = super::cached_or_stored_cred(&server.id).await.ok().flatten().filter(|c| c.client_id.as_deref() == Some(id)).and_then(|c| c.client_secret);
+            let secret = super::cached_or_stored_cred(&server.id).await?.filter(|c| c.client_id.as_deref() == Some(id)).and_then(|c| c.client_secret);
             return Ok((id.to_string(), secret, false));
         }
     }
@@ -446,15 +446,22 @@ async fn client_for(server: &ProxyServer, redirect_uri: &str) -> Result<(String,
     Ok((client_id, client_secret, true))
 }
 
-/// The keychain item a human-supplied client secret is kept under, beside the server's tokens.
-fn client_secret_key(server_id: &str) -> String {
-    format!("{server_id}#client")
+/// A missing secret is valid for public clients. A refused read must stop
+/// the exchange before an incomplete request reaches the provider.
+async fn manual_client_secret(server_id: &str) -> Result<Option<String>, String> {
+    let id = server_id.to_owned();
+    tokio::task::spawn_blocking(move || secrets::read_client_secret(&id))
+        .await.map_err(|_| "could not read the OAuth client secret")?
+        .map_err(|e| e.to_string())
 }
 
-/// The human-supplied client secret, if any. Read on a blocking thread (keychain).
-async fn manual_client_secret(server_id: &str) -> Option<String> {
-    let key = client_secret_key(server_id);
-    tokio::task::spawn_blocking(move || secrets::read(&key)).await.ok()?.ok()?.map(|c| c.access_token)
+/// A public or dynamically registered client never borrows a manual secret
+/// from a different registration under this server name.
+async fn refresh_secret(server: &ProxyServer, client_id: &str, cred: &Cred) -> Result<Option<String>, String> {
+    if cred.client_secret.is_none() && plan_str(server, "manual_client_id").as_deref() == Some(client_id) {
+        return manual_client_secret(&server.id).await;
+    }
+    Ok(cred.client_secret.clone())
 }
 
 /// Start a sign-in: returns the URL the browser opens. The answer comes back to `callback`.
@@ -772,16 +779,13 @@ pub async fn access_token(server: &ProxyServer, refused: Option<&str>) -> Result
         .or_else(|| plan_str(server, "manual_client_id"))
         .or_else(|| plan_str(server, "client_id"))
         .ok_or("no client registration stored")?;
+    let secret = refresh_secret(server, &client_id, &cred).await?;
     let mut form = vec![
         ("grant_type", "refresh_token".to_string()),
         ("refresh_token", refresh.clone()),
         ("client_id", client_id),
         ("resource", plan_str(server, "resource").unwrap_or_else(|| server.url.clone())),
     ];
-    let secret = match cred.client_secret.clone() {
-        Some(s) => Some(s),
-        None => manual_client_secret(&server.id).await,
-    };
     if let Some(secret) = secret {
         form.push(("client_secret", secret));
     }
@@ -1009,6 +1013,29 @@ mod tests {
         // The human's client id wins over the document, on the usual redirect.
         assert!(!uses_metadata_document(&json!({ "registration": REG_METADATA_DOCUMENT, "manual_client_id": "abc" })));
         assert!(!uses_metadata_document(&json!({ "registration": REG_DYNAMIC })));
+    }
+
+    #[tokio::test]
+    async fn manual_clients_allow_missing_secrets_but_propagate_denied_reads() {
+        use crate::credentials::Record;
+        let mut server = server_with(json!({ "manual_client_id": "manual" }));
+        server.id = uuid::Uuid::new_v4().to_string();
+        let redirect = callback_uri(CIMD_PORTS[0]);
+        assert!(client_for(&server, &redirect).await.unwrap().1.is_none());
+        let item = Record::McpClientSecret(&server.id);
+        item.fail_next(keyring::Error::PlatformFailure("CANARY".into()));
+        let err = client_for(&server, &redirect).await.unwrap_err();
+        assert!(err.contains("read") && !err.contains("CANARY"));
+
+        let public = Cred::default();
+        item.fail_next(keyring::Error::NoStorageAccess("locked".into()));
+        assert!(refresh_secret(&server, "other", &public).await.unwrap().is_none());
+        assert!(refresh_secret(&server, "manual", &public).await.is_err());
+        secrets::store_client_secret(&server.id, "manual-secret").unwrap();
+        assert_eq!(refresh_secret(&server, "manual", &public).await.unwrap().as_deref(), Some("manual-secret"));
+        let registered = Cred { client_secret: Some("registered".into()), ..Default::default() };
+        assert_eq!(refresh_secret(&server, "other", &registered).await.unwrap().as_deref(), Some("registered"));
+        secrets::delete_all(&server.id).unwrap();
     }
 
     #[tokio::test]

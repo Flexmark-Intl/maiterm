@@ -367,10 +367,12 @@ too. Facts were checked live on 2026-10-13.
      changing the published document first: an installed maiTerm only signs in on ports the live
      document lists.
 5. **Tokens.**
-   - **Storage.** The access token, refresh token and expiry go in the OS keychain under maiTerm's
-     own service name (`app_data_slug()`-scoped, `accounts::vault`'s rules: never in a log, an
-     error or `Debug`, no plaintext fallback). The keychain being unavailable disables OAuth
-     upstreams rather than degrading to a file.
+   - **Storage.** The Rust `credentials` module handles OS keychain access for MCP and
+     [managed setup tokens](login.md#91-storage). It keeps their services separate and
+     strips provider details from errors. There is no plaintext fallback. MCP stores
+     the access token, refresh token, expiry and any dynamically registered client secret
+     together. A missing manual secret is valid for a public client. A refused read
+     stops the exchange so the user can retry.
    - **Refresh.** One refresh in flight per upstream. The rotated refresh token is persisted
      before the new access token is used. Refresh runs before expiry and once on a 401.
    - **Step-up.** A 403 `insufficient_scope` triggers a re-authorization with the wider scope, at

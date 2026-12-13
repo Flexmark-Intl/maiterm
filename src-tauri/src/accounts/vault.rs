@@ -1,6 +1,6 @@
 //! The credential vault — `docs/login.md` §9.1.
 //!
-//! maiTerm holds exactly one kind of secret: the `sk-ant-oat01-…` setup-token minted per managed
+//! The account module holds one kind of secret: the `sk-ant-oat01-…` setup-token minted per managed
 //! account for §6's remote propagation. It is the highest-value secret in the whole design — one
 //! year, **non-rotating**, unlocks the subscription — and unlike every other credential this
 //! feature touches, this one is ours to keep rather than the runtime's.
@@ -12,8 +12,8 @@
 //!
 //! **Three rules this module exists to enforce, none of which the type system can:**
 //!
-//! 1. **A token never appears in an error, a log line, or a `Debug` print.** Every error here is
-//!    constructed from the *operation* and the account id, never from the value. `Secret` has a
+//! 1. **A token never appears in an error, a log line, or a `Debug` print.** Every error here
+//!    uses the operation and a fixed description, never the provider's raw error. `Secret` has a
 //!    hand-written `Debug` for the same reason — a `#[derive(Debug)]` on a struct holding one is
 //!    the easy way to leak it into a panic message.
 //! 2. **No plaintext fallback, ever.** If the keychain is unavailable the feature degrades to
@@ -29,7 +29,8 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use crate::state::persistence::app_data_slug;
+pub use crate::credentials::{available, Secret, VaultError};
+use crate::credentials::Record;
 
 /// How long `read_cached` coalesces a missing-entry or keychain error during a startup tab-spawn
 /// burst, so restoring 20 tabs when a keychain item is absent or the user clicks Deny on a macOS
@@ -52,135 +53,16 @@ enum CachedToken {
 static CACHE: LazyLock<Mutex<HashMap<String, CachedToken>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// A token in memory. Exists so the value cannot be printed by accident.
-///
-/// `Debug` is implemented by hand and prints a fixed redaction. Do not add `Display`,
-/// `Serialize`, or `#[derive(Debug)]` here: the point of the type is that every route to a
-/// string is one someone had to write on purpose. Getting it out is `expose()`, which is
-/// deliberately ugly to read at a call site.
-#[derive(Clone)]
-pub struct Secret(String);
-
 impl Secret {
-    /// **Normalizes at construction, and that is load-bearing.** The token arrives off
-    /// `claude setup-token`'s stdout with a trailing newline, and the first version of this
-    /// validated `self.0.trim()` while `store` persisted `self.0` — so the vault checked one
-    /// string and saved a different one. The Keychain preserves whitespace byte-for-byte
-    /// (verified), so `CLAUDE_CODE_OAUTH_TOKEN` would have gone out to a remote host with a
-    /// newline glued on, and §6.1 means that does not fail: it falls through to whatever login
-    /// the host already had, `loggedIn: true`, work billed to the wrong account.
-    ///
-    /// Trimming here rather than in `store` makes the validator and the stored value agree by
-    /// construction, so no future caller can reintroduce the gap.
-    pub fn new(value: impl Into<String>) -> Self {
-        let v: String = value.into();
-        Self(v.trim().to_string())
-    }
-
-    /// Hand over the raw token. Every call site is a place the secret can escape — the only
-    /// legitimate ones are the keychain write and the spawn-env injection.
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
-
     /// Cheap sanity check on a freshly minted token, so a mint that actually captured an error
     /// message or a truncated line fails at the vault rather than six weeks later on a remote
     /// host, as a fall-through to the wrong identity (§6.1).
     pub fn looks_like_setup_token(&self) -> bool {
         // Already trimmed by `new`, so any whitespace left is INTERIOR — a wrapped line, or
         // stdout that caught a second line of output after the token.
-        self.0.starts_with("sk-ant-oat01-")
-            && self.0.len() > 30
-            && !self.0.contains(char::is_whitespace)
-    }
-}
-
-impl std::fmt::Debug for Secret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Not even the length: it is a fingerprint, and this shows up in panic output.
-        f.write_str("Secret(<redacted>)")
-    }
-}
-
-/// What went wrong, in terms that are safe to log and to show a user.
-#[derive(Debug)]
-pub enum VaultError {
-    /// No usable keychain on this machine — a headless Linux box with no Secret Service
-    /// provider, a locked login keychain, a platform with no backend compiled in. **The caller
-    /// must degrade to local-only, never to a file.**
-    Unavailable(String),
-    /// The keychain is there and refused this specific operation.
-    Failed { op: &'static str, detail: String },
-    /// Asked for a token that was never stored, or has since been removed.
-    NotFound,
-}
-
-impl std::fmt::Display for VaultError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            VaultError::Unavailable(why) => write!(
-                f,
-                "no OS keychain is available ({why}) — remote logins need one, so accounts stay \
-                 local to this machine"
-            ),
-            VaultError::Failed { op, detail } => write!(f, "keychain {op} failed: {detail}"),
-            VaultError::NotFound => write!(f, "no token stored for that account"),
-        }
-    }
-}
-
-/// Our service name in the keychain. Split by dev/prod exactly as the data directory is.
-fn service() -> String {
-    format!("{}.accounts", app_data_slug())
-}
-
-/// Keychain entry for one account's setup-token.
-///
-/// The account id is the entry's "user", which keeps one item per account and makes the
-/// keychain readable by a human debugging this — the id is also what the pane shows.
-fn entry(account_id: &str) -> Result<keyring::Entry, VaultError> {
-    if account_id.is_empty() {
-        return Err(VaultError::Failed {
-            op: "address",
-            detail: "empty account id".into(),
-        });
-    }
-    keyring::Entry::new(&service(), account_id).map_err(map_err("open"))
-}
-
-/// Translate a keyring error without ever letting a token near the message.
-///
-/// `keyring::Error` carries only operation context, but this is the one funnel every error goes
-/// through, so it is the right place to be explicit about that rather than trusting it.
-/// The split that matters: `Unavailable` tells the caller to **hide** remote logins entirely,
-/// so only "this machine has no usable store" belongs there. Everything else is a failure of one
-/// operation, which the user can retry.
-///
-/// Getting this backwards is not cosmetic. The first version mapped `PlatformFailure` to
-/// `Unavailable`, and on macOS `PlatformFailure` is the store's **catch-all** arm — the
-/// `decode_error` table routes only six specific OSStatus values to `NoStorageAccess` and sends
-/// everything else, including `errSecAuthFailed` (the user pressed **Deny** on the keychain
-/// prompt), `errSecUserCanceled` (Cancel) and `errSecInteractionNotAllowed` (login keychain
-/// locked, or no UI session), into it. So one Deny on a prompt — which a dev build provokes
-/// routinely, since ad-hoc signing changes the binary hash on every rebuild and invalidates the
-/// item's ACL — would have told the user their machine has no keychain and switched the feature
-/// off, where a retry with Allow would have worked.
-pub(crate) fn map_err(op: &'static str) -> impl Fn(keyring::Error) -> VaultError {
-    move |e| match e {
-        keyring::Error::NoEntry => VaultError::NotFound,
-        // The store itself never initialized: no Secret Service on a headless Linux box, or no
-        // backend for this platform at all. `Entry::new` reports this for every call once the
-        // one-time init has failed, and it discards the underlying cause, so this IS the
-        // "no keychain here" signal rather than a detail of one operation.
-        keyring::Error::NoDefaultStore => VaultError::Unavailable(
-            "the platform credential store could not be initialized".into(),
-        ),
-        // The narrow, genuinely-unusable set: not available, read only, no such keychain.
-        keyring::Error::NoStorageAccess(ref inner) => VaultError::Unavailable(inner.to_string()),
-        other => VaultError::Failed {
-            op,
-            detail: other.to_string(),
-        },
+        self.expose().starts_with("sk-ant-oat01-")
+            && self.expose().len() > 30
+            && !self.expose().contains(char::is_whitespace)
     }
 }
 
@@ -198,9 +80,7 @@ pub fn store(account_id: &str, token: &Secret) -> Result<(), VaultError> {
         });
     }
     let mut cache = CACHE.lock();
-    entry(account_id)?
-        .set_password(token.expose())
-        .map_err(map_err("store"))?;
+    Record::ManagedSetup(account_id).store(token)?;
     cache.insert(account_id.to_string(), CachedToken::Present(token.clone()));
     Ok(())
 }
@@ -210,17 +90,16 @@ pub fn store(account_id: &str, token: &Secret) -> Result<(), VaultError> {
 /// or resurrect a token after `delete`, while reflecting external Keychain Access edits at once.
 pub fn read(account_id: &str) -> Result<Option<Secret>, VaultError> {
     let mut cache = CACHE.lock();
-    match entry(account_id)?.get_password() {
-        Ok(v) => {
-            let secret = Secret::new(v);
+    match Record::ManagedSetup(account_id).read() {
+        Ok(Some(secret)) => {
             cache.insert(account_id.to_string(), CachedToken::Present(secret.clone()));
             Ok(Some(secret))
         }
-        Err(keyring::Error::NoEntry) => {
+        Ok(None) => {
             cache.remove(account_id);
             Ok(None)
         }
-        Err(e) => Err(map_err("read")(e)),
+        Err(e) => Err(e),
     }
 }
 
@@ -240,19 +119,17 @@ pub fn read_cached(account_id: &str) -> Result<Option<Secret>, VaultError> {
         }
         _ => {}
     }
-    match entry(account_id)?.get_password() {
-        Ok(v) => {
-            let secret = Secret::new(v);
+    match Record::ManagedSetup(account_id).read() {
+        Ok(Some(secret)) => {
             cache.insert(account_id.to_string(), CachedToken::Present(secret.clone()));
             Ok(Some(secret))
         }
-        Err(keyring::Error::NoEntry) => {
+        Ok(None) => {
             cache.insert(account_id.to_string(), CachedToken::Absent(Instant::now()));
             Ok(None)
         }
-        Err(e) => {
-            let err = map_err("read")(e);
-            if let VaultError::Failed { ref detail, .. } = err {
+        Err(err) => {
+            if let VaultError::Failed { op: "read", ref detail } = err {
                 cache.insert(
                     account_id.to_string(),
                     CachedToken::Failed {
@@ -277,28 +154,9 @@ pub fn read_cached(account_id: &str) -> Result<Option<Secret>, VaultError> {
 /// removal can be retried without a spurious error.
 pub fn delete(account_id: &str) -> Result<(), VaultError> {
     let mut cache = CACHE.lock();
-    match entry(account_id)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => {
-            cache.remove(account_id);
-            Ok(())
-        }
-        Err(e) => Err(map_err("delete")(e)),
-    }
-}
-
-/// Is a usable keychain present at all?
-///
-/// Asks the store whether it initialized, which is exactly the question — and asks it **without
-/// touching the store**. The first version wrote a probe entry and deleted it, which was worse
-/// in three ways: on macOS it can raise an access prompt at whatever moment the pane happens to
-/// render; a crash between the write and the delete strands a bogus item; and it answered
-/// `false` for a user who merely pressed Deny, hiding the feature over something retryable.
-///
-/// This gates whether remote logins are OFFERED, so it must mean "there is no store here" and
-/// nothing else. A store that exists and refuses one operation is a `Failed` at the call site,
-/// where the user can see it and retry — not a missing control with no explanation.
-pub fn available() -> bool {
-    keyring::Entry::store_status().is_ok()
+    Record::ManagedSetup(account_id).delete()?;
+    cache.remove(account_id);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -348,7 +206,7 @@ mod tests {
 
     #[test]
     fn what_is_validated_is_what_gets_stored() {
-        // The original defect: `looks_like_setup_token` trimmed, `store` wrote `self.0` raw,
+        // The original defect: `looks_like_setup_token` trimmed, `store` wrote `self.expose()` raw,
         // and the Keychain preserves whitespace byte-for-byte — so a token captured off stdout
         // went to the remote host with a newline on it. Per §6.1 that does not error; it falls
         // through to the host's own login and bills the work to the wrong account.
@@ -374,28 +232,36 @@ mod tests {
 
     #[test]
     fn an_empty_account_id_is_refused_before_it_reaches_the_keychain() {
-        assert!(matches!(
-            entry(""),
-            Err(VaultError::Failed { op: "address", .. })
-        ));
-    }
-
-    #[test]
-    fn the_service_name_splits_dev_from_prod() {
-        // Sharing one item between `tauri:dev` and the installed app means clearing setup in
-        // one silently pulls the token out from under the other.
-        assert!(service().starts_with(app_data_slug()));
-        assert!(service().ends_with(".accounts"));
-    }
-
-    /// Round-trips against the REAL keychain, so it is opt-in: a headless CI box has no Secret
-    /// Service, and on macOS an unsigned test binary can prompt. `VAULT_KEYCHAIN_TEST=1` to run.
-    #[test]
-    fn round_trips_through_the_real_keychain() {
-        if std::env::var("VAULT_KEYCHAIN_TEST").is_err() {
-            eprintln!("[vault] skipped — set VAULT_KEYCHAIN_TEST=1 to exercise the real store");
-            return;
+        for result in [read(""), read_cached(""), read_cached("")] {
+            assert!(matches!(result, Err(VaultError::Failed { op: "address", .. })));
         }
+    }
+
+    #[test]
+    fn cache_coalesces_denials_without_hiding_store_or_delete_failures() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let item = Record::ManagedSetup(&id);
+        let token = Secret::new("sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789");
+        item.fail_next(keyring::Error::PlatformFailure("denied".into()));
+        for _ in 0..2 {
+            assert!(matches!(read_cached(&id), Err(VaultError::Failed { op: "read", .. })));
+        }
+        store(&id, &token).unwrap();
+        item.fail_next(keyring::Error::NoDefaultStore);
+        assert!(matches!(delete(&id), Err(VaultError::Unavailable(_))));
+        assert!(read_cached(&id).unwrap().is_some());
+        delete(&id).unwrap();
+        assert!(read_cached(&id).unwrap().is_none());
+        item.fail_next(keyring::Error::NoStorageAccess("locked".into()));
+        assert!(matches!(store(&id, &token), Err(VaultError::Unavailable(_))));
+        assert!(read(&id).unwrap().is_none());
+        item.fail_next(keyring::Error::NoDefaultStore);
+        assert!(matches!(read_cached(&id), Err(VaultError::Unavailable(_))));
+        assert!(read_cached(&id).unwrap().is_none());
+    }
+
+    #[test]
+    fn round_trips_through_the_shared_store() {
         let id = format!("test-{}", uuid::Uuid::new_v4());
         let token = Secret::new("sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789");
 

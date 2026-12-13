@@ -2810,6 +2810,21 @@ mod tests {
         assert!(missing.unset.iter().any(|k| k == OAUTH_TOKEN_ENV));
         assert!(missing.unset.iter().any(|k| k == SUBSCRIPTION_TYPE_ENV));
 
+        // Locked storage still allows the account's local browser login.
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut local = prefs_with(Some(&id), true, true);
+        local.managed_accounts[0].use_token_locally = true;
+        local.managed_accounts[0].token_minted_at = Some(1_000);
+        crate::credentials::Record::ManagedSetup(&id)
+            .fail_next(keyring::Error::NoStorageAccess("CANARY".into()));
+        let locked = spawn_env_for_pty_with(&local, 1_500, vault::read_cached);
+        assert!(!locked.used_local_token);
+        let warning = locked.local_token_warning.unwrap();
+        assert!(warning.contains("browser login") && !warning.contains("CANARY"));
+        assert!(locked.unset.iter().any(|k| k == OAUTH_TOKEN_ENV));
+        assert!(locked.unset.iter().any(|k| k == SUBSCRIPTION_TYPE_ENV));
+        assert!(locked.set.iter().any(|(k, _)| k == "CLAUDE_CONFIG_DIR"));
+
         // Metadata-only `spawn_env_for` ALWAYS scrubs OAUTH_TOKEN_ENV and SUBSCRIPTION_TYPE_ENV
         // (protecting sandboxed Hive build jobs and check_env) and never carries secrets.
         let (meta_set, meta_unset) = spawn_env_for(&p);

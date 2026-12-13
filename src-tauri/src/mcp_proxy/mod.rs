@@ -1177,10 +1177,14 @@ pub fn add(id: &str, url: &str, auth: &str, opts: AddOptions, added_by: &str) ->
     // Nothing of an earlier server under this name may carry over: no cached credential, and
     // no keychain item a late sign-in or refresh left behind.
     LIVE.lock().remove(id);
-    for key in [id.to_string(), format!("{id}#client")] {
-        let _ = secrets::delete(&key);
+    if let Err(e) = secrets::delete_all(id) {
+        // A server without auth never reads a saved credential. Keep it usable
+        // on machines without a keychain. Other servers must start clean.
+        if auth != AUTH_NONE {
+            return Err(format!("could not clear previous credentials for {id}: {e}"));
+        }
+        log::warn!("[mcp-proxy] {id}: unable to clear previous credentials: {e}");
     }
-    let _ = secrets::delete_env_key(id);
     // An agent's proposal never adds a second server for a URL maiTerm already serves: that would
     // put every tool in every session twice. Checked here, at the moment of adding, because the
     // request can be approved after the same URL was added another way. The human may do it on
@@ -1205,7 +1209,7 @@ pub fn add(id: &str, url: &str, auth: &str, opts: AddOptions, added_by: &str) ->
         if let Some(cid) = manual {
             plan["manual_client_id"] = cid.into();
             if let Some(secret) = opts.client_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                secrets::store(&format!("{id}#client"), &secrets::Cred { access_token: secret.to_string(), ..Default::default() }).map_err(|e| e.to_string())?;
+                secrets::store_client_secret(id, secret).map_err(|e| e.to_string())?;
             }
         } else if oauth::plan_registration(&plan) == oauth::REG_NONE {
             return Err("this server doesn't let apps register themselves: give a client id, or use a token".into());
@@ -1244,13 +1248,8 @@ pub fn remove(id: &str) -> Result<(), String> {
     SERVERS.write().retain(|s| s.id != id);
     save()?;
     sync_entries();
-    for key in [id.to_string(), format!("{id}#client")] {
-        if let Err(e) = secrets::delete(&key) {
-            log::warn!("[mcp-proxy] {id}: removed, but a keychain item stays: {e}");
-        }
-    }
-    if let Err(e) = secrets::delete_env_key(id) {
-        log::warn!("[mcp-proxy] {id}: removed, but its key stays in the keychain: {e}");
+    if let Err(e) = secrets::delete_all(id) {
+        log::warn!("[mcp-proxy] {id}: removed, but a keychain item stays: {e}");
     }
     // Agents still connected learn the list is gone the same way they learn of any change,
     // and the upstream sessions they held are ended.
@@ -1401,7 +1400,7 @@ pub fn set_key(id: &str, key: &str) -> Result<(), String> {
             return Err(format!("{id} doesn't take a key"));
         }
     }
-    secrets::store_env_key(id, &crate::accounts::vault::Secret::new(key)).map_err(|e| e.to_string())?;
+    secrets::store_env_key(id, &crate::credentials::Secret::new(key)).map_err(|e| e.to_string())?;
     if existing.is_some() {
         stdio::stop(id);
         set_calls_refused(id, false);
@@ -1428,9 +1427,11 @@ pub fn set_route(id: &str, route_id: &str) -> Result<ProxyServer, String> {
     if provider_of(&old).is_none() || provider_of(&old) != provider_of(route_id) {
         return Err(format!("{id} can only move to another route of its own provider"));
     }
-    if let Ok(Some(key)) = secrets::read_env_key(id) {
-        if new.carries(key.expose()) {
-            return Err("the key must not be on the server's command line or in its settings".into());
+    if server.auth == AUTH_KEY || new.env_key.is_some() {
+        if let Some(key) = secrets::read_env_key(id).map_err(|e| e.to_string())? {
+            if new.carries(key.expose()) {
+                return Err("the key must not be on the server's command line or in its settings".into());
+            }
         }
     }
     stdio::stop(id);
@@ -1713,6 +1714,16 @@ mod tests {
         assert_eq!(parse(not_served("theirs", &body("tools/call")))["result"]["isError"], true);
         let note = not_served("theirs", &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string());
         assert_eq!(note.status, 202);
+    }
+
+    #[test]
+    fn a_reused_name_cannot_inherit_a_credential_after_a_refused_delete() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let item = crate::credentials::Record::McpHttp(&id);
+        item.fail_next(keyring::Error::PlatformFailure("CANARY".into()));
+        let err = add(&id, "https://example.com/mcp", AUTH_TOKEN, AddOptions::default(), "test").err().unwrap();
+        assert!(err.contains("delete") && !err.contains("CANARY"));
+        assert!(get(&id).is_none());
     }
 
     #[test]

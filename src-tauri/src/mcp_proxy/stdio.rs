@@ -499,7 +499,7 @@ pub(super) struct Running {
     /// The key this child was given, kept only to take it back out of everything the child sends
     /// (`scrub`): a server may echo its key in an error, a result or a tool's description, and
     /// what it sends reaches statuses, the saved list, Verify's words and the webview.
-    key: Option<crate::accounts::vault::Secret>,
+    key: Option<crate::credentials::Secret>,
 }
 
 /// What stands where the child wrote its own key.
@@ -819,7 +819,7 @@ pub(super) struct Plan {
     pub(super) cwd: PathBuf,
     pub(super) path: String,
     /// The key's variable and value. `Secret`'s `Debug` is redacted.
-    pub(super) key: Option<(String, crate::accounts::vault::Secret)>,
+    pub(super) key: Option<(String, crate::credentials::Secret)>,
     /// The route's fixed settings, `{output}` expanded. Set after the key.
     pub(super) env: Vec<(String, String)>,
 }

@@ -6,6 +6,7 @@ mod browser_link;
 mod claude_code;
 mod commands;
 mod comms;
+mod credentials;
 mod filetree;
 mod host_guard;
 mod hive;
