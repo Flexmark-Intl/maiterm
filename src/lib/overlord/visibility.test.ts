@@ -59,6 +59,30 @@ describe('Overlord visibility', () => {
     expect(overlordVisibility([ws], () => false).includes('a')).toBe(true);
   });
 
+  it('uses the current workspace for moved alerts and keeps closed rule requests decidable', () => {
+    const moved = tab('moved');
+    const ws = project('new', moved);
+    const view = () => overlordVisibility([ws], () => true);
+    expect(view().includes('moved', 'old')).toBe(true);
+    expect(view().owner('moved')?.id).toBe('new');
+    ws.suspended = true;
+    expect(view().canShowBatch('moved')).toBe(false);
+    ws.archived_tabs.push(ws.panes[0].tabs.pop()!);
+    expect(view().canShowBatch('moved')).toBe(false);
+    ws.archived_tabs.pop();
+    expect(view().canShowBatch('moved')).toBe(true);
+  });
+
+  it('keeps an unasked tab eligible when a different tab was asked during suspension', () => {
+    const scan = { at: 10, rows: [
+      { tabId: 'a', silent: true },
+      { tabId: 'b', silent: true, request: 'sent' as const },
+    ] };
+    expect(visibleScan(scan, (id) => id === 'b')).toMatchObject({ silent: [], asked: 1 });
+    expect(visibleScan(scan, (id) => id === 'a')).toMatchObject({ silent: ['a'], asked: undefined });
+    expect(visibleScan(scan, () => true)).toMatchObject({ silent: ['a'], asked: 1 });
+  });
+
   it('recomputes every scan counter and the ask list from visible contributors', () => {
     const ws = project('project', tab('a'), tab('b'));
     const scan = { at: 10, rows: [
@@ -72,7 +96,7 @@ describe('Overlord visibility', () => {
     expect(both).toMatchObject({ tabsSeen: 2, mirrored: 1, finished: 0, fromStore: 1, adopted: 1, silent: ['b'] });
     ws.panes[0].tabs[1].suspended_at = '2026-12-12';
     expect(summary()).toMatchObject({ tabsSeen: 1, adopted: 0, silent: [] });
-    expect(visibleScan({ ...scan, asked: ['b'] }, view().includes).asked).toBe(0);
+    expect(summary().asked).toBeUndefined();
     ws.suspended = true;
     expect(summary()).toMatchObject({ tabsSeen: 0, mirrored: 0, finished: 0, fromStore: 0, adopted: 0, silent: [] });
     ws.suspended = false;

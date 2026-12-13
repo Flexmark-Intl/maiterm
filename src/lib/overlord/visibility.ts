@@ -6,7 +6,7 @@ const userTerminal = (tab: Tab) => (tab.tab_type ?? 'terminal') === 'terminal' &
  * Archived tabs are outside panes and removed workspaces outside this tree.
  * A stopped agent with no PTY still belongs on the board until suspended. */
 export function overlordVisibility(tree: Workspace[], mounted: (tabId: string) => boolean) {
-  const tabIds = new Set<string>();
+  const owners = new Map<string, Workspace>();
   const workspaceIds = new Set<string>();
   const workspaces: Workspace[] = [];
   for (const ws of tree) {
@@ -23,15 +23,23 @@ export function overlordVisibility(tree: Workspace[], mounted: (tabId: string) =
     if (ws.panes.some((p) => p.tabs.some(userTerminal)) && !panes.some((p) => p.tabs.some(userTerminal))) continue;
     if (!panes.some((p) => p.tabs.length) && ws.archived_tabs?.length) continue;
     workspaceIds.add(ws.id);
-    for (const pane of panes) for (const tab of pane.tabs) tabIds.add(tab.id);
+    for (const pane of panes) for (const tab of pane.tabs) owners.set(tab.id, ws);
     workspaces.push({ ...ws, panes });
   }
 
-  // An empty id represents window-level events or unassigned project work.
+  // A tab can move without changing id. Its current parent takes precedence
+  // over the project recorded on a historical alert or ledger entry.
   function includes(tabId?: string | null, workspaceId?: string | null) {
-    return (!tabId || tabIds.has(tabId)) && (!workspaceId || workspaceIds.has(workspaceId));
+    return tabId ? owners.has(tabId) : !workspaceId || workspaceIds.has(workspaceId);
   }
-  return { workspaces, includes };
+  // Rule changes belong to the window. When the proposer permanently closes,
+  // keep the human's decision reachable in Loom. Parked sources can return.
+  function canShowBatch(id: string) {
+    return owners.has(id) || !tree.some((w) =>
+      w.panes.some((p) => p.tabs.some((t) => t.id === id)) ||
+      w.archived_tabs?.some((t) => t.id === id));
+  }
+  return { workspaces, includes, canShowBatch, owner: (id: string) => owners.get(id) };
 }
 
 /** Preserve per-tab contributions so the last scan can follow suspension and
@@ -42,9 +50,10 @@ export interface ScanRow {
   tracked?: 'finished' | 'mirrored';
   adopted?: boolean;
   silent?: boolean;
+  request?: 'sent' | 'skipped';
 }
 
-export function visibleScan(scan: { at: number; rows: ScanRow[]; asked?: string[] }, includes: (id: string) => boolean) {
+export function visibleScan(scan: { at: number; rows: ScanRow[] }, includes: (id: string) => boolean) {
   const rows = scan.rows.filter((row) => includes(row.tabId));
   return {
     at: scan.at,
@@ -53,7 +62,7 @@ export function visibleScan(scan: { at: number; rows: ScanRow[]; asked?: string[
     finished: rows.filter((r) => r.tracked === 'finished').length,
     fromStore: rows.filter((r) => r.fromStore).length,
     adopted: rows.filter((r) => r.adopted).length,
-    silent: scan.asked ? [] : rows.filter((r) => r.silent).map((r) => r.tabId),
-    asked: scan.asked?.filter((id) => includes(id)).length,
+    silent: rows.filter((r) => r.silent && !r.request).map((r) => r.tabId),
+    asked: rows.some((r) => r.request) ? rows.filter((r) => r.request === 'sent').length : undefined,
   };
 }

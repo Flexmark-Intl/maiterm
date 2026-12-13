@@ -626,7 +626,7 @@ function createOverlordStore() {
   let recentLedger = $state<OverlordLedgerEntry[]>([]);
   let running = $state(false);
   let agentReports = $state<Map<string, AgentReport>>(new Map());
-  let lastScan = $state<{ at: number; rows: ScanRow[]; asked?: string[] } | null>(null);
+  let lastScan = $state<{ at: number; rows: ScanRow[] } | null>(null);
   let scanning = $state(false);
   // This projection is shared by the deck, sidebar and maiLink. Keep the raw
   // tree and queues for lifecycle operations, including resume and restore.
@@ -635,11 +635,15 @@ function createOverlordStore() {
     return overlordVisibility(workspacesStore.workspaces, (id) =>
       !!terminalsStore.get(id) || terminalsStore.isSpawning(id));
   });
-  const visibleProposals = $derived(proposals.filter((p) => visible.includes(p.tabId, p.workspaceId)));
-  const visibleEscalations = $derived(escalations.filter((e) => {
+  const visibleProposals = $derived(proposals.flatMap((p) => {
+    const ws = visible.owner(p.tabId);
+    return ws ? [{ ...p, workspaceId: ws.id, workspaceName: ws.name }] : [];
+  }));
+  const visibleEscalations = $derived(escalations.flatMap((e) => {
     // Unassigned handoffs have no tab. Resolve their project from the task.
     const owner = !e.tabId && e.taskId ? tasksStore.findAnywhere(e.taskId) : null;
-    return visible.includes(owner?.task.tab_id ?? e.tabId, owner?.workspaceId ?? e.workspaceId);
+    if (!visible.includes(owner?.task.tab_id ?? e.tabId, owner?.workspaceId ?? e.workspaceId)) return [];
+    return [{ ...e, workspaceId: visible.owner(e.tabId)?.id ?? owner?.workspaceId ?? e.workspaceId }];
   }));
   const currentScan = $derived(lastScan && visibleScan(lastScan, visible.includes));
   let pendingRuleChanges = $state<PendingRuleChangeBatch | null>(null);
@@ -4221,11 +4225,13 @@ function createOverlordStore() {
     async askTabsToTrack(tabIds: string[]): Promise<{ asked: number; skipped: number }> {
       const step = { kind: 'process' as const, text: TRACK_REQUEST_TEXT };
       const scan = lastScan;
-      const recipients: string[] = [];
+      const attempted = new Set<string>();
+      const recipients = new Set<string>();
       let skipped = 0;
       for (const tabId of tabIds) {
         // Never interrogate the supervisor's own agent (its row wouldn't render anyway).
         if (!visible.includes(tabId) || !isBoardableTab(tabId)) { skipped++; continue; }
+        attempted.add(tabId);
         const askedAt = Number(getVariables(tabId)?.get(TRACK_ASK_VAR) ?? 0);
         if (Date.now() - askedAt < TRACK_ASK_COOLDOWN_MS) { skipped++; continue; }
         if (outstanding.has(tabId) || rituals.has(tabId)) {
@@ -4261,11 +4267,15 @@ function createOverlordStore() {
         });
         ledger(tabId, null, 'human', 0, step, 'sent');
         await setVariable(tabId, TRACK_ASK_VAR, String(Date.now()));
-        recipients.push(tabId);
+        recipients.add(tabId);
         await sleep(400); // stagger so a wide sweep doesn't hammer every PTY at once
       }
-      const asked = recipients.length;
-      if (scan && lastScan === scan) scan.asked = recipients;
+      const asked = recipients.size;
+      if (scan && lastScan === scan) {
+        for (const row of scan.rows) {
+          if (attempted.has(row.tabId)) row.request = recipients.has(row.tabId) ? 'sent' : 'skipped';
+        }
+      }
       logInfo(`overlord: track request — asked ${asked}, skipped ${skipped}`);
       return { asked, skipped };
     },
@@ -4891,7 +4901,7 @@ function createOverlordStore() {
       return { sent, skipped };
     },
 
-    get pendingRuleChanges() { return visible.includes(pendingRuleChanges?.tabId) ? pendingRuleChanges : null; },
+    get pendingRuleChanges() { return pendingRuleChanges && visible.canShowBatch(pendingRuleChanges.tabId) ? pendingRuleChanges : null; },
     get pendingRuleChangesAt() { return pendingRuleChangesAt; },
 
     isOverlordAgentTab,
