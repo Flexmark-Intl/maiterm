@@ -366,6 +366,83 @@ async function sendApns(env, msg) {
   return { ok: resp.ok, status: resp.status, detail: detail || "" };
 }
 
+// maiPush (push.maisoft.app) — maiSoft's own push server, which every mai app sends through
+// (Darryl, 2026-12-13). Used for APNs once MAIPUSH_SEND_KEY is set; until then sendApns above
+// still goes to Apple directly, so this can deploy before the key exists. This relay stays
+// maiPush's ONLY caller: a send key can ring every phone in the project, so no desktop may hold
+// one, and the /push capability check in front of it is unchanged.
+//
+// Stateless: the device is registered (idempotently) on every push. Its installation id is the
+// sha256 of the push token, so the same phone always lands on the same record. maiPush is async,
+// so a dead token no longer comes back here (it shows as the delivery's `dead_token` in maiPush);
+// the desktop only logs this reply, so nothing it acted on is lost.
+const MAIPUSH = "https://push.maisoft.app";
+
+async function sha256hex(input) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// One retry, only on a 500 (maiPush's fix for two registrations at the same moment isn't live
+// yet). The send's Idempotency-Key is the same on the retry, so it can't deliver twice.
+async function maipushCall(env, method, path, body, extraHeaders = {}) {
+  const init = {
+    method,
+    headers: {
+      authorization: `Bearer ${env.MAIPUSH_SEND_KEY}`,
+      "content-type": "application/json",
+      ...extraHeaders,
+    },
+    body: JSON.stringify(body),
+  };
+  let resp = await fetch(`${MAIPUSH}${path}`, init);
+  if (resp.status === 500) resp = await fetch(`${MAIPUSH}${path}`, init);
+  return { status: resp.status, ok: resp.ok, text: await resp.text() };
+}
+
+async function sendMaipush(env, msg) {
+  const token = String(msg.push_token);
+  const iid = await sha256hex(token);
+  const reg = await maipushCall(env, "PUT", `/v1/devices/${iid}`, {
+    provider: "apns",
+    token,
+    platform: "ios",
+    apns_environment: msg.env === "production" ? "production" : "sandbox",
+    client: "plain",
+  });
+  if (!reg.ok) return { ok: false, status: reg.status, detail: reg.text || "" };
+
+  const server = serverFields(msg);
+  const tabId = String(msg.tab_id);
+  // The phone reads these as top-level keys of the notification, exactly as the direct APNs
+  // payload carried them: tabId, kind, serverFp, serverName.
+  const data = { tabId: msg.tab_id, kind: msg.kind };
+  if (server.fp) data.serverFp = server.fp;
+  if (server.name) data.serverName = server.name;
+  const message = {
+    to: { devices: [iid] },
+    kind: kindIsWaiting(msg.kind) ? "urgent" : "standard",
+    title: msg.title || "maiTerm",
+    body: kindBody(msg.kind),
+    thread: tabId,
+    collapse: tabId.slice(0, 64),
+    data,
+  };
+  if (server.name) message.subtitle = server.name;
+  const sent = await maipushCall(env, "POST", "/v1/messages", message, {
+    "idempotency-key": crypto.randomUUID(),
+  });
+  if (sent.status !== 202) return { ok: false, status: sent.status, detail: sent.text || "" };
+  let reply;
+  try {
+    reply = JSON.parse(sent.text);
+  } catch {
+    return { ok: false, status: 202, detail: `unreadable maiPush reply: ${sent.text}` };
+  }
+  if (reply.targeted_devices === 0) return { ok: false, status: "no_device", detail: reply.id || "" };
+  return { ok: true, status: 202, detail: reply.id || "" };
+}
+
 // FCM HTTP v1 needs an OAuth2 access token minted from the service-account JWT (RS256).
 let _fcmTokenCache = { token: null, exp: 0 };
 
@@ -495,7 +572,12 @@ async function handlePush(request, env, ctx) {
     return new Response("invalid capability\n", { status: 403 });
   }
   try {
-    const result = platform === "fcm" ? await sendFcm(env, msg) : await sendApns(env, msg);
+    const result =
+      platform === "fcm"
+        ? await sendFcm(env, msg)
+        : env.MAIPUSH_SEND_KEY
+          ? await sendMaipush(env, msg)
+          : await sendApns(env, msg);
     // 200 with the upstream status inside, so the desktop log shows APNs/FCM's own verdict
     // (e.g. BadDeviceToken) without us guessing what's retryable.
     return Response.json({ platform, ...result }, { status: result.ok ? 200 : 502 });

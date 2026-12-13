@@ -95,17 +95,35 @@ desktop can't forge a cap for a token it never got from a real phone; rotating
   title becomes `<name> · <title>`; both also get `serverName`. Absent keys are
   left out, so an older desktop's push is exactly the old payload.
 
+**Through maiPush.** When the `MAIPUSH_SEND_KEY` secret is set, APNs pushes go
+through maiPush (`push.maisoft.app`, maiSoft's one push server for every mai app,
+project `mailink`) instead of straight to Apple. Each push registers the device
+(`PUT /v1/devices/{sha256(push_token)}`, idempotent, so the relay stays stateless),
+then sends (`POST /v1/messages`, one `Idempotency-Key` per `/push`; a 500 from
+either call is retried once with the same key). The phone sees the same
+notification as before. With the key unset, the direct APNs path below is used.
+FCM is always direct for now. The relay is maiPush's only caller: a send key can
+ring every phone in the project, so it never goes to a desktop.
+
 The response is JSON echoing the upstream verdict
-(`{platform, ok, status, detail}`) so the desktop log shows APNs/FCM's own status
-(e.g. `BadDeviceToken`) verbatim. `200` on success, `502` otherwise; `403` on a
-bad capability, `503` if the relay isn't provisioned.
+(`{platform, ok, status, detail}`), which the desktop logs. Direct: APNs/FCM's own
+status (e.g. `BadDeviceToken`) verbatim. Through maiPush: `status: 202` with the
+maiPush message id in `detail`; `status: "no_device"` if it targeted no device;
+otherwise maiPush's own status and body (`400 validation_error`, `401`/`403`,
+`409 idempotency_conflict`, `413`, `429` with `retry_after`). maiPush delivers
+asynchronously, so a dead token shows up only in maiPush
+(`GET /v1/messages/{id}?deliveries=1` → `dead_token`). `200` on success, `502`
+otherwise; `403` on a bad capability, `503` if the relay isn't provisioned.
 
 Secrets (all via `wrangler secret put` — see `wrangler.toml` for the list):
-`CAP_SECRET`, `APNS_KEY_P8`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_TOPIC`, and
-(Android, optional) `FCM_SERVICE_ACCOUNT`.
+`CAP_SECRET`, `MAIPUSH_SEND_KEY`, `APNS_KEY_P8`, `APNS_KEY_ID`, `APNS_TEAM_ID`,
+`APNS_TOPIC` (the `APNS_*` four only for the direct path), and (Android, optional)
+`FCM_SERVICE_ACCOUNT`.
 
 Smoke test once the secrets are set — mint a cap for a throwaway token, then ring
-it (expect `BadDeviceToken` from APNs, which proves cap+JWT+gateway all work):
+it. Direct APNs: expect `BadDeviceToken`, which proves cap+JWT+gateway all work.
+Through maiPush: expect `ok: true, status: 202` and a message id, then look up
+that id in maiPush: its delivery shows `dead_token`.
 
 ```bash
 CAP=$(curl -sS -X POST https://updates.maiterm.dev/push-capability \

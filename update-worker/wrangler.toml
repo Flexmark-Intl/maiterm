@@ -29,6 +29,8 @@ UPSTREAM = "https://github.com/Flexmark-Intl/maiterm/releases/latest/download/la
 #   wrangler secret put APNS_TEAM_ID        # Apple Team ID (e.g. 7HJJ4SQ4TC)
 #   wrangler secret put APNS_TOPIC          # iOS app bundle id (apns-topic)
 #   wrangler secret put FCM_SERVICE_ACCOUNT # (Android, optional) service-account JSON, one line
+#   wrangler secret put MAIPUSH_SEND_KEY    # maiPush send key (project mailink). Once set, APNs
+#                                           # pushes go through push.maisoft.app; unset = direct APNs
 
 [[d1_databases]]
 binding = "DB"
