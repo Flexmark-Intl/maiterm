@@ -86,7 +86,9 @@ desktop can't forge a cap for a token it never got from a real phone; rotating
 - `env`: only `"production"` routes to the APNs prod gateway
   (`api.push.apple.com`); anything else (incl. a dev build's `sandbox` token, or
   an unknown value) uses `api.sandbox.push.apple.com`.
-- `collapse`/`thread` = `tab_id`, so repeat pings for one tab coalesce.
+- Direct APNs groups and coalesces by tab. Through maiPush, the thread still
+  identifies the tab, but alerts coalesce separately by urgency within it.
+  A retried FYI cannot replace a newer approval. Both paths request default sound.
 - `server_fp` (optional): the desktop's pinned certificate fingerprint. Passed to
   the phone as `serverFp` (APNs custom key, FCM `data`), so a phone paired with
   several desktops opens the tap on the one that rang (protocol §6.3).
@@ -105,8 +107,8 @@ notification as before. With the key unset, the direct APNs path below is used.
 FCM is always direct for now. The relay is maiPush's only caller: a send key can
 ring every phone in the project, so it never goes to a desktop.
 
-The response is JSON echoing the upstream verdict
-(`{platform, ok, status, detail}`), which the desktop logs. Direct: APNs/FCM's own
+The desktop logs only the relay HTTP status. The JSON response carries
+the upstream verdict (`{platform, ok, status, detail}`). Direct: APNs/FCM's own
 status (e.g. `BadDeviceToken`) verbatim. Through maiPush: `status: 202` with the
 maiPush message id in `detail`; `status: "no_device"` if it targeted no device;
 otherwise maiPush's own status and body (`400 validation_error`, `401`/`403`,

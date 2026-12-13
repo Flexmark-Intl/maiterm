@@ -375,7 +375,7 @@ async function sendApns(env, msg) {
 // Stateless: the device is registered (idempotently) on every push. Its installation id is the
 // sha256 of the push token, so the same phone always lands on the same record. maiPush is async,
 // so a dead token no longer comes back here (it shows as the delivery's `dead_token` in maiPush);
-// the desktop only logs this reply, so nothing it acted on is lost.
+// the desktop logs only the relay HTTP status.
 const MAIPUSH = "https://push.maisoft.app";
 
 async function sha256hex(input) {
@@ -419,13 +419,16 @@ async function sendMaipush(env, msg) {
   const data = { tabId: msg.tab_id, kind: msg.kind };
   if (server.fp) data.serverFp = server.fp;
   if (server.name) data.serverName = server.name;
+  const priority = kindIsWaiting(msg.kind) ? "urgent" : "standard";
   const message = {
     to: { devices: [iid] },
-    kind: kindIsWaiting(msg.kind) ? "urgent" : "standard",
+    kind: priority,
+    sound: "default",
     title: msg.title || "maiTerm",
     body: kindBody(msg.kind),
     thread: tabId,
-    collapse: tabId.slice(0, 64),
+    // A delayed FYI retry must not replace a newer approval. Hash to fit APNs' 64 bytes.
+    collapse: await sha256hex(`${priority}:${tabId}`),
     data,
   };
   if (server.name) message.subtitle = server.name;
@@ -578,8 +581,7 @@ async function handlePush(request, env, ctx) {
         : env.MAIPUSH_SEND_KEY
           ? await sendMaipush(env, msg)
           : await sendApns(env, msg);
-    // 200 with the upstream status inside, so the desktop log shows APNs/FCM's own verdict
-    // (e.g. BadDeviceToken) without us guessing what's retryable.
+    // The JSON carries upstream details. The desktop logs only the outer status.
     return Response.json({ platform, ...result }, { status: result.ok ? 200 : 502 });
   } catch (e) {
     return Response.json(
