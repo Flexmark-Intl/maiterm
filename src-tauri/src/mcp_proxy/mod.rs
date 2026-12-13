@@ -1428,10 +1428,16 @@ pub fn set_route(id: &str, route_id: &str) -> Result<ProxyServer, String> {
         return Err(format!("{id} can only move to another route of its own provider"));
     }
     if server.auth == AUTH_KEY || new.env_key.is_some() {
-        if let Some(key) = secrets::read_env_key(id).map_err(|e| e.to_string())? {
-            if new.carries(key.expose()) {
+        // The setup sheet has already replaced the regional key. A denied
+        // re-read must not leave it paired with the previous region. Only
+        // catalogue settings are saved here. stdio::plan requires a successful
+        // read and checks carries again before starting a keyed child.
+        match secrets::read_env_key(id) {
+            Ok(Some(key)) if new.carries(key.expose()) => {
                 return Err("the key must not be on the server's command line or in its settings".into());
             }
+            Err(e) => log::warn!("[mcp-proxy] {id}: deferring key check until start: {e}"),
+            Ok(_) => {}
         }
     }
     stdio::stop(id);

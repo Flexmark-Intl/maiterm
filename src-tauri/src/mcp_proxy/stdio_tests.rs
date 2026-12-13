@@ -927,6 +927,21 @@ async fn a_server_moves_to_another_route_of_its_own_provider_only() {
     assert_eq!(proxy::get(&id).unwrap().route(), Some("minimax-mainland"), "saved");
     assert_eq!(proxy::status(&id).state, STATE_IDLE, "stopped, not started: the next call starts it on the new route");
     assert!(running(&id).is_none(), "no child");
+
+    // A region switch stores the replacement first. Refusing the immediate
+    // re-read must leave that key paired with the chosen region.
+    let replacement = "VALUE-new-region-0123456789";
+    proxy::set_key(&id, replacement).unwrap();
+    let item = crate::credentials::Record::McpStdioKey(&id);
+    item.fail_next(keyring::Error::PlatformFailure("denied".into()));
+    proxy::set_route(&id, "minimax").unwrap();
+    let saved = proxy::get(&id).unwrap();
+    assert_eq!(saved.route(), Some("minimax"));
+    item.fail_next(keyring::Error::NoStorageAccess("locked".into()));
+    assert!(matches!(plan(&saved).await, Err(StartErr::NoKey(_))));
+    let ready = plan(&saved).await.unwrap();
+    assert!(ready.key.is_some_and(|(_, key)| key.expose() == replacement));
+    assert!(running(&id).is_none());
     proxy::remove(&id).unwrap();
 }
 
