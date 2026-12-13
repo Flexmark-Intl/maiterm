@@ -377,8 +377,11 @@ too. Facts were checked live on 2026-10-13.
      most once per call.
    - **What the human sees.** A refresh failure marks the upstream "needs sign-in" (§4.1).
 
-`docs/login.md` §9 says the setup-token is maiTerm's only secret. This feature adds a second kind,
-so that section changes with it.
+The service name is `<app_data_slug>.mcp`. The item name is the server ID for HTTP
+tokens, `<id>#client` for a manually supplied OAuth client secret, and `<id>#key` for
+a stdio key. On macOS several prompts can display the same service name after a signing
+team change. Each approval applies to one item. The [Stronghold evaluation](stronghold-probe.md)
+documents why the app still uses separate items.
 
 ## 6. Where entries are written
 

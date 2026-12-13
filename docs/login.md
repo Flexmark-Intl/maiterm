@@ -886,9 +886,10 @@ card (off by default; cleared whenever the token is removed). When enabled:
 > **Credential material never touches `aiterm-state.json`.** It is plaintext on disk and
 > is the file we tell people to inspect when debugging.
 
-Tokens go in the OS keychain **under maiTerm's own service name** — our item, our ACL, never
-Claude Code's (§5). A signed and notarized app reads its own item without prompting, so none
-of the objections to touching someone else's Keychain entry apply.
+Each managed setup token has its own OS keychain item under `<app_data_slug>.accounts`,
+keyed by account ID. Claude Code owns its separate login credentials (§5). On macOS a
+signing team change can require fresh permission for each existing item, even when the
+bundle ID stays the same. [MCP credentials](mcp-proxy.md) use a separate service.
 
 State JSON holds only identity metadata: id, label, email, org, `minted_at`, which hosts are
 enabled. If the keychain is unavailable, the feature degrades to local-only (§5) rather than
@@ -896,7 +897,7 @@ silently falling back to a plaintext file.
 
 **Why not mirror the Linux `.credentials.json` pattern and keep it simple?** Because the
 `oat` token is the highest-value secret in this design — one year, non-rotating, unlocks the
-subscription — and it is the one piece maiTerm actually holds. Storing it in plaintext beside
+subscription — and it is the one token maiTerm holds for managed accounts. Storing it in plaintext beside
 `aiterm-state.json` would be a downgrade on precisely the wrong secret, chosen for symmetry
 with a platform that has no encrypted store to use.
 
