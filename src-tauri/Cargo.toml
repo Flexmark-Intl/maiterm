@@ -41,7 +41,7 @@ base64 = "0.22.1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "process", "io-util", "fs"] }
 tokio-tungstenite = "0.26"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-axum = { version = "0.8", features = ["ws"] }
+axum = { version = "0.8", features = ["ws", "http2"] }
 # maiLink mobile-companion LAN bridge (docs/mailink-protocol.md): self-signed TLS via rcgen,
 # served over axum-server; rustls pinned to the ring provider (installed at listener start).
 axum-server = { version = "0.7", features = ["tls-rustls"] }

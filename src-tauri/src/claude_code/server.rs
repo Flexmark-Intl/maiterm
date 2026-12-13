@@ -8027,6 +8027,43 @@ async fn handle_message(
 
 #[cfg(test)]
 mod tests {
+    /// Exercise the actual axum feature set and Host guard through the bundled SSH relay.
+    #[tokio::test]
+    #[ignore = "requires Node 20+ and loopback sockets"]
+    async fn ssh_claude_relay_http2() {
+        use axum::{http::HeaderMap, routing::post, Router};
+        let app = Router::new()
+            .route("/mcp/x/example", post(|headers: HeaderMap, body: String| async move {
+                assert_eq!(super::extract_auth(&headers).as_deref(), Some("fixture"));
+                assert_eq!(super::declared_tab_id(&headers).as_deref(), Some("tab"));
+                assert_eq!(headers["mcp-session-id"], "session");
+                ([("mcp-session-id", "session")], body)
+            }))
+            .layer(axum::middleware::from_fn(crate::host_guard::require_local_host));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = tokio::process::Command::new("node")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .arg("-e")
+            .arg(r#"
+                const bridge = require('./resources/claude-h2.cjs')(Number(process.argv[1]), 'fixture', 'tab');
+                bridge.start().then(async port => {
+                    const response = await fetch('http://127.0.0.1:' + port + '/mcp/x/example', {
+                        method: 'POST', body: 'x'.repeat(131072), signal: AbortSignal.timeout(5000),
+                        headers: { 'x-claude-code-ide-authorization': 'fixture',
+                                   'x-maiterm-tab': 'tab', 'mcp-session-id': 'session' },
+                    });
+                    if (!response.ok || response.headers.get('mcp-session-id') !== 'session' ||
+                        await response.text() !== 'x'.repeat(131072)) throw Error('relay response mismatch');
+                }).finally(() => bridge.close());
+            "#)
+            .arg(port.to_string())
+            .status().await.unwrap();
+        server.abort();
+        assert!(result.success());
+    }
+
     use super::derive_streamable_connection_id;
     use super::{own_tab_only_refusal, recover_affinity, refuse_on_inferred_identity, OWN_TAB_ONLY_TOOLS, PEER_ADDRESSING_TOOLS};
     use super::session_start_state;

@@ -257,9 +257,48 @@ SSE keepalives. The observed counts fit 11 proxy subscriptions per process,
 one primary maiTerm SSE stream and one inbox poll. The sample measured byte
 counts, not request paths. It did not capture the reported mass-resume peak.
 
-For capacity tests, measure steady connections per process and peak connections
-during concurrent resume separately. Check that tool-list changes still reach
-running agents when reducing the number of streams.
+#### Opt-in HTTP/2 for remote Claude
+
+After connecting with a build that includes the relay, run
+`node ~/.maiterm/claude-h2.cjs` in the remote maiTerm shell. Pass Claude's
+usual arguments, for example `node ~/.maiterm/claude-h2.cjs --resume`.
+Use Node 20 or newer. Ordinary `claude` launches and automatic resumes
+continue to use the direct path. If the bridge cannot negotiate HTTP/2,
+the launcher exits before starting Claude.
+
+The launcher opens a loopback listener and changes `MAITERM_PORT` only for
+its child and descendants. It carries the primary SSE session, proxy requests,
+subscriptions and mod hook requests over one HTTP/2 connection through the
+existing SSH forward. HTTP/2 runs inside SSH. Existing MCP names, per-request
+credentials, tab headers, session IDs and permission checks still apply.
+When a connection drops, subsequent requests can reconnect on the same
+forward. The relay never replays calls. A bridge port change still requires
+relaunch. Exit Claude to stop the relay.
+
+This trades one Node process per launch and local loopback sockets for fewer
+descriptors in sshd. Separate processes avoid a shared account daemon having
+to track different users' ports and tab lifetimes. Only requests to the
+child's port are multiplexed. Independent IDE connections and other programs
+using the original bridge port are outside these counts.
+
+Isolated loopback measurements on 2026-12-12 counted TCP connections accepted
+at the simulated forward. No load was sent to nova2.
+
+| Workload with 11 proxies per client | Direct | Relay |
+| --- | ---: | ---: |
+| 20 simulated clients, subscriptions and inbox polls | 260 | 20 |
+| Same clients plus 11 simultaneous calls each | 480 | 20 |
+| Same clients plus 12 simultaneous requests each | 500 | 20 |
+| 8 Claude 2.1.346 processes, peak during simultaneous resume, two runs | 131–146 | 8 |
+
+Run `node --test scripts/claude-h2.test.cjs` for the first three rows. The
+last synthetic wave deliberately overlaps all requests to reach 25 per
+client. The separate CLI runs used temporary homes, a local model stub,
+the primary SSE endpoint and 11 mock proxies, without the mod's inbox poll.
+Each run saw 96 initial lists and eight re-lists after a change on one
+proxy. The production peak per process remains unverified.
+From `src-tauri`, run `cargo test --lib ssh_claude_relay_http2 -- --ignored`
+to check Node against the application's Axum transport and Host guard.
 
 ## 5. Signing in (OAuth)
 

@@ -10,6 +10,7 @@
  */
 
 import { remoteCodexAlias } from '$lib/tauri/codexShell';
+import claudeRelay from '../../../src-tauri/resources/claude-h2.cjs?raw';
 import * as commands from '$lib/tauri/commands';
 import { splitWords } from '$lib/utils/shellWords';
 import { preferencesStore } from '$lib/stores/preferences.svelte';
@@ -818,6 +819,10 @@ function buildSetupScript(
     'MAITERMPAYLOADEOF',
     'chmod +x ~/.claude/skills/maiterm-statusline/bin/setup-statusline.sh ~/.claude/skills/maiterm-statusline/bin/statusline-command.sh',
     ...claudeModFiles(scripts.claude_mod),
+    // Opt-in only. No change to the account's MCP URLs or other tabs' environment.
+    '__relay="$HOME/.maiterm/claude-h2.cjs"',
+    `cat > "$__relay.$$" <<'MAITERM_RELAY_EOF'\n${claudeRelay}\nMAITERM_RELAY_EOF`,
+    'if cmp -s "$__relay.$$" "$__relay"; then rm -f "$__relay.$$"; else mv -f "$__relay.$$" "$__relay"; fi',
   ];
 
   return script.join('\n');
