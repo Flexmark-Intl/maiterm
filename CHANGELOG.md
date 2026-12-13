@@ -1,5 +1,33 @@
 # Changelog
 
+## v3.25.0
+
+maiLink can send audio and video to your agents and let you choose between files an agent offers, Codex works better with the Overlord and over SSH, and maiTerm is now signed by Flexmark International.
+
+### Signed by Flexmark International
+
+- **maiTerm is now signed and notarized by Flexmark International LLC** instead of ENAGIC USA. macOS ties some permissions to the signing company, so after this update you may need to turn **Full Disk Access** on again for maiTerm (System Settings → Privacy & Security), and macOS may ask once to let maiTerm read its keychain item. Updates keep installing as usual.
+
+### maiLink
+
+- **Send audio and video from maiLink.** Recordings and videos up to 2 GB are uploaded to your Mac and handed to Claude Code and Antigravity agents as files, including agents on SSH hosts, where the file is copied over for them. Files you send now stay listed in a re-opened conversation, even when you sent a file with no message.
+- **Pick between files on a decision card.** When an agent offers logo variants, mixes of a song or video takes, maiLink shows the images side by side and plays audio or video on one timeline you can switch between, starting each take at the same moment. The agent is told which file you picked.
+
+### Codex
+
+- **The Overlord follows Codex like Claude.** It sees Codex's commits, imports Codex's plan as tasks on the board, and notices when Codex compacts its context.
+- **Approvals from maiLink are safer.** maiLink only alerts for a Codex approval, and only answers it, while Codex's own approval menu is really on screen, and its choices match the menu Codex is showing.
+- **Codex now opens in Scrollback** rather than its own full-screen view, wherever you haven't chosen a screen yourself, so its output stays in the terminal's scrollback. Switch it back under **Screen** in Agent Defaults; the setting also reaches the SSH hosts you bridge to.
+- **Codex over SSH stays connected** when the SSH tunnel's port changes on reconnect.
+- **maiTerm honors `CODEX_HOME`** if you keep Codex's files somewhere other than `~/.codex`.
+
+### Composer, preview and settings
+
+- **The expanded composer floats over the terminal** instead of resizing it, which avoids repainting the agent's screen, and dropping files onto it works reliably.
+- **Markdown preview refreshes by itself** when the file changes on disk, and keeps its scroll position when images reload.
+- **Image preview zoom is smoother** on large images, and its controls are readable on light themes.
+- **The MCP servers' workspace picker** is a compact, searchable grid that tells apart workspaces with the same name in different windows.
+
 ## v3.24.0
 
 A tab's tasks now move with it, the Loom's Focus view puts the newest request first, and Claude sessions get their whole 1M context before compacting.

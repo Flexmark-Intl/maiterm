@@ -1,8 +1,8 @@
 [package]
 name = "aiterm"
-version = "3.24.0"
+version = "3.25.0"
 description = "A Tauri-based terminal organizer"
-authors = ["Flexmark International Inc."]
+authors = ["Flexmark International LLC"]
 license = "LicenseRef-Proprietary"
 edition = "2021"
 
