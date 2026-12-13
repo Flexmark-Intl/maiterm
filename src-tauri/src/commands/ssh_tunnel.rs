@@ -1475,27 +1475,75 @@ node=hashlib.sha256(os.fsencode(os.uname().nodename)+boot).hexdigest() if boot e
     // helper here: opting into the layout is an independent user action.
     lines.push("python3 -I - <<'MAITERM_CODEX_STATUSLINE_EOF' || echo 'maiTerm could not install the optional Codex status line skill' >&2".into());
     lines.push(format!("files = {}", serde_json::to_string(&crate::claude_code::codex::statusline_files()).unwrap()));
-    lines.push(r#"import hashlib, os, pathlib, tempfile
+    lines.push(r#"import hashlib, os, pathlib, sys, tempfile
 root = pathlib.Path(os.environ.get("CODEX_HOME") or pathlib.Path.home() / ".codex")
 folder = root / "skills" / "maiterm-statusline"
-if folder.is_symlink():
-    raise SystemExit(0)
-if folder.exists():
-    paths = [folder / name for name, _ in files]
-    if any(p.is_symlink() or not p.is_file() for p in paths):
+def managed_digest(directory):
+    if directory.is_symlink() or not directory.is_dir():
+        return None
+    paths = [directory / name for name, _ in files]
+    if any(p.is_symlink() or not p.is_file() for p in paths) or set(directory.iterdir()) != set(paths):
+        return None
+    digest = hashlib.sha256(paths[0].read_bytes() + paths[1].read_bytes()).hexdigest()
+    return digest if paths[2].read_bytes() == digest.encode() else None
+
+existing = os.path.lexists(folder)
+if existing:
+    current = managed_digest(folder)
+    if not current or current == files[2][1]:
         raise SystemExit(0)
-    current = hashlib.sha256(paths[0].read_bytes() + paths[1].read_bytes()).hexdigest()
-    if current != paths[2].read_text() or current == files[2][1]:
-        raise SystemExit(0)
-else:
-    try:
-        folder.mkdir(parents=True)
-    except FileExistsError:
-        raise SystemExit(0)
-for name, text in files:
-    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
-        tmp.write(text.encode())
-    os.replace(tmp.name, folder / name)
+folder.parent.mkdir(parents=True, exist_ok=True)
+# Hidden siblings stay on the same filesystem. Never recursively clean a backup.
+stage = pathlib.Path(tempfile.mkdtemp(prefix=".maiterm-footer-", dir=folder.parent))
+slot = stage / "bundle"
+
+def exchange():
+    # Never hide a working installation, even if setup is killed mid-upgrade.
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    a, b = os.fsencode(folder), os.fsencode(slot)
+    if sys.platform == "darwin":
+        rc = libc.renamex_np(a, b, 2)  # RENAME_SWAP
+    elif sys.platform == "linux" and hasattr(libc, "renameat2"):
+        rc = libc.renameat2(-100, a, -100, b, 2)  # AT_FDCWD, RENAME_EXCHANGE
+    else:
+        raise OSError("Atomic skill upgrade unavailable")
+    if rc:
+        raise OSError(os.strerror(ctypes.get_errno()))
+
+def discard(expected):
+    if managed_digest(slot) != expected:
+        raise OSError("Previous skill changed during installation")
+    for name, _ in files:
+        (slot / name).unlink()
+    slot.rmdir()
+
+try:
+    slot.mkdir()
+    for name, text in files:
+        (slot / name).write_bytes(text.encode())
+    if not existing:
+        slot.rename(folder)
+    else:
+        try:
+            exchange()
+        except (ImportError, AttributeError, OSError):
+            discard(files[2][1])
+            raise
+        try:
+            if managed_digest(slot) != current:
+                raise OSError("Codex skill changed during installation")
+        except OSError:
+            if managed_digest(folder) == files[2][1]:
+                exchange()
+                discard(files[2][1])
+            raise
+        discard(current)
+finally:
+    if os.path.lexists(slot):
+        print("Codex skill staging files retained at", slot, file=sys.stderr)
+    else:
+        stage.rmdir()
 MAITERM_CODEX_STATUSLINE_EOF"#.into());
     // Prompt.
     lines.push("cat > ~/.codex/prompts/maiterm.md <<'MAITERM_CODEX_PROMPT_EOF'".to_string());
@@ -2964,7 +3012,7 @@ mod tests {
             fs::create_dir_all(&root).unwrap();
             let original = "[tui]\nstatus_line = [\"used-tokens\"]\nfullscreen_transcript = false\n";
             fs::write(root.join("config.toml"), original).unwrap();
-            let install = || {
+            let launch = |setup: &str| {
                 let mut cmd = Command::new("sh");
                 cmd.arg("-c").arg(setup).env("HOME", &home).env_remove("CODEX_HOME");
                 if custom {
@@ -2972,11 +3020,20 @@ mod tests {
                 }
                 assert!(cmd.status().unwrap().success());
             };
+            let install = || launch(setup);
             install();
             install();
             for (name, text) in crate::claude_code::codex::statusline_files() {
                 assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), text);
             }
+            // Simulate an older bundle, then an edit after initial validation.
+            let upgrade = setup.replace("current == files[2][1]", "False");
+            launch(&upgrade.replace("slot.mkdir()",
+                "(folder / 'notes').write_text('mine'); slot.mkdir()"));
+            assert_eq!(fs::read(dir.join("notes")).unwrap(), b"mine");
+            fs::remove_file(dir.join("notes")).unwrap();
+            launch(&upgrade);
+            assert_eq!(fs::read_dir(root.join("skills")).unwrap().count(), 1);
             let run = |arg: &str| Command::new("python3").arg("-I").arg(dir.join("setup.py"))
                 .args(arg.split_whitespace()).env("HOME", &home).env("CODEX_HOME", &root).output().unwrap();
             let preview = run("");

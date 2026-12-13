@@ -45,49 +45,150 @@ pub(crate) fn statusline_files() -> [(&'static str, String); 3] {
     [("SKILL.md", skill.into()), ("setup.py", setup.into()), (".maiterm.sha256", format!("{digest:x}"))]
 }
 
-fn statusline_skill(home: &Path, remove: bool) -> Result<(), String> {
-    use sha2::{Digest, Sha256};
-    let dir = home.join("skills/maiterm-statusline");
-    let files = statusline_files();
-    if dir.is_symlink() {
+/// Only the last Codex registration sharing this skills folder cleans up the shared files.
+/// Claude's IDE lockfiles are absent when users enable only Codex. Keep this
+/// empty lock file across launches so everyone locks the same inode.
+fn statusline_skill(home: &Path, unregister: Option<u16>) -> Result<(), String> {
+    static LEASES: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<PathBuf, fs::File>>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut leases = LEASES.lock();
+    if let Some(port) = unregister {
+        let Some(file) = leases.remove(home) else { return Ok(()) };
+        file.unlock().map_err(|e| e.to_string())?;
+        // Older builds have only the Claude IDE lockfile.
+        if file.try_lock().is_ok() && !super::lockfile::another_maiterm_is_live(port) {
+            publish_statusline(home, true).map_err(|e| e.to_string())?;
+        }
         return Ok(());
     }
-    if dir.exists() {
-        // A user-provided skill of the same name, or a locally edited copy,
-        // belongs to the user. The same ownership check gates upgrades and removal.
-        let mut digest = Sha256::new();
-        for (name, _) in &files[..2] {
-            let path = dir.join(name);
-            if path.is_symlink() || !path.is_file() {
-                return Ok(());
-            }
-            digest.update(fs::read(path).map_err(|e| e.to_string())?);
+    if !leases.contains_key(home) {
+        fs::create_dir_all(home.join("skills")).map_err(|e| e.to_string())?;
+        let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(home.join("skills/.maiterm-statusline.lock")).map_err(|e| e.to_string())?;
+        file.lock_shared().map_err(|e| e.to_string())?;
+        leases.insert(home.to_owned(), file);
+    }
+    publish_statusline(home, false).map_err(|e| e.to_string())
+}
+
+// Only complete, unmodified bundles can be replaced or removed.
+fn managed_digest(dir: &Path) -> std::io::Result<Option<String>> {
+    use sha2::{Digest, Sha256};
+    if dir.is_symlink() || !dir.is_dir() || fs::read_dir(dir)?.count() != 3 {
+        return Ok(None);
+    }
+    let mut digest = Sha256::new();
+    for name in ["SKILL.md", "setup.py"] {
+        let path = dir.join(name);
+        if path.is_symlink() || !path.is_file() {
+            return Ok(None);
         }
-        let marker = dir.join(files[2].0);
-        let current = format!("{:x}", digest.finalize());
-        if marker.is_symlink() || fs::read_to_string(marker).ok().as_ref() != Some(&current) {
+        digest.update(fs::read(path)?);
+    }
+    let marker = dir.join(".maiterm.sha256");
+    let current = format!("{:x}", digest.finalize());
+    if marker.is_symlink() || !marker.is_file() || fs::read(marker)? != current.as_bytes() {
+        return Ok(None);
+    }
+    Ok(Some(current))
+}
+
+fn publish_statusline(home: &Path, remove: bool) -> std::io::Result<()> {
+    let parent = home.join("skills");
+    let dir = parent.join("maiterm-statusline");
+    let files = statusline_files();
+    let expected = if dir.try_exists()? {
+        let Some(current) = managed_digest(&dir)? else { return Ok(()) };
+        if !remove && current == files[2].1 {
             return Ok(());
         }
-        if remove {
-            for (name, _) in files {
-                fs::remove_file(dir.join(name)).map_err(|e| e.to_string())?;
-            }
-            let _ = fs::remove_dir(dir); // never remove unrelated files
-            return Ok(());
-        }
-        if current == files[2].1 {
-            return Ok(());
-        }
-    } else if remove {
+        Some(current)
+    } else if remove || dir.is_symlink() {
         return Ok(());
     } else {
-        fs::create_dir_all(home.join("skills")).map_err(|e| e.to_string())?;
-        fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        None
+    };
+
+    // Codex skips hidden folders. Stage on the skills filesystem even when
+    // the user has mounted or symlinked skills separately from CODEX_HOME.
+    fs::create_dir_all(&parent)?;
+    let stage = parent.join(format!(".maiterm-footer-{}", uuid::Uuid::new_v4()));
+    let slot = stage.join("bundle");
+    fs::create_dir(&stage)?;
+    let result = (|| {
+        if !remove {
+            fs::create_dir(&slot)?;
+            for (name, contents) in &files {
+                fs::write(slot.join(name), contents)?;
+            }
+        }
+        let Some(expected) = expected else { return fs::rename(&slot, &dir) };
+        replace_statusline(&dir, &slot, &expected, remove)
+    })();
+    // A failed rollback may leave user files here. Never sweep the stage.
+    if fs::remove_dir(&stage).is_err() && stage.exists() {
+        log::warn!("Codex skill staging files retained at {}", stage.display());
     }
-    for (name, contents) in files {
-        atomic_write(&dir.join(name), &contents)?;
+    result
+}
+
+// A two-rename upgrade leaves a gap where a crash hides the only installed
+// skill. Keep the working version if the volume cannot exchange directories.
+fn exchange_skills(a: &Path, b: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let a = std::ffi::CString::new(a.as_os_str().as_bytes())?;
+        let b = std::ffi::CString::new(b.as_os_str().as_bytes())?;
+        // SAFETY: both NUL-terminated paths live across the synchronous call.
+        #[cfg(target_os = "macos")]
+        let rc = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) };
+        #[cfg(target_os = "linux")]
+        let rc = unsafe {
+            libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, a.as_ptr(),
+                libc::AT_FDCWD, b.as_ptr(), libc::RENAME_EXCHANGE)
+        };
+        if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
     }
-    Ok(())
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (a, b);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+fn replace_statusline(dir: &Path, slot: &Path, expected: &str, remove: bool) -> std::io::Result<()> {
+    use std::io::Error;
+    let change = || if remove { fs::rename(dir, slot) } else { exchange_skills(dir, slot) };
+    if let Err(err) = change() {
+        if !remove {
+            discard_bundle(slot, &statusline_files()[2].1)?;
+        }
+        return Err(err);
+    }
+    // Revalidate what was actually displaced, including any concurrent edits.
+    if !matches!(managed_digest(slot), Ok(Some(found)) if found == expected) {
+        if remove {
+            if !dir.is_symlink() && !dir.try_exists()? {
+                fs::rename(slot, dir)?;
+            }
+        } else if managed_digest(dir)?.as_deref() == Some(statusline_files()[2].1.as_str()) {
+            exchange_skills(dir, slot)?;
+            discard_bundle(slot, &statusline_files()[2].1)?;
+        }
+        return Err(Error::other("Codex skill changed during installation"));
+    }
+    discard_bundle(slot, expected)
+}
+
+fn discard_bundle(slot: &Path, expected: &str) -> std::io::Result<()> {
+    if managed_digest(slot)?.as_deref() != Some(expected) {
+        return Err(std::io::Error::other("Codex skill changed during cleanup"));
+    }
+    for name in ["SKILL.md", "setup.py", ".maiterm.sha256"] {
+        fs::remove_file(slot.join(name))?;
+    }
+    fs::remove_dir(slot)
 }
 
 /// Ensure `<app_data_dir>/codex-launch.sh` exists and matches the bundled launcher script.
@@ -212,7 +313,7 @@ impl Registrar for CodexRegistrar {
             remove_our_hooks(&hooks_path, &shim_path);
         }
 
-        if let Err(e) = statusline_skill(&codex_dir, false) {
+        if let Err(e) = statusline_skill(&codex_dir, None) {
             log::warn!("Codex status line skill install failed: {e}");
         }
 
@@ -290,6 +391,10 @@ impl Registrar for CodexRegistrar {
             log::warn!("Codex unregister: failed to update {:?}: {}", config_path, e);
         }
 
+        if let Err(e) = statusline_skill(&codex_dir, Some(port)) {
+            log::warn!("Codex status line skill cleanup failed: {e}");
+        }
+
         // 2 + 3. Our hooks and the shim they point at — but ONLY if no sibling maiTerm is
         // still running. The hook definition is deliberately identical for every instance, so
         // dev and prod share one trusted entry; tearing it out on quit would leave the survivor
@@ -298,9 +403,6 @@ impl Registrar for CodexRegistrar {
         if super::lockfile::another_maiterm_is_live(port) {
             log::info!("Codex unregister: another maiTerm is live — leaving the shared hooks and shim in place");
         } else {
-            if let Err(e) = statusline_skill(&codex_dir, true) {
-                log::warn!("Codex status line skill cleanup failed: {e}");
-            }
             remove_our_hooks(
                 &codex_dir.join("hooks.json"),
                 &codex_dir.join("hooks").join("agent-hook.sh"),
@@ -721,6 +823,29 @@ fn write_executable(path: &Path, contents: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn statusline_swap_preserves_changes_during_staging() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = root.join("skills/maiterm-statusline");
+        let stage = root.join("skills/.stage");
+        publish_statusline(&root, false).unwrap();
+        fs::create_dir(&stage).unwrap();
+        let digest = managed_digest(&dir).unwrap().unwrap();
+        fs::write(dir.join("setup.py"), "edited").unwrap();
+        for remove in [false, true] {
+            let slot = stage.join("bundle");
+            if !remove {
+                fs::create_dir(&slot).unwrap();
+                for (name, text) in statusline_files() {
+                    fs::write(slot.join(name), text).unwrap();
+                }
+            }
+            assert!(replace_statusline(&dir, &slot, &digest, remove).is_err());
+            assert_eq!(fs::read(dir.join("setup.py")).unwrap(), b"edited");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     // The test process shares its environment with parallel tests. Give each
     // root its own subprocess, including a private HOME for the fallback.
     #[cfg(unix)]
@@ -796,6 +921,15 @@ mod tests {
         fs::write(&rollout, format!("{}\n{}", usage(1000), usage(2500))).unwrap();
         assert_eq!(read(), 2500);
 
+        // Another Codex-only instance owns a shared lease with no Claude lockfile.
+        let peer = sandbox.join("peer");
+        fs::create_dir(&peer).unwrap();
+        std::os::unix::fs::symlink(root.join("skills"), peer.join("skills")).unwrap();
+        statusline_skill(&peer, None).unwrap();
+        statusline_skill(&root, Some(51234)).unwrap();
+        assert!(skill.join("setup.py").is_file());
+        statusline_skill(&root, None).unwrap();
+        statusline_skill(&peer, Some(51235)).unwrap();
         CodexRegistrar.unregister(51234, "test");
         assert!(!skill.exists());
         assert!(!shim.exists() && !prompt.exists());

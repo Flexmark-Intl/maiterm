@@ -17,6 +17,12 @@ Run `python3 -I "${CODEX_HOME:-$HOME/.codex}/skills/maiterm-statusline/setup.py"
 on a remote host for explicit cleanup. Neither cleanup resets the user's
 preference. A later connection can install the skill again.
 
+Managed upgrades use atomic directory exchange on supported macOS and Linux
+filesystems. If exchange is unavailable, the existing version stays in place.
+To refresh it, remove the managed skill as above and reconnect. Local instances
+share a persistent empty lock file in the skills directory. A failed rollback
+reports the hidden staging path so any concurrent edits can be recovered.
+
 Codex CLI 0.177.3 found the skill via `skills/list` in default and custom
 homes. The helper reads the user layer's version and writes a single key
 through `config/value/write`. Run `python3 scripts/test-codex-statusline.py`
