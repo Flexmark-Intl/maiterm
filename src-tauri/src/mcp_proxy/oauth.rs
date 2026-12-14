@@ -449,10 +449,16 @@ async fn client_for(server: &ProxyServer, redirect_uri: &str) -> Result<(String,
 /// A missing secret is valid for public clients. A refused read must stop
 /// the exchange before an incomplete request reaches the provider.
 async fn manual_client_secret(server: &ProxyServer) -> Result<Option<String>, String> {
-    let server = server.clone();
-    tokio::task::spawn_blocking(move || secrets::read_client_secret(&server))
-        .await.map_err(|_| "could not read the OAuth client secret")?
-        .map_err(|e| e.to_string())
+    let id = server.id.clone();
+    let binding = secrets::binding(server);
+    super::blocking(move || {
+        // Legacy stores address the secret by name alone. Check the owner
+        // under the removal lock before reading, including during refresh.
+        let lock = super::credential_lock(&id);
+        let _guard = lock.lock();
+        let current = super::current_server(&id, &binding)?;
+        secrets::read_client_secret(&current).map_err(|e| e.to_string())
+    }).await
 }
 
 /// A public or dynamically registered client never borrows a manual secret
@@ -474,14 +480,35 @@ pub async fn begin(server_id: &str) -> Result<String, String> {
     // A metadata-document sign-in comes back on its own listener, on a port the document lists,
     // which is bound below, with the sign-in recorded under the same lock (`callback_port`).
     let mcp_port = if metadata_document { None } else { Some(super::APP.get().and_then(|(_, st)| *st.mcp_port.read()).ok_or("maiTerm's server isn't running")?) };
-    let redirect_uri = mcp_port.map(callback_uri).unwrap_or_default();
-    let (client_id, client_secret, fresh_registration) = client_for(&server, &redirect_uri).await?;
-    let server = get(server_id).ok_or("the server was removed")?;
+    begin_with_port(server, mcp_port).await
+}
+
+async fn begin_with_port(server: ProxyServer, mcp_port: Option<u16>) -> Result<String, String> {
+    let redirect_uri = mcp_port.map(callback_uri);
+    // Registration can wait on the network. Keep its original server snapshot
+    // and never hold the removal lock across that request.
+    let client = client_for(&server, redirect_uri.as_deref().unwrap_or_default()).await?;
+    super::blocking(move || publish_sign_in(server, redirect_uri, client)).await
+}
+
+fn publish_sign_in(
+    server: ProxyServer,
+    redirect_uri: Option<String>,
+    (client_id, client_secret, fresh_registration): (String, Option<String>, bool),
+) -> Result<String, String> {
+    // Removal forgets pending sign-ins under this lock. Finish inserting
+    // before it runs, or reject a stale registration without disturbing
+    // the replacement's own pending sign-in.
+    let server_id = server.id.as_str();
+    let binding = secrets::binding(&server);
+    let lock = super::credential_lock(server_id);
+    let _guard = lock.lock();
+    let current = super::current_server(server_id, &binding)?;
     let authz = plan_str(&server, "authorization_endpoint").ok_or("no sign-in details stored; remove and add the server again")?;
     let token_endpoint = plan_str(&server, "token_endpoint").ok_or("no sign-in details stored")?;
     let resource = plan_str(&server, "resource").unwrap_or_else(|| server.url.clone());
     // A wider scope a server asked for (step-up) joins the planned one.
-    let scope = match (plan_str(&server, "scope"), plan_str(&server, "step_up_scope")) {
+    let scope = match (plan_str(&current, "scope"), plan_str(&current, "step_up_scope")) {
         (Some(a), Some(b)) => Some(merge_scopes(&a, &b)),
         (a, b) => a.or(b),
     };
@@ -492,11 +519,12 @@ pub async fn begin(server_id: &str) -> Result<String, String> {
     // Held to the end: the listener's sweep reads `PENDING` under it, so it can't stop between
     // here and the sign-in being recorded.
     let mut listener = CALLBACK.lock();
-    let redirect_uri = if metadata_document {
-        let issuer = plan_str(&server, "issuer").unwrap_or_default();
-        callback_uri(callback_port(&mut listener, &issuer)?)
-    } else {
-        redirect_uri
+    let redirect_uri = match redirect_uri {
+        Some(uri) => uri,
+        None => {
+            let issuer = plan_str(&server, "issuer").unwrap_or_default();
+            callback_uri(callback_port(&mut listener, &issuer)?)
+        }
     };
     {
         let mut q = url.query_pairs_mut();
@@ -514,7 +542,7 @@ pub async fn begin(server_id: &str) -> Result<String, String> {
     let now = super::now_ms();
     let mut pending = PENDING.lock();
     pending.retain(|_, p| now.saturating_sub(p.created) < PENDING_TTL_MS && p.server_id != server_id);
-    pending.insert(state, Pending { server_id: server_id.to_string(), binding: secrets::binding(&server), verifier, redirect_uri, token_endpoint, client_id, client_secret, fresh_registration, resource, created: now });
+    pending.insert(state, Pending { server_id: server_id.to_string(), binding, verifier, redirect_uri, token_endpoint, client_id, client_secret, fresh_registration, resource, created: now });
     drop(pending);
     drop(listener);
     log::info!("[mcp-proxy] {server_id}: sign-in started");
@@ -1138,6 +1166,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delayed_registration_cannot_follow_a_reused_server_name() {
+        use crate::mcp_proxy as proxy;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut original = server_with(json!({
+            "registration_endpoint": format!("http://{}/register", listener.local_addr().unwrap()),
+            "authorization_endpoint": "https://original.invalid/authorize",
+            "token_endpoint": "https://original.invalid/token",
+        }));
+        original.id = uuid::Uuid::new_v4().to_string();
+        proxy::insert_for_test(original.clone());
+        let mut replacement = original.clone();
+        replacement.added_at += 1;
+        replacement.oauth = Some(json!({
+            "manual_client_id": "replacement-client",
+            "authorization_endpoint": "https://replacement.invalid/authorize",
+            "token_endpoint": "https://replacement.invalid/token",
+        }));
+        let reply = r#"{"client_id":"old-client","client_secret":"synthetic-secret"}"#;
+        // Replace the server only after its registration request has arrived.
+        // Its successor already has an open browser sign-in when the reply lands.
+        let mut newer_url = None;
+        let registration = answer_post(&listener, "redirect_uris", reply, || {
+            proxy::remove(&replacement.id).unwrap();
+            proxy::insert_for_test(replacement.clone());
+            let client = ("replacement-client".to_string(), None, false);
+            newer_url = Some(publish_sign_in(replacement.clone(), Some(callback_uri(12345)), client).unwrap());
+        });
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(begin_with_port(original, Some(12345)), registration)
+        }).await.unwrap();
+        assert!(result.unwrap_err().contains("replaced"));
+        let url = newer_url.unwrap();
+        assert!(url.starts_with("https://replacement.invalid/authorize?"));
+        let url = reqwest::Url::parse(&url).unwrap();
+        let state = url.query_pairs().find(|(k, _)| k == "state").unwrap().1;
+        let pending = PENDING.lock().remove(state.as_ref()).unwrap();
+        assert_eq!(pending.binding, secrets::binding(&replacement));
+        assert_eq!(pending.client_id, "replacement-client");
+        assert!(pending.client_secret.is_none());
+        assert!(!PENDING.lock().values().any(|p| p.server_id == replacement.id));
+
+        // A fresh attempt works and removal clears its pending callback.
+        begin_with_port(replacement.clone(), Some(12345)).await.unwrap();
+        proxy::remove(&replacement.id).unwrap();
+        assert!(!PENDING.lock().values().any(|p| p.server_id == replacement.id));
+    }
+
+    #[tokio::test]
     async fn delayed_callback_cannot_change_a_replacement_server() {
         use crate::mcp_proxy as proxy;
         let mut s = server_with(json!({}));
@@ -1182,6 +1258,10 @@ mod tests {
     }
 
     async fn answer_refresh(listener: &tokio::net::TcpListener, body: &str, before_reply: impl FnOnce()) {
+        answer_post(listener, "refresh_token=once", body, before_reply).await;
+    }
+
+    async fn answer_post(listener: &tokio::net::TcpListener, expected: &str, body: &str, before_reply: impl FnOnce()) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
@@ -1195,7 +1275,7 @@ mod tests {
                 let length = headers.lines().filter_map(|line| line.split_once(':'))
                     .find(|(k, _)| k.eq_ignore_ascii_case("content-length")).unwrap().1;
                 if body.len() >= length.trim().parse::<usize>().unwrap() {
-                    assert!(body.contains("refresh_token=once"));
+                    assert!(body.contains(expected));
                     break;
                 }
             }
@@ -1281,6 +1361,7 @@ mod tests {
         use crate::credentials::Record;
         let mut server = server_with(json!({ "manual_client_id": "manual" }));
         server.id = uuid::Uuid::new_v4().to_string();
+        crate::mcp_proxy::insert_for_test(server.clone());
         let redirect = callback_uri(CIMD_PORTS[0]);
         assert!(client_for(&server, &redirect).await.unwrap().1.is_none());
         let item = Record::McpClientSecret(&server.id);
@@ -1296,6 +1377,18 @@ mod tests {
         assert_eq!(refresh_secret(&server, "manual", &public).await.unwrap().as_deref(), Some("manual-secret"));
         let registered = Cred { client_secret: Some("registered".into()), ..Default::default() };
         assert_eq!(refresh_secret(&server, "other", &registered).await.unwrap().as_deref(), Some("registered"));
+
+        let mut replacement = server.clone();
+        replacement.added_at += 1;
+        crate::mcp_proxy::insert_for_test(replacement.clone());
+        secrets::store_client_secret(&replacement, "new-secret").unwrap();
+        item.fail_next(keyring::Error::NoStorageAccess("locked".into()));
+        assert!(client_for(&server, &redirect).await.unwrap_err().contains("replaced"));
+        assert!(refresh_secret(&server, "manual", &public).await.unwrap_err().contains("replaced"));
+        // Neither stale operation even attempted to read the new item.
+        assert!(manual_client_secret(&replacement).await.unwrap_err().contains("locked"));
+        assert_eq!(manual_client_secret(&replacement).await.unwrap().as_deref(), Some("new-secret"));
+        crate::mcp_proxy::SERVERS.write().retain(|v| v.id != server.id);
         secrets::delete_all(&server.id).unwrap();
     }
 

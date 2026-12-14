@@ -340,6 +340,11 @@ too. Facts were checked live on 2026-10-13.
    - else DCR (`token_endpoint_auth_method: none`). The registration is saved, keyed by issuer and
      redirect URI, and redone when the redirect URI changes.
 
+   Sign-in stays bound to the server that started it. If you remove a server while
+   registration or a client secret lookup is in progress, start a new sign-in for
+   its replacement, even if it has the same name. A late registration cannot
+   overwrite the replacement's pending sign-in or supply its client credentials.
+
    **CIMD comes before DCR where a server offers both.** Nothing is written on the server, the
    client id is the same on every launch (a DCR registration names maiTerm's port, so it is redone
    each launch), and the consent screen shows maiTerm's own name and site. The cost: a sign-in
