@@ -564,7 +564,7 @@ async fn heartbeat(State(s): State<ApiState>) -> Json<Value> {
 /// stopped answering the only question it exists to answer. That is not hypothetical: `windowLabel`,
 /// `rules` and `agentTabIds` were added under an unchanged "0.5" and a phone that assumed them
 /// present crashed its Overlord screen against a desktop that predated them.
-const PROTOCOL_VERSION: &str = "0.37";
+const PROTOCOL_VERSION: &str = "0.38";
 
 /// GET /mailink/v1/chats — the maiLink-native tabs as chats, with live agent state.
 async fn chats_list(
@@ -3357,6 +3357,23 @@ struct PairBody {
     code: String,
     #[serde(default)]
     device_name: Option<String>,
+    /// v0.38: the hardware model ("iPhone17,1") and OS ("iOS 27.2"), for Preferences.
+    #[serde(default)]
+    device_model: Option<String>,
+    #[serde(default)]
+    os_version: Option<String>,
+}
+
+/// The longest device name kept, in characters (a phone's, or one the human typed).
+pub(crate) const DEVICE_NAME_MAX: usize = 60;
+/// The longest `device_model` / `os_version` kept, in characters.
+const DEVICE_FACT_MAX: usize = 40;
+
+/// Blank → none; otherwise trimmed and cut to `max` characters.
+pub(crate) fn clean_device_text(text: Option<String>, max: usize) -> Option<String> {
+    let text = text?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.chars().take(max).collect::<String>().trim_end().to_string())
 }
 
 /// POST /pair — redeem a one-time pairing code (from the QR) → mint a per-device bearer
@@ -3380,9 +3397,7 @@ async fn post_pair(
     let token = gen_token(32);
     let device = MailinkDevice {
         id: uuid::Uuid::new_v4().to_string(),
-        name: body
-            .device_name
-            .filter(|n| !n.trim().is_empty())
+        name: clean_device_text(body.device_name, DEVICE_NAME_MAX)
             .unwrap_or_else(|| "maiLink device".to_string()),
         token_hash: sha256_hex(token.as_bytes()),
         push_token: None,
@@ -3391,6 +3406,9 @@ async fn post_pair(
         push_cap: None,
         push_mute: Vec::new(),
         alert_name: None,
+        device_model: clean_device_text(body.device_model, DEVICE_FACT_MAX),
+        os_version: clean_device_text(body.os_version, DEVICE_FACT_MAX),
+        name_set_on_desktop: false,
         created_at: now_ms() as i64,
         last_seen_at: now_ms() as i64,
     };
@@ -3423,6 +3441,35 @@ struct PushRegBody {
     /// phone holds several pairings; absent or blank clears it.
     #[serde(default)]
     alert_name: Option<String>,
+    /// v0.38: the phone's own name, model and OS, as on `/pair`, so a phone paired before it
+    /// sent them refreshes its row. Absent leaves the stored value alone (unlike `alert_name`),
+    /// and the name is taken only while the human hasn't renamed the device here.
+    #[serde(default)]
+    device_name: Option<String>,
+    #[serde(default)]
+    device_model: Option<String>,
+    #[serde(default)]
+    os_version: Option<String>,
+}
+
+/// Apply what a `/push-register` says about the device itself to its record.
+fn apply_device_facts(
+    d: &mut MailinkDevice,
+    name: Option<String>,
+    model: Option<String>,
+    os: Option<String>,
+) {
+    if let Some(name) = clean_device_text(name, DEVICE_NAME_MAX) {
+        if !d.name_set_on_desktop {
+            d.name = name;
+        }
+    }
+    if let Some(model) = clean_device_text(model, DEVICE_FACT_MAX) {
+        d.device_model = Some(model);
+    }
+    if let Some(os) = clean_device_text(os, DEVICE_FACT_MAX) {
+        d.os_version = Some(os);
+    }
 }
 
 /// The longest `alert_name` kept, in characters: a subtitle, not a sentence.
@@ -3430,9 +3477,7 @@ const ALERT_NAME_MAX: usize = 40;
 
 /// Blank → none; otherwise trimmed and cut to [`ALERT_NAME_MAX`] characters.
 fn clean_alert_name(name: Option<String>) -> Option<String> {
-    let name = name?;
-    let name = name.trim();
-    (!name.is_empty()).then(|| name.chars().take(ALERT_NAME_MAX).collect::<String>().trim_end().to_string())
+    clean_device_text(name, ALERT_NAME_MAX)
 }
 
 /// POST /push-register — store the device's push token (APNs/FCM) + relay capability so the
@@ -3471,6 +3516,7 @@ async fn post_push_register(
                 d.push_env = body.env;
                 d.push_cap = body.cap;
                 d.alert_name = clean_alert_name(body.alert_name);
+                apply_device_facts(d, body.device_name, body.device_model, body.os_version);
                 d.last_seen_at = now_ms() as i64;
             }
             // authed via the dev token (no device record) — push must target a paired device
@@ -9822,6 +9868,42 @@ mod tests {
         assert_eq!(clean_alert_name(Some(" Studio ".into())).as_deref(), Some("Studio"));
         let long = "é".repeat(ALERT_NAME_MAX + 5);
         assert_eq!(clean_alert_name(Some(long)).unwrap().chars().count(), ALERT_NAME_MAX);
+    }
+
+    fn device_named(name: &str, set_here: bool) -> MailinkDevice {
+        MailinkDevice {
+            id: "d".into(),
+            name: name.into(),
+            token_hash: "h".into(),
+            push_token: None,
+            push_platform: None,
+            push_env: None,
+            push_cap: None,
+            push_mute: Vec::new(),
+            alert_name: None,
+            device_model: Some("iPhone16,2".into()),
+            os_version: Some("iOS 27.1".into()),
+            name_set_on_desktop: set_here,
+            created_at: 0,
+            last_seen_at: 0,
+        }
+    }
+
+    #[test]
+    fn a_push_register_refreshes_the_phone_name_unless_the_human_renamed_it() {
+        let mut d = device_named("maiLink (iOS)", false);
+        apply_device_facts(&mut d, Some(" iPad (iPad13,8) ".into()), Some("iPad13,8".into()), Some("iOS 27.2".into()));
+        assert_eq!((d.name.as_str(), d.device_model.as_deref(), d.os_version.as_deref()), ("iPad (iPad13,8)", Some("iPad13,8"), Some("iOS 27.2")));
+
+        // Renamed here: the human's name stays, the model and OS still refresh.
+        let mut d = device_named("dPad", true);
+        apply_device_facts(&mut d, Some("iPad (iPad13,8)".into()), Some("iPad13,8".into()), None);
+        assert_eq!((d.name.as_str(), d.device_model.as_deref(), d.os_version.as_deref()), ("dPad", Some("iPad13,8"), Some("iOS 27.1")));
+
+        // An older phone sends none of them: nothing is cleared.
+        let mut d = device_named("Phone", false);
+        apply_device_facts(&mut d, None, Some("  ".into()), None);
+        assert_eq!((d.name.as_str(), d.device_model.as_deref()), ("Phone", Some("iPhone16,2")));
     }
 
     #[test]

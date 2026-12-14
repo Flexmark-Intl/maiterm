@@ -1632,6 +1632,11 @@ export async function mailinkRemoveDevice(deviceId: string): Promise<void> {
   return invoke('mailink_remove_device', { deviceId });
 }
 
+/** Rename a paired device; the phone's own name no longer replaces it afterwards. */
+export async function mailinkRenameDevice(deviceId: string, name: string): Promise<void> {
+  return invoke('mailink_rename_device', { deviceId, name });
+}
+
 /** Test a comms (Mattermost) server URL + bot token before saving them. */
 export async function commsTestConnection(
   serverUrl: string,

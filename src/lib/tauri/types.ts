@@ -2111,6 +2111,9 @@ export interface MailinkDevice {
   push_env?: string | null;
   /** True once the device registered both a push token and a relay capability (doorbell-ready). */
   has_push: boolean;
+  /** The phone's hardware model ("iPhone17,1") and OS ("iOS 27.2"), when it sent them (maiLink 0.38). */
+  device_model?: string | null;
+  os_version?: string | null;
   created_at: number;
   last_seen_at: number;
 }

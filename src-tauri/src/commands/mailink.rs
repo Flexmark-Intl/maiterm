@@ -41,7 +41,8 @@ pub fn mailink_set_enabled(
 
 /// List paired maiLink devices for the Preferences "Paired devices" list. A sanitized view:
 /// the device's bearer-token hash and relay capability are backend-only and never returned.
-/// Each entry: `{ id, name, push_platform, push_env, has_push, created_at, last_seen_at }`,
+/// Each entry: `{ id, name, push_platform, push_env, has_push, device_model, os_version,
+/// created_at, last_seen_at }`,
 /// where `has_push` means the device registered both a push token and a relay capability (so
 /// the doorbell can ring it).
 #[tauri::command]
@@ -59,6 +60,8 @@ pub fn mailink_list_devices(state: State<'_, Arc<AppState>>) -> Vec<Value> {
                 "push_platform": d.push_platform,
                 "push_env": d.push_env,
                 "has_push": d.push_token.is_some() && d.push_cap.is_some(),
+                "device_model": d.device_model,
+                "os_version": d.os_version,
                 "created_at": d.created_at,
                 "last_seen_at": d.last_seen_at,
             })
@@ -89,6 +92,34 @@ pub fn mailink_remove_device(
     };
     save_state(&data_clone)?;
     log::info!("[maiLink] removed device {device_id}");
+    Ok(())
+}
+
+/// Rename a paired device. The name is the human's from then on: the phone's own `device_name`
+/// on a later `/push-register` no longer replaces it (re-pairing makes a new record, which
+/// starts with the phone's name again). Trimmed and cut like a phone's name; blank is refused.
+#[tauri::command]
+pub fn mailink_rename_device(
+    state: State<'_, Arc<AppState>>,
+    device_id: String,
+    name: String,
+) -> Result<(), String> {
+    let name = crate::mailink::clean_device_text(Some(name), crate::mailink::DEVICE_NAME_MAX)
+        .ok_or("A device needs a name.")?;
+    let data_clone = {
+        let mut app_data = state.app_data.write();
+        let device = app_data
+            .preferences
+            .mailink_devices
+            .iter_mut()
+            .find(|d| d.id == device_id)
+            .ok_or("That device is no longer paired.")?;
+        device.name = name;
+        device.name_set_on_desktop = true;
+        app_data.clone()
+    };
+    save_state(&data_clone)?;
+    log::info!("[maiLink] renamed device {device_id}");
     Ok(())
 }
 

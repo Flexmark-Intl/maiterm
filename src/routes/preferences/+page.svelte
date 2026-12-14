@@ -9,7 +9,7 @@
   import Icon from '$lib/components/Icon.svelte';
   import { modLabel, altLabel, isModKey, isMac, isWindows } from '$lib/utils/platform';
   import { sectionLoader } from './sectionLoader';
-  import { getAllWorkspaces, getAllTabs, listSystemSounds, playSystemSound, detectWindowsShells, openClaudeSetup, exportState, importState, pickBackupDirectory, backupFilename, previewImport, checkFullDiskAccess, openFullDiskAccessSettings, mailinkCreatePairing, mailinkListDevices, mailinkRemoveDevice, commsTestConnection, deshittifyStatus, deshittifySetRule, deshittifySetRules } from '$lib/tauri/commands';
+  import { getAllWorkspaces, getAllTabs, listSystemSounds, playSystemSound, detectWindowsShells, openClaudeSetup, exportState, importState, pickBackupDirectory, backupFilename, previewImport, checkFullDiskAccess, openFullDiskAccessSettings, mailinkCreatePairing, mailinkListDevices, mailinkRemoveDevice, mailinkRenameDevice, commsTestConnection, deshittifyStatus, deshittifySetRule, deshittifySetRules } from '$lib/tauri/commands';
   import type { ImportPreview, DeshittifyStatus } from '$lib/tauri/commands';
   import qrcode from 'qrcode-generator';
   import ImportPreviewModal from '$lib/components/ImportPreviewModal.svelte';
@@ -258,6 +258,63 @@
     } catch (e) {
       logError(`[maiLink] remove device failed: ${e}`);
     }
+  }
+
+  // Rename a paired device in place. The name is the human's from then on (the phone's own
+  // name on a later push-register no longer replaces it).
+  let renamingId = $state<string | null>(null);
+  let renameDraft = $state('');
+  let renameError = $state('');
+
+  function startRename(d: MailinkDevice) {
+    revokeConfirmId = null;
+    renamingId = d.id;
+    renameDraft = d.name;
+    renameError = '';
+  }
+
+  async function saveRename() {
+    const id = renamingId;
+    if (!id) return;
+    const name = renameDraft.trim();
+    if (!name) {
+      renameError = 'A device needs a name.';
+      return;
+    }
+    try {
+      await mailinkRenameDevice(id, name);
+      renamingId = null;
+      await loadMailinkDevices();
+    } catch (e) {
+      renameError = `${e}`;
+      logError(`[maiLink] rename device failed: ${e}`);
+    }
+  }
+
+  function onRenameKeydown(e: KeyboardEvent) {
+    // Kept here: Escape must cancel the rename, not reach the window.
+    e.stopPropagation();
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      void saveRename();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      renamingId = null;
+    }
+  }
+
+  /** Focus and select on the next frame: Svelte's `autofocus` doesn't focus a field opened
+   *  from a keyboard-focused button (CLAUDE.md, "autofocus is not focus"). */
+  function focusSelect(node: HTMLInputElement) {
+    requestAnimationFrame(() => {
+      node.focus();
+      node.select();
+    });
+  }
+
+  /** What the phone said it is: "iPhone17,1 · iOS 27.2", or '' from a phone older than 0.38. */
+  function deviceFacts(d: MailinkDevice): string {
+    return [d.device_model, d.os_version].filter(Boolean).join(' · ');
   }
 
   function devicePlatformLabel(d: MailinkDevice): string {
@@ -2650,8 +2707,26 @@
             {#each mailinkDevices as d (d.id)}
               <div class="mailink-device">
                 <div class="mailink-device-main">
-                  <span class="mailink-device-name">{d.name}</span>
+                  {#if renamingId === d.id}
+                    <div class="mailink-rename">
+                      <input
+                        class="mailink-rename-input"
+                        type="text"
+                        maxlength="60"
+                        aria-label="Device name"
+                        bind:value={renameDraft}
+                        onkeydown={onRenameKeydown}
+                        use:focusSelect
+                      />
+                      <button class="confirm-delete-btn confirm-yes" onclick={saveRename}>Save</button>
+                      <button class="confirm-delete-btn confirm-no" onclick={() => (renamingId = null)}>Cancel</button>
+                    </div>
+                    {#if renameError}<span class="mailink-rename-error">{renameError}</span>{/if}
+                  {:else}
+                    <span class="mailink-device-name selectable">{d.name}</span>
+                  {/if}
                   <span class="mailink-device-meta">
+                    {#if deviceFacts(d)}<span class="selectable">{deviceFacts(d)}</span> ·{/if}
                     {devicePlatformLabel(d)}
                     {#if d.has_push}<span class="mailink-badge">doorbell ready</span>{/if}
                   </span>
@@ -2665,8 +2740,11 @@
                     <button class="confirm-delete-btn confirm-yes" onclick={() => revokeDevice(d.id)}>Unpair</button>
                     <button class="confirm-delete-btn confirm-no" onclick={() => (revokeConfirmId = null)}>Cancel</button>
                   </div>
-                {:else}
-                  <button class="mailink-revoke-btn" onclick={() => (revokeConfirmId = d.id)}>Revoke</button>
+                {:else if renamingId !== d.id}
+                  <div class="mailink-device-actions">
+                    <button class="mailink-revoke-btn mailink-rename-btn" onclick={() => startRename(d)}>Rename</button>
+                    <button class="mailink-revoke-btn" onclick={() => { renamingId = null; revokeConfirmId = d.id; }}>Revoke</button>
+                  </div>
                 {/if}
               </div>
             {/each}
@@ -3578,6 +3656,34 @@
     color: var(--fg-dim);
     opacity: 0.8;
   }
+  .mailink-device-actions {
+    display: flex;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .mailink-rename {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .mailink-rename-input {
+    min-width: 0;
+    width: 220px;
+    padding: 3px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--bg-light);
+    background: var(--bg-medium);
+    color: var(--fg);
+    font-size: 0.923rem;
+  }
+  .mailink-rename-input:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+  .mailink-rename-error {
+    font-size: 0.77rem;
+    color: var(--red, #f7768e);
+  }
   .mailink-badge {
     font-size: 0.72rem;
     font-weight: 600;
@@ -3599,6 +3705,9 @@
   .mailink-revoke-btn:hover {
     background: var(--red, #f7768e);
     color: var(--bg-dark);
+  }
+  .mailink-revoke-btn.mailink-rename-btn:hover {
+    background: var(--accent);
   }
   .mailink-confirm {
     display: flex;

@@ -2582,6 +2582,18 @@ pub struct MailinkDevice {
     /// relay puts it in the alert's subtitle. Replaced on every register; absent clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alert_name: Option<String>,
+    /// The device's hardware model as the phone reports it ("iPhone17,1"), on `/pair` and every
+    /// `/push-register` that carries it (v0.38). Shown in Preferences so two phones that iOS
+    /// names alike can be told apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_model: Option<String>,
+    /// The device's OS as the phone reports it ("iOS 27.2"), like `device_model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_version: Option<String>,
+    /// The human renamed this device in Preferences: `name` is theirs from then on, and a
+    /// `/push-register` carrying the phone's own `device_name` no longer replaces it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub name_set_on_desktop: bool,
     pub created_at: i64,
     #[serde(default)]
     pub last_seen_at: i64,

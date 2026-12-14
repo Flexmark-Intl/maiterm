@@ -4,6 +4,15 @@
 > maiTerm **desktop** side (this repo) and the **maiLink mobile app** (separate codebase,
 > built collaboratively with the maiLink agent). Date: 2026-06-30.
 >
+> **v0.38 changelog** (2026-12-14). Additive: **paired devices say what they are**. Every phone
+> used to pair as "maiLink (iOS)", so Preferences couldn't tell two apart.
+> - **`POST /pair` takes `device_model` and `os_version`** (optional strings, e.g. `"iPhone17,1"`,
+>   `"iOS 27.2"`) beside `device_name`. The desktop keeps them on the device record and shows them
+>   in Preferences → maiLink → Paired devices. A desktop older than 0.38 ignores them.
+> - **`POST /push-register` takes the same three**, so a phone paired before it sent them
+>   refreshes its row. Absent or blank leaves the stored value alone. **`device_name` is taken
+>   only until the human renames the device on the desktop**; their name stays after that (§6.3).
+>
 > **v0.37 changelog** (2026-12-12). Additive: **compare and pick files on a decision card**. An
 > agent offers several files (logo variants, mixes of a song, video takes) as the options of one
 > decision, and the human compares them before picking one, or several on a `pick: "many"`.
@@ -723,8 +732,8 @@ everything except `/pair`. JSON bodies. All times are unix ms.
 
 | Method + path | Purpose | Body / returns |
 |---|---|---|
-| `POST /pair` | Redeem QR code → token | `{code,device_name}` → `{device_id,token,server_name}` |
-| `POST /push-register` | Store push token + relay capability for doorbell | `{token,platform,env,cap}` → `{ok}` (`platform`: `"apns"`\|`"fcm"`; `cap` from §6 `/push-capability`) |
+| `POST /pair` | Redeem QR code → token | `{code,device_name,device_model?,os_version?}` → `{device_id,token,server_name}` |
+| `POST /push-register` | Store push token + relay capability for doorbell | `{token,platform,env,cap,alert_name?,device_name?,device_model?,os_version?}` → `{ok}` (`platform`: `"apns"`\|`"fcm"`; `cap` from §6 `/push-capability`; the device fields v0.38, §6.3) |
 | `GET  /push-prefs` | Which doorbell kinds this device has muted (§6.2) | → `{kinds, muted}`; `409` for the dev token |
 | `POST /push-prefs` | Replace this device's muted kinds (§6.2) | `{muted}` → `{kinds, muted}` as stored; `409` for the dev token |
 | `GET  /chats` | List maiLink-native chats + state | → `Chat[]` (see §4.3) |
@@ -1983,6 +1992,13 @@ phone, and the phone has to know which one did.
   afterwards. `{ok:true}`, or `409` for the dev token. Use it from "Forget this desktop" when the
   desktop is reachable; one that isn't keeps ringing until the human removes the phone in
   Preferences → maiLink.
+- **The phone names itself too (v0.38).** `device_name`, `device_model` and `os_version` on
+  `/pair` and on every `/push-register` (each optional; name ≤ 60 characters, the others ≤ 40,
+  trimmed). Since iOS 16 the device name is only "iPhone"/"iPad" without Apple's entitlement, so
+  the phone sends `"<kind> (<model>)"` when that's all it has, and the model tells two phones
+  apart. The human can rename a device in Preferences; from then on that record's name is
+  theirs and a `/push-register` `device_name` no longer replaces it (model and OS still
+  refresh). Re-pairing makes a new record, named by the phone again.
 
 ## 7. Security & threat model
 
@@ -2819,6 +2835,7 @@ layer leaves no way back, so "the Overlord button does nothing and now its neigh
 | `0.35` | adds `MaitermTask.awaitingCheck` and `POST /tasks/{id}/check` (§13.6.1): review for the human became Done with a check flag; `review` is only the agent's |
 | `0.36` | adds `POST /chats/{tabId}/uploads` and `DELETE /chats/{tabId}/uploads/{uploadId}` (audio and video, streamed to disk), `uploads` on `POST /message`, `maxUploadBytes` on the heartbeat, and `Message.attachments` on user turns |
 | `0.37` | adds `asset` (a `FileAsset` with `decision: true`) and `startAt` on `MaitermTask.blocker.options[]` / `picks[]`: compare and pick files on a decision card |
+| `0.38` | adds `device_model` and `os_version` on `POST /pair`, and `device_name`/`device_model`/`os_version` on `POST /push-register` (a name the human set on the desktop is kept, §6.3) |
 
 **0.9 is the one lane addition a client cannot treat as optional.** `dropped` is retracted work —
 filed by mistake, superseded, decided against — and it arrives on rows the phone already renders,
