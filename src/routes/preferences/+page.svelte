@@ -260,8 +260,8 @@
     }
   }
 
-  // Rename a paired device in place. The name is the human's from then on (the phone's own
-  // name on a later push-register no longer replaces it).
+  // Rename a paired device in place. A name the human CHANGED is theirs from then on (the
+  // phone's own name on a later push-register no longer replaces it); an untouched save pins nothing.
   let renamingId = $state<string | null>(null);
   let renameDraft = $state('');
   let renameError = $state('');
@@ -270,8 +270,14 @@
     revokeConfirmId = null;
     renamingId = d.id;
     renameDraft = d.name;
+    renameOpenedWith = d.name;
     renameError = '';
   }
+
+  // The name the field opened with. "Unchanged" means unchanged from what the human SAW: this
+  // list isn't refreshed when a phone renames itself on push-register, so Rust's name may be
+  // newer, and sending the old one back would pin it.
+  let renameOpenedWith = '';
 
   async function saveRename() {
     const id = renamingId;
@@ -279,6 +285,11 @@
     const name = renameDraft.trim();
     if (!name) {
       renameError = 'A device needs a name.';
+      return;
+    }
+    if (name === renameOpenedWith.trim()) {
+      renamingId = null;
+      void loadMailinkDevices();
       return;
     }
     try {

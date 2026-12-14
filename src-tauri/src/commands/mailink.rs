@@ -95,7 +95,7 @@ pub fn mailink_remove_device(
     Ok(())
 }
 
-/// Rename a paired device. The name is the human's from then on: the phone's own `device_name`
+/// Rename a paired device. A changed name is the human's from then on: the phone's own `device_name`
 /// on a later `/push-register` no longer replaces it (re-pairing makes a new record, which
 /// starts with the phone's name again). Trimmed and cut like a phone's name; blank is refused.
 #[tauri::command]
@@ -116,6 +116,8 @@ pub fn mailink_rename_device(
             .ok_or("That device is no longer paired.")?;
         // Saving the name unchanged is closing the field, not choosing a name: keep letting
         // the phone name itself (a row still reading "maiLink (iOS)" is the one to refresh).
+        // The window decides "unchanged" against the name it SHOWED (Preferences may be older
+        // than a push-register's rename); this is only the second guard.
         if device.name == name {
             return Ok(());
         }
