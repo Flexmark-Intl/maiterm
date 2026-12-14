@@ -892,7 +892,9 @@ signing team change can require fresh permission for each existing item, even wh
 bundle ID stays the same. [MCP credentials](mcp-proxy.md) use a separate service.
 On provisioned macOS releases, open **Preferences → Accounts** and choose **Move**
 for each existing setup token. The [migration procedure](mac-keychain-check.md)
-explains the change and what happens on a downgrade.
+explains the change and what happens on a downgrade. If Accounts cannot read
+the item, it offers a retry and removal. It requires a readable, recorded,
+unexpired token before enabling local use or adding SSH coverage.
 
 State JSON holds only identity metadata: id, label, email, org, `minted_at`, which hosts are
 enabled. If the keychain is unavailable, the feature degrades to local-only (§5) rather than

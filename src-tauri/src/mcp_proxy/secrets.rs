@@ -1,11 +1,12 @@
 //! MCP record formats and validation (docs/mcp-proxy.md §5). The shared credential
 //! store owns native addressing and errors. No runtime-owned items are involved.
 
+use super::ProxyServer;
 use crate::credentials::{Record, Secret, VaultError};
 use serde::{Deserialize, Serialize};
 
 /// A server's credentials. `Debug` is hand-written so a value can't reach a log by accident.
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Cred {
     /// What goes in `Authorization: Bearer`.
     pub access_token: String,
@@ -44,38 +45,60 @@ impl std::fmt::Debug for Cred {
     }
 }
 
-fn store_document(item: Record<'_>, cred: &Cred) -> Result<(), VaultError> {
+// An old build may remove a server and reuse its name without seeing the
+// protected item. Include the destination and generation inside that item.
+// Registration metadata, scopes and sign-in dates change during normal use.
+pub(crate) fn binding(server: &ProxyServer) -> String {
+    use sha2::{Digest, Sha256};
+    let field = |key: &str| server.oauth.as_ref().and_then(|p| p.get(key)).and_then(|v| v.as_str());
+    let identity = (&server.id, server.added_at, &server.url, &server.auth,
+        field("issuer"), field("token_endpoint"), field("resource"), field("manual_client_id"));
+    let bytes = serde_json::to_vec(&identity).expect("strings and integers");
+    format!("mcp-v1:{:x}\n", Sha256::digest(bytes))
+}
+
+pub(super) fn protected() -> bool {
+    cfg!(test) || (cfg!(target_os = "macos") && crate::state::persistence::app_data_slug() == "com.aiterm.app")
+}
+
+fn store_document(item: Record<'_>, prefix: &str, cred: &Cred) -> Result<(), VaultError> {
     if cred.access_token.trim().is_empty() {
         return Err(VaultError::Failed { op: "store", detail: "an empty token".into() });
     }
     let doc = serde_json::to_string(cred).map_err(|_| VaultError::Failed { op: "store", detail: "could not encode".into() })?;
-    item.store(&Secret::new(doc))
+    item.store(&Secret::new(format!("{prefix}{doc}")))
 }
 
-fn read_document(item: Record<'_>) -> Result<Option<Cred>, VaultError> {
-    item.read()?.map(|doc| serde_json::from_str(doc.expose())
+fn read_document(item: Record<'_>, prefix: &str) -> Result<Option<Cred>, VaultError> {
+    let Some(doc) = item.read()? else { return Ok(None) };
+    // A different generation (or an unbound protected item) needs a fresh sign-in.
+    let Some(raw) = doc.expose().strip_prefix(prefix) else { return Ok(None) };
+    serde_json::from_str(raw).map(Some)
         .map_err(|_| VaultError::Failed { op: "read", detail: "the stored credential is unreadable".into() })
-    ).transpose()
 }
 
-pub fn store(server_id: &str, cred: &Cred) -> Result<(), VaultError> {
-    store_document(Record::McpHttp(server_id), cred)
+fn prefix(server: &ProxyServer) -> String {
+    if protected() { binding(server) } else { String::new() }
 }
 
-pub fn read(server_id: &str) -> Result<Option<Cred>, VaultError> {
-    read_document(Record::McpHttp(server_id))
+pub fn store(server: &ProxyServer, cred: &Cred) -> Result<(), VaultError> {
+    store_document(Record::McpHttp(&server.id), &prefix(server), cred)
 }
 
-/// The original on-disk format wraps a manual OAuth client secret in the
-/// access_token field. Registered clients keep their secret with their grant.
-pub fn store_client_secret(server_id: &str, secret: &str) -> Result<(), VaultError> {
-    store_document(Record::McpClientSecret(server_id), &Cred {
+pub fn read(server: &ProxyServer) -> Result<Option<Cred>, VaultError> {
+    read_document(Record::McpHttp(&server.id), &prefix(server))
+}
+
+/// A manual OAuth client secret uses the access_token field. Registered
+/// clients keep their secret with their grant.
+pub fn store_client_secret(server: &ProxyServer, secret: &str) -> Result<(), VaultError> {
+    store_document(Record::McpClientSecret(&server.id), &prefix(server), &Cred {
         access_token: secret.to_owned(), ..Default::default()
     })
 }
 
-pub fn read_client_secret(server_id: &str) -> Result<Option<String>, VaultError> {
-    Ok(read_document(Record::McpClientSecret(server_id))?.map(|c| c.access_token))
+pub fn read_client_secret(server: &ProxyServer) -> Result<Option<String>, VaultError> {
+    Ok(read_document(Record::McpClientSecret(&server.id), &prefix(server))?.map(|c| c.access_token))
 }
 
 /// Attempt every deletion even when the first item is inaccessible. This only
@@ -123,19 +146,19 @@ mod tests {
         vault::store(&id, &setup).unwrap();
         let doc = r#"{"access_token":"access","refresh_token":"refresh","client_id":"id","client_secret":"registered"}"#;
         Record::McpHttp(&id).store(&Secret::new(doc)).unwrap();
-        store_client_secret(&id, "manual").unwrap();
+        store_document(Record::McpClientSecret(&id), "", &Cred { access_token: "manual".into(), ..Default::default() }).unwrap();
         store_env_key(&id, &Secret::new("stdio-0123456789")).unwrap();
-        let grant = read(&id).unwrap().unwrap();
+        let grant = read_document(Record::McpHttp(&id), "").unwrap().unwrap();
         assert_eq!(grant.client_secret.as_deref(), Some("registered"));
-        store(&id, &grant).unwrap();
+        store_document(Record::McpHttp(&id), "", &grant).unwrap();
         assert_eq!(Record::McpHttp(&id).read().unwrap().unwrap().expose(), doc);
         assert_eq!(Record::McpClientSecret(&id).read().unwrap().unwrap().expose(), r#"{"access_token":"manual"}"#);
         assert_eq!(Record::McpStdioKey(&id).read().unwrap().unwrap().expose(), "stdio-0123456789");
-        assert!(read(&format!("{id}#client")).is_err());
+        assert!(read_document(Record::McpHttp(&format!("{id}#client")), "").is_err());
         delete_all(&id).unwrap();
         delete_all(&id).unwrap();
-        assert!(read(&id).unwrap().is_none());
-        assert!(read_client_secret(&id).unwrap().is_none());
+        assert!(read_document(Record::McpHttp(&id), "").unwrap().is_none());
+        assert!(read_document(Record::McpClientSecret(&id), "").unwrap().is_none());
         assert!(read_env_key(&id).unwrap().is_none());
         assert_eq!(vault::read(&id).unwrap().unwrap().expose(), setup.expose());
         vault::delete(&id).unwrap();
@@ -146,15 +169,15 @@ mod tests {
         let id = uuid::Uuid::new_v4().to_string();
         let http = Record::McpHttp(&id);
         http.store(&Secret::new(r#"{"expires_at":"CANARY"}"#)).unwrap();
-        let err = read(&id).unwrap_err();
+        let err = read_document(http, "").unwrap_err();
         assert!(matches!(err, VaultError::Failed { op: "read", .. }));
         assert!(!format!("{err:?} {err}").contains("CANARY"));
-        store_client_secret(&id, "manual").unwrap();
+        store_document(Record::McpClientSecret(&id), "", &Cred { access_token: "manual".into(), ..Default::default() }).unwrap();
         store_env_key(&id, &Secret::new("stdio-0123456789")).unwrap();
         http.fail_next(keyring::Error::NoDefaultStore);
         assert!(matches!(delete_all(&id), Err(VaultError::Unavailable(_))));
         assert!(http.read().unwrap().is_some());
-        assert!(read_client_secret(&id).unwrap().is_none());
+        assert!(read_document(Record::McpClientSecret(&id), "").unwrap().is_none());
         assert!(read_env_key(&id).unwrap().is_none());
         delete_all(&id).unwrap();
     }

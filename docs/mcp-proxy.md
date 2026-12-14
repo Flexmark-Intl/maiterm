@@ -386,7 +386,11 @@ team change. Each approval applies to one item. The [Stronghold evaluation](stro
 documents why the app still uses separate items. Provisioned macOS releases use
 the Data Protection Keychain. In **Preferences → MCP servers**, choose **Move**
 for each existing login Keychain item. Move a manual OAuth client secret before
-its sign-in token so that refresh has both. See [migration and rollback](mac-keychain-check.md).
+its sign-in token so that refresh has both. Protected HTTP items carry a server
+fingerprint to guard against name reuse after a downgrade. A refresh checks for
+access before contacting the provider. If the Mac locks during rotation, keep
+maiTerm open until it can save the replacement after unlock. See
+[migration and rollback](mac-keychain-check.md).
 
 ## 6. Where entries are written
 

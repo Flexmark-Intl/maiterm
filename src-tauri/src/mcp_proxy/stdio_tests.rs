@@ -344,6 +344,23 @@ async fn a_failed_verify_writes_nothing_and_leaves_the_key_for_a_retry() {
 }
 
 #[tokio::test]
+async fn a_moved_key_clears_the_stopped_servers_missing_key_status_without_starting_it() {
+    let id = fresh_id("move");
+    let spec = spec_for(script("fake.sh", FAKE));
+    proxy::insert_for_test(ProxyServer {
+        id: id.clone(), url: spec.url(), auth: proxy::AUTH_KEY.into(), enabled: true,
+        workspaces: vec![], catalog: None, oauth: None, added_at: 1, added_by: "test".into(),
+        transport: TRANSPORT_STDIO.into(), stdio: Some(spec),
+    });
+    assert!(proxy::refresh(&id).await.is_err());
+    assert_eq!(proxy::status(&id).state, "needs_sign_in");
+    proxy::after_keychain_move(&id);
+    assert_eq!(proxy::status(&id).state, proxy::STATE_IDLE);
+    assert!(running(&id).is_none());
+    proxy::remove(&id).unwrap();
+}
+
+#[tokio::test]
 async fn a_server_that_needs_a_key_is_not_started_without_one() {
     let id = fresh_id("nokey");
     let err = proxy::add_stdio_with(&id, spec_for(script("fake.sh", FAKE)), vec![], "test", Duration::from_secs(5)).await.unwrap_err();

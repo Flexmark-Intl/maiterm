@@ -50,7 +50,7 @@ impl Pair {
         Ok(())
     }
 
-    fn transfer(&self) -> Result<(), VaultError> {
+    fn transfer(&self, prefix: &str) -> Result<(), VaultError> {
         let value = self
             .login
             .get_password()
@@ -58,6 +58,9 @@ impl Pair {
         if value.is_empty() {
             return Err(failed("the login Keychain item is empty"));
         }
+        // Only protected HTTP records carry an instance binding. Preserve
+        // the login document verbatim, including fields a newer build added.
+        let value = format!("{prefix}{value}");
         match self.protected.get_password() {
             Ok(copy) if copy != value => {
                 return Err(failed(
@@ -136,12 +139,12 @@ mod native {
         with_pair(service, user, |_, pending| Ok(pending))
     }
 
-    pub(crate) fn transfer(service: &str, user: &str) -> Result<(), VaultError> {
+    pub(crate) fn transfer(service: &str, user: &str, prefix: &str) -> Result<(), VaultError> {
         with_pair(service, user, |pair, pending| {
             if !pending {
                 return Err(failed("the login item is no longer available"));
             }
-            pair.transfer()?;
+            pair.transfer(prefix)?;
             if mac::legacy_exists(service, user).map_err(|e| map_error("inspect", e))? {
                 return Err(failed("the login item still exists. Retry the move"));
             }

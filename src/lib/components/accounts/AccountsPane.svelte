@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { secondsRemaining, tokenState, type TokenPresence } from './tokenState';
   import KeychainMoves from '$lib/components/KeychainMoves.svelte';
   /** The Accounts preferences pane (docs/login.md §10).
    *
@@ -77,21 +78,32 @@
    *  second step can fail (a refused save, the window closing mid-mint, a reply landing in a
    *  destroyed webview) leaves a live one-year credential with no metadata pointing at it. Keyed
    *  on metadata, the strip would show "not set up" and hide the only control that removes it. */
-  let hasToken = $state<Record<string, boolean>>({});
+  let hasToken = $state<Record<string, TokenPresence>>({});
+  const presenceChecks = new Map<string, symbol>();
+
+  async function checkPresence(id: string): Promise<TokenPresence> {
+    const check = Symbol();
+    presenceChecks.set(id, check);
+    let result: TokenPresence = null;
+    try {
+      result = await commands.hasAccountToken(id);
+    } catch (e) {
+      logError(`[accounts] token presence check failed for ${id}: ${e}`);
+    }
+    if (presenceChecks.get(id) !== check) return null;
+    hasToken[id] = result;
+    return result;
+  }
 
   async function refreshTokenPresence() {
-    const seen: Record<string, boolean> = {};
-    for (const a of accounts) {
-      try {
-        seen[a.id] = await commands.hasAccountToken(a.id);
-      } catch (e) {
-        // Unreadable keychain counts as "might have one" — the recovery affordance is the
-        // thing that must not disappear.
-        logError(`[accounts] token presence check failed for ${a.id}: ${e}`);
-        seen[a.id] = !!a.token_minted_at;
-      }
+    for (const account of accounts) await checkPresence(account.id);
+  }
+
+  async function requireUsableToken(account: ManagedAccount) {
+    const presence = await checkPresence(account.id);
+    if (tokenState(presence, account.token_minted_at) !== 'usable') {
+      throw new Error('Cannot use this token. Check Keychain access and any pending moves in Accounts.');
     }
-    hasToken = seen;
   }
 
   $effect(() => {
@@ -141,12 +153,8 @@
     return Math.max(0, Math.floor((Math.floor(Date.now() / 1000) - since) / 86400));
   }
 
-  function hasValidRecordedToken(account: ManagedAccount, tokenPresent: boolean): boolean {
-    return (
-      tokenPresent &&
-      !!account.token_minted_at &&
-      tokenExpiry(account.token_minted_at).label !== 'Token expired'
-    );
+  function hasValidRecordedToken(account: ManagedAccount, tokenPresent: TokenPresence): boolean {
+    return tokenState(tokenPresent, account.token_minted_at) === 'usable';
   }
 
   function usingValidLocalToken(account: ManagedAccount, tokenPresent: boolean): boolean {
@@ -165,10 +173,8 @@
   /** A token is one year old at most (§2.4), and §7 forbids reading expiry out of the
    *  credential — it is a private format the CLI does not expose — so it is derived from our own
    *  mint record and nothing else. */
-  const TOKEN_LIFETIME_SECS = 365 * 24 * 60 * 60;
-
   function tokenExpiry(mintedAt: number): { label: string; warn: boolean } {
-    const secsLeft = mintedAt + TOKEN_LIFETIME_SECS - Math.floor(Date.now() / 1000);
+    const secsLeft = secondsRemaining(mintedAt);
     const days = Math.floor(secsLeft / 86400);
     if (days < 0) return { label: 'Token expired', warn: true };
     if (days === 0) return { label: 'Token expires today', warn: true };
@@ -485,13 +491,7 @@
     error = null;
     try {
       await preferencesStore.setActiveAccount(account.runtime, account.id);
-      let tokenPresent = hasToken[account.id] ?? !!account.token_minted_at;
-      try {
-        tokenPresent = await commands.hasAccountToken(account.id);
-        hasToken = { ...hasToken, [account.id]: tokenPresent };
-      } catch (e) {
-        logError(`[accounts] pre-flight token presence check failed for ${account.id}: ${e}`);
-      }
+      const tokenPresent = await checkPresence(account.id);
       const validToken = hasValidRecordedToken(account, tokenPresent);
       let authWarning: SwitchAuthWarning | null = null;
       const failure = authFailures[account.id];
@@ -516,6 +516,13 @@
             `${identity.shadowed_by} outranks managed accounts in Claude Code's credential ` +
             `precedence (including 1-year tokens), so local tabs will not run as ${account.label} ` +
             `until it is removed or unset.`,
+        };
+      } else if (tokenPresent === null) {
+        authWarning = {
+          tone: 'warn',
+          headline: 'Cannot check the 1-year token',
+          detail: 'Check Keychain access and any pending moves in Accounts before relying on this token. Local tabs may use the browser login.',
+          canSignInAgain: !!identity && (!identity.is_account_login || identity.login_expired),
         };
       } else if (account.use_token_locally) {
         try {
@@ -606,7 +613,7 @@
       // surprise. Only mentioned when this account can actually reach a host: promising a
       // remote switch that cannot happen is worse than saying nothing.
       const reachesRemotes =
-        !!account.token_minted_at &&
+        validToken &&
         (account.remote_all_hosts || (account.remote_hosts ?? []).length > 0);
       const localViaToken = !!account.use_token_locally && validToken && !authWarning;
       const subtitle = localViaToken
@@ -675,9 +682,11 @@
    *  and unexpired. */
   function tokenSummary(
     account: ManagedAccount,
-    tokenPresent: boolean,
+    tokenPresent: TokenPresence,
     isActive: boolean,
   ): { text: string; tone: 'live' | 'idle' | 'warn' } {
+    if (tokenPresent === undefined) return { text: 'Checking Keychain…', tone: 'idle' };
+    if (tokenPresent === null) return { text: 'Keychain item unavailable', tone: 'warn' };
     if (!tokenPresent) return { text: 'Not set up', tone: 'idle' };
     if (!account.token_minted_at) return { text: 'Token not recorded', tone: 'warn' };
     if (tokenExpiry(account.token_minted_at).label === 'Token expired') {
@@ -714,6 +723,7 @@
     busy = true;
     error = null;
     try {
+      if (value) await requireUsableToken(account);
       await patchAccount(account.id, { use_token_locally: value });
       const isActive = activeIdFor(account.runtime) === account.id;
       if (opts?.fromSwitchModal) {
@@ -812,6 +822,7 @@
     busy = true;
     error = null;
     try {
+      await requireUsableToken(account);
       await patchAccount(account.id, { remote_hosts: [...hosts, host] });
       hostDraft = { ...hostDraft, [account.id]: '' };
       notice = !account.token_minted_at
@@ -840,6 +851,7 @@
     busy = true;
     error = null;
     try {
+      if (value) await requireUsableToken(account);
       await patchAccount(account.id, { remote_all_hosts: value });
       const isActive = activeIdFor(account.runtime) === account.id;
       notice = value
@@ -913,7 +925,8 @@
         remote_seen_hosts: [],
         use_token_locally: false,
       });
-      hasToken = { ...hasToken, [account.id]: false };
+      presenceChecks.delete(account.id);
+      hasToken[account.id] = false;
       notice =
         `Removed the 1-year token for ${account.label}. Sessions or hosts that already received it ` +
         `keep working until it expires` +
@@ -1087,12 +1100,13 @@
             <!-- Keyed on what the VAULT holds, not on `token_minted_at`. A token can exist with
                  no metadata — a refused save, a window closed mid-mint — and keying on metadata
                  hid the only control that removes it. -->
-            {@const tokenPresent = hasToken[account.id] ?? !!account.token_minted_at}
+            {@const presence = hasToken[account.id]}
+            {@const tokenPresent = presence === true}
             {@const validToken = hasValidRecordedToken(account, tokenPresent)}
             {@const localTokenLive = usingValidLocalToken(account, tokenPresent)}
             {@const activeFailure = failure && failure.via_local_token === localTokenLive ? failure : null}
             {@const ageDays = loginAgeDays(account)}
-            {@const summary = tokenSummary(account, tokenPresent, isActive)}
+            {@const summary = tokenSummary(account, presence, isActive)}
             <li class="card" class:active={isActive} class:live={isActive && enabled}>
               <div class="card-head">
                 <div class="who">
@@ -1192,7 +1206,9 @@
                   <span class="remote-state {summary.tone}">{summary.text}</span>
                 </div>
 
-                {#if !tokenPresent}
+                {#if presence === undefined}
+                  <p class="remote-hint">Checking access to the saved token…</p>
+                {:else if presence === false}
                   <div class="remote-row">
                     <p class="remote-hint">
                       Optional 1-year token for SSH hosts and (if enabled) local tabs — avoids
@@ -1208,7 +1224,10 @@
                   {/if}
 
                   <div class="remote-row">
-                    {#if account.token_minted_at}
+                    {#if presence === null}
+                      <span class="token-line warn">Check Keychain access or move the saved item above.</span>
+                      <Button variant="secondary" disabled={busy} onclick={() => checkPresence(account.id)}>Check again</Button>
+                    {:else if account.token_minted_at}
                       {@const exp = tokenExpiry(account.token_minted_at)}
                       <span class="token-line" class:warn={exp.warn}>
                         {exp.label} · minted {mintedOn(account.token_minted_at)}
@@ -1245,7 +1264,7 @@
                   </div>
                   <p class="remote-hint">
                     {#if account.use_token_locally && !validToken}
-                      Token is expired or unrecorded — local tabs will fall back to the browser
+                      Token is unavailable, expired or unrecorded — local tabs may fall back to the browser
                       login until you remove and re-mint it.
                     {:else}
                       Avoids ~30-day local /login expiry when switching accounts. Local MCP servers
@@ -1262,7 +1281,7 @@
                     <button
                       class="toggle small"
                       class:active={account.remote_all_hosts}
-                      disabled={busy}
+                      disabled={busy || (!account.remote_all_hosts && !validToken)}
                       aria-pressed={!!account.remote_all_hosts}
                       aria-labelledby={`all-hosts-${account.id}`}
                       onclick={() => setAllHosts(account, !account.remote_all_hosts)}
@@ -1304,13 +1323,13 @@
                       type="text"
                       placeholder="hostname, ssh alias or user@host"
                       aria-label={`Add a host for ${account.label}`}
-                      disabled={busy}
+                      disabled={busy || !validToken}
                       bind:value={
                         () => hostDraft[account.id] ?? '',
                         v => (hostDraft = { ...hostDraft, [account.id]: v })
                       }
                     />
-                    <Button variant="secondary" disabled={busy || !(hostDraft[account.id] ?? '').trim()}>
+                    <Button variant="secondary" disabled={busy || !validToken || !(hostDraft[account.id] ?? '').trim()}>
                       Add host
                     </Button>
                   </form>

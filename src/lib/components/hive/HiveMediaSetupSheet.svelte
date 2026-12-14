@@ -134,7 +134,7 @@
       stdio = st;
       // A failed start's reason and a removal's confirmation are said inside the stdio block, next
       // to what they are about (above Try again / Remove, above the paste); the rest in the note.
-      if (st.stage === 'failed' || (st.stage === 'key' && !st.error)) note = null;
+      if (st.stage === 'orphan' || st.stage === 'failed' || (st.stage === 'key' && !st.error)) note = null;
       else if (st.error) note = { text: st.error, error: true };
       else if (st.note) note = { text: st.note, error: false };
     },
@@ -879,6 +879,10 @@
           </form>
         {:else if stdio.stage === 'starting'}
           <p class="state-line busy-line"><span class="spin" aria-hidden="true"></span><span role="status">Starting {p.name}…</span><span aria-hidden="true">{elapsed} s</span></p>
+        {:else if stdio.stage === 'orphan'}
+          <p class="state-line">An earlier setup left a key for “{stdio.keyFor}” in your login Keychain. Remove it before pasting a new key. macOS may ask for permission.</p>
+          {#if stdio.error}<p class="note bad" role="alert">{stdio.error}</p>{/if}
+          <span class="danger"><Button variant="ghost" onclick={removeStdioKey}>Remove the old key</Button></span>
         {:else if stdio.stage === 'failed'}
           {#if stdio.error}<p class="note bad" role="alert">{stdio.error}</p>{/if}
           <p class="state-line">{stdio.keyFor && !stdioReused ? 'Your key is saved in your keychain. Try again reuses it; Remove deletes it.' : 'Your key is saved. Try again reuses it.'}</p>

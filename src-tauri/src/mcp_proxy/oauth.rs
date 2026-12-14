@@ -362,8 +362,8 @@ fn oauth_probe(server_url: &str, challenge: &HashMap<String, String>, prm: &Valu
 
 struct Pending {
     server_id: String,
-    /// Which server of that name the sign-in is for (`ProxyServer::added_at`).
-    server_added_at: u64,
+    /// Which instance and destination this sign-in belongs to.
+    binding: String,
     verifier: String,
     redirect_uri: String,
     token_endpoint: String,
@@ -404,7 +404,7 @@ async fn client_for(server: &ProxyServer, redirect_uri: &str) -> Result<(String,
     let plan = server.oauth.clone().unwrap_or(Value::Null);
     // A client id the human supplied is used as is, on any redirect.
     if let Some(id) = plan.get("manual_client_id").and_then(Value::as_str) {
-        return Ok((id.to_string(), manual_client_secret(&server.id).await?, false));
+        return Ok((id.to_string(), manual_client_secret(server).await?, false));
     }
     // The document's URL is the client id: a public client, nothing registered, nothing stored.
     if uses_metadata_document(&plan) {
@@ -413,7 +413,7 @@ async fn client_for(server: &ProxyServer, redirect_uri: &str) -> Result<(String,
     if plan.get("redirect_uri").and_then(Value::as_str) == Some(redirect_uri) {
         if let Some(id) = plan.get("client_id").and_then(Value::as_str) {
             // Its secret, if any, travels with the tokens issued to it.
-            let secret = super::cached_or_stored_cred(&server.id).await?.filter(|c| c.client_id.as_deref() == Some(id)).and_then(|c| c.client_secret);
+            let secret = super::cached_or_stored_cred(server).await?.filter(|c| c.client_id.as_deref() == Some(id)).and_then(|c| c.client_secret);
             return Ok((id.to_string(), secret, false));
         }
     }
@@ -448,9 +448,9 @@ async fn client_for(server: &ProxyServer, redirect_uri: &str) -> Result<(String,
 
 /// A missing secret is valid for public clients. A refused read must stop
 /// the exchange before an incomplete request reaches the provider.
-async fn manual_client_secret(server_id: &str) -> Result<Option<String>, String> {
-    let id = server_id.to_owned();
-    tokio::task::spawn_blocking(move || secrets::read_client_secret(&id))
+async fn manual_client_secret(server: &ProxyServer) -> Result<Option<String>, String> {
+    let server = server.clone();
+    tokio::task::spawn_blocking(move || secrets::read_client_secret(&server))
         .await.map_err(|_| "could not read the OAuth client secret")?
         .map_err(|e| e.to_string())
 }
@@ -459,7 +459,7 @@ async fn manual_client_secret(server_id: &str) -> Result<Option<String>, String>
 /// from a different registration under this server name.
 async fn refresh_secret(server: &ProxyServer, client_id: &str, cred: &Cred) -> Result<Option<String>, String> {
     if cred.client_secret.is_none() && plan_str(server, "manual_client_id").as_deref() == Some(client_id) {
-        return manual_client_secret(&server.id).await;
+        return manual_client_secret(server).await;
     }
     Ok(cred.client_secret.clone())
 }
@@ -514,7 +514,7 @@ pub async fn begin(server_id: &str) -> Result<String, String> {
     let now = super::now_ms();
     let mut pending = PENDING.lock();
     pending.retain(|_, p| now.saturating_sub(p.created) < PENDING_TTL_MS && p.server_id != server_id);
-    pending.insert(state, Pending { server_id: server_id.to_string(), server_added_at: server.added_at, verifier, redirect_uri, token_endpoint, client_id, client_secret, fresh_registration, resource, created: now });
+    pending.insert(state, Pending { server_id: server_id.to_string(), binding: secrets::binding(&server), verifier, redirect_uri, token_endpoint, client_id, client_secret, fresh_registration, resource, created: now });
     drop(pending);
     drop(listener);
     log::info!("[mcp-proxy] {server_id}: sign-in started");
@@ -661,7 +661,7 @@ pub async fn callback(params: HashMap<String, String>) -> (u16, String) {
             // with the tokens it was issued.
             let manual = get(&p.server_id).is_some_and(|s| plan_str(&s, "manual_client_id").is_some());
             cred.client_secret = if manual { None } else { p.client_secret.clone() };
-            if let Err(e) = store_cred(&p.server_id, p.server_added_at, cred).await {
+            if let Err(e) = store_cred(&p.server_id, &p.binding, cred, None).await {
                 return (500, page("Sign-in failed", &format!("maiTerm could not keep the sign-in: {e}")));
             }
             let (fresh, cid, ru) = (p.fresh_registration, p.client_id.clone(), p.redirect_uri.clone());
@@ -730,19 +730,72 @@ async fn token_request(endpoint: &str, form: &[(&str, String)]) -> Result<Cred, 
     })
 }
 
-/// Keep a credential: the keychain first, then the cache. Only for the same server the request
-/// was made for: one removed meanwhile, or removed and added again under the same name (perhaps
-/// another URL), gets nothing — a late answer would otherwise hand one service's token to the
-/// next server called that. A server is told apart by when it was added.
-async fn store_cred(server_id: &str, added_at: u64, cred: Cred) -> Result<(), String> {
-    if !get(server_id).is_some_and(|s| s.added_at == added_at) {
-        return Err("the server was removed".into());
-    }
+/// A provider may invalidate the old refresh token while the Mac is locking.
+/// Keep the replacement separate until persistence succeeds. Re-check the old
+/// grant on retry so a re-sign-in or deletion cannot be silently undone.
+#[derive(Clone)]
+pub(super) struct Rotation {
+    binding: String,
+    previous: Cred,
+    next: Cred,
+}
+
+async fn store_cred(server_id: &str, binding: &str, cred: Cred, previous: Option<Cred>) -> Result<(), String> {
     let id = server_id.to_string();
-    let c = cred.clone();
-    tokio::task::spawn_blocking(move || secrets::store(&id, &c)).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-    super::cache_cred(server_id, cred);
+    let binding = binding.to_string();
+    super::blocking(move || {
+        let lock = super::credential_lock(&id);
+        let _guard = lock.lock();
+        let server = super::current_server(&id, &binding)?;
+        if let Some(previous) = previous {
+            let pending = Rotation { binding: binding.clone(), previous, next: cred.clone() };
+            super::LIVE.lock().entry(id.clone()).or_default().rotation = Some(pending);
+        }
+        persist(&server, binding, cred)
+    }).await
+}
+
+// Called under the server's credential lock, including the retry path.
+fn persist(server: &ProxyServer, binding: String, cred: Cred) -> Result<(), String> {
+    secrets::store(server, &cred).map_err(|e| e.to_string())?;
+    let mut live = super::LIVE.lock();
+    let state = live.entry(server.id.clone()).or_default();
+    state.cred = Some((binding, cred));
+    state.rotation = None;
     Ok(())
+}
+
+async fn stored_grant(server: &ProxyServer) -> Result<Option<Cred>, String> {
+    let id = server.id.clone();
+    let binding = secrets::binding(server);
+    super::blocking(move || {
+        let lock = super::credential_lock(&id);
+        let _guard = lock.lock();
+        let server = super::current_server(&id, &binding)?;
+        secrets::read(&server).map_err(|e| e.to_string())
+    }).await
+}
+
+async fn retry_rotation(server: &ProxyServer) -> Result<(), String> {
+    if !super::LIVE.lock().get(&server.id).is_some_and(|l| l.rotation.is_some()) {
+        return Ok(());
+    }
+    let id = server.id.clone();
+    let binding = secrets::binding(server);
+    super::blocking(move || {
+        // A cancelled caller can leave a blocking worker running. Recheck
+        // inside the same critical section as the write, even on retry.
+        let lock = super::credential_lock(&id);
+        let _guard = lock.lock();
+        let server = super::current_server(&id, &binding)?;
+        let pending = super::LIVE.lock().get(&id).and_then(|l| l.rotation.clone());
+        let Some(pending) = pending.filter(|p| p.binding == binding) else { return Ok(()) };
+        let stored = secrets::read(&server).map_err(|e| e.to_string())?;
+        if stored.as_ref() != Some(&pending.previous) && stored.as_ref() != Some(&pending.next) {
+            return Err("the saved sign-in changed during refresh. Sign in again".into());
+        }
+        persist(&server, binding, pending.next)
+    }).await
 }
 
 // ─── Keeping the token fresh ───────────────────────────────────────────────
@@ -753,9 +806,10 @@ static REFRESHING: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>
 /// expire, or now when the server just `refused` this token.
 pub async fn access_token(server: &ProxyServer, refused: Option<&str>) -> Result<String, String> {
     let turn = REFRESHING.lock().entry(server.id.clone()).or_default().clone();
-    let _turn = turn.lock().await;
+    let guard = turn.lock_owned().await;
+    retry_rotation(server).await?;
     // Read under the turn: a refresh that just finished has already stored its token.
-    let cred = super::cached_or_stored_cred(&server.id).await?.ok_or("not signed in yet")?;
+    let cred = super::cached_or_stored_cred(server).await?.ok_or("not signed in yet")?;
     // Several calls refused together: the first one's refresh serves the rest.
     let force = refused.is_some_and(|r| r == cred.access_token);
     if refused.is_some() && !force {
@@ -789,24 +843,30 @@ pub async fn access_token(server: &ProxyServer, refused: Option<&str>) -> Result
     if let Some(secret) = secret {
         form.push(("client_secret", secret));
     }
-    match token_request(&token_endpoint, &form).await {
-        Ok(mut next) => {
-            // A server that doesn't rotate sends no new refresh token: the old one stays good.
-            if next.refresh_token.is_none() {
-                next.refresh_token = Some(refresh);
-            }
-            if next.scope.is_none() {
-                next.scope = cred.scope.clone();
-            }
-            next.client_id = cred.client_id.clone();
-            next.client_secret = cred.client_secret.clone();
-            let tok = next.access_token.clone();
-            store_cred(&server.id, server.added_at, next).await?;
-            log::info!("[mcp-proxy] {}: token refreshed", server.id);
-            Ok(tok)
-        }
-        Err(e) => Err(format!("the sign-in could not be renewed ({e}); sign in again")),
+    if secrets::protected() && stored_grant(server).await?.as_ref() != Some(&cred) {
+        return Err("the stored sign-in changed. Sign in again".into());
     }
+    // Once sent, a refresh must finish even if its caller disconnects or
+    // the watcher is restarted. Keep the turn through the blocking write.
+    let id = server.id.clone();
+    let binding = secrets::binding(server);
+    tokio::spawn(async move {
+        let _guard = guard;
+        let mut next = token_request(&token_endpoint, &form).await
+            .map_err(|e| format!("the sign-in could not be renewed ({e}); sign in again"))?;
+        if next.refresh_token.is_none() {
+            next.refresh_token = Some(refresh);
+        }
+        if next.scope.is_none() {
+            next.scope = cred.scope.clone();
+        }
+        next.client_id = cred.client_id.clone();
+        next.client_secret = cred.client_secret.clone();
+        let tok = next.access_token.clone();
+        store_cred(&id, &binding, next, secrets::protected().then_some(cred)).await?;
+        log::info!("[mcp-proxy] {id}: token refreshed");
+        Ok(tok)
+    }).await.map_err(|_| "the refresh worker stopped")?
 }
 
 /// Is it time to refresh? `REFRESH_EARLY_MS` before expiry, but never more than half the
@@ -1016,6 +1076,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn protected_grants_and_clients_do_not_follow_names_after_downgrade() {
+        use crate::mcp_proxy as proxy;
+        let mut s = server_with(json!({"manual_client_id":"client","token_endpoint":"https://old.invalid/token"}));
+        s.id = uuid::Uuid::new_v4().to_string();
+        let grant = Cred { access_token: "old".into(), refresh_token: Some("refresh".into()), ..Default::default() };
+        secrets::store(&s, &grant).unwrap();
+        secrets::store_client_secret(&s, "manual").unwrap();
+        proxy::insert_for_test(s.clone());
+        assert_eq!(proxy::bearer(&s).await.unwrap().as_deref(), Some("old"));
+        // Downgrade removes only the login items. Reuse the id without
+        // calling the new build's add(), which would clean protected items.
+        for change in 0..5 {
+            let mut replacement = s.clone();
+            match change {
+                0 => replacement.url = "https://other.invalid/mcp".into(),
+                1 => replacement.added_at += 1,
+                2 => replacement.oauth.as_mut().unwrap()["token_endpoint"] = "https://other.invalid/token".into(),
+                3 => replacement.oauth.as_mut().unwrap()["manual_client_id"] = "new".into(),
+                _ => replacement.auth = proxy::AUTH_TOKEN.into(),
+            }
+            proxy::insert_for_test(replacement.clone());
+            assert!(proxy::bearer(&replacement).await.is_err());
+            assert!(secrets::read_client_secret(&replacement).unwrap().is_none());
+            assert!(store_cred(&s.id, &secrets::binding(&s), grant.clone(), None).await.is_err());
+        }
+        proxy::LIVE.lock().remove(&s.id);
+        proxy::SERVERS.write().retain(|v| v.id != s.id);
+        s.oauth.as_mut().unwrap()["signed_in_at"] = 100.into();
+        assert_eq!(secrets::read(&s).unwrap(), Some(grant));
+        secrets::delete_all(&s.id).unwrap();
+    }
+
+    #[tokio::test]
+    async fn locked_refresh_preserves_the_grant_then_retries_persistence_before_use() {
+        use crate::{credentials::Record, mcp_proxy as proxy};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        let mut s = server_with(json!({ "token_endpoint": url }));
+        s.id = uuid::Uuid::new_v4().to_string();
+        proxy::insert_for_test(s.clone());
+        let old = Cred { access_token: "expired".into(), expires_at: Some(1), refresh_token: Some("once".into()),
+            client_id: Some("dynamic".into()), ..Default::default() };
+        store_cred(&s.id, &secrets::binding(&s), old.clone(), None).await.unwrap();
+        let item = Record::McpHttp(&s.id);
+        let locked = || keyring::Error::NoStorageAccess("locked".into());
+        item.fail_next(locked());
+        let denied = tokio::time::timeout(Duration::from_secs(3), access_token(&s, None)).await.unwrap();
+        assert!(denied.unwrap_err().contains("locked"));
+        let id = s.id.clone();
+        let provider = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0; 2048];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0 && request.len() < 8192);
+                request.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&request);
+                if let Some((headers, body)) = text.split_once("\r\n\r\n") {
+                    let length = headers.lines().filter_map(|line| line.split_once(':'))
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-length")).unwrap().1;
+                    if body.len() >= length.trim().parse::<usize>().unwrap() {
+                        assert!(body.contains("refresh_token=once"));
+                        break;
+                    }
+                }
+            }
+            Record::McpHttp(&id).fail_next(locked());
+            let body = r#"{"access_token":"new","refresh_token":"replacement"}"#;
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        assert!(access_token(&s, None).await.unwrap_err().contains("locked"));
+        provider.await.unwrap();
+        assert_eq!(secrets::read(&s).unwrap(), Some(old));
+        item.fail_next(locked());
+        assert!(access_token(&s, None).await.is_err());
+        // No listener remains. Both callers must use the one recovered grant.
+        let (first, second) = tokio::join!(access_token(&s, None), access_token(&s, None));
+        assert_eq!(first.unwrap(), "new");
+        assert_eq!(second.unwrap(), "new");
+        assert_eq!(secrets::read(&s).unwrap().unwrap().refresh_token.as_deref(), Some("replacement"));
+        proxy::LIVE.lock().remove(&s.id);
+        proxy::SERVERS.write().retain(|v| v.id != s.id);
+        secrets::delete_all(&s.id).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_sign_in_supersedes_a_pending_rotation() {
+        use crate::{credentials::Record, mcp_proxy as proxy};
+        let mut s = server_with(json!({}));
+        s.id = uuid::Uuid::new_v4().to_string();
+        proxy::insert_for_test(s.clone());
+        let binding = secrets::binding(&s);
+        let grant = |value: &str| Cred { access_token: value.into(), ..Default::default() };
+        store_cred(&s.id, &binding, grant("old"), None).await.unwrap();
+        Record::McpHttp(&s.id).fail_next(keyring::Error::NoDefaultStore);
+        assert!(store_cred(&s.id, &binding, grant("later"), Some(grant("old"))).await.is_err());
+        store_cred(&s.id, &binding, grant("fresh"), None).await.unwrap();
+        assert_eq!(access_token(&s, None).await.unwrap(), "fresh");
+        assert_eq!(secrets::read(&s).unwrap(), Some(grant("fresh")));
+        proxy::LIVE.lock().remove(&s.id);
+        proxy::SERVERS.write().retain(|v| v.id != s.id);
+        secrets::delete_all(&s.id).unwrap();
+    }
+
+    #[tokio::test]
     async fn manual_clients_allow_missing_secrets_but_propagate_denied_reads() {
         use crate::credentials::Record;
         let mut server = server_with(json!({ "manual_client_id": "manual" }));
@@ -1031,7 +1199,7 @@ mod tests {
         item.fail_next(keyring::Error::NoStorageAccess("locked".into()));
         assert!(refresh_secret(&server, "other", &public).await.unwrap().is_none());
         assert!(refresh_secret(&server, "manual", &public).await.is_err());
-        secrets::store_client_secret(&server.id, "manual-secret").unwrap();
+        secrets::store_client_secret(&server, "manual-secret").unwrap();
         assert_eq!(refresh_secret(&server, "manual", &public).await.unwrap().as_deref(), Some("manual-secret"));
         let registered = Cred { client_secret: Some("registered".into()), ..Default::default() };
         assert_eq!(refresh_secret(&server, "other", &registered).await.unwrap().as_deref(), Some("registered"));

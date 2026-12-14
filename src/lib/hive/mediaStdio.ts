@@ -80,10 +80,11 @@ export interface StdioDeps {
 /** - `key`: waiting for a paste;
  *  - `storing`: the key is on its way to the keychain;
  *  - `starting`: the server's first start (a download) and first tool list;
+ *  - `orphan`: a login key from a previous attempt needs explicit removal;
  *  - `failed`: the start failed with the key stored: Try again, or Remove the stored key;
  *  - `verifying`, `added`: the server is added (or its key replaced), Verify runs / ran;
  *  - `removing`: the stored key is being deleted. */
-export type StdioStage = 'key' | 'storing' | 'starting' | 'failed' | 'verifying' | 'added' | 'removing';
+export type StdioStage = 'key' | 'storing' | 'starting' | 'orphan' | 'failed' | 'verifying' | 'added' | 'removing';
 
 export interface StdioState {
   stage: StdioStage;
@@ -136,7 +137,11 @@ export class StdioSetup {
     try {
       await this.#deps.keyStore(target.id, key);
     } catch (e) {
-      this.#set({ stage: 'key', error: words(e) });
+      if (!target.reuse && words(e) === 'unconfigured_legacy_key') {
+        this.#set({ stage: 'orphan', keyFor: target.id, error: null });
+      } else {
+        this.#set({ stage: 'key', keyFor: null, error: words(e) });
+      }
       return;
     }
     this.#set({ keyFor: target.id });
@@ -150,16 +155,17 @@ export class StdioSetup {
     return t.reuse ? this.#reuse(t.reuse, t.routeId, t.reuseScope) : this.#add();
   }
 
-  /** Forget the key this sheet stored (the setup is abandoned). Back to the paste. */
+  /** Forget the key from this or a previous abandoned setup. Back to the paste. */
   async removeKey(): Promise<void> {
     const id = this.#s.keyFor;
-    if (this.busy || this.#s.stage !== 'failed' || !id || this.#target?.reuse) return;
+    const stage = this.#s.stage;
+    if (this.busy || (stage !== 'failed' && stage !== 'orphan') || !id || this.#target?.reuse) return;
     this.#set({ stage: 'removing', error: null, note: null });
     try {
       await this.#deps.keyDelete(id);
       this.#set({ stage: 'key', keyFor: null, note: 'The stored key is removed.' });
     } catch (e) {
-      this.#set({ stage: 'failed', error: words(e) });
+      this.#set({ stage, error: words(e) });
     }
   }
 

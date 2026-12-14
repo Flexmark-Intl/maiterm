@@ -1,10 +1,10 @@
 # macOS Data Protection Keychain verification
 
-**Release hold for `83702862`.** The signed storage checks passed. A downgrade
-can leave protected credentials behind when an older build removes an MCP
-server. Reusing its name for another URL can send the previous credential
-to the new destination on upgrade. Bind protected credentials to the server
-instance and verify the downgrade and name-reuse case before deployment.
+Protected HTTP credentials include a fingerprint of the server name, creation
+time, address, authentication mode and OAuth destination. A server recreated
+under the same name in an older build cannot use the previous instance's
+protected grant or manual client secret. An unbound protected HTTP item
+requires a fresh sign-in or token.
 
 ## Moving credentials on macOS
 
@@ -22,8 +22,9 @@ On denial, unlock the Mac if necessary and retry from the same pane.
 At startup, maiTerm checks login item attributes without asking for the
 password data. While a login item exists, ordinary reads and writes for that
 address are blocked. A move reads the selected item, compares the protected
-copy byte for byte and removes the login item only after verification. If the
-app exits before removal, repeat the move. A matching copy can be reused.
+copy (including any destination binding) byte for byte and removes the login
+item only after verification. If the app exits before removal, repeat the move.
+A matching copy can be reused.
 Forgetting an item removes any protected copy first.
 
 An older build needs a new sign-in or key for a moved item. If a downgrade
@@ -31,6 +32,17 @@ leaves different values in both stores, maiTerm refuses to select a winner.
 Remove the saved credential and sign in again or enter a fresh key. Keep the
 original recovery information available before doing this. A move does not
 revoke credentials with their providers.
+
+If Hive setup left a login key without adding a server, paste the new key
+in setup. Choose **Remove the old key** when offered, then paste the new key
+again. A configured server uses the Preferences move instead. Moving its key
+leaves a stopped server idle until the next request.
+
+Before refreshing a protected OAuth grant, maiTerm checks that it can still
+read the saved grant. If the Mac locks during the exchange, leave maiTerm
+running and unlock it. The next request or watcher retry saves the replacement
+before using it. A quit or crash before the retry loses that in-memory copy
+and may require signing in again.
 
 ## Packaging
 

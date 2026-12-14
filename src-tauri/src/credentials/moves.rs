@@ -20,6 +20,8 @@ pub(crate) struct Candidate {
     kind: Kind,
     id: String,
     label: String,
+    #[serde(skip)]
+    binding: String,
 }
 
 impl Candidate {
@@ -50,6 +52,7 @@ fn configured(state: &AppState, accounts: bool) -> Vec<Candidate> {
                 kind: Kind::Setup,
                 id: a.id.clone(),
                 label: a.label.clone(),
+                binding: String::new(),
             })
             .collect();
     }
@@ -60,6 +63,7 @@ fn configured(state: &AppState, accounts: bool) -> Vec<Candidate> {
                 kind,
                 id: s.id.clone(),
                 label: s.id.clone(),
+                binding: mcp_proxy::secrets::binding(&s),
             })
         };
         if s.is_stdio() {
@@ -108,7 +112,18 @@ pub(crate) async fn move_keychain_item(
         .ok_or_else(|| "This item is no longer configured".to_owned())?;
     let (service, user) = item.address()?;
     tauri::async_runtime::spawn_blocking(move || {
-        migration::transfer(&service, &user).map_err(|e| e.to_string())?;
+        let lock = (kind != Kind::Setup).then(|| mcp_proxy::credential_lock(&id));
+        let _guard = lock.as_ref().map(|l| l.lock());
+        if kind != Kind::Setup
+            && !mcp_proxy::get(&id).is_some_and(|s| mcp_proxy::secrets::binding(&s) == item.binding)
+        {
+            return Err("The server changed. Check the list again".into());
+        }
+        let prefix = match kind {
+            Kind::Http | Kind::Client => item.binding.as_str(),
+            _ => "",
+        };
+        migration::transfer(&service, &user, prefix).map_err(|e| e.to_string())?;
         if kind == Kind::Setup {
             accounts::vault::after_keychain_move(&id);
         } else if kind != Kind::Client {

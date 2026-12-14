@@ -195,7 +195,9 @@ struct Live {
     down: HashMap<String, Arc<DownSession>>,
     streams: Vec<mpsc::UnboundedSender<String>>,
     /// The credential, read from the keychain once rather than on every call.
-    cred: Option<secrets::Cred>,
+    cred: Option<(String, secrets::Cred)>,
+    /// A rotated grant awaiting persistence. Never serve this from the cache.
+    rotation: Option<oauth::Rotation>,
     /// The upstream refused a tool call (401/403) and no call has succeeded since. Some servers
     /// (langsys.dev) list their tools to anyone and refuse only calls, so a good `tools/list`
     /// must not report the server healthy again while this holds.
@@ -364,28 +366,45 @@ async fn bearer(server: &ProxyServer) -> Result<Option<String>, String> {
     match server.auth.as_str() {
         AUTH_NONE => Ok(None),
         AUTH_OAUTH => oauth::access_token(server, None).await.map(Some),
-        _ => cached_or_stored_cred(&server.id).await?.map(|c| Some(c.access_token)).ok_or_else(|| "no token stored".into()),
+        _ => cached_or_stored_cred(server).await?.map(|c| Some(c.access_token)).ok_or_else(|| "no token stored".into()),
     }
 }
 
-/// The server's credential: the cached copy, else the keychain's (then cached).
-async fn cached_or_stored_cred(id: &str) -> Result<Option<secrets::Cred>, String> {
-    if let Some(c) = LIVE.lock().get(id).and_then(|l| l.cred.clone()) {
+// Serialize credential writes with removal and re-addition under the same name.
+// Only blocking workers take this lock. Never hold it across provider requests.
+pub(crate) fn credential_lock(id: &str) -> Arc<Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>> = LazyLock::new(Default::default);
+    let mut locks = LOCKS.lock();
+    locks.retain(|_, lock| lock.strong_count() != 0);
+    let slot = locks.entry(id.into()).or_default();
+    slot.upgrade().unwrap_or_else(|| {
+        let lock = Arc::new(Mutex::new(()));
+        *slot = Arc::downgrade(&lock);
+        lock
+    })
+}
+
+fn current_server(id: &str, binding: &str) -> Result<ProxyServer, String> {
+    get(id).filter(|s| secrets::binding(s) == binding).ok_or_else(|| "the server was removed or replaced".into())
+}
+
+async fn cached_or_stored_cred(server: &ProxyServer) -> Result<Option<secrets::Cred>, String> {
+    let binding = secrets::binding(server);
+    if let Some(c) = LIVE.lock().get(&server.id).and_then(|l| l.cred.as_ref())
+        .filter(|(owner, _)| *owner == binding).map(|(_, c)| c.clone()) {
         return Ok(Some(c));
     }
-    let key = id.to_string();
-    let read = tokio::task::spawn_blocking(move || secrets::read(&key))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    if let Some(c) = &read {
-        cache_cred(id, c.clone());
-    }
-    Ok(read)
-}
-
-fn cache_cred(id: &str, cred: secrets::Cred) {
-    LIVE.lock().entry(id.to_string()).or_default().cred = Some(cred);
+    let id = server.id.clone();
+    blocking(move || {
+        let lock = credential_lock(&id);
+        let _guard = lock.lock();
+        let server = current_server(&id, &binding)?;
+        let read = secrets::read(&server).map_err(|e| e.to_string())?;
+        if let Some(c) = &read {
+            LIVE.lock().entry(id).or_default().cred = Some((binding, c.clone()));
+        }
+        Ok(read)
+    }).await
 }
 
 /// A sign-in completed: calls may work again, and the list is read now.
@@ -403,10 +422,18 @@ fn forget_cached_cred(id: &str) {
     }
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn after_keychain_move(id: &str) {
-    if get(id).is_some_and(|s| s.enabled) {
-        set_calls_refused(id, false);
+    let Some(server) = get(id).filter(|s| s.enabled) else { return };
+    set_calls_refused(id, false);
+    if server.is_stdio() {
+        // Its hourly watcher only checks running children. A move must not
+        // start a stopped child just to clear an earlier missing-key error.
+        if stdio::running(id).is_none() {
+            set_status(id, Status::new(STATE_IDLE, "key moved"));
+        }
+    } else {
+        forget_cached_cred(id);
         start_watcher(id);
     }
 }
@@ -1176,6 +1203,8 @@ fn same_url(a: &str, b: &str) -> bool {
 pub fn add(id: &str, url: &str, auth: &str, opts: AddOptions, added_by: &str) -> Result<ProxyServer, String> {
     valid_id(id)?;
     valid_url(url)?;
+    let lock = credential_lock(id);
+    let _guard = lock.lock();
     if ![AUTH_NONE, AUTH_TOKEN, AUTH_OAUTH].contains(&auth) {
         return Err(format!("unknown auth {auth}"));
     }
@@ -1204,21 +1233,11 @@ pub fn add(id: &str, url: &str, auth: &str, opts: AddOptions, added_by: &str) ->
         }
     }
     let mut oauth_plan = None;
-    // Without a token (an agent's proposal can't carry one) the server waits as "needs a token"
-    // until the human pastes one in Preferences.
-    if let Some(tok) = opts.token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        if auth == AUTH_TOKEN {
-            secrets::store(id, &secrets::Cred { access_token: tok.to_string(), ..Default::default() }).map_err(|e| e.to_string())?;
-        }
-    }
     if auth == AUTH_OAUTH {
         let mut plan = opts.oauth_plan.ok_or("the server's sign-in details are missing")?;
         let manual = opts.client_id.as_deref().map(str::trim).filter(|c| !c.is_empty());
         if let Some(cid) = manual {
             plan["manual_client_id"] = cid.into();
-            if let Some(secret) = opts.client_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                secrets::store_client_secret(id, secret).map_err(|e| e.to_string())?;
-            }
         } else if oauth::plan_registration(&plan) == oauth::REG_NONE {
             return Err("this server doesn't let apps register themselves: give a client id, or use a token".into());
         }
@@ -1237,6 +1256,16 @@ pub fn add(id: &str, url: &str, auth: &str, opts: AddOptions, added_by: &str) ->
         transport: stdio::TRANSPORT_HTTP.into(),
         stdio: None,
     };
+    // Bind even the first write to exactly the generation that will be saved.
+    if auth == AUTH_TOKEN {
+        if let Some(tok) = opts.token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            secrets::store(&server, &secrets::Cred { access_token: tok.to_string(), ..Default::default() }).map_err(|e| e.to_string())?;
+        }
+    } else if auth == AUTH_OAUTH && opts.client_id.as_deref().is_some_and(|id| !id.trim().is_empty()) {
+        if let Some(secret) = opts.client_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            secrets::store_client_secret(&server, secret).map_err(|e| e.to_string())?;
+        }
+    }
     SERVERS.write().push(server.clone());
     save()?;
     log::info!("[mcp-proxy] added {id} ({auth}) by {added_by}");
@@ -1246,6 +1275,8 @@ pub fn add(id: &str, url: &str, auth: &str, opts: AddOptions, added_by: &str) ->
 }
 
 pub fn remove(id: &str) -> Result<(), String> {
+    let lock = credential_lock(id);
+    let _guard = lock.lock();
     let removed = get(id).ok_or_else(|| format!("no MCP server named {id}"))?;
     let server_url_for_cleanup = removed.url.clone();
     stop_watcher(id);
@@ -1265,7 +1296,7 @@ pub fn remove(id: &str) -> Result<(), String> {
         for tx in l.streams {
             let _ = tx.send(json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }).to_string());
         }
-        let auth = l.cred.map(|c| c.access_token);
+        let auth = l.cred.filter(|(owner, _)| *owner == secrets::binding(&removed)).map(|(_, c)| c.access_token);
         let url = server_url_for_cleanup.clone();
         let downs: Vec<Arc<DownSession>> = l.down.into_values().collect();
         if !downs.is_empty() && !removed.is_stdio() && tokio::runtime::Handle::try_current().is_ok() {
@@ -1284,11 +1315,13 @@ pub fn remove(id: &str) -> Result<(), String> {
 }
 
 pub fn set_token(id: &str, token: &str) -> Result<(), String> {
+    let lock = credential_lock(id);
+    let _guard = lock.lock();
     let server = get(id).ok_or_else(|| format!("no MCP server named {id}"))?;
     if server.auth != AUTH_TOKEN || server.is_stdio() {
         return Err(format!("{id} does not use a pasted token"));
     }
-    secrets::store(id, &secrets::Cred { access_token: token.trim().to_string(), ..Default::default() }).map_err(|e| e.to_string())?;
+    secrets::store(&server, &secrets::Cred { access_token: token.trim().to_string(), ..Default::default() }).map_err(|e| e.to_string())?;
     forget_cached_cred(id);
     set_calls_refused(id, false);
     // A disabled server stays quiet: its watcher starts when it is switched back on.
@@ -1401,6 +1434,8 @@ async fn add_stdio_with(id: &str, spec: StdioSpec, workspaces: Vec<String>, adde
 /// route, never an agent tool. A running child has the old key in its environment, so it is
 /// stopped, and the next call starts it with this one.
 pub fn set_key(id: &str, key: &str) -> Result<(), String> {
+    let lock = credential_lock(id);
+    let _guard = lock.lock();
     valid_id(id)?;
     let existing = get(id);
     if let Some(s) = &existing {
@@ -1408,7 +1443,15 @@ pub fn set_key(id: &str, key: &str) -> Result<(), String> {
             return Err(format!("{id} doesn't take a key"));
         }
     }
-    secrets::store_env_key(id, &crate::credentials::Secret::new(key)).map_err(|e| e.to_string())?;
+    secrets::store_env_key(id, &crate::credentials::Secret::new(key)).map_err(|e| {
+        // No Preferences row exists for a key left by an abandoned setup.
+        // Give Hive a distinct recovery action only for that case.
+        if existing.is_none() && matches!(e, crate::credentials::VaultError::Failed { op: "migration", .. }) {
+            "unconfigured_legacy_key".to_string()
+        } else {
+            e.to_string()
+        }
+    })?;
     if existing.is_some() {
         stdio::stop(id);
         set_calls_refused(id, false);
@@ -1462,7 +1505,12 @@ pub fn set_route(id: &str, route_id: &str) -> Result<ProxyServer, String> {
 /// Delete a stored key whose setup was abandoned. A server that uses it keeps it: removing the
 /// server deletes it (`remove`).
 pub fn delete_key(id: &str) -> Result<(), String> {
+    let lock = credential_lock(id);
+    let _guard = lock.lock();
     valid_id(id)?;
+    if VERIFYING.lock().contains(id) {
+        return Err(format!("{id} is being verified"));
+    }
     if get(id).is_some_and(|s| s.is_stdio() && s.stdio.as_ref().is_some_and(|sp| sp.env_key.is_some())) {
         return Err(format!("{id} uses this key: remove the server to delete it"));
     }

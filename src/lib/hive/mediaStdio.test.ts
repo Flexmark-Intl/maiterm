@@ -66,6 +66,32 @@ describe('the stdio setup: store, add, verify', () => {
     expect(setup.state).toMatchObject({ stage: 'key', keyFor: null, error: "keychain store failed: that doesn't look like a whole key" });
   });
 
+  it('never retries an orphaned login key and only deletes it on explicit request', async () => {
+    const keyStore = vi.fn().mockRejectedValueOnce('unconfigured_legacy_key').mockResolvedValue(undefined);
+    const keyDelete = vi.fn().mockRejectedValueOnce('denied').mockResolvedValue(undefined);
+    const { setup, calls } = rig({ keyStore, keyDelete });
+    await setup.submit(KEY, target());
+    expect(setup.state).toMatchObject({ stage: 'orphan', keyFor: 'meshy' });
+    await setup.retry();
+    expect(calls).toEqual([]);
+    expect(keyDelete).not.toHaveBeenCalled();
+    await setup.removeKey();
+    expect(setup.state).toMatchObject({ stage: 'orphan', error: 'denied' });
+    await setup.removeKey();
+    expect(keyDelete).toHaveBeenCalledWith('meshy');
+    expect(setup.state).toMatchObject({ stage: 'key', keyFor: null });
+    await setup.submit(KEY, target());
+    expect(setup.state.stage).toBe('added');
+  });
+
+  it('never offers removal on a configured server', async () => {
+    const { setup, calls } = rig({ keyStore: vi.fn().mockRejectedValue('unconfigured_legacy_key') });
+    await setup.submit(KEY, target({ reuse: view('meshy') }));
+    await setup.removeKey();
+    expect(setup.state.stage).toBe('key');
+    expect(calls).toEqual([]);
+  });
+
   it('a failed first start keeps the key: Try again adds without a second paste', async () => {
     let fail = true;
     const { setup, calls } = rig({
