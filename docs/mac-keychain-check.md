@@ -1,5 +1,18 @@
 # macOS Data Protection Keychain verification
 
+**Release hold for `2105cd24`.** The second review confirmed two recovery
+failures. Keep this build out of deployment until the checks below pass.
+
+- Validate a provider response before it can become a pending write.
+  With an expired grant, return a blank access token once and a valid one
+  on the next request. The second request must reach the provider. A valid
+  rotation interrupted by a lock must still retry storage without spending
+  the previous refresh token again.
+- Evaluate browser login health independently of Keychain availability.
+  With an unreadable SSH token and local token use off, switch to an account
+  with an expired login or recorded browser authentication failure. Keep
+  the diagnosis and **Sign in again** visible alongside the Keychain warning.
+
 Protected HTTP credentials include a fingerprint of the server name, creation
 time, address, authentication mode and OAuth destination. A server recreated
 under the same name in an older build cannot use the previous instance's
