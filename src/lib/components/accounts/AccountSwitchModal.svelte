@@ -42,6 +42,7 @@
     /** Pre-flight local auth warning when switching to an account whose local login is expired,
      *  signed out, failed recently, or approaching Claude's ~30-day limit. */
     authWarning?: SwitchAuthWarning | null;
+    tokenUnavailable?: boolean;
     /** True while a child modal (re-auth or token mint) is open on top of this one. Restores
      *  keyboard focus to `panelEl` when the child closes so Escape stays trapped here. */
     suspended?: boolean;
@@ -56,6 +57,7 @@
     subtitle,
     destination,
     authWarning = null,
+    tokenUnavailable = false,
     suspended = false,
     onEnableLocalToken,
     onSignInAgain,
@@ -270,6 +272,15 @@
               </p>
             {/if}
           {/if}
+        </section>
+      {/if}
+
+      {#if tokenUnavailable}
+        <section class="auth-alert" role="alert">
+          <div class="auth-alert-head">Cannot check the 1-year token</div>
+          <p class="auth-alert-detail">
+            Check Keychain access and any pending moves in Accounts before relying on this token.
+          </p>
         </section>
       {/if}
 

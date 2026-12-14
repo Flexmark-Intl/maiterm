@@ -717,6 +717,11 @@ async fn token_request(endpoint: &str, form: &[(&str, String)]) -> Result<Cred, 
         let why = doc.get("error_description").or_else(|| doc.get("error")).and_then(Value::as_str).unwrap_or("no token in the answer");
         return Err(format!("{why} ({status})"));
     };
+    // A malformed response must never become a pending Keychain retry.
+    // Don't echo provider text from a response containing token fields.
+    if access.trim().is_empty() {
+        return Err("the token service returned an empty access token".into());
+    }
     let now = super::now_ms();
     // `expires_in` is a number by the RFC; some servers send it as a string.
     let expires_in = doc.get("expires_in").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
@@ -747,17 +752,21 @@ async fn store_cred(server_id: &str, binding: &str, cred: Cred, previous: Option
         let lock = super::credential_lock(&id);
         let _guard = lock.lock();
         let server = super::current_server(&id, &binding)?;
-        if let Some(previous) = previous {
-            let pending = Rotation { binding: binding.clone(), previous, next: cred.clone() };
-            super::LIVE.lock().entry(id.clone()).or_default().rotation = Some(pending);
-        }
-        persist(&server, binding, cred)
+        persist(&server, binding, cred, previous)
     }).await
 }
 
 // Called under the server's credential lock, including the retry path.
-fn persist(server: &ProxyServer, binding: String, cred: Cred) -> Result<(), String> {
-    secrets::store(server, &cred).map_err(|e| e.to_string())?;
+// Only a failed write of a validated refresh creates a pending rotation.
+// On a failed retry, keep the original rotation intact.
+fn persist(server: &ProxyServer, binding: String, cred: Cred, previous: Option<Cred>) -> Result<(), String> {
+    if let Err(err) = secrets::store(server, &cred) {
+        if let Some(previous) = previous {
+            let pending = Rotation { binding, previous, next: cred };
+            super::LIVE.lock().entry(server.id.clone()).or_default().rotation = Some(pending);
+        }
+        return Err(err.to_string());
+    }
     let mut live = super::LIVE.lock();
     let state = live.entry(server.id.clone()).or_default();
     state.cred = Some((binding, cred));
@@ -794,7 +803,7 @@ async fn retry_rotation(server: &ProxyServer) -> Result<(), String> {
         if stored.as_ref() != Some(&pending.previous) && stored.as_ref() != Some(&pending.next) {
             return Err("the saved sign-in changed during refresh. Sign in again".into());
         }
-        persist(&server, binding, pending.next)
+        persist(&server, binding, pending.next, None)
     }).await
 }
 
@@ -1108,10 +1117,8 @@ mod tests {
         secrets::delete_all(&s.id).unwrap();
     }
 
-    #[tokio::test]
-    async fn locked_refresh_preserves_the_grant_then_retries_persistence_before_use() {
-        use crate::{credentials::Record, mcp_proxy as proxy};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn expired_grant() -> (ProxyServer, Cred, tokio::net::TcpListener) {
+        use crate::mcp_proxy as proxy;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/token", listener.local_addr().unwrap());
         let mut s = server_with(json!({ "token_endpoint": url }));
@@ -1120,6 +1127,60 @@ mod tests {
         let old = Cred { access_token: "expired".into(), expires_at: Some(1), refresh_token: Some("once".into()),
             client_id: Some("dynamic".into()), ..Default::default() };
         store_cred(&s.id, &secrets::binding(&s), old.clone(), None).await.unwrap();
+        (s, old, listener)
+    }
+
+    async fn answer_refresh(listener: &tokio::net::TcpListener, body: &str, before_reply: impl FnOnce()) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buf = [0; 2048];
+        loop {
+            let n = socket.read(&mut buf).await.unwrap();
+            assert!(n > 0 && request.len() < 8192);
+            request.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&request);
+            if let Some((headers, body)) = text.split_once("\r\n\r\n") {
+                let length = headers.lines().filter_map(|line| line.split_once(':'))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length")).unwrap().1;
+                if body.len() >= length.trim().parse::<usize>().unwrap() {
+                    assert!(body.contains("refresh_token=once"));
+                    break;
+                }
+            }
+        }
+        before_reply();
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        socket.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn blank_grant_does_not_block_the_next_refresh() {
+        use crate::mcp_proxy as proxy;
+        let (s, old, listener) = expired_grant().await;
+        let provider = tokio::spawn(async move {
+            answer_refresh(&listener, r#"{"access_token":"  ","error_description":"CANARY"}"#, || {}).await;
+            answer_refresh(&listener, r#"{"access_token":"valid"}"#, || {}).await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let err = access_token(&s, None).await.unwrap_err();
+            assert!(!err.contains("CANARY"));
+            assert_eq!(secrets::read(&s).unwrap(), Some(old));
+            assert_eq!(access_token(&s, None).await.unwrap(), "valid");
+            provider.await.unwrap();
+        }).await.unwrap();
+        let saved = secrets::read(&s).unwrap().unwrap();
+        assert_eq!(saved.access_token, "valid");
+        assert_eq!(saved.refresh_token.as_deref(), Some("once"));
+        proxy::LIVE.lock().remove(&s.id);
+        proxy::SERVERS.write().retain(|v| v.id != s.id);
+        secrets::delete_all(&s.id).unwrap();
+    }
+
+    #[tokio::test]
+    async fn locked_refresh_preserves_the_grant_then_retries_persistence_before_use() {
+        use crate::{credentials::Record, mcp_proxy as proxy};
+        let (s, old, listener) = expired_grant().await;
         let item = Record::McpHttp(&s.id);
         let locked = || keyring::Error::NoStorageAccess("locked".into());
         item.fail_next(locked());
@@ -1127,27 +1188,8 @@ mod tests {
         assert!(denied.unwrap_err().contains("locked"));
         let id = s.id.clone();
         let provider = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut buf = [0; 2048];
-            loop {
-                let n = socket.read(&mut buf).await.unwrap();
-                assert!(n > 0 && request.len() < 8192);
-                request.extend_from_slice(&buf[..n]);
-                let text = String::from_utf8_lossy(&request);
-                if let Some((headers, body)) = text.split_once("\r\n\r\n") {
-                    let length = headers.lines().filter_map(|line| line.split_once(':'))
-                        .find(|(k, _)| k.eq_ignore_ascii_case("content-length")).unwrap().1;
-                    if body.len() >= length.trim().parse::<usize>().unwrap() {
-                        assert!(body.contains("refresh_token=once"));
-                        break;
-                    }
-                }
-            }
-            Record::McpHttp(&id).fail_next(locked());
             let body = r#"{"access_token":"new","refresh_token":"replacement"}"#;
-            let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-            socket.write_all(response.as_bytes()).await.unwrap();
+            answer_refresh(&listener, body, || Record::McpHttp(&id).fail_next(locked())).await;
         });
         assert!(access_token(&s, None).await.unwrap_err().contains("locked"));
         provider.await.unwrap();

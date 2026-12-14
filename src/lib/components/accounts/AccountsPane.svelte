@@ -1,5 +1,6 @@
 <script lang="ts">
   import { secondsRemaining, tokenState, type TokenPresence } from './tokenState';
+  import { switchPreflight, LOGIN_AGE_WARN_DAYS } from './switchPreflight';
   import KeychainMoves from '$lib/components/KeychainMoves.svelte';
   /** The Accounts preferences pane (docs/login.md §10).
    *
@@ -59,6 +60,7 @@
     destination: string;
     accountId?: string;
     authWarning?: SwitchAuthWarning | null;
+    tokenUnavailable?: boolean;
   } | null>(null);
   /** Last identity read per account id, for the resolved-source row. */
   let identities = $state<Record<string, AccountIdentity>>({});
@@ -142,10 +144,6 @@
       void unlisten?.();
     };
   });
-
-  /** Interactive Claude `/login` sessions hit an absolute ~30-day ceiling even when idle. Warn
-   *  once a browser login is 25+ days old unless local tabs are using the 1-year token instead. */
-  const LOGIN_AGE_WARN_DAYS = 25;
 
   function loginAgeDays(account: ManagedAccount): number {
     const since = account.last_signed_in_at ?? account.created_at;
@@ -454,7 +452,8 @@
         plan: identity.plan ?? account.plan,
       });
       if (announce?.accountId === account.id) {
-        if (!account.use_token_locally) {
+        // Browser sign-in cannot resolve a separate Keychain warning.
+        if (!account.use_token_locally || announce.tokenUnavailable) {
           announce = { ...announce, authWarning: null };
         } else if (announce.authWarning?.canSignInAgain) {
           // Browser login is fresh now, but `use_token_locally` is still armed on a broken token.
@@ -492,9 +491,8 @@
     try {
       await preferencesStore.setActiveAccount(account.runtime, account.id);
       const tokenPresent = await checkPresence(account.id);
-      const validToken = hasValidRecordedToken(account, tokenPresent);
-      let authWarning: SwitchAuthWarning | null = null;
-      const failure = authFailures[account.id];
+      const token = tokenState(tokenPresent, account.token_minted_at);
+      const validToken = token === 'usable';
 
       // Always read the root identity during pre-flight: settings-file rungs like `apiKeyHelper`
       // outrank BOTH browser logins and 1-year tokens (§2.2), and when a local token is broken
@@ -508,23 +506,17 @@
         logError(`[accounts] pre-flight identity check failed for ${account.id}: ${e}`);
       }
 
-      if (identity && !identity.is_account_login && identity.shadowed_by) {
-        authWarning = {
-          tone: 'error',
-          headline: `${account.label} is shadowed by ${identity.shadowed_by}`,
-          detail:
-            `${identity.shadowed_by} outranks managed accounts in Claude Code's credential ` +
-            `precedence (including 1-year tokens), so local tabs will not run as ${account.label} ` +
-            `until it is removed or unset.`,
-        };
-      } else if (tokenPresent === null) {
-        authWarning = {
-          tone: 'warn',
-          headline: 'Cannot check the 1-year token',
-          detail: 'Check Keychain access and any pending moves in Accounts before relying on this token. Local tabs may use the browser login.',
-          canSignInAgain: !!identity && (!identity.is_account_login || identity.login_expired),
-        };
-      } else if (account.use_token_locally) {
+      const failure = authFailures[account.id];
+      const preflight = switchPreflight({
+        label: account.label,
+        useLocalToken: !!account.use_token_locally,
+        ageDays: loginAgeDays(account),
+        identity,
+        failure,
+        token,
+      });
+      let authWarning = preflight.authWarning;
+      if (preflight.verifyLocal) {
         try {
           const tok = await commands.verifyAccountLocalToken(account.runtime, account.id, {
             liveProbe: false,
@@ -552,60 +544,6 @@
         } catch (e) {
           logError(`[accounts] pre-flight local token check failed for ${account.id}: ${e}`);
         }
-      } else {
-        const ageDays = loginAgeDays(account);
-        if (identity && !identity.is_account_login) {
-          authWarning = {
-            tone: 'error',
-            headline: `${account.label}'s local login is signed out`,
-            detail:
-              'Local tabs opened or reloaded under this account will prompt for /login. Fix it here before reloading.',
-            canEnableLocalToken: validToken,
-            canSignInAgain: true,
-            canMintToken: !validToken,
-          };
-        } else if (identity?.login_expired) {
-          authWarning = {
-            tone: 'error',
-            headline: `${account.label}'s local browser login has expired`,
-            detail:
-              `${identity.login_status ? `${identity.login_status}. ` : ''}` +
-              'Local tabs opened or reloaded under this account will prompt for /login. Fix it here before reloading.',
-            canEnableLocalToken: validToken,
-            canSignInAgain: true,
-            canMintToken: !validToken,
-          };
-        } else if (failure && !failure.via_local_token) {
-          authWarning = {
-            tone: 'error',
-            headline: `A local tab reported an expired login for ${account.label}`,
-            detail:
-              `${failure.message ?? 'Claude returned authentication_failed.'} Sign in again or switch local tabs to the 1-year token before reloading.`,
-            canEnableLocalToken: validToken,
-            canSignInAgain: true,
-            canMintToken: !validToken,
-          };
-        } else if (identity?.login_status) {
-          authWarning = {
-            tone: 'warn',
-            headline: `${account.label}'s local login is expiring soon (${identity.login_status})`,
-            detail:
-              'Sign in again now or switch local tabs to the 1-year token to avoid /login interruptions.',
-            canEnableLocalToken: validToken,
-            canSignInAgain: true,
-            canMintToken: !validToken,
-          };
-        } else if (ageDays >= LOGIN_AGE_WARN_DAYS) {
-          authWarning = {
-            tone: 'warn',
-            headline: `${account.label}'s browser login is ${ageDays} days old`,
-            detail:
-              'Claude interactive logins expire after ~30 days (even while idle). Consider signing in again or enabling the 1-year token for local tabs.',
-            canEnableLocalToken: validToken,
-            canSignInAgain: true,
-            canMintToken: !validToken,
-          };
-        }
       }
 
       // Remote follows the active account, so say so — otherwise "now using X" reads as a
@@ -629,6 +567,7 @@
         destination: account.label,
         accountId: account.id,
         authWarning,
+        tokenUnavailable: preflight.tokenUnavailable,
       };
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -1449,6 +1388,7 @@
     subtitle={announce.subtitle}
     destination={announce.destination}
     authWarning={announce.authWarning ?? null}
+    tokenUnavailable={announce.tokenUnavailable}
     suspended={!!reauthing || !!minting}
     onEnableLocalToken={announceAccount
       ? () => setUseTokenLocally(announceAccount, true, { fromSwitchModal: true })

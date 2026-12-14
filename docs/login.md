@@ -788,6 +788,8 @@ expiry, so parsing is the only way to get it — and it would break without warn
   Switching accounts in `AccountsPane` runs a fast pre-flight check and surfaces any expired,
   signed-out, recently-failed, or aging local login inside `AccountSwitchModal` with one-click
   remedies (**Use 1-year token for local tabs** / **Sign in again…**) *before* reloading tabs.
+  If the 1-year token is unreadable, the modal shows a separate Keychain warning and keeps
+  browser sign-in available. Signing in again does not resolve the Keychain warning.
 
 ## 8. What this intentionally breaks
 

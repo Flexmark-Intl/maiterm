@@ -1,7 +1,10 @@
 # macOS Data Protection Keychain verification
 
-**Release hold for `2105cd24`.** The second review confirmed two recovery
-failures. Keep this build out of deployment until the checks below pass.
+## Recovery checks before deployment
+
+Builds through `289524f5` lack the following recovery fixes. Run the
+loopback OAuth tests in `mcp_proxy::oauth::tests` and the account tests
+in `switchPreflight.test.ts` when changing either path.
 
 - Validate a provider response before it can become a pending write.
   With an expired grant, return a blank access token once and a valid one
@@ -12,6 +15,7 @@ failures. Keep this build out of deployment until the checks below pass.
   With an unreadable SSH token and local token use off, switch to an account
   with an expired login or recorded browser authentication failure. Keep
   the diagnosis and **Sign in again** visible alongside the Keychain warning.
+  Signing in again clears only the browser warning.
 
 Protected HTTP credentials include a fingerprint of the server name, creation
 time, address, authentication mode and OAuth destination. A server recreated
