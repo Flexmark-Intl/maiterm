@@ -36,6 +36,15 @@ it.each([false, true])('keeps browser recovery alongside an unreadable token (lo
   }
 });
 
+it('only predicts /login for tabs that fall back when a local token may still be cached', () => {
+  for (const login of [{ ...identity, login_expired: true }, { ...identity, is_account_login: false }]) {
+    const result = switchPreflight({ ...account, useLocalToken: true, identity: login });
+    expect(result.authWarning?.detail).toContain('that fall back to the browser login');
+    expect(result.authWarning?.canSignInAgain).toBe(true);
+    expect(result.tokenUnavailable).toBe(true);
+  }
+});
+
 it('keeps a healthy browser login separate from token failures', () => {
   expect(switchPreflight({
     ...account, failure: { via_local_token: true, message: 'Revoked' },

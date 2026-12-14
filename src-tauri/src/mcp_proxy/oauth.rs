@@ -635,7 +635,7 @@ pub async fn callback(params: HashMap<String, String>) -> (u16, String) {
     if let Some(err) = params.get("error") {
         let why = params.get("error_description").cloned().unwrap_or_else(|| err.clone());
         log::warn!("[mcp-proxy] {}: sign-in refused: {err}", p.server_id);
-        super::set_status(&p.server_id, super::Status::new("needs_sign_in", format!("the sign-in was refused: {why}")));
+        let _ = finish_sign_in(p, Err(format!("the sign-in was refused: {why}"))).await;
         return (400, page("Sign-in refused", &why));
     }
     let Some(code) = params.get("code") else { return (400, page("Sign-in failed", "No code came back.")) };
@@ -655,37 +655,57 @@ pub async fn callback(params: HashMap<String, String>) -> (u16, String) {
     let turn = REFRESHING.lock().entry(p.server_id.clone()).or_default().clone();
     let _turn = turn.lock().await;
     match token_request(&p.token_endpoint, &form).await {
-        Ok(mut cred) => {
-            cred.client_id = Some(p.client_id.clone());
-            // A human-supplied client's secret stays in its own item; a registered one's goes
-            // with the tokens it was issued.
-            let manual = get(&p.server_id).is_some_and(|s| plan_str(&s, "manual_client_id").is_some());
-            cred.client_secret = if manual { None } else { p.client_secret.clone() };
-            if let Err(e) = store_cred(&p.server_id, &p.binding, cred, None).await {
+        Ok(cred) => {
+            let id = p.server_id.clone();
+            if let Err(e) = finish_sign_in(p, Ok(cred)).await {
                 return (500, page("Sign-in failed", &format!("maiTerm could not keep the sign-in: {e}")));
             }
-            let (fresh, cid, ru) = (p.fresh_registration, p.client_id.clone(), p.redirect_uri.clone());
-            let _ = update(&p.server_id, |s| {
-                let o = s.oauth.get_or_insert_with(|| json!({}));
-                o["signed_in_at"] = super::now_ms().into();
-                if fresh {
-                    o["client_id"] = cid.into();
-                    o["redirect_uri"] = ru.into();
-                    o["registered_at"] = super::now_ms().into();
-                }
-                if let Some(m) = o.as_object_mut() {
-                    m.remove("step_up_scope");
-                }
-            });
-            log::info!("[mcp-proxy] {}: signed in", p.server_id);
-            super::signed_in(&p.server_id);
-            (200, page("Signed in", &format!("maiTerm is signed in to {}. You can close this tab.", p.server_id)))
+            (200, page("Signed in", &format!("maiTerm is signed in to {id}. You can close this tab.")))
         }
         Err(e) => {
-            super::set_status(&p.server_id, super::Status::new("needs_sign_in", format!("the sign-in failed: {e}")));
+            let _ = finish_sign_in(p, Err(format!("the sign-in failed: {e}"))).await;
             (502, page("Sign-in failed", &e))
         }
     }
+}
+
+// Once a callback takes its pending state, removing the server can no longer
+// cancel it. Publish every outcome under the same binding check as the grant
+// so a delayed callback cannot change a replacement's status or registration.
+async fn finish_sign_in(p: Pending, outcome: Result<Cred, String>) -> Result<(), String> {
+    super::blocking(move || {
+        let lock = super::credential_lock(&p.server_id);
+        let _guard = lock.lock();
+        let server = super::current_server(&p.server_id, &p.binding)?;
+        let mut cred = match outcome {
+            Ok(cred) => cred,
+            Err(detail) => {
+                super::set_status(&p.server_id, super::Status::new("needs_sign_in", detail));
+                return Ok(());
+            }
+        };
+        cred.client_id = Some(p.client_id.clone());
+        // Manual secrets stay in their own item. Registered secrets travel with the grant.
+        if plan_str(&server, "manual_client_id").is_none() {
+            cred.client_secret = p.client_secret;
+        }
+        persist(&server, p.binding, cred, None)?;
+        let _ = update(&p.server_id, |s| {
+            let o = s.oauth.get_or_insert_with(|| json!({}));
+            o["signed_in_at"] = super::now_ms().into();
+            if p.fresh_registration {
+                o["client_id"] = p.client_id.into();
+                o["redirect_uri"] = p.redirect_uri.into();
+                o["registered_at"] = super::now_ms().into();
+            }
+            if let Some(m) = o.as_object_mut() {
+                m.remove("step_up_scope");
+            }
+        });
+        log::info!("[mcp-proxy] {}: signed in", p.server_id);
+        super::signed_in(&p.server_id);
+        Ok(())
+    }).await
 }
 
 fn page(title: &str, body: &str) -> String {
@@ -1115,6 +1135,37 @@ mod tests {
         s.oauth.as_mut().unwrap()["signed_in_at"] = 100.into();
         assert_eq!(secrets::read(&s).unwrap(), Some(grant));
         secrets::delete_all(&s.id).unwrap();
+    }
+
+    #[tokio::test]
+    async fn delayed_callback_cannot_change_a_replacement_server() {
+        use crate::mcp_proxy as proxy;
+        let mut s = server_with(json!({}));
+        s.id = uuid::Uuid::new_v4().to_string();
+        let pending = || Pending {
+            server_id: s.id.clone(), binding: secrets::binding(&s), created: proxy::now_ms(),
+            verifier: String::new(), redirect_uri: String::new(), token_endpoint: String::new(),
+            client_id: "old-client".into(), client_secret: None, fresh_registration: true,
+            resource: s.url.clone(),
+        };
+        proxy::insert_for_test(s.clone());
+        finish_sign_in(pending(), Err("refused".into())).await.unwrap();
+        assert_eq!(proxy::status(&s.id).state, "needs_sign_in");
+
+        let mut replacement = s.clone();
+        replacement.added_at += 1;
+        proxy::insert_for_test(replacement.clone());
+        proxy::set_status(&s.id, proxy::Status::new("connected", ""));
+        let grant = Cred { access_token: "old".into(), ..Default::default() };
+        for outcome in [Err("empty token".into()), Ok(grant)] {
+            assert!(finish_sign_in(pending(), outcome).await.is_err());
+            assert_eq!(proxy::status(&s.id).state, "connected");
+            assert_eq!(get(&s.id).unwrap().oauth, replacement.oauth);
+            assert_eq!(secrets::read(&s).unwrap(), None);
+            assert_eq!(secrets::read(&replacement).unwrap(), None);
+        }
+        proxy::LIVE.lock().remove(&s.id);
+        proxy::SERVERS.write().retain(|v| v.id != s.id);
     }
 
     async fn expired_grant() -> (ProxyServer, Cred, tokio::net::TcpListener) {

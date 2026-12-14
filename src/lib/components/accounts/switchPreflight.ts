@@ -15,8 +15,8 @@ interface Preflight {
   token: ReturnType<typeof tokenState>;
 }
 
-// A token may only be for SSH. Even when enabled locally, an unreadable
-// token leaves the browser as the fallback, with its own recovery action.
+// A token may only be for SSH. Local tabs may still have a cached token
+// after a failed Keychain read, so describe browser fallback separately.
 export function switchPreflight({
   label, useLocalToken, ageDays, identity, failure, token,
 }: Preflight) {
@@ -35,6 +35,9 @@ export function switchPreflight({
   } else if (useLocalToken && !tokenUnavailable) {
     verifyLocal = true;
   } else {
+    const loginPrompt = useLocalToken
+      ? 'Local tabs that fall back to the browser login will prompt for /login. Sign in again before reloading.'
+      : 'Local tabs opened or reloaded under this account will prompt for /login. Fix it here before reloading.';
     const actions = {
       canSignInAgain: true,
       canEnableLocalToken: token === 'usable',
@@ -44,17 +47,14 @@ export function switchPreflight({
       authWarning = {
         tone: 'error',
         headline: `${label}'s local login is signed out`,
-        detail:
-          'Local tabs opened or reloaded under this account will prompt for /login. Fix it here before reloading.',
+        detail: loginPrompt,
         ...actions,
       };
     } else if (identity?.login_expired) {
       authWarning = {
         tone: 'error',
         headline: `${label}'s local browser login has expired`,
-        detail:
-          `${identity.login_status ? `${identity.login_status}. ` : ''}` +
-          'Local tabs opened or reloaded under this account will prompt for /login. Fix it here before reloading.',
+        detail: identity.login_status ? `${identity.login_status}. ${loginPrompt}` : loginPrompt,
         ...actions,
       };
     } else if (failure && !failure.via_local_token) {
