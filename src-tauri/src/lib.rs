@@ -424,6 +424,15 @@ pub fn run() {
             }
         })
         .setup(move |app| {
+            // PATH-only Git installations must be discoverable even when the setup wizard
+            // has already run and the user never visits Preferences > Terminal.
+            #[cfg(windows)]
+            tauri::async_runtime::spawn_blocking(|| {
+                if windows_setup::git_bash_for_spawn().is_none() {
+                    windows_setup::git_bash();
+                }
+            });
+
             // A cold launch on Windows/Linux names the file in our own argv (macOS delivers
             // even a cold launch as `RunEvent::Opened`). Queued; the frontend drains it on mount.
             #[cfg(not(target_os = "macos"))]

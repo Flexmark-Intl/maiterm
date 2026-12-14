@@ -261,6 +261,35 @@ pub fn parse_wsl_list(out: &str) -> Option<u8> {
     first
 }
 
+/// Full searches may overlap across launch, Preferences, setup and watch workers.
+/// Number them before reading PATH, and never hold the lock during a filesystem check.
+#[derive(Default)]
+struct GitBashCache {
+    started: u64,
+    completed: u64,
+    path: Option<String>,
+}
+
+fn search_git_bash(
+    cache: &parking_lot::Mutex<GitBashCache>,
+    snapshot: impl FnOnce() -> Places,
+    exists: &dyn Fn(&str) -> bool,
+) -> (Places, Option<String>) {
+    let ticket = {
+        let mut cache = cache.lock();
+        cache.started += 1;
+        cache.started
+    };
+    let places = snapshot();
+    let found = find_git_bash(&places, exists);
+    let mut cache = cache.lock();
+    if ticket > cache.completed {
+        cache.completed = ticket;
+        cache.path.clone_from(&found);
+    }
+    (places, cache.path.clone())
+}
+
 #[cfg(windows)]
 mod platform {
     use super::*;
@@ -346,28 +375,23 @@ mod platform {
 
     /// The last Git Bash a full search (with the PATH walk) found, so a spawn can use one that
     /// only PATH leads to without walking PATH itself.
-    static SEARCHED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
-    fn remember(found: &Option<String>) {
-        if let Ok(mut s) = SEARCHED.lock() {
-            s.clone_from(found);
-        }
-    }
+    static SEARCHED: std::sync::LazyLock<parking_lot::Mutex<GitBashCache>> =
+        std::sync::LazyLock::new(Default::default);
 
     /// The full search, PATH walk included: for the wizard's probe and Preferences' shell list,
     /// never a spawn.
     pub fn git_bash() -> Option<String> {
-        let found = find_git_bash(&places(), &exists);
-        remember(&found);
-        found
+        search_git_bash(&SEARCHED, places, &exists).1
     }
 
-    /// For a spawn, which runs on the main thread: the known folders, then what the last full
+    /// For a spawn: the known folders, then what the last full
     /// search found. No PATH walk — a file check per PATH folder can stall on an unreachable
     /// network folder, and this runs for every new tab.
     pub fn git_bash_for_spawn() -> Option<String> {
-        find_git_bash(&known_places(), &exists)
-            .or_else(|| SEARCHED.lock().ok().and_then(|s| s.clone()).filter(|p| exists(p)))
+        find_git_bash(&known_places(), &exists).or_else(|| {
+            let cached = SEARCHED.lock().path.clone();
+            cached.filter(|p| exists(p))
+        })
     }
 
     /// Run a console program without a window, giving up (and killing it) after `limit`.
@@ -415,9 +439,7 @@ mod platform {
     }
 
     pub fn probe(shell_pref: &str) -> ClaudeSetupReport {
-        let places = places();
-        let git_bash = find_git_bash(&places, &exists);
-        remember(&git_bash);
+        let (places, git_bash) = search_git_bash(&SEARCHED, places, &exists);
         let claude = find_claude(&places, &exists);
         let claude_version = claude.path.as_deref().and_then(claude_version);
         let winget = places
@@ -561,6 +583,23 @@ mod tests {
             user_profile: Some(r"C:\Users\ann".into()),
             path_dirs: path_dirs.iter().map(|s| s.to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn late_git_search_cannot_erase_a_newer_path_only_install() {
+        let cache = parking_lot::Mutex::new(GitBashCache::default());
+        let exists = fs(&[r"D:\tools\Git\cmd\git.exe", r"D:\tools\Git\bin\bash.exe"]);
+        // Finish the second scan while the first is still checking its old PATH.
+        let (_, result) = search_git_bash(&cache, || places(&[r"C:\old"]), &|path| {
+            if path == r"C:\old\git.exe" {
+                search_git_bash(&cache, || places(&[r"D:\tools\Git\cmd"]), &exists);
+            }
+            false
+        });
+        assert_eq!(result.as_deref(), Some(r"D:\tools\Git\bin\bash.exe"));
+        assert_eq!(cache.lock().path, result);
+        search_git_bash(&cache, || places(&[]), &exists);
+        assert!(cache.lock().path.is_none());
     }
 
     #[test]

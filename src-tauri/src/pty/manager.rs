@@ -3210,8 +3210,8 @@ fn foreground_ssh_command(shell_pid: u32) -> Option<(String, bool)> {
 /// Falls back to powershell.exe if the configured shell can't be found.
 #[cfg(windows)]
 fn resolve_windows_shell(id: &str) -> (String, Vec<&'static str>) {
-    // Only a preference that can mean Git Bash looks for it: this runs on the main thread for
-    // every new tab, and an explicit PowerShell or cmd needs no file checks at all.
+    // Every new tab runs this on a PTY worker. Keep PATH walks on discovery workers,
+    // and skip even the known-folder checks for an explicit PowerShell or cmd.
     let git_bash = matches!(id, "auto" | "gitbash")
         .then(crate::windows_setup::git_bash_for_spawn)
         .flatten();
