@@ -1,5 +1,11 @@
 # macOS Data Protection Keychain verification
 
+**Release hold for `83702862`.** The signed storage checks passed. A downgrade
+can leave protected credentials behind when an older build removes an MCP
+server. Reusing its name for another URL can send the previous credential
+to the new destination on upgrade. Bind protected credentials to the server
+instance and verify the downgrade and name-reuse case before deployment.
+
 ## Moving credentials on macOS
 
 The first provisioned build stores new MCP credentials and managed setup
