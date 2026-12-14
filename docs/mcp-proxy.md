@@ -383,9 +383,10 @@ The service name is `<app_data_slug>.mcp`. The item name is the server ID for HT
 tokens, `<id>#client` for a manually supplied OAuth client secret, and `<id>#key` for
 a stdio key. On macOS several prompts can display the same service name after a signing
 team change. Each approval applies to one item. The [Stronghold evaluation](stronghold-probe.md)
-documents why the app still uses separate items. The [macOS signing test](mac-keychain-check.md)
-covers new items in the Data Protection Keychain. The installed app still uses the
-login Keychain and existing items have not been migrated.
+documents why the app still uses separate items. Provisioned macOS releases use
+the Data Protection Keychain. In **Preferences → MCP servers**, choose **Move**
+for each existing login Keychain item. Move a manual OAuth client secret before
+its sign-in token so that refresh has both. See [migration and rollback](mac-keychain-check.md).
 
 ## 6. Where entries are written
 

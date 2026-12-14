@@ -890,6 +890,9 @@ Each managed setup token has its own OS keychain item under `<app_data_slug>.acc
 keyed by account ID. Claude Code owns its separate login credentials (§5). On macOS a
 signing team change can require fresh permission for each existing item, even when the
 bundle ID stays the same. [MCP credentials](mcp-proxy.md) use a separate service.
+On provisioned macOS releases, open **Preferences → Accounts** and choose **Move**
+for each existing setup token. The [migration procedure](mac-keychain-check.md)
+explains the change and what happens on a downgrade.
 
 State JSON holds only identity metadata: id, label, email, org, `minted_at`, which hosts are
 enabled. If the keychain is unavailable, the feature degrades to local-only (§5) rather than

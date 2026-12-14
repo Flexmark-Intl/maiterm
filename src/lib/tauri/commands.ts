@@ -3160,13 +3160,23 @@ export async function forgetAccountToken(accountId: string): Promise<void> {
   return invoke('forget_account_token', { accountId });
 }
 
-/** Does the keychain actually hold a token for this account?
- *
- *  **Ask this rather than trusting `token_minted_at`.** Rust stores the token before the
- *  frontend records the metadata, so every way that second step can fail — the two-instance
- *  save guard refusing, the window closing mid-mint, a reply landing in a destroyed webview —
- *  leaves a live one-year credential with nothing in state pointing at it. A UI keyed on the
- *  metadata then hides the only control that could remove it. */
+/** Metadata for an existing managed account or proxy. No credential data crosses IPC. */
+export interface KeychainMove {
+  kind: 'setup' | 'http' | 'client' | 'stdio';
+  id: string;
+  label: string;
+}
+
+export function listKeychainMoves(accounts: boolean) {
+  return invoke<KeychainMove[]>('list_keychain_moves', { accounts });
+}
+
+export function moveKeychainItem({ kind, id }: KeychainMove) {
+  return invoke<void>('move_keychain_item', { kind, id });
+}
+
+/** Ask the vault directly. A failed state save after minting can leave a
+ *  usable token without `token_minted_at`. Keep the removal control available. */
 export async function hasAccountToken(accountId: string): Promise<boolean> {
   return invoke('has_account_token', { accountId });
 }

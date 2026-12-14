@@ -28,11 +28,12 @@ unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_ISSUER APPLE
 
 start=$(date +%s)
 echo "logs: $LOGS"
+keychain=$(python3 scripts/check-macos-keychain.py --bundle-config) || exit 1
 
 npm run check >"$LOGS/check.log" 2>&1 &
 check_pid=$!
 
-npx tauri build --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}' \
+npx tauri build --bundles app --config "$keychain" --config '{"bundle":{"createUpdaterArtifacts":false}}' \
   >"$LOGS/build.log" 2>&1
 build_rc=$?
 echo "build: exit $build_rc ($(( $(date +%s) - start ))s)"
@@ -47,6 +48,8 @@ if [[ $build_rc -ne 0 ]]; then
   echo "FAILED: tauri build — see $LOGS/build.log"; tail -20 "$LOGS/build.log"; fail=1
 elif ! codesign --verify --deep --strict "$APP" 2>"$LOGS/codesign.log"; then
   echo "FAILED: signature — see $LOGS/codesign.log"; fail=1
+elif ! python3 scripts/check-macos-keychain.py "$APP"; then
+  echo "FAILED: Keychain provisioning"; fail=1
 fi
 [[ $fail -ne 0 ]] && exit 1
 

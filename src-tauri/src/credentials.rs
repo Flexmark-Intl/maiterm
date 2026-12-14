@@ -1,8 +1,14 @@
 //! Storage boundary for maiTerm-owned credentials. Runtime login stores are out of scope.
-//! The native service, account name and wire format must stay compatible with older builds.
+//! Preserve service names and wire formats. Older builds cannot see a moved macOS item.
 //! Call from blocking threads. Domain modules own validation, encoding and caching.
 
 use crate::state::persistence::app_data_slug;
+#[cfg(all(target_os = "macos", not(test)))]
+mod mac;
+#[cfg(any(target_os = "macos", test))]
+mod migration;
+#[cfg(all(target_os = "macos", not(test)))]
+pub(crate) mod moves;
 #[cfg(test)]
 use fake::Entry;
 #[cfg(not(test))]
@@ -92,40 +98,62 @@ impl Record<'_> {
         Ok((format!("{profile}.{namespace}"), format!("{id}{suffix}")))
     }
 
-    fn entry(self) -> Result<Entry, VaultError> {
+    fn access<T>(
+        self,
+        operation: impl FnOnce(&Entry) -> Result<T, VaultError>,
+    ) -> Result<T, VaultError> {
         let (service, user) = self.address(app_data_slug())?;
-        Entry::new(&service, &user).map_err(|e| map_error("open", e))
+        #[cfg(all(target_os = "macos", not(test)))]
+        if app_data_slug() == "com.aiterm.app" {
+            return migration::access(&service, &user, operation);
+        }
+        operation(&Entry::new(&service, &user).map_err(|e| map_error("open", e))?)
     }
 
     pub(crate) fn store(self, value: &Secret) -> Result<(), VaultError> {
-        self.entry()?
-            .set_password(value.expose())
-            .map_err(|e| map_error("store", e))
+        self.access(|entry| {
+            entry
+                .set_password(value.expose())
+                .map_err(|e| map_error("store", e))
+        })
     }
 
     pub(crate) fn read(self) -> Result<Option<Secret>, VaultError> {
-        match self.entry()?.get_password() {
+        self.access(|entry| match entry.get_password() {
             Ok(value) => Ok(Some(Secret::new(value))),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(map_error("read", e)),
-        }
+        })
     }
 
     pub(crate) fn delete(self) -> Result<(), VaultError> {
-        match self.entry()?.delete_credential() {
+        #[cfg(all(target_os = "macos", not(test)))]
+        if app_data_slug() == "com.aiterm.app" {
+            let (service, user) = self.address(app_data_slug())?;
+            return migration::delete(&service, &user);
+        }
+        self.access(|entry| match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(map_error("delete", e)),
-        }
+        })
     }
 
     #[cfg(test)]
     pub(crate) fn fail_next(self, error: keyring::Error) {
-        self.entry().unwrap().fail_next(error);
+        self.access(|entry| {
+            entry.fail_next(error);
+            Ok(())
+        })
+        .unwrap();
     }
 }
 
 /// Query initialization only. Probing with a write could cause an ACL prompt.
 pub fn available() -> bool {
+    #[cfg(all(target_os = "macos", not(test)))]
+    if app_data_slug() == "com.aiterm.app" {
+        return *mac::PROVISIONED;
+    }
     Entry::store_status().is_ok()
 }
 
@@ -163,7 +191,7 @@ mod fake {
 
     type Address = (String, String);
     static ITEMS: LazyLock<Mutex<HashMap<Address, Secret>>> = LazyLock::new(Default::default);
-    static FAILURES: LazyLock<Mutex<HashMap<Address, keyring::Error>>> =
+    static FAILURES: LazyLock<Mutex<HashMap<Address, (usize, keyring::Error)>>> =
         LazyLock::new(Default::default);
 
     // Mirror the native operations so tests exercise the same addressing,
@@ -177,10 +205,20 @@ mod fake {
             Ok(())
         }
         pub(super) fn fail_next(&self, error: keyring::Error) {
-            FAILURES.lock().insert(self.0.clone(), error);
+            self.fail_after(0, error);
+        }
+        pub(super) fn fail_after(&self, count: usize, error: keyring::Error) {
+            FAILURES.lock().insert(self.0.clone(), (count, error));
         }
         fn check_access(&self) -> Result<(), keyring::Error> {
-            FAILURES.lock().remove(&self.0).map_or(Ok(()), Err)
+            let mut failures = FAILURES.lock();
+            if let Some((count, _)) = failures.get_mut(&self.0) {
+                if *count == 0 {
+                    return Err(failures.remove(&self.0).unwrap().1);
+                }
+                *count -= 1;
+            }
+            Ok(())
         }
         pub(super) fn set_password(&self, value: &str) -> Result<(), keyring::Error> {
             self.check_access()?;

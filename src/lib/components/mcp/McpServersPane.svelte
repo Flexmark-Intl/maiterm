@@ -10,6 +10,7 @@
   import { onMount } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
   import Button from '$lib/components/ui/Button.svelte';
+  import KeychainMoves from '$lib/components/KeychainMoves.svelte';
   import StatusDot from '$lib/components/ui/StatusDot.svelte';
   import Tooltip from '$lib/components/Tooltip.svelte';
   import * as commands from '$lib/tauri/commands';
@@ -209,6 +210,7 @@
 
 <div class="pane">
   <h3>MCP servers</h3>
+  <KeychainMoves accounts={false} onmoved={load} />
   <p class="hint">
     Sign in to an MCP server once in maiTerm and every agent can use it: Claude and Codex here, and
     Claude on your ssh hosts. On a shared host, your agents use your sign-in. maiTerm holds it and

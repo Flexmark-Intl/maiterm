@@ -1,6 +1,8 @@
 """Inspect a signed maiTerm bundle without opening any Keychain items."""
 
 import datetime
+import json
+import os
 import pathlib
 import plistlib
 import subprocess
@@ -92,9 +94,23 @@ def self_test():
     print("Synthetic signing checks passed")
 
 
+def bundle_config():
+    # Keep the profile outside the repo. Never pass the profile contents to the CLI.
+    default = pathlib.Path.home() / "Library/Developer/maiTerm/maiTerm_Developer_ID.provisionprofile"
+    path = pathlib.Path(os.environ.get("MAITERM_MAC_PROFILE") or default).expanduser().resolve()
+    if not path.is_file():
+        sys.exit(f"Missing Developer ID profile at {path}. Set MAITERM_MAC_PROFILE.")
+    print(json.dumps({"bundle": {"macOS": {
+        "entitlements": "Keychain.entitlements",
+        "files": {"embedded.provisionprofile": str(path)},
+    }}}))
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--self-test"] and __debug__:
         self_test()
+    elif sys.argv[1:] == ["--bundle-config"]:
+        bundle_config()
     elif len(sys.argv) == 2 and sys.argv[1].endswith(".app"):
         try:
             issues = audit(pathlib.Path(sys.argv[1]).resolve())
@@ -104,4 +120,4 @@ if __name__ == "__main__":
             sys.exit("\n".join(issues))
         print(f"Expected private group {GROUP}. Verify access in an authorized test login.")
     else:
-        sys.exit("usage: check-macos-keychain.py path/to/maiTerm.app | --self-test")
+        sys.exit("usage: check-macos-keychain.py path/to/maiTerm.app | --self-test | --bundle-config")

@@ -1106,6 +1106,10 @@ pub fn run() {
             commands::accounts::mint_account_token,
             commands::accounts::forget_account_token,
             commands::accounts::has_account_token,
+            #[cfg(all(target_os = "macos", not(test)))]
+            credentials::moves::list_keychain_moves,
+            #[cfg(all(target_os = "macos", not(test)))]
+            credentials::moves::move_keychain_item,
             commands::accounts::verify_account_local_token,
             commands::accounts::get_account_auth_failures,
             commands::accounts::submit_account_code,

@@ -1,14 +1,54 @@
 # macOS Data Protection Keychain verification
 
-**2026-12-13 · Flexmark signing, restart and upgrade verified with 11 synthetic items.**
-The installed maiTerm 3.25.0 passed strict signature verification for Flexmark
+## Moving credentials on macOS
+
+The first provisioned build stores new MCP credentials and managed setup
+tokens in the Data Protection Keychain. Each record has its own device-only
+item in the app's private group. Development profiles still use the login
+Keychain. Windows, Linux and runtime-owned login stores are unchanged.
+
+In **Preferences → MCP servers** or **Preferences → Accounts**, choose **Move**
+beside a saved credential. macOS can request permission for that item. You can
+stop between items. Until moved, the affected credential is unavailable.
+Move a manual OAuth client secret first if its server also has a sign-in token.
+On denial, unlock the Mac if necessary and retry from the same pane.
+
+At startup, maiTerm checks login item attributes without asking for the
+password data. While a login item exists, ordinary reads and writes for that
+address are blocked. A move reads the selected item, compares the protected
+copy byte for byte and removes the login item only after verification. If the
+app exits before removal, repeat the move. A matching copy can be reused.
+Forgetting an item removes any protected copy first.
+
+An older build needs a new sign-in or key for a moved item. If a downgrade
+leaves different values in both stores, maiTerm refuses to select a winner.
+Remove the saved credential and sign in again or enter a fresh key. Keep the
+original recovery information available before doing this. A move does not
+revoke credentials with their providers.
+
+## Packaging
+
+Keep the Developer ID profile outside the repo. Use
+`~/Library/Developer/maiTerm/maiTerm_Developer_ID.provisionprofile` or set
+`MAITERM_MAC_PROFILE` to its absolute path. Run `scripts/build-local.sh` for
+the local app or `npm run tauri:build` for a release. Both supply
+`Keychain.entitlements` and embed the profile before signing. A bare
+`npx tauri build` omits this configuration. The installation script checks
+the bundle before quitting maiTerm. If provisioning fails at runtime,
+production credential access stops without falling back to login items.
+
+The local release bundle passed strict signature, entitlement and profile
+checks on 2026-12-13. This build did not install or launch the app. The
+runtime checks below used disposable signed executables and synthetic data.
+
+## Original signing check
+
+On 2026-12-13 the installed maiTerm 3.25.0 passed strict signature verification for Flexmark
 International LLC (`DZW3HRLJUU`) and `com.aiterm.app`. It had no embedded profile
 or signed application identifier. The six Flexmark profiles found in the local
 profile directories covered mobile platforms only. Flexmark now has the
 explicit App ID `com.aiterm.app` and a **maiTerm Developer ID** macOS profile
 expiring 2044-12-08. Its certificate matches the installed app's signing leaf.
-The profile stays outside the repository. Production still uses the existing
-backend. Verify the Rust adapter and the packaged app before switching.
 
 Apple's [TN3137](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains)
 explains why the protected store follows the macOS login and the app's
@@ -55,6 +95,20 @@ while the console still reported locked stopped before cleanup. Once the
 console reported unlocked, build B read all 11 values again, deleted each
 verified synthetic item and confirmed that every lookup returned
 `errSecItemNotFound`.
+
+The signed Rust example created 11 new synthetic records. Swift build B
+verified their data and protection attributes before and after Rust rotated
+each value and restored it. Rust verified all 11 on restart, deleted them
+and checked absence. A separate signed test using the migration module moved
+one synthetic login item, checked ordinary access was blocked before the move,
+verified the new item and confirmed removal from both stores. The fake-store
+suite covers refused access, interruptions, conflicting copies and deletion.
+
+To repeat the Rust test, run `cargo build --offline --example keychain_probe`
+in `src-tauri`. Use `target/debug/examples/keychain_probe` as the executable of
+a third disposable bundle and sign it as below. With a fresh confirmed UUID,
+run Rust `seed`, Swift `verify`, Rust `rotate`, Rust `verify`, Swift `verify`
+and Rust `clean`. Keep the UUID until cleanup succeeds.
 
 ```sh
 python3 scripts/check-macos-keychain.py --self-test

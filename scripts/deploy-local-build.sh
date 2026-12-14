@@ -79,6 +79,9 @@ if [[ "$DETACHED" != "1" ]]; then
     echo "ERROR: no valid maiTerm build at: $SRC" >&2
     exit 1
   fi
+  # Check before detaching or quitting. A valid signature alone doesn't
+  # guarantee that this build can access the protected credentials.
+  python3 "$REPO/scripts/check-macos-keychain.py" "$SRC"
 
   # Refuse a bundle that predates the code. "Deploy" always means "ship what's in
   # the tree now" — nobody deploys to reinstall what's already installed. The
@@ -105,7 +108,7 @@ if [[ "$DETACHED" != "1" ]]; then
         # -n, not `| head` — under `set -e -o pipefail` head closing the pipe
         # SIGPIPEs git and aborts the script with 141 before we reach `exit 1`.
         git -C "$REPO" log -n 10 --format='    %h %s' --since="@$BUILD_TS" -- "${BUILD_INPUTS[@]}"
-        echo "  fix:  npm run tauri build   (deliberate stale deploy: ALLOW_STALE=1)"
+        echo "  fix:  scripts/build-local.sh   (deliberate stale deploy: ALLOW_STALE=1)"
       } >&2
       exit 1
     fi
@@ -125,7 +128,7 @@ if [[ "$DETACHED" != "1" ]]; then
       {
         echo "ERROR: edited sources are newer than this build — rebuild before deploying."
         printf '%s' "$STALE_SRC"
-        echo "  fix:  npm run tauri build   (deliberate stale deploy: ALLOW_STALE=1)"
+        echo "  fix:  scripts/build-local.sh   (deliberate stale deploy: ALLOW_STALE=1)"
       } >&2
       exit 1
     fi

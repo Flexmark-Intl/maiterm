@@ -44,6 +44,10 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DMG_DIR="$ROOT_DIR/src-tauri/target/release/bundle/dmg"
 
 cd "$ROOT_DIR"
+if [[ "$(uname -s)" != Darwin ]]; then
+  exec npm run tauri build -- ${@+"$@"}
+fi
+keychain=$(python3 scripts/check-macos-keychain.py --bundle-config) || exit 1
 
 # A run that dies inside bundle_dmg.sh can leave the interstitial image still attached and a
 # rw.*.dmg scratch file behind. Both make the NEXT attempt fail for an unrelated reason (a
@@ -103,11 +107,12 @@ while (( attempt <= MAX_ATTEMPTS )); do
 
   # `${@+"$@"}` not `"$@"`: macOS ships bash 3.2, where an empty "$@" under `set -u` is an
   # unbound variable.
-  npm run tauri build -- ${@+"$@"} 2>&1 | tee "$log"
+  npm run tauri build -- ${@+"$@"} --config "$keychain" 2>&1 | tee "$log"
   status=${PIPESTATUS[0]}
 
   if (( status == 0 )); then
     rm -f "$log"
+    python3 scripts/check-macos-keychain.py "$DMG_DIR/../macos/maiTerm.app" || exit 1
     (( attempt > 1 )) && echo "=== build OK on attempt $attempt ==="
     notarize_dmg || exit 1
     exit 0

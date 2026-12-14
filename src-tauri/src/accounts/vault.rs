@@ -53,6 +53,13 @@ enum CachedToken {
 static CACHE: LazyLock<Mutex<HashMap<String, CachedToken>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+#[cfg(all(target_os = "macos", not(test)))]
+pub(crate) fn after_keychain_move(account_id: &str) {
+    // The migration lock is released before acquiring CACHE. Cold readers
+    // take these locks in the opposite order.
+    CACHE.lock().remove(account_id);
+}
+
 impl Secret {
     /// Cheap sanity check on a freshly minted token, so a mint that actually captured an error
     /// message or a truncated line fails at the vault rather than six weeks later on a remote

@@ -2214,17 +2214,20 @@ pub async fn mint_account_token(
 /// with no metadata pointing at it. A UI keyed on the metadata then shows "not set up" and hides
 /// the only control that could remove it. Keyed on this, the token is visible because it exists.
 ///
-/// Errors are reported as "no token": a keychain that cannot be read is a reason to show the
-/// recovery affordance, not to hide it.
+/// Preserve protected Keychain access errors for the pane's recovery path.
+/// Keep the existing presence check on the other backends.
 #[tauri::command]
 pub async fn has_account_token(account_id: String) -> Result<bool, String> {
-    Ok(
-        tauri::async_runtime::spawn_blocking(move || accounts::vault::read(&account_id))
-            .await
-            .map_err(|e| format!("vault task failed: {e}"))?
-            .map(|t| t.is_some())
-            .unwrap_or(false),
-    )
+    let result = tauri::async_runtime::spawn_blocking(move || accounts::vault::read(&account_id))
+        .await
+        .map_err(|_| "vault task failed".to_string())?
+        .map(|t| t.is_some())
+        .map_err(|e| e.to_string());
+    if cfg!(target_os = "macos") && crate::state::persistence::app_data_slug() == "com.aiterm.app" {
+        result
+    } else {
+        Ok(result.unwrap_or(false))
+    }
 }
 
 /// Forget an account's remote token.

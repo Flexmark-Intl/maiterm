@@ -56,6 +56,7 @@ name = "aiterm"
 version = "3.25.0"
 dependencies = [
  "alacritty_terminal",
+ "apple-native-keyring-store",
  "axum",
  "axum-server",
  "base64 0.22.1",
@@ -81,6 +82,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "rustls",
+ "security-framework",
  "semver",
  "serde",
  "serde_json",

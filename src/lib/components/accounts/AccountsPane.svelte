@@ -1,4 +1,5 @@
 <script lang="ts">
+  import KeychainMoves from '$lib/components/KeychainMoves.svelte';
   /** The Accounts preferences pane (docs/login.md §10).
    *
    *  Four states, not two: setup is a separate artifact from the toggle, so turning the feature
@@ -1011,6 +1012,7 @@
 
 <div class="pane">
   <h3>Accounts</h3>
+  <KeychainMoves accounts onmoved={refreshTokenPresence} />
   <p class="hint">
     Hold more than one agent login and choose which one new tabs start under. Off by default — maiTerm
     does not touch your sign-in unless you turn this on.

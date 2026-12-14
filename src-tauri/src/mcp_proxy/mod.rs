@@ -403,6 +403,14 @@ fn forget_cached_cred(id: &str) {
     }
 }
 
+#[cfg(all(target_os = "macos", not(test)))]
+pub(crate) fn after_keychain_move(id: &str) {
+    if get(id).is_some_and(|s| s.enabled) {
+        set_calls_refused(id, false);
+        start_watcher(id);
+    }
+}
+
 /// What a refused or missing credential means for this server, in the status's words.
 fn needs_sign_in(server: &ProxyServer, why: &str) -> Status {
     Status::new("needs_sign_in", match server.auth.as_str() {
