@@ -210,7 +210,10 @@
     // fields aren't silently turned into curly quotes that break code search.
     const cleanupSmartQuotes = installGlobalSmartQuoteFix();
 
-    // Load preferences and clean up stale default triggers
+    const appWindow = getCurrentWindow();
+    const auxiliary = appWindow.label === 'preferences' || appWindow.label === 'help';
+
+    // This root layout also runs in Preferences. Load, seed and listen just once per window.
     preferencesStore.load().then(() => {
       const seeded = seedDefaultTriggers(preferencesStore.triggers, preferencesStore.hiddenDefaultTriggers);
       if (seeded) preferencesStore.setTriggers(seeded);
@@ -219,8 +222,8 @@
       const prunedHidden = pruneHiddenDefaultTriggers(preferencesStore.hiddenDefaultTriggers);
       if (prunedHidden) preferencesStore.setHiddenDefaultTriggers(prunedHidden);
 
-      // Auto-check for updates on startup (silent — only shows toast if update found)
-      if (preferencesStore.autoCheckUpdates) {
+      // Opening a settings or help window isn't an app launch. Keep updater sync below.
+      if (!auxiliary && preferencesStore.autoCheckUpdates) {
         updaterStore.checkForUpdates(true).catch(() => {});
       }
     }).catch((e: unknown) => logError(`Failed to load preferences: ${e}`));
@@ -237,10 +240,8 @@
     updaterStore.initSync().then(stop => { stopUpdaterSync = stop; })
       .catch((e: unknown) => logError(`Updater sync failed to start: ${e}`));
 
-    const appWindow = getCurrentWindow();
-
     // Non-terminal windows (e.g. preferences) skip terminal lifecycle and shortcuts
-    if (appWindow.label === 'preferences' || appWindow.label === 'help') {
+    if (auxiliary) {
       return () => {
         window.removeEventListener('error', onWindowError);
         window.removeEventListener('unhandledrejection', onUnhandledRejection);

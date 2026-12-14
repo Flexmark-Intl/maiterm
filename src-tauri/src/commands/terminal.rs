@@ -305,22 +305,29 @@ pub fn kill_terminal(state: State<'_, Arc<AppState>>, pty_id: String) -> Result<
     pty::kill_pty(&*state, &pty_id)
 }
 
+/// Both where.exe and Git Bash discovery can hit offline network folders on PATH.
+/// Keep the WebView2 message loop free even if Preferences opens directly on Terminal.
 #[tauri::command]
-pub fn detect_windows_shells() -> Vec<ShellInfo> {
+pub async fn detect_windows_shells() -> Result<Vec<ShellInfo>, String> {
     #[cfg(windows)]
     {
-        detect_windows_shells_impl()
+        tauri::async_runtime::spawn_blocking(detect_windows_shells_impl)
+            .await
+            .map_err(|e| e.to_string())
     }
     #[cfg(not(windows))]
     {
-        vec![]
+        Ok(vec![])
     }
 }
 
 #[cfg(windows)]
 fn detect_windows_shells_impl() -> Vec<ShellInfo> {
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
 
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let locate = |name: &str| Command::new("where").creation_flags(CREATE_NO_WINDOW).arg(name).output();
     let mut shells = Vec::new();
 
     // cmd.exe — always available
@@ -339,7 +346,7 @@ fn detect_windows_shells_impl() -> Vec<ShellInfo> {
     });
 
     // pwsh.exe — PowerShell 7+ (optional install)
-    if let Ok(output) = Command::new("where").arg("pwsh").output() {
+    if let Ok(output) = locate("pwsh") {
         if output.status.success() {
             let path = String::from_utf8_lossy(&output.stdout)
                 .lines()
@@ -365,7 +372,7 @@ fn detect_windows_shells_impl() -> Vec<ShellInfo> {
     }
 
     // WSL
-    if let Ok(output) = Command::new("where").arg("wsl").output() {
+    if let Ok(output) = locate("wsl") {
         if output.status.success() {
             let path = String::from_utf8_lossy(&output.stdout)
                 .lines()

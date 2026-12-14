@@ -2413,7 +2413,13 @@ fn system_sound_dirs() -> Vec<PathBuf> {
 }
 
 #[tauri::command]
-pub fn list_system_sounds() -> Vec<String> {
+pub async fn list_system_sounds() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(system_sound_names)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn system_sound_names() -> Vec<String> {
     let mut names = Vec::new();
     for dir in system_sound_dirs() {
         if let Ok(entries) = std::fs::read_dir(&dir) {

@@ -7,7 +7,8 @@
   import ResizableTextarea from '$lib/components/ResizableTextarea.svelte';
   import Tooltip from '$lib/components/Tooltip.svelte';
   import Icon from '$lib/components/Icon.svelte';
-  import { modLabel, altLabel, isModKey, isMac } from '$lib/utils/platform';
+  import { modLabel, altLabel, isModKey, isMac, isWindows } from '$lib/utils/platform';
+  import { sectionLoader } from './sectionLoader';
   import { getAllWorkspaces, getAllTabs, listSystemSounds, playSystemSound, detectWindowsShells, openClaudeSetup, exportState, importState, pickBackupDirectory, backupFilename, previewImport, checkFullDiskAccess, openFullDiskAccessSettings, mailinkCreatePairing, mailinkListDevices, mailinkRemoveDevice, commsTestConnection, deshittifyStatus, deshittifySetRule, deshittifySetRules } from '$lib/tauri/commands';
   import type { ImportPreview, DeshittifyStatus } from '$lib/tauri/commands';
   import qrcode from 'qrcode-generator';
@@ -18,7 +19,7 @@
 
   import { error as logError, info as logInfo } from '@tauri-apps/plugin-log';
   import type { ShellInfo, MailinkDevice, MailinkPairingPayload } from '$lib/tauri/types';
-  import { tick, onMount } from 'svelte';
+  import { tick } from 'svelte';
   import { slide } from 'svelte/transition';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { getVersion } from '@tauri-apps/api/app';
@@ -58,26 +59,8 @@
   let systemSounds = $state<string[]>([]);
   // Available Windows shells (empty on non-Windows)
   let windowsShells = $state<ShellInfo[]>([]);
-  onMount(async () => {
-    try {
-      const pairs = await getAllWorkspaces();
-      allWorkspaces = pairs.map(([id, name]) => ({ id, name }));
-      const tabRows = await getAllTabs();
-      allTabs = tabRows.map(([id, name, workspaceId, workspaceName, isActive]) => ({ id, name, workspaceId, workspaceName, isActive }));
-    } catch { /* preferences may open before main window */ }
-
-    try {
-      systemSounds = await listSystemSounds();
-    } catch { /* sound listing may fail on some platforms */ }
-
-    try {
-      windowsShells = await detectWindowsShells();
-    } catch { /* shell detection may fail */ }
-
-    // Wait for preferences to finish loading before seeding defaults
-    await preferencesStore.ready;
-    seedDefaultTriggers();
-  });
+  let appVersion = $state('');
+  let fdaGranted = $state<boolean | null>(null);
 
   function seedDefaultTriggers() {
     const result = seedDefaults(
@@ -94,6 +77,25 @@
     saved && sectionIds.includes(saved as SectionId) ? saved as SectionId : 'appearance'
   );
   $effect(() => { localStorage.setItem('prefs-section', activeSection); });
+
+  // The saved section can be the first one shown. Start only its optional lookups,
+  // without making navigation or the root layout's preferences load wait on them.
+  const loadSection = sectionLoader({
+    terminal: async () => {
+      if (isWindows()) windowsShells = await detectWindowsShells();
+    },
+    notifications: async () => { systemSounds = await listSystemSounds(); },
+    triggers: async () => {
+      const [pairs, tabRows] = await Promise.all([getAllWorkspaces(), getAllTabs()]);
+      allWorkspaces = pairs.map(([id, name]) => ({ id, name }));
+      allTabs = tabRows.map(([id, name, workspaceId, workspaceName, isActive]) => ({ id, name, workspaceId, workspaceName, isActive }));
+    },
+    updates: async () => { appVersion = await getVersion(); },
+    permissions: async () => {
+      if (isMac()) fdaGranted = await checkFullDiskAccess();
+    },
+  });
+  $effect(() => { void loadSection(activeSection); });
 
   // ─── Comms integration (Mattermost) test-connection state ──────────────────
   let commsTestStatus = $state('');
@@ -482,14 +484,6 @@
     { id: 'updates' as const, label: 'Updates' },
     ...isMac() ? [{ id: 'permissions' as const, label: 'Permissions' }] : [],
   ];
-
-  let appVersion = $state('');
-  getVersion().then(v => { appVersion = v; });
-
-  let fdaGranted = $state<boolean | null>(null);
-  if (isMac()) {
-    checkFullDiskAccess().then(v => { fdaGranted = v; });
-  }
 
   let backupStatus = $state<string | null>(null);
   let importPreview = $state<ImportPreview | null>(null);
@@ -932,7 +926,7 @@
           </select>
         </div>
 
-        {#if windowsShells.length > 0}
+        {#if isWindows()}
           <h3 class="section-heading" style="margin-top: 20px;">Default Shell</h3>
           <p class="section-desc">
             Shell used when opening new terminal tabs. Changes apply to new terminals only.
@@ -941,10 +935,15 @@
             <label for="windows-shell">Shell</label>
             <select
               id="windows-shell"
+              disabled={windowsShells.length === 0}
               value={preferencesStore.windowsShell}
               onchange={(e) => preferencesStore.setWindowsShell(e.currentTarget.value)}
             >
-              <option value="auto">Automatic (Git Bash when installed)</option>
+              {#if windowsShells.length === 0}
+                <option value={preferencesStore.windowsShell}>…</option>
+              {:else}
+                <option value="auto">Automatic (Git Bash when installed)</option>
+              {/if}
               {#each windowsShells as shell}
                 <option value={shell.id}>{shell.name}</option>
               {/each}
@@ -1518,6 +1517,9 @@
               >
                 <option value="none">None</option>
                 <option value="default">Default (Built-in)</option>
+                {#if !['none', 'default'].includes(preferencesStore.notificationSound) && !systemSounds.includes(preferencesStore.notificationSound)}
+                  <option value={preferencesStore.notificationSound}>{preferencesStore.notificationSound}</option>
+                {/if}
                 {#each systemSounds as sound}
                   <option value={sound}>{sound}</option>
                 {/each}
