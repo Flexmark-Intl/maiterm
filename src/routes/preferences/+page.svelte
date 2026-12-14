@@ -283,22 +283,25 @@
     }
     try {
       await mailinkRenameDevice(id, name);
-      renamingId = null;
+      // Another row's Rename may have opened meanwhile: close only the one this saved.
+      if (renamingId === id) renamingId = null;
       await loadMailinkDevices();
     } catch (e) {
-      renameError = `${e}`;
+      if (renamingId === id) renameError = `${e}`;
       logError(`[maiLink] rename device failed: ${e}`);
     }
   }
 
   function onRenameKeydown(e: KeyboardEvent) {
-    // Kept here: Escape must cancel the rename, not reach the window.
-    e.stopPropagation();
+    // Only Enter and Escape are the field's: Escape must cancel the rename rather than reach
+    // the window, and every other key (Cmd+W included) still does.
     if (e.key === 'Enter') {
       e.preventDefault();
+      e.stopPropagation();
       void saveRename();
     } else if (e.key === 'Escape') {
       e.preventDefault();
+      e.stopPropagation();
       renamingId = null;
     }
   }
