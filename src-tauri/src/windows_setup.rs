@@ -262,32 +262,32 @@ pub fn parse_wsl_list(out: &str) -> Option<u8> {
 }
 
 /// Full searches may overlap across launch, Preferences, setup and watch workers.
-/// Number them before reading PATH, and never hold the lock during a filesystem check.
+/// Order registry snapshots separately from publishing results. A PTY can always
+/// read the last completed result, even during a registry read or a slow PATH walk.
 #[derive(Default)]
 struct GitBashCache {
-    started: u64,
-    completed: u64,
-    path: Option<String>,
+    snapshot_order: parking_lot::Mutex<u64>,
+    completed: parking_lot::Mutex<(u64, Option<String>)>,
 }
 
 fn search_git_bash(
-    cache: &parking_lot::Mutex<GitBashCache>,
+    cache: &GitBashCache,
     snapshot: impl FnOnce() -> Places,
     exists: &dyn Fn(&str) -> bool,
 ) -> (Places, Option<String>) {
-    let ticket = {
-        let mut cache = cache.lock();
-        cache.started += 1;
-        cache.started
+    let (ticket, places) = {
+        let mut order = cache.snapshot_order.lock();
+        *order += 1;
+        (*order, snapshot())
     };
-    let places = snapshot();
     let found = find_git_bash(&places, exists);
-    let mut cache = cache.lock();
-    if ticket > cache.completed {
-        cache.completed = ticket;
-        cache.path.clone_from(&found);
+    let mut completed = cache.completed.lock();
+    if ticket > completed.0 {
+        *completed = (ticket, found.clone());
     }
-    (places, cache.path.clone())
+    // The setup wizard uses this same snapshot to find Claude. Never mix it
+    // with a Git executable (or a miss) from a different worker's PATH.
+    (places, found)
 }
 
 #[cfg(windows)]
@@ -375,8 +375,7 @@ mod platform {
 
     /// The last Git Bash a full search (with the PATH walk) found, so a spawn can use one that
     /// only PATH leads to without walking PATH itself.
-    static SEARCHED: std::sync::LazyLock<parking_lot::Mutex<GitBashCache>> =
-        std::sync::LazyLock::new(Default::default);
+    static SEARCHED: std::sync::LazyLock<GitBashCache> = std::sync::LazyLock::new(Default::default);
 
     /// The full search, PATH walk included: for the wizard's probe and Preferences' shell list,
     /// never a spawn.
@@ -389,7 +388,7 @@ mod platform {
     /// network folder, and this runs for every new tab.
     pub fn git_bash_for_spawn() -> Option<String> {
         find_git_bash(&known_places(), &exists).or_else(|| {
-            let cached = SEARCHED.lock().path.clone();
+            let cached = SEARCHED.completed.lock().1.clone();
             cached.filter(|p| exists(p))
         })
     }
@@ -587,19 +586,35 @@ mod tests {
 
     #[test]
     fn late_git_search_cannot_erase_a_newer_path_only_install() {
-        let cache = parking_lot::Mutex::new(GitBashCache::default());
+        let cache = GitBashCache::default();
         let exists = fs(&[r"D:\tools\Git\cmd\git.exe", r"D:\tools\Git\bin\bash.exe"]);
         // Finish the second scan while the first is still checking its old PATH.
-        let (_, result) = search_git_bash(&cache, || places(&[r"C:\old"]), &|path| {
+        let (original, result) = search_git_bash(&cache, || places(&[r"C:\old"]), &|path| {
             if path == r"C:\old\git.exe" {
                 search_git_bash(&cache, || places(&[r"D:\tools\Git\cmd"]), &exists);
             }
             false
         });
-        assert_eq!(result.as_deref(), Some(r"D:\tools\Git\bin\bash.exe"));
-        assert_eq!(cache.lock().path, result);
+        assert_eq!(original.path_dirs, [r"C:\old"]);
+        assert!(result.is_none());
+        assert_eq!(cache.completed.lock().1.as_deref(), Some(r"D:\tools\Git\bin\bash.exe"));
         search_git_bash(&cache, || places(&[]), &exists);
-        assert!(cache.lock().path.is_none());
+        assert!(cache.completed.lock().1.is_none());
+    }
+
+    #[test]
+    fn path_snapshots_are_ordered_without_blocking_cached_lookups() {
+        let cache = GitBashCache::default();
+        let snapshot = || {
+            assert!(cache.snapshot_order.try_lock().is_none());
+            assert!(cache.completed.try_lock().is_some());
+            places(&[r"D:\Git\cmd"])
+        };
+        search_git_bash(&cache, snapshot, &|_| {
+            assert!(cache.snapshot_order.try_lock().is_some());
+            assert!(cache.completed.try_lock().is_some());
+            false
+        });
     }
 
     #[test]
