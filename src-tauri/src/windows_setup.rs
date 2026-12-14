@@ -290,6 +290,13 @@ fn search_git_bash(
     (places, found)
 }
 
+/// Preferences and watches only need an executable. A newer completed search
+/// takes precedence, but its file may have disappeared during the older scan.
+fn latest_git_bash(cache: &GitBashCache, exists: &dyn Fn(&str) -> bool) -> Option<String> {
+    let cached = cache.completed.lock().1.clone();
+    cached.filter(|path| exists(path))
+}
+
 #[cfg(windows)]
 mod platform {
     use super::*;
@@ -380,17 +387,15 @@ mod platform {
     /// The full search, PATH walk included: for the wizard's probe and Preferences' shell list,
     /// never a spawn.
     pub fn git_bash() -> Option<String> {
-        search_git_bash(&SEARCHED, places, &exists).1
+        search_git_bash(&SEARCHED, places, &exists);
+        latest_git_bash(&SEARCHED, &exists)
     }
 
     /// For a spawn: the known folders, then what the last full
     /// search found. No PATH walk — a file check per PATH folder can stall on an unreachable
     /// network folder, and this runs for every new tab.
     pub fn git_bash_for_spawn() -> Option<String> {
-        find_git_bash(&known_places(), &exists).or_else(|| {
-            let cached = SEARCHED.completed.lock().1.clone();
-            cached.filter(|p| exists(p))
-        })
+        find_git_bash(&known_places(), &exists).or_else(|| latest_git_bash(&SEARCHED, &exists))
     }
 
     /// Run a console program without a window, giving up (and killing it) after `limit`.
@@ -597,9 +602,10 @@ mod tests {
         });
         assert_eq!(original.path_dirs, [r"C:\old"]);
         assert!(result.is_none());
-        assert_eq!(cache.completed.lock().1.as_deref(), Some(r"D:\tools\Git\bin\bash.exe"));
+        assert_eq!(latest_git_bash(&cache, &exists).as_deref(), Some(r"D:\tools\Git\bin\bash.exe"));
+        assert!(latest_git_bash(&cache, &|_| false).is_none());
         search_git_bash(&cache, || places(&[]), &exists);
-        assert!(cache.completed.lock().1.is_none());
+        assert!(latest_git_bash(&cache, &exists).is_none());
     }
 
     #[test]
