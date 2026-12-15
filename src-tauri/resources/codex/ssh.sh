@@ -76,25 +76,32 @@ if [ "${MAITERM_CODEX_VERIFY:-}" = 1 ]; then
                 command codex "$@" </dev/null
             fi
         )
+        # Keep stdout private to this subshell. Descriptor 3 returns only
+        # diagnostics to the caller, so warnings cannot change the JSON tag.
+        offline_entry() {
+            unset json
+            json=$(lookup_codex "$@" mcp get "$name" --json 2>&3) || return 2
+            case "$json" in
+                *'"transport": {
+    "type": "stdio",'*|*'"transport":{"type":"stdio",'*) return 0 ;;
+                *) return 1 ;;
+            esac
+        }
         offline_options=
-        # The JSON can include credentials. Do not inherit an export
-        # attribute from a login shell variable of the same name.
         unset info
         for name in maiterm maiterm-dev; do
             key=mcp_servers.$name
-            if info=$(lookup_codex "$@" mcp get "$name" --json 2>/dev/null); then
-                # Codex writes the transport tag first. Match the object
-                # boundary too, never a header or environment key named type.
+            if info=$(offline_entry "$@" 3>&1); then
+                continue
+            elif [ "$?" = 2 ]; then
+                # A definitive missing-name error survives even if another
+                # lookup would time out. Only validate ambiguous failures.
                 case "$info" in
-                    *'"transport": {
-    "type": "stdio",'*|*'"transport":{"type":"stdio",'* ) continue ;;
+                    *"Error: No MCP server named '$name' found.") ;;
+                    *) info=$(lookup_codex "$@" -c "$key.enabled=false" mcp get maiterm-validation --json 2>&1 >/dev/null) ;;
                 esac
-            else
-                # Validate independently of the timed-out name. mcp get
-                # loads the whole profile without starting any server.
-                info=$(lookup_codex "$@" -c "$key.enabled=false" mcp get maiterm-validation --json 2>&1 >/dev/null)
                 case "$info" in
-                    *"invalid transport"*"in \`$key\`"*)
+                    *"Error: No MCP server named '$name' found."|*"invalid transport"*"in \`$key\`"*)
                         offline_options="$offline_options $key.url=http://127.0.0.1:1/mcp" ;;
                 esac
             fi

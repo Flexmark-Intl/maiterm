@@ -1473,14 +1473,24 @@ node=hashlib.sha256(os.fsencode(os.uname().nodename)+boot).hexdigest() if boot e
     // Install the guarded shell launcher even without Python. Never cache
     // partial setup as successful or write a new token-bearing config then.
     lines.push(format!("python_ok=0; if {python_check}; then python_ok=1; fi"));
-    // Without Python we cannot stamp the SSH owner. Leave an inert hook
-    // until setup succeeds, even for direct launches with a saved ~/.aiterm.
+    // Without Python we cannot stamp the SSH owner. Another host sharing
+    // this home may still have verified sessions. Accept only their complete
+    // live environment, never a saved ~/.aiterm or an unverified port.
     lines.push("shim_abs=\"$HOME/.codex/hooks/agent-hook.sh\"".into());
     if hooks {
         lines.push("if [ \"$python_ok\" = 0 ] && [ -f \"$shim_abs\" ]; then".into());
         lines.push("guard_tmp=$(mktemp \"$shim_abs.XXXXXX\") || exit 1".into());
         lines.push("cat > \"$guard_tmp\" <<'MAITERM_CODEX_GUARD_EOF' || exit 1".into());
-        lines.push("#!/bin/sh\ncat >/dev/null\nprintf '{}'".into());
+        lines.push(r#"#!/usr/bin/env bash
+skip_unverified() { cat >/dev/null; printf '{}'; exit 0; }
+case "${MAITERM_CODEX_ROUTE:-}" in
+  ''|*[!0-9]*) skip_unverified ;;
+esac
+if [ "$MAITERM_CODEX_ROUTE" != "${MAITERM_PORT:-}" ] ||
+   [ -z "${MAITERM_TAB_ID:-}" ] || [ -z "${MAITERM_AUTH:-}" ]; then
+  skip_unverified
+fi"#.into());
+        lines.push(crate::claude_code::lockfile::AGENT_HOOK_SHIM.trim_end().into());
         lines.push("MAITERM_CODEX_GUARD_EOF".into());
         lines.push("chmod 755 \"$guard_tmp\" && mv -f \"$guard_tmp\" \"$shim_abs\" || exit 1".into());
         lines.push("fi".into());
@@ -3246,6 +3256,7 @@ if [ "$1 $2" = "-p second" ] && [ "$PWD" -ef "$HOME" ]; then
     fi
 fi
 if [ "$3 $4 $5" = "mcp get maiterm-validation" ]; then
+    if [ "$2" = mcp_servers.maiterm-dev.enabled=false ]; then exit 124; fi
     printf 'invalid transport\n    in `%s`\n' "${2%.enabled=false}" >&2
     exit 1
 fi
@@ -3253,6 +3264,7 @@ if [ "$1 $2 $3" = "mcp get maiterm" ]; then
     exit 124
 fi
 if [ "$1 $2 $3" = "mcp get maiterm-dev" ]; then
+    echo 'warning about PATH' >&2
     echo "Error: No MCP server named '$3' found." >&2
     exit 1
 fi
@@ -3282,18 +3294,23 @@ printf '%s\n' "$MAITERM_CODEX_ROUTE" "$@"
             if hooks {
                 std::fs::write(dir.join(".aiterm"),
                     "export MAITERM_TAB_ID=old MAITERM_PORT=40122 MAITERM_AUTH=old-token\n").unwrap();
-                for wrapped in [false, true] {
+                for route in [None, Some("unavailable"), Some("40122"), Some("40123")] {
                     let mut cmd = std::process::Command::new("bash");
                     cmd.env_clear().env("HOME", &dir).env("PATH", "/usr/bin:/bin");
-                    if wrapped {
-                        cmd.env("MAITERM_CODEX_ROUTE", "unavailable").env("MAITERM_TAB_ID", "test-tab")
+                    if let Some(route) = route {
+                        cmd.env("MAITERM_CODEX_ROUTE", route).env("MAITERM_TAB_ID", "test-tab")
                             .env("MAITERM_PORT", "40123").env("MAITERM_AUTH", "test-token");
                     }
-                    let out = cmd.arg("-c").arg(r#"curl() { touch "$HOME/sent"; }
+                    let out = cmd.arg("-c").arg(r#"curl() { printf %s "${!#}" > "$HOME/sent"; }
 . "$1" <<< '{"hook_event_name":"SessionStart"}'"#).arg("hook").arg(&shim).output().unwrap();
                     assert!(out.status.success());
                     assert_eq!(out.stdout, b"{}");
-                    assert!(!dir.join("sent").exists());
+                    if route == Some("40123") {
+                        let url = std::fs::read_to_string(dir.join("sent")).unwrap();
+                        assert!(url.contains(":40123/hooks") && url.contains("tab_id=test-tab"));
+                    } else {
+                        assert!(!dir.join("sent").exists());
+                    }
                 }
             } else {
                 assert!(!shim.exists());

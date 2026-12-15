@@ -243,7 +243,10 @@ the hook drain stdin and skip delivery in that state, even with a saved
 `~/.aiterm` environment.
 
 SSH integration requires Python 3.6 or later. Without it, setup replaces
-an existing hook with a no-op until setup succeeds or removes it if hooks are off.
+an existing hook with a guard that requires a complete live environment
+and a matching verified route. This keeps verified sessions on other hosts
+sharing the home working without using saved credentials. Setup removes the
+hook if hooks are off.
 It installs the guarded shell launchers and returns a failure so setup can retry.
 The launcher checks again on the interactive PATH. Without a verifier it
 starts Codex with both maiTerm HTTP servers disabled and skips hook delivery.
