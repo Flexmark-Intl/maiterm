@@ -10,6 +10,9 @@ def deliver():
         return None
     # One deadline covers both proof attempts and the POST. Socket timeouts
     # alone cannot bound a listener that sends a slow stream of bytes.
+    # The hook shell may ignore the alarm or inherit a blocked signal mask.
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
     signal.alarm(HOOK_BUDGETS[event])
     prime = event == "SessionStart"
     query = {"runtime": "codex", "tab_id": os.environ["MAITERM_TAB_ID"]}

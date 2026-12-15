@@ -3311,7 +3311,16 @@ printf '%s\n' "$@"
         // Observe the actual alarm without sleeping or depending on CI load.
         let script = std::fs::read_to_string(&hook).unwrap().replace(
             "import signal\n",
-            "import signal\ndef observe(seconds):\n    print(seconds)\n    raise SystemExit\nsignal.alarm = observe\n",
+            r#"import signal
+signal.signal(signal.SIGALRM, signal.SIG_IGN)
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+def observe(seconds):
+    assert signal.getsignal(signal.SIGALRM) == signal.SIG_DFL
+    assert signal.SIGALRM not in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+    print(seconds)
+    raise SystemExit
+signal.alarm = observe
+"#,
         );
         std::fs::write(&hook, script).unwrap();
         let (_, registered, _) = crate::claude_code::codex::render_codex_remote_artifacts(dev, "dummy");
