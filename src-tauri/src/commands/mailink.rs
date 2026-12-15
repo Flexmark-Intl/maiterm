@@ -114,11 +114,9 @@ pub fn mailink_rename_device(
             .iter_mut()
             .find(|d| d.id == device_id)
             .ok_or("That device is no longer paired.")?;
-        // Saving the name unchanged is closing the field, not choosing a name: keep letting
-        // the phone name itself (a row still reading "maiLink (iOS)" is the one to refresh).
-        // The window decides "unchanged" against the name it SHOWED (Preferences may be older
-        // than a push-register's rename); this is only the second guard.
-        if device.name == name {
+        // Preferences already filters untouched drafts against the name it showed.
+        // A push may have supplied the chosen name meanwhile. Still claim it.
+        if device.name == name && device.name_set_on_desktop {
             return Ok(());
         }
         device.name = name;
