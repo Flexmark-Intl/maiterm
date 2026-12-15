@@ -286,12 +286,19 @@ bearer setting, resume restored the turn and only the verified hook ran.
 The separate SSH installer still replaces saved HTTP tables, which can
 remove user restrictions independently of the launcher's CLI overrides.
 
-**Release hold after review of `aee36367`.** The recovery hook in that
-commit closes the connection that proved ownership and opens another
-one for the event. If a tunnel moves between requests, the new listener
-can receive the credentials. Before deploying, verify that the recovery
-hook uses a single connection, skips delivery if it closes and never
-replays a partially delivered event. The ordinary Bash hook's proxy
+**Recovery hook verification after review of `aee36367`**
+
+The recovery hook now sends the event over the connection that proved
+ownership. It disables automatic reconnects and skips delivery if the
+proof closes the connection. A loopback test checked the client address
+and port for both requests, including after a tunnel move. A closed proof
+connection produced no POST. Losing the response after the server received
+the event produced no retry, even with another valid port available.
+A single deadline covers verification and delivery. The installer derives
+it from each event's registered timeout, reserving one second for startup
+and the reply. Interrupt and SessionEnd get two seconds, other events four.
+A disposable resume on `ews@nova` also verified that the simulated
+SessionStart used the same connection. The ordinary Bash hook's proxy
 settings and the fallback port after partial setup are separate follow-ups.
 
 **Known regression, accepted:** on a remote where the Codex bridge is enabled but the Claude one

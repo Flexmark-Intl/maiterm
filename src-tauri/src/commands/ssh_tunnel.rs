@@ -1493,16 +1493,12 @@ if [ "$MAITERM_CODEX_ROUTE" != "${MAITERM_PORT:-}" ] ||
    [ -z "${MAITERM_TAB_ID:-}" ] || [ -z "${MAITERM_AUTH:-}" ]; then
   skip_unverified
 fi"#.into());
-        lines.push(format!(r#"verified_port=$(python3 -I -c '{bridge}
-signal.alarm(2)
-for candidate in sys.argv[1:]:
-    if identify(candidate):
-        print(int(candidate))
-        break
-' "$MAITERM_PORT" "$bridge_port" </dev/null 2>/dev/null) || skip_unverified
-[ -n "$verified_port" ] || skip_unverified
-MAITERM_PORT=$verified_port"#, bridge = q(bridge)));
-        lines.push(crate::claude_code::lockfile::AGENT_HOOK_SHIM.trim_end().into());
+        let recovery = include_str!("../../resources/codex/recovery.py");
+        let budgets = crate::claude_code::codex::recovery_hook_budgets();
+        let program = q(&format!("{bridge}\nHOOK_BUDGETS = {budgets}\n{recovery}"));
+        lines.push(format!(r#"payload=$(cat)
+reply=$(printf '%s' "$payload" | python3 -I -c '{program}' "$MAITERM_PORT" "$bridge_port" 2>/dev/null) || reply=
+if [ -n "$reply" ]; then printf '%s' "$reply"; else printf '{{}}'; fi"#));
         lines.push("MAITERM_CODEX_GUARD_EOF".into());
         lines.push("chmod 755 \"$guard_tmp\" && mv -f \"$guard_tmp\" \"$shim_abs\" || exit 1".into());
         lines.push("fi".into());
@@ -3196,30 +3192,141 @@ printf '%s\n' "$@"
         for args in [&["exec", "help"][..], &["resume", "--remote=ws://example"], &["mcp", "list"]] {
             assert_eq!(run(dev, "dev-token", args), args.join("\n") + "\n");
         }
-        // The fallback hook runs on the active session's host. Recheck
-        // ownership there, including when a reconnect moved the listener.
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn codex_recovery_hook_posts_once_on_the_connection_that_proved_ownership() {
+        use axum::{
+            body::Body,
+            extract::{ConnectInfo, Path},
+            http::{HeaderMap, Uri},
+            response::IntoResponse,
+            routing::{get, post},
+            Router,
+        };
+        use std::{net::SocketAddr, sync::mpsc};
+
+        // Observe both requests from outside the hook, including unexpected
+        // retries on the same port or a second, equally valid fallback.
+        let (tx, rx) = mpsc::channel();
+        let listen = |auth: &'static str, close_proof: bool, drop_reply: bool| {
+            let proofs = tx.clone();
+            let events = tx.clone();
+            async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let app = Router::new()
+                    .route("/codex-bridge/{nonce}", get(
+                        move |ConnectInfo(peer): ConnectInfo<SocketAddr>, Path(nonce): Path<String>, headers: HeaderMap| async move {
+                            proofs.send((port, peer, headers, None)).unwrap();
+                            let proof = crate::claude_code::server::codex_bridge_proof(&nonce, "maiterm", auth);
+                            if close_proof {
+                                return ([("connection", "close")], proof).into_response();
+                            }
+                            proof.into_response()
+                        }
+                    ))
+                    .route("/hooks", post(
+                        move |ConnectInfo(peer): ConnectInfo<SocketAddr>, uri: Uri, headers: HeaderMap, body: String| async move {
+                            events.send((port, peer, headers, Some((uri, body)))).unwrap();
+                            if drop_reply {
+                                let broken = futures_util::stream::once(async {
+                                    Err::<String, _>(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+                                });
+                                return Body::from_stream(broken).into_response();
+                            }
+                            axum::Json(serde_json::json!({"port": port})).into_response()
+                        }
+                    ));
+                tokio::spawn(async move {
+                    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap()
+                });
+                port
+            }
+        };
+        let first = listen("owner-token", false, false).await;
+        let second = listen("owner-token", false, false).await;
+        let dev = listen("dev-token", false, false).await;
+        let closed = listen("owner-token", true, false).await;
+        let lost = listen("owner-token", false, true).await;
+        let dir = std::env::temp_dir().join(format!("codex-hook-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
         let setup = build_codex_setup_script(dev, "dev-token".into(), "tab".into(), true);
         let guard = &setup[setup.find("if [ \"$python_ok\" = 0 ]").unwrap()..setup.find("mkdir -p ~/.maiterm/codex").unwrap()];
         let hook = dir.join("hook");
-        for (stamp, live, expected) in [("", first, Some(first)), ("", dev, None),
-            (format!("bridge_port='{second}'").as_str(), dev, Some(second))] {
+        let saved = format!("bridge_port='{second}'");
+        for (stamp, live, event, expected) in [
+            ("", first, "SessionStart", Some(first)),
+            ("", dev, "SessionStart", None),
+            (saved.as_str(), dev, "SessionStart", Some(second)),
+            (&saved, first, "Stop", Some(first)),
+            (&saved, closed, "SessionStart", None),
+            (&saved, lost, "SessionStart", Some(lost)),
+        ] {
             std::fs::write(&hook, stamp).unwrap();
             for _ in 0..2 {
                 assert!(std::process::Command::new("sh").arg("-c").arg(guard)
                     .env("shim_abs", &hook).env("python_ok", "0").status().unwrap().success());
             }
+            let payload = format!(r#"{{"hook_event_name":"{event}"}}"#);
             let out = std::process::Command::new("bash").env_clear().env("HOME", &dir)
                 .env("PATH", std::env::var_os("PATH").unwrap())
                 .env("MAITERM_PORT", live.to_string()).env("MAITERM_CODEX_ROUTE", live.to_string())
                 .env("MAITERM_AUTH", "owner-token").env("MAITERM_TAB_ID", "test-tab")
-                .arg("-c").arg(r#"curl() { printf '{"url":"%s"}' "${!#}"; }
-. "$1" <<< '{"hook_event_name":"SessionStart"}'"#).arg("hook").arg(&hook).output().unwrap();
+                .env("http_proxy", format!("http://127.0.0.1:{dev}"))
+                .arg("-c").arg(r#". "$1" <<< "$2""#).arg("hook").arg(&hook).arg(&payload).output().unwrap();
             assert!(out.status.success());
-            let reply = String::from_utf8(out.stdout).unwrap();
-            match expected {
-                Some(port) => assert!(reply.contains(&format!(":{port}/hooks")), "{reply}"),
-                None => assert_eq!(reply, "{}"),
+            let mut requests = rx.try_iter();
+            let mut peer = None;
+            for proof_port in [Some(live), expected.filter(|p| *p != live)].into_iter().flatten() {
+                let (port, addr, headers, data) = requests.next().unwrap();
+                assert_eq!(port, proof_port);
+                assert!(!headers.contains_key("authorization"));
+                assert!(!headers.contains_key("x-maiterm-authorization"));
+                assert!(data.is_none());
+                peer = Some(addr);
             }
+            let mut reply = serde_json::json!({});
+            if let Some(target) = expected {
+                let (port, addr, headers, data) = requests.next().unwrap();
+                assert_eq!(port, target);
+                assert_eq!(Some(addr), peer);
+                assert_eq!(headers["authorization"], "Bearer owner-token");
+                let (uri, body) = data.unwrap();
+                assert_eq!(body, payload);
+                let mut url = String::from("/hooks?runtime=codex&tab_id=test-tab");
+                if event == "SessionStart" {
+                    url.push_str("&prime=1&format=codex");
+                    if live != lost {
+                        reply = serde_json::json!({"port": port});
+                    }
+                }
+                assert_eq!(uri.to_string(), url);
+            }
+            assert!(requests.next().is_none(), "unexpected retry after {event} on {live}");
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(), reply);
+        }
+        // Observe the actual alarm without sleeping or depending on CI load.
+        let script = std::fs::read_to_string(&hook).unwrap().replace(
+            "import signal\n",
+            "import signal\ndef observe(seconds):\n    print(seconds)\n    raise SystemExit\nsignal.alarm = observe\n",
+        );
+        std::fs::write(&hook, script).unwrap();
+        let (_, registered, _) = crate::claude_code::codex::render_codex_remote_artifacts(dev, "dummy");
+        let registered: serde_json::Value = serde_json::from_str(&registered).unwrap();
+        for (event, groups) in registered["hooks"].as_object().unwrap() {
+            let payload = serde_json::json!({"hook_event_name": event}).to_string();
+            let out = std::process::Command::new("bash").env_clear().env("HOME", &dir)
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("MAITERM_PORT", "1").env("MAITERM_CODEX_ROUTE", "1")
+                .env("MAITERM_AUTH", "dummy").env("MAITERM_TAB_ID", "test-tab")
+                .arg("-c").arg(r#". "$1" <<< "$2""#).arg("hook").arg(&hook).arg(payload).output().unwrap();
+            assert!(out.status.success());
+            let budget = serde_json::from_slice::<u64>(&out.stdout).unwrap();
+            assert!(budget > 0);
+            assert_eq!(budget + 1, groups[0]["hooks"][0]["timeout"], "{event}");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

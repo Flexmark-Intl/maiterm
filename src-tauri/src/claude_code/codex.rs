@@ -251,6 +251,16 @@ fn hook_timeout_secs(event: &str) -> u64 {
     }
 }
 
+/// Keep the recovery hook's network deadline tied to the registered timeout.
+/// Leave one second for starting the interpreter and returning the decision.
+pub(crate) fn recovery_hook_budgets() -> serde_json::Value {
+    let mut budgets = serde_json::json!({});
+    for &event in CODEX_HOOK_EVENTS {
+        budgets[event] = (hook_timeout_secs(event) - 1).into();
+    }
+    budgets
+}
+
 /// Marker that identifies *our* hook entry inside a (possibly user-populated) event
 /// array. Any command-hook whose command contains this substring is maiTerm's.
 const SHIM_MARKER: &str = "agent-hook.sh";
