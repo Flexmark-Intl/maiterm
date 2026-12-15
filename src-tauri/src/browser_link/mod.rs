@@ -1,6 +1,6 @@
 //! Browser link (docs/browser-link.md): an agent tab drives the Chrome tabs its human linked to
-//! it, through the maiTerm Chrome extension. Each linked Chrome tab belongs to one agent; an agent
-//! may hold several, which it names by handle (`b1`, `b2`…).
+//! it, through the maiTerm Chrome extension. Each Chrome tab has one target: an agent,
+//! workspace or window. A shared tab has the same handle for all of its agents.
 //!
 //! The extension connects to `/browser-link` on the local MCP server, having learnt the port and
 //! this launch's token over Chrome native messaging (`native_host`). Everything here is in memory:
@@ -13,6 +13,7 @@
 
 pub mod install;
 pub mod native_host;
+mod scope;
 mod tools;
 mod ws;
 
@@ -30,6 +31,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::state::AppState;
+use scope::{shared_targets, Scope, SharedTarget};
 
 /// Major version of the extension ↔ maiTerm protocol (docs/browser-link.md §3). Only an
 /// incompatible change bumps it; the extension sends its own in `hello`.
@@ -43,7 +45,7 @@ pub const ALLOWED_EXTENSION_IDS: [&str; 1] = ["mdaccealpnngffgibmnijfgakddfgjpa"
 /// up to 15 s for the load inside the extension, so this sits above that.
 const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Linked Chrome tabs one agent tab may hold. Each is a debugger attachment and a log buffer in
+/// Chrome links per destination (agent tab, workspace or window). Each is a debugger attachment and a log buffer in
 /// the human's browser, and a handle the agent has to keep straight.
 pub const MAX_LINKS_PER_TAB: usize = 8;
 
@@ -134,9 +136,12 @@ fn holds_several(version: &str) -> bool {
 
 #[derive(Clone, Serialize)]
 pub struct Link {
-    pub maiterm_tab_id: String,
+    pub target_id: String,
+    scope: Scope,
+    /// Shared membership for the tab strip and per-agent selections, refreshed at every read.
+    member_ids: Vec<String>,
     pub chrome_tab_id: i64,
-    /// What the agent calls this tab: `b1`, `b2`…, never reused within its maiTerm tab, so a stale
+    /// Private (`b1`…) or shared (`s1`…) handle, never reused within its maiTerm tab, so a stale
     /// handle fails instead of reaching another page.
     pub handle: String,
     /// The handle of the linked tab that opened this one (a sign-in popup), when it joined that way.
@@ -157,6 +162,37 @@ pub struct Link {
 }
 
 impl Link {
+    fn same_target(&self, other: &Link) -> bool {
+        self.scope == other.scope && self.target_id == other.target_id
+    }
+
+    fn visible_to(&self, tab: &str) -> bool {
+        match self.scope {
+            Scope::Tab => self.target_id == tab,
+            _ => self.member_ids.iter().any(|id| id == tab),
+        }
+    }
+
+    fn shared_target<'a, 'b>(&self, targets: &'a [SharedTarget<'b>]) -> Option<&'a SharedTarget<'b>> {
+        targets.iter().find(|t| t.scope == self.scope && t.id == self.target_id)
+    }
+
+    fn live_for(&self, data: &crate::state::AppData, tab: &str) -> bool {
+        if self.scope == Scope::Tab {
+            return self.target_id == tab;
+        }
+        self.shared_target(&shared_targets(data)).is_some_and(|t| t.members.iter().any(|m| m == tab))
+    }
+
+    fn view(self, state: &Arc<AppState>) -> LinkView {
+        let name = if self.scope == Scope::Tab {
+            tab_name(state, &self.target_id)
+        } else {
+            self.shared_target(&shared_targets(&state.app_data.read())).map(|t| t.name.to_owned())
+        };
+        LinkView { tab_name: name, link: self }
+    }
+
     fn describe(&self) -> String {
         let what = if self.title.is_empty() { &self.url } else { &self.title };
         if self.purpose.is_empty() {
@@ -176,7 +212,7 @@ fn clean_purpose(s: &str) -> String {
 }
 
 fn handle_number(h: &str) -> Option<u32> {
-    h.strip_prefix('b')?.parse().ok()
+    h.strip_prefix(['b', 's'])?.parse().ok()
 }
 
 #[derive(Debug, Clone)]
@@ -214,6 +250,10 @@ struct Registry {
     renamed: HashMap<String, String>,
     /// The last handle number given out per maiTerm tab.
     handles: HashMap<String, u32>,
+    /// sN handles are unique across windows and workspaces, even when agents move.
+    shared_floor: u32,
+    /// Compute shared notices from current access so a former member never gets page details.
+    shared_seen: HashMap<String, HashMap<String, String>>,
     /// What changed about each agent's linked tabs that it didn't cause (one joined, closed, was
     /// unlinked), told with its next browser tool call.
     news: HashMap<String, Vec<String>>,
@@ -237,13 +277,13 @@ impl Registry {
 
     /// A link went: if it was its agent's current tab, the agent has none until it names one.
     fn forget_current(&mut self, gone: &Link) {
-        if self.current.get(&gone.maiterm_tab_id) == Some(&gone.handle) {
-            self.current.remove(&gone.maiterm_tab_id);
-        }
+        self.current.retain(|id, h| *h != gone.handle || !gone.visible_to(id));
     }
 
-    fn holds(&self, maiterm_tab_id: &str, handle: &str) -> bool {
-        self.links.iter().any(|l| l.maiterm_tab_id == maiterm_tab_id && l.handle == handle)
+    fn tell_private(&mut self, link: &Link, msg: String) {
+        if link.scope == Scope::Tab {
+            self.tell(&link.target_id, msg);
+        }
     }
 
     /// Raise a tab's handle counter, so no handle up to `n` is given out again.
@@ -296,9 +336,9 @@ pub fn remap_tab(app: &AppHandle, from: &str, to: &str) {
     }
     let mut moved = false;
     for i in 0..reg.links.len() {
-        if reg.links[i].maiterm_tab_id == from {
+        if reg.links[i].scope == Scope::Tab && reg.links[i].target_id == from {
             let r = &mut *reg;
-            r.links[i].maiterm_tab_id = to.to_string();
+            r.links[i].target_id = to.to_string();
             notify_relinked(&mut r.links[i], &r.conns, names.as_ref());
             moved = true;
         }
@@ -320,7 +360,9 @@ fn notify_relinked(link: &mut Link, conns: &HashMap<String, Conn>, names: Option
             "method": "relinked",
             "params": {
                 "chromeTabId": link.chrome_tab_id,
-                "maitermTabId": link.maiterm_tab_id,
+                "scope": link.scope,
+                "targetId": link.target_id,
+                "maitermTabId": (link.scope == Scope::Tab).then_some(&link.target_id),
                 "maitermTabName": names.and_then(|n| n.tab.as_ref()),
                 "maitermWorkspaceName": names.map(|n| &n.workspace),
             },
@@ -356,6 +398,7 @@ pub fn shut_down(app: &AppHandle) {
     reg.conns.clear();
     reg.pending.clear();
     reg.current.clear();
+    reg.shared_seen.clear();
     drop(reg);
     emit_changed(app);
 }
@@ -374,16 +417,52 @@ fn tab_exists(state: &Arc<AppState>, tab_id: &str) -> bool {
         .any(|p| p.tabs.iter().any(|t| t.id == tab_id))
 }
 
+/// Refresh before every tool call as well as on the periodic UI tick. Closing the last
+/// agent leaves a shared link intact. Closing the container ends the link.
+fn refresh_shared(reg: &mut Registry, data: &crate::state::AppData) -> bool {
+    if !reg.links.iter().any(|l| l.scope != Scope::Tab) {
+        return false;
+    }
+    let targets = shared_targets(data);
+    let mut changed = false;
+    for mut link in std::mem::take(&mut reg.links) {
+        if link.scope != Scope::Tab {
+            let Some(target) = link.shared_target(&targets) else {
+                notify_unlinked(reg, &link, "The shared workspace or window was closed.");
+                reg.forget_current(&link);
+                changed = true;
+                continue;
+            };
+            if link.member_ids != target.members {
+                reg.current.retain(|id, h| *h != link.handle || target.members.contains(id));
+                link.member_ids.clone_from(&target.members);
+                changed = true;
+            }
+            let names = GroupNames { tab: Some(target.name.to_owned()), workspace: String::new() };
+            if link.told_label != names.label() {
+                notify_relinked(&mut link, &reg.conns, Some(&names));
+                changed = true;
+            }
+        }
+        reg.links.push(link);
+    }
+    changed
+}
+
 /// Drop links whose maiTerm tab is gone (closed, archived), telling the extension. Run on every
 /// read and every few seconds while an extension is connected (`ws::run`), so a closed tab's
 /// Chrome tab stops being debugged without waiting for someone to look.
 fn prune(state: &Arc<AppState>, app: &AppHandle) {
     let mut reg = REG.lock();
-    let mut changed = false;
+    let mut changed = refresh_shared(&mut reg, &state.app_data.read());
     let mut kept = Vec::new();
     for mut l in std::mem::take(&mut reg.links) {
-        match current_id(state, &reg, &l.maiterm_tab_id) {
-            Some(id) if id == l.maiterm_tab_id => {
+        if l.scope != Scope::Tab {
+            kept.push(l);
+            continue;
+        }
+        match current_id(state, &reg, &l.target_id) {
+            Some(id) if id == l.target_id => {
                 // Renamed (a live title's text changed too), or moved to another workspace: the
                 // group's title follows.
                 if let Some(names) = group_names(state, &id) {
@@ -395,8 +474,8 @@ fn prune(state: &Arc<AppState>, app: &AppHandle) {
             }
             // Reloaded while this link missed the remap: follow it.
             Some(id) => {
-                l.maiterm_tab_id = id;
-                let names = group_names(state, &l.maiterm_tab_id);
+                l.target_id = id;
+                let names = group_names(state, &l.target_id);
                 notify_relinked(&mut l, &reg.conns, names.as_ref());
                 kept.push(l);
                 changed = true;
@@ -411,10 +490,11 @@ fn prune(state: &Arc<AppState>, app: &AppHandle) {
     // A gone tab's notices and current tab go with it. Its handle counter stays (a few bytes): an
     // ARCHIVED tab leaves the tree and comes back under the same id, and must not reuse a handle.
     let gone: Vec<String> =
-        reg.news.keys().chain(reg.current.keys()).chain(reg.told.keys()).filter(|id| !tab_exists(state, id)).cloned().collect();
+        reg.news.keys().chain(reg.shared_seen.keys()).chain(reg.current.keys()).chain(reg.told.keys()).filter(|id| !tab_exists(state, id)).cloned().collect();
     for id in gone {
         if current_id(state, &reg, &id).is_none() {
             reg.news.remove(&id);
+            reg.shared_seen.remove(&id);
             reg.current.remove(&id);
             reg.told.remove(&id);
         }
@@ -428,14 +508,20 @@ fn prune(state: &Arc<AppState>, app: &AppHandle) {
 /// A link the extension re-announces on `hello`, under the id its maiTerm tab has now; None when
 /// that tab is closed. A changed id is sent back as `relinked` once the welcome is out.
 fn resolve_announced(state: &Arc<AppState>, link: &mut Link) -> Option<bool> {
+    if link.scope != Scope::Tab {
+        let data = state.app_data.read();
+        let targets = shared_targets(&data);
+        link.member_ids.clone_from(&link.shared_target(&targets)?.members);
+        return Some(false);
+    }
     let reg = REG.lock();
-    let id = current_id(state, &reg, &link.maiterm_tab_id)?;
-    let changed = id != link.maiterm_tab_id;
-    link.maiterm_tab_id = id;
+    let id = current_id(state, &reg, &link.target_id)?;
+    let changed = id != link.target_id;
+    link.target_id = id;
     Some(changed)
 }
 
-/// Make a link (§1.3): a Chrome tab belongs to one agent, so linking it again moves it, and keeps
+/// Make a link (§1.3): a Chrome tab has one target, so linking it again moves it, and keeps
 /// its handle when it stays with the same agent. A link that carries a handle (re-announced on
 /// `hello`) keeps it unless that agent already uses it. With `fresh` (the human linked it now,
 /// not a re-announce) an agent's first link becomes its current tab; nothing else does
@@ -443,35 +529,42 @@ fn resolve_announced(state: &Arc<AppState>, link: &mut Link) -> Option<bool> {
 /// the link as stored.
 fn set_link_in(reg: &mut Registry, mut link: Link, fresh: bool) -> Result<Link, String> {
     let same = |l: &Link| l.conn_id == link.conn_id && l.chrome_tab_id == link.chrome_tab_id;
-    if let Some(i) = reg.links.iter().position(|l| same(l) && l.maiterm_tab_id == link.maiterm_tab_id) {
+    if let Some(i) = reg.links.iter().position(|l| same(l) && l.same_target(&link)) {
         let l = &mut reg.links[i];
         l.title = link.title;
         l.url = link.url;
         l.purpose = link.purpose;
         return Ok(l.clone());
     }
-    let held = reg.links.iter().filter(|l| l.maiterm_tab_id == link.maiterm_tab_id).count();
+    let held = reg.links.iter().filter(|l| l.same_target(&link)).count();
     if held >= MAX_LINKS_PER_TAB {
         return Err(format!(
-            "That agent tab already has {MAX_LINKS_PER_TAB} linked Chrome tabs. Unlink one of them first."
+            "That {} already has {MAX_LINKS_PER_TAB} linked Chrome tabs. Unlink one of them first.", link.scope.name()
         ));
     }
     if let Some(i) = reg.links.iter().position(|l| same(l)) {
         let old = reg.links.remove(i);
-        reg.tell(&old.maiterm_tab_id, format!("{} was linked to another agent and is no longer yours.", old.describe()));
+        reg.tell_private(&old, format!("{} was linked to another agent and is no longer yours.", old.describe()));
         reg.forget_current(&old);
     }
-    let tab = link.maiterm_tab_id.clone();
+    let shared = link.scope != Scope::Tab;
+    let prefix = if shared { 's' } else { 'b' };
+    let available = !reg.links.iter().any(|l| l.handle == link.handle && (shared || l.same_target(&link)));
+    let floor = if shared { &mut reg.shared_floor } else { reg.handles.entry(link.target_id.clone()).or_default() };
     match handle_number(&link.handle) {
-        Some(n) if !reg.holds(&tab, &link.handle) => reg.reserve(&tab, n),
+        Some(n) if available && link.handle.starts_with(prefix) => *floor = (*floor).max(n),
         _ => {
-            let n = reg.handles.get(&tab).copied().unwrap_or(0) + 1;
-            reg.reserve(&tab, n);
-            link.handle = format!("b{n}");
+            *floor = floor.checked_add(1).ok_or("No browser handles left.")?;
+            link.handle = format!("{prefix}{floor}");
         }
     }
-    if fresh && held == 0 && !reg.current.contains_key(&tab) {
-        reg.current.insert(tab, link.handle.clone());
+    if fresh && link.opened_by.is_none() {
+        let members = if shared { link.member_ids.as_slice() } else { std::slice::from_ref(&link.target_id) };
+        for id in members {
+            if !reg.links.iter().any(|l| l.visible_to(id)) {
+                reg.current.entry(id.clone()).or_insert_with(|| link.handle.clone());
+            }
+        }
     }
     reg.links.push(link.clone());
     Ok(link)
@@ -505,12 +598,12 @@ fn reserve_handles(maiterm_tab_id: &str, n: u32) {
 fn drop_others_for_one_tab_extension(link: &Link) {
     let mut reg = REG.lock();
     let (gone, keep): (Vec<Link>, Vec<Link>) = std::mem::take(&mut reg.links).into_iter().partition(|l| {
-        l.maiterm_tab_id == link.maiterm_tab_id && l.conn_id == link.conn_id && l.chrome_tab_id != link.chrome_tab_id
+        l.same_target(&link) && l.conn_id == link.conn_id && l.chrome_tab_id != link.chrome_tab_id
     });
     reg.links = keep;
     for l in gone {
-        reg.current.remove(&l.maiterm_tab_id);
-        reg.tell(&l.maiterm_tab_id, format!("{} was replaced by the tab your human linked next.", l.describe()));
+        reg.current.remove(&l.target_id);
+        reg.tell(&l.target_id, format!("{} was replaced by the tab your human linked next.", l.describe()));
     }
 }
 
@@ -521,7 +614,23 @@ fn tell(maiterm_tab_id: &str, msg: String) {
 
 /// What changed since the agent's last browser tool call; reading it clears it.
 fn take_news(maiterm_tab_id: &str) -> Vec<String> {
-    REG.lock().news.remove(maiterm_tab_id).unwrap_or_default()
+    let mut reg = REG.lock();
+    let mut news = reg.news.remove(maiterm_tab_id).unwrap_or_default();
+    let mut previous = reg.shared_seen.remove(maiterm_tab_id).unwrap_or_default();
+    let mut seen = HashMap::new();
+    for l in reg.links.iter().filter(|l| l.scope != Scope::Tab && l.visible_to(maiterm_tab_id)) {
+        if previous.remove(&l.handle).as_ref() != Some(&l.purpose) {
+            news.push(format!("Shared with your {}: {}.", l.scope.name(), l.describe()));
+        }
+        seen.insert(l.handle.clone(), l.purpose.clone());
+    }
+    for h in previous.keys() {
+        news.push(format!("Shared tab {h} is no longer available."));
+    }
+    if !seen.is_empty() {
+        reg.shared_seen.insert(maiterm_tab_id.to_owned(), seen);
+    }
+    news
 }
 
 /// A session started in this tab (a new one, a resume, a /clear, after a compaction): what it
@@ -538,12 +647,22 @@ pub fn prompt_context(state: &Arc<AppState>, maiterm_tab_id: &str) -> Option<Str
     if !enabled(state) {
         return None;
     }
-    untold_links(maiterm_tab_id).map(|mine| prompt_context_text(&mine))
+    let mine = {
+        let reg = REG.lock();
+        let data = state.app_data.read();
+        reg.links.iter().filter(|l| l.live_for(&data, maiterm_tab_id)).cloned().collect()
+    };
+    untold_links_for(maiterm_tab_id, mine).map(|mine| prompt_context_text(&mine))
 }
 
 /// The agent's linked tabs, if their handles changed since it was last told (and now it has been).
+#[cfg(test)]
 fn untold_links(maiterm_tab_id: &str) -> Option<Vec<Link>> {
-    let mine = links_of(maiterm_tab_id);
+    untold_links_for(maiterm_tab_id, links_of(maiterm_tab_id))
+}
+
+fn untold_links_for(maiterm_tab_id: &str, mut mine: Vec<Link>) -> Option<Vec<Link>> {
+    mine.sort_by_key(|l| handle_number(&l.handle));
     // A changed purpose is news too: it is what tells the agent which tab is which.
     let now = mine.iter().map(|l| format!("{}={}", l.handle, l.purpose)).collect::<Vec<_>>().join("\n");
     let mut reg = REG.lock();
@@ -581,7 +700,10 @@ fn prompt_context_text(mine: &[Link]) -> String {
     let list = mine
         .iter()
         .map(|l| {
-            let on = format!("{} on {}", l.handle, site_of(&l.url));
+            let mut on = format!("{} on {}", l.handle, site_of(&l.url));
+            if l.scope != Scope::Tab {
+                on.push_str(&format!(" (shared with your {})", l.scope.name()));
+            }
             if l.purpose.is_empty() { on } else { format!("{on} (your human: this tab is for \u{201C}{}\u{201D})", l.purpose) }
         })
         .collect::<Vec<_>>()
@@ -610,7 +732,7 @@ fn remove_link_by_chrome(conn_id: &str, chrome_tab_id: i64, why: &str) -> bool {
         return false;
     };
     let gone = reg.links.remove(i);
-    reg.tell(&gone.maiterm_tab_id, format!("{} {why}.", gone.describe()));
+    reg.tell_private(&gone, format!("{} {why}.", gone.describe()));
     reg.forget_current(&gone);
     true
 }
@@ -626,10 +748,11 @@ fn set_purpose(conn_id: &str, chrome_tab_id: i64, purpose: &str) -> bool {
         return false;
     }
     l.purpose = purpose;
+    if l.scope != Scope::Tab { return true; }
     let (tab, msg) = if l.purpose.is_empty() {
-        (l.maiterm_tab_id.clone(), format!("Your human cleared what {} is for.", l.handle))
+        (l.target_id.clone(), format!("Your human cleared what {} is for.", l.handle))
     } else {
-        (l.maiterm_tab_id.clone(), format!("Your human says {} is for \u{201C}{}\u{201D}.", l.handle, l.purpose))
+        (l.target_id.clone(), format!("Your human says {} is for \u{201C}{}\u{201D}.", l.handle, l.purpose))
     };
     // Saved as the human types: only the latest note for this tab is news.
     let handle = reg.links.iter().find(|l| l.conn_id == conn_id && l.chrome_tab_id == chrome_tab_id).map(|l| l.handle.clone());
@@ -640,17 +763,17 @@ fn set_purpose(conn_id: &str, chrome_tab_id: i64, purpose: &str) -> bool {
     true
 }
 
-/// The human unlinked from maiTerm's side (Preferences): one of a tab's links, or all of them.
+/// Preferences unlinks by destination id. Removing a shared link ends it for everyone.
 pub fn unlink_maiterm_tab(app: &AppHandle, maiterm_tab_id: &str, handle: Option<&str>) -> bool {
     let mut reg = REG.lock();
     let (gone, keep): (Vec<Link>, Vec<Link>) = std::mem::take(&mut reg.links)
         .into_iter()
-        .partition(|l| l.maiterm_tab_id == maiterm_tab_id && handle.is_none_or(|h| l.handle == h));
+        .partition(|l| l.target_id == maiterm_tab_id && handle.is_none_or(|h| l.handle == h));
     reg.links = keep;
     for l in &gone {
         notify_unlinked(&reg, l, "Unlinked in maiTerm.");
         let msg = format!("{} was unlinked by your human.", l.describe());
-        reg.tell(maiterm_tab_id, msg);
+        reg.tell_private(l, msg);
         reg.forget_current(l);
     }
     drop(reg);
@@ -662,7 +785,7 @@ pub fn unlink_maiterm_tab(app: &AppHandle, maiterm_tab_id: &str, handle: Option<
 
 /// A tab's linked Chrome tabs, b1 first.
 fn links_of(maiterm_tab_id: &str) -> Vec<Link> {
-    let mut v: Vec<Link> = REG.lock().links.iter().filter(|l| l.maiterm_tab_id == maiterm_tab_id).cloned().collect();
+    let mut v: Vec<Link> = REG.lock().links.iter().filter(|l| l.visible_to(maiterm_tab_id)).cloned().collect();
     v.sort_by_key(|l| handle_number(&l.handle).unwrap_or(u32::MAX));
     v
 }
@@ -673,7 +796,7 @@ fn links_of(maiterm_tab_id: &str) -> Vec<Link> {
 /// say which rather than land on a page it didn't mean.
 fn pick(maiterm_tab_id: &str, handle: Option<&str>) -> Option<Result<Link, String>> {
     let mut reg = REG.lock();
-    let mine: Vec<Link> = reg.links.iter().filter(|l| l.maiterm_tab_id == maiterm_tab_id).cloned().collect();
+    let mine: Vec<Link> = reg.links.iter().filter(|l| l.visible_to(maiterm_tab_id)).cloned().collect();
     if mine.is_empty() {
         return None;
     }
@@ -708,7 +831,7 @@ fn pick(maiterm_tab_id: &str, handle: Option<&str>) -> Option<Result<Link, Strin
 /// The handle a tool without `tab` would use now, if any (browserStatus).
 fn current_handle(maiterm_tab_id: &str) -> Option<String> {
     let reg = REG.lock();
-    let mine: Vec<&Link> = reg.links.iter().filter(|l| l.maiterm_tab_id == maiterm_tab_id).collect();
+    let mine: Vec<&Link> = reg.links.iter().filter(|l| l.visible_to(maiterm_tab_id)).collect();
     match reg.current.get(maiterm_tab_id) {
         Some(h) if mine.iter().any(|l| &l.handle == h) => Some(h.clone()),
         _ if mine.len() == 1 => Some(mine[0].handle.clone()),
@@ -721,9 +844,15 @@ fn connected() -> bool {
 }
 
 /// Send an action to the extension holding this link and wait for its answer.
-async fn command(link: &Link, action: &str, args: Value) -> Result<Value, CommandError> {
+async fn command(state: &Arc<AppState>, caller: &str, link: &Link, action: &str, args: Value) -> Result<Value, CommandError> {
     let (id, orx) = {
         let mut reg = REG.lock();
+        let data = state.app_data.read();
+        if !data.preferences.browser_link_enabled || !link.live_for(&data, caller)
+            || !reg.links.iter().any(|l| l.conn_id == link.conn_id && l.chrome_tab_id == link.chrome_tab_id
+                && l.same_target(link) && l.handle == link.handle) {
+            return Err(CommandError::plain("That Chrome tab is no longer linked to you."));
+        }
         let Some(conn) = reg.conns.get(&link.conn_id) else {
             return Err(CommandError::plain("The browser holding your linked tab disconnected from maiTerm."));
         };
@@ -735,7 +864,7 @@ async fn command(link: &Link, action: &str, args: Value) -> Result<Value, Comman
         let frame = serde_json::json!({
             "id": id,
             "method": "command",
-            "params": { "chromeTabId": link.chrome_tab_id, "action": action, "args": args },
+            "params": { "chromeTabId": link.chrome_tab_id, "handle": link.handle, "scope": link.scope, "targetId": link.target_id, "action": action, "args": args },
         });
         if tx.send(frame.to_string()).is_err() {
             reg.pending.remove(&id);
@@ -922,7 +1051,7 @@ fn tab_id_matches(reg: &Registry, original: &str, current: &str) -> bool {
 }
 
 /// Remove the specific dead link instance from `REG`, queue `unlinked` on its socket, and clear
-/// `current`. Matching `(conn_id, chrome_tab_id, handle, maiterm_tab_id/renamed)` ensures an
+/// `current`. Matching `(conn_id, chrome_tab_id, handle, target_id/renamed)` ensures an
 /// in-flight error for an old link never destroys a live link after a move or re-link.
 fn drop_dead_link_inner(link: &Link, tell_agent: bool) -> bool {
     let mut reg = REG.lock();
@@ -930,14 +1059,14 @@ fn drop_dead_link_inner(link: &Link, tell_agent: bool) -> bool {
         l.conn_id == link.conn_id
             && l.chrome_tab_id == link.chrome_tab_id
             && l.handle == link.handle
-            && tab_id_matches(&reg, &link.maiterm_tab_id, &l.maiterm_tab_id)
+            && (l.same_target(link) || (l.scope == Scope::Tab && link.scope == Scope::Tab && tab_id_matches(&reg, &link.target_id, &l.target_id)))
     }) else {
         return false;
     };
     let gone = reg.links.remove(i);
     notify_unlinked(&reg, &gone, "That Chrome tab is no longer open.");
     if tell_agent {
-        reg.tell(&gone.maiterm_tab_id, format!("{} was closed.", gone.describe()));
+        reg.tell_private(&gone, format!("{} was closed.", gone.describe()));
     }
     reg.forget_current(&gone);
     true
@@ -973,15 +1102,15 @@ fn replace_stale_client_conns(reg: &mut Registry, client_id: &str) -> Vec<String
 /// The human, from maiTerm's tab strip: bring that linked Chrome tab to the front. Not an agent
 /// tool (`tools::action_for` has no `reveal`), and the extension does it without the debugger.
 /// If the Chrome tab is gone, unlink it immediately so the browser mark does not stay stuck.
-pub async fn reveal(app: &AppHandle, maiterm_tab_id: &str, handle: &str) -> Result<(), String> {
+pub async fn reveal(state: &Arc<AppState>, app: &AppHandle, maiterm_tab_id: &str, handle: &str) -> Result<(), String> {
     let link = REG
         .lock()
         .links
         .iter()
-        .find(|l| l.maiterm_tab_id == maiterm_tab_id && l.handle == handle)
+        .find(|l| l.visible_to(maiterm_tab_id) && l.handle == handle)
         .cloned()
         .ok_or_else(|| "That Chrome tab is no longer linked.".to_string())?;
-    match command(&link, "reveal", Value::Null).await {
+    match command(state, maiterm_tab_id, &link, "reveal", Value::Null).await {
         Ok(_) => Ok(()),
         Err(e) if e.is_dead_tab("reveal") => {
             if drop_dead_link(app, &link, true) {
@@ -999,7 +1128,7 @@ pub async fn reveal(app: &AppHandle, maiterm_tab_id: &str, handle: &str) -> Resu
 pub fn links(state: &Arc<AppState>, app: &AppHandle) -> Vec<LinkView> {
     prune(state, app);
     let links = REG.lock().links.clone();
-    links.into_iter().map(|l| LinkView { tab_name: tab_name(state, &l.maiterm_tab_id), link: l }).collect()
+    links.into_iter().map(|l| l.view(state)).collect()
 }
 
 pub fn status(state: &Arc<AppState>, app: &AppHandle) -> StatusView {
@@ -1016,7 +1145,7 @@ pub fn status(state: &Arc<AppState>, app: &AppHandle) -> StatusView {
     };
     let links = links
         .into_iter()
-        .map(|l| LinkView { tab_name: tab_name(state, &l.maiterm_tab_id), link: l })
+        .map(|l| l.view(state))
         .collect();
     StatusView {
         enabled,
@@ -1034,7 +1163,9 @@ mod tests {
 
     fn link(tab: &str, conn: &str, chrome: i64) -> Link {
         Link {
-            maiterm_tab_id: tab.into(),
+            target_id: tab.into(),
+            scope: Scope::Tab,
+            member_ids: vec![],
             chrome_tab_id: chrome,
             handle: String::new(),
             opened_by: None,
@@ -1068,9 +1199,117 @@ mod tests {
         let mut reg = REG.lock();
         reg.links.clear();
         reg.handles.clear();
+        reg.shared_floor = 0;
+        reg.shared_seen.clear();
         reg.news.clear();
         reg.current.clear();
         reg.told.clear();
+    }
+
+    #[test]
+    fn shared_links_follow_live_membership_and_keep_selections_independent() {
+        use crate::state::{AgentRuntime, Tab, WindowData, Workspace};
+        let _serial = SERIAL.lock();
+        reset();
+        let state = Arc::new(AppState::new());
+        let agent = |name: &str| {
+            let mut t = Tab::new(name.into());
+            t.runtime = Some(AgentRuntime::Codex);
+            t
+        };
+        let mut win = WindowData::new("main".into());
+        let mut ws = Workspace::new("Team".into());
+        let mut other = Workspace::new("Team".into()); // identical names, different ids
+        let a = agent("a");
+        let b = agent("b");
+        let c = agent("c");
+        let (aid, bid, cid) = (a.id.clone(), b.id.clone(), c.id.clone());
+        let mut worker = agent("worker");
+        worker.hive_role = Some("worker".into());
+        ws.panes[0].tabs = vec![a, b, worker];
+        other.panes[0].tabs = vec![c];
+        let mut team = link(&ws.id, "c", 1);
+        team.scope = Scope::Workspace;
+        let mut window = link(&win.id, "c", 2);
+        window.scope = Scope::Window;
+        win.workspaces = vec![ws, other];
+        {
+            let mut data = state.app_data.write();
+            data.preferences.browser_link_enabled = true;
+            data.windows = vec![win, WindowData::new("second".into())];
+        }
+        assert_eq!(resolve_announced(&state, &mut team), Some(false));
+        assert_eq!(team.member_ids, [aid.clone(), bid.clone()]);
+        assert_eq!(resolve_announced(&state, &mut window), Some(false));
+        assert_eq!(window.member_ids.len(), 3);
+        assert_eq!(set_link(link(&aid, "c", 3), true).unwrap().handle, "b1");
+        let team = set_link(team, true).unwrap();
+        let window = set_link(window, true).unwrap();
+        assert_eq!((&*team.handle, &*window.handle), ("s1", "s2"));
+        assert_eq!(current_handle(&aid).as_deref(), Some("b1"));
+        assert_eq!(current_handle(&bid).as_deref(), Some("s1"));
+        assert!(pick(&cid, Some("s1")).unwrap().is_err());
+        assert!(pick(&bid, Some("b1")).unwrap().is_err());
+        assert_eq!(pick(&aid, Some("s2")).unwrap().unwrap().chrome_tab_id, 2);
+        assert_eq!(pick(&bid, None).unwrap().unwrap().chrome_tab_id, 1);
+        assert!(prompt_context(&state, &bid).unwrap().contains("shared with your workspace"));
+        assert_eq!(take_news(&bid).len(), 2);
+        // Move an entire workspace. Its own link follows, the old window's doesn't.
+        {
+            let mut data = state.app_data.write();
+            let mut ws = data.windows[0].workspaces.remove(0);
+            ws.name = "Renamed".into();
+            data.windows[1].workspaces.push(ws);
+        }
+        // Check access before the UI tick has even run.
+        assert!(!window.live_for(&state.app_data.read(), &bid));
+        assert!(!prompt_context(&state, &bid).unwrap().contains("s2"));
+        assert!(refresh_shared(&mut REG.lock(), &state.app_data.read()));
+        assert!(pick(&aid, Some("s2")).unwrap().is_err());
+        assert!(REG.lock().current.get(&aid).is_none());
+        assert_eq!(take_news(&bid), ["Shared tab s2 is no longer available."]);
+        assert_eq!(team.clone().view(&state).tab_name.as_deref(), Some("Renamed"));
+        assert!(set_purpose("c", 1, "shared notes"));
+        assert!(take_news(&bid)[0].contains("shared notes"));
+        assert!(!take_news(&cid).join("").contains("shared notes"));
+        // Empty is still a live target. A new eligible agent inherits the link.
+        state.app_data.write().windows[1].workspaces[0].panes[0].tabs.clear();
+        refresh_shared(&mut REG.lock(), &state.app_data.read());
+        assert!(links_of(&bid).is_empty());
+        let next = agent("next");
+        let id = next.id.clone();
+        state.app_data.write().windows[1].workspaces[0].panes[0].tabs.push(next);
+        refresh_shared(&mut REG.lock(), &state.app_data.read());
+        assert_eq!(pick(&id, None).unwrap().unwrap().handle, "s1");
+        state.app_data.write().windows.pop();
+        refresh_shared(&mut REG.lock(), &state.app_data.read());
+        assert!(pick(&id, None).is_none());
+        assert_eq!(resolve_announced(&state, &mut team.clone()), None);
+        assert_eq!(links_of(&cid)[0].handle, "s2");
+        reset();
+    }
+
+    #[test]
+    fn shared_handles_survive_reconnect_and_cannot_alias_private_or_other_shared_tabs() {
+        let _serial = SERIAL.lock();
+        reset();
+        let shared = |chrome, handle: &str| {
+            let mut l = link("workspace", "browser", chrome);
+            l.scope = Scope::Workspace;
+            l.member_ids = vec!["agent".into()];
+            l.handle = handle.into();
+            l
+        };
+        REG.lock().shared_floor = 8;
+        assert_eq!(set_link(shared(1, "s3"), false).unwrap().handle, "s3");
+        assert_eq!(set_link(shared(2, "s3"), false).unwrap().handle, "s9");
+        assert_eq!(set_link(shared(3, "b1"), false).unwrap().handle, "s10");
+        assert_eq!(current_handle("agent"), None);
+        assert_eq!(set_link(link("agent", "browser", 4), true).unwrap().handle, "b1");
+        assert_eq!(current_handle("agent"), None);
+        assert_eq!(set_link(link("agent", "browser", 1), true).unwrap().handle, "b2");
+        assert!(pick("agent", Some("s3")).unwrap().is_err());
+        reset();
     }
 
     /// An agent is told its linked tabs with its human's next message only when they changed, and
@@ -1137,7 +1376,7 @@ mod tests {
         assert!(!text.contains("Ignore") && !text.contains("ignore-your"), "{text}");
     }
 
-    /// §1.3: an agent tab holds several Chrome tabs; a Chrome tab belongs to one agent, and
+    /// §1.3: an agent tab holds several Chrome tabs; a Chrome tab has one target, and
     /// linking it again moves it (telling the agent that lost it). Handles are never reused.
     #[test]
     fn links_share_an_agent_not_a_chrome_tab() {
@@ -1275,7 +1514,7 @@ mod tests {
         }
         let mut l = link("orig", "c1", 7);
         assert_eq!(resolve_announced(&state, &mut l), Some(true));
-        assert_eq!(l.maiterm_tab_id, live);
+        assert_eq!(l.target_id, live);
         let mut same = link(&live, "c1", 8);
         assert_eq!(resolve_announced(&state, &mut same), Some(false));
         assert_eq!(resolve_announced(&state, &mut link("closed", "c1", 9)), None);
@@ -1350,8 +1589,8 @@ mod tests {
             let mut reg = REG.lock();
             reg.renamed.insert("tab-other".into(), "tab-reloaded".into());
             for l in &mut reg.links {
-                if l.maiterm_tab_id == "tab-other" {
-                    l.maiterm_tab_id = "tab-reloaded".into();
+                if l.target_id == "tab-other" {
+                    l.target_id = "tab-reloaded".into();
                 }
             }
         }

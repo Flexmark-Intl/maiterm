@@ -1,5 +1,5 @@
 // Which Chrome tab is linked? Chrome's own "debugging this browser" bar shows in EVERY tab, so it
-// can't say. A linked tab is put in a tab group per agent, "<workspace>/<agent tab>", and put back
+// can't say. A linked tab is put in a group per agent, workspace or window, and put back
 // where it was when the link ends, however it ends (docs/browser-link.md §1.8).
 //
 // A link carries its `placement`: the window, the tab that was just before it (its index as a
@@ -28,6 +28,8 @@ function colorFor(maitermTabId) {
 }
 
 function titleFor(link) {
+  if (link.scope === 'workspace') return `Workspace · ${link.maitermTabName}`;
+  if (link.scope === 'window') return `Window · ${link.maitermTabName}`;
   const tab = link.maitermTabName || 'agent';
   return link.maitermWorkspaceName ? `${link.maitermWorkspaceName}/${tab}` : tab;
 }
@@ -60,7 +62,8 @@ async function titleGroup(groupId, link, extra = {}) {
 async function agentGroupIn(link, links, windowId) {
   const ids = new Set(
     links
-      .filter((l) => l !== link && l.host === link.host && l.maitermTabId === link.maitermTabId && l.placement?.groupId != null)
+      .filter((l) => l !== link && l.host === link.host && (l.scope ?? 'tab') === (link.scope ?? 'tab')
+        && (l.targetId ?? l.maitermTabId) === (link.targetId ?? link.maitermTabId) && l.placement?.groupId != null)
       .map((l) => l.placement.groupId),
   );
   for (const id of ids) {
@@ -112,7 +115,7 @@ export async function mark(link, links, carried) {
       if (tab.groupId !== groupId) await retry(() => chrome.tabs.group({ groupId, tabIds: [tab.id] }));
     } else {
       groupId = await retry(() => chrome.tabs.group({ tabIds: [tab.id], createProperties: { windowId: tab.windowId } }));
-      await titleGroup(groupId, link, { color: colorFor(link.maitermTabId) });
+      await titleGroup(groupId, link, { color: colorFor(link.targetId ?? link.maitermTabId) });
     }
     return { ...placement, groupId };
   } catch {

@@ -15,6 +15,7 @@ use super::{
     set_link_for_conn, tab_exists, tab_used, tell, token, CommandError, Conn, Link, ALLOWED_EXTENSION_IDS, PROTOCOL, REG,
 };
 use crate::state::AppState;
+use super::scope::{offered, shared_targets, Scope};
 
 /// How long a fresh connection has to say `hello` before it is dropped.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -132,6 +133,10 @@ async fn run(socket: WebSocket, state: Arc<AppState>, app: AppHandle) {
             reserve_handles(now.as_deref().unwrap_or(id), n);
         }
     }
+    if let Some(n) = p.get("sharedHandleFloor").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) {
+        let mut reg = REG.lock();
+        reg.shared_floor = reg.shared_floor.max(n);
+    }
     let mut accepted = Vec::new();
     // Beside `accepted`, not in it: an extension from before handles reads `accepted` as ids.
     let mut handles = serde_json::Map::new();
@@ -153,6 +158,7 @@ async fn run(socket: WebSocket, state: Arc<AppState>, app: AppHandle) {
         "protocol": PROTOCOL,
         "accepted": accepted,
         "handles": handles,
+        "sharedLinks": true,
     });
     if write.send(WsMessage::Text(reply(&hid, Ok(welcome)).into())).await.is_err() {
         drop_conn(&conn_id, &app);
@@ -161,7 +167,7 @@ async fn run(socket: WebSocket, state: Arc<AppState>, app: AppHandle) {
     {
         let reg = REG.lock();
         for l in &mut renamed {
-            let names = super::group_names(&state, &l.maiterm_tab_id);
+            let names = super::group_names(&state, &l.target_id);
             super::notify_relinked(l, &reg.conns, names.as_ref());
         }
     }
@@ -243,8 +249,20 @@ fn drop_conn(conn_id: &str, app: &AppHandle) {
 }
 
 fn parse_link(v: &Value, conn_id: &str, browser: &str) -> Option<Link> {
+    // No maitermTabId fallback for a shared target: older apps must reject it on hello.
+    let (scope, field) = match v.get("scope") {
+        None => (Scope::Tab, "maitermTabId"),
+        Some(s) => match s.as_str()? {
+            "tab" => (Scope::Tab, "maitermTabId"),
+            "workspace" => (Scope::Workspace, "targetId"),
+            "window" => (Scope::Window, "targetId"),
+            _ => return None,
+        },
+    };
     Some(Link {
-        maiterm_tab_id: v.get("maitermTabId")?.as_str()?.to_string(),
+        scope,
+        target_id: v.get(field)?.as_str()?.to_string(),
+        member_ids: vec![],
         chrome_tab_id: v.get("chromeTabId")?.as_i64()?,
         handle: v.get("handle").and_then(|t| t.as_str()).unwrap_or("").to_string(),
         opened_by: v.get("openedBy").and_then(|t| t.as_str()).map(str::to_string),
@@ -282,19 +300,24 @@ fn handle(v: &Value, conn_id: &str, browser: &str, version: &str, state: &Arc<Ap
         "listTabs" => Ok(list_tabs(state, app)),
         "link" => {
             let Some(mut link) = parse_link(&params, conn_id, browser) else {
-                return id.map(|i| reply(&i, Err("link needs maitermTabId and chromeTabId".into())));
+                return id.map(|i| reply(&i, Err("Choose a valid maiTerm target and Chrome tab.".into())));
             };
-            // A tab a linked tab opened (§1.3): it joins only the opener's own agent.
+            // A tab a linked tab opened (§1.3): it must inherit the opener’s scope and target id.
             let opener = params.get("openerChromeTabId").and_then(|v| v.as_i64());
             let opener_link = opener.and_then(|o| {
                 REG.lock().links.iter().find(|l| l.conn_id == conn_id && l.chrome_tab_id == o).cloned()
             });
             link.handle.clear();
             link.opened_by = opener_link.as_ref().map(|l| l.handle.clone());
-            if !tab_exists(state, &link.maiterm_tab_id) {
-                Err("That maiTerm tab no longer exists.".into())
-            } else if opener.is_some() && opener_link.as_ref().is_none_or(|l| l.maiterm_tab_id != link.maiterm_tab_id) {
-                Err("The tab that opened this one isn't linked to that agent.".into())
+            let live = if link.scope == Scope::Tab {
+                tab_exists(state, &link.target_id)
+            } else {
+                super::resolve_announced(state, &mut link).is_some()
+            };
+            if !live {
+                Err(format!("That maiTerm {} no longer exists.", link.scope.name()))
+            } else if opener.is_some() && opener_link.as_ref().is_none_or(|l| !l.same_target(&link)) {
+                Err("The opener no longer has the same link.".into())
             } else {
                 match set_link_for_conn(link, true) {
                     Err(e) => Err(e),
@@ -302,7 +325,7 @@ fn handle(v: &Value, conn_id: &str, browser: &str, version: &str, state: &Arc<Ap
                         if !holds_several(version) {
                             drop_others_for_one_tab_extension(&stored);
                         }
-                        log::info!("[browser-link] {browser} tab {} linked to maiTerm tab {} as {}", stored.chrome_tab_id, stored.maiterm_tab_id, stored.handle);
+                        log::info!("[browser-link] {browser} tab {} linked to maiTerm {} {} as {}", stored.chrome_tab_id, stored.scope.name(), stored.target_id, stored.handle);
                         let msg = match &stored.opened_by {
                             Some(by) => format!(
                                 "{by} opened a new tab (a popup, or a page it opened); it is linked to you as {}. browserStatus shows where it is.",
@@ -310,7 +333,7 @@ fn handle(v: &Value, conn_id: &str, browser: &str, version: &str, state: &Arc<Ap
                             ),
                             None => format!("Your human linked a Chrome tab to you: {}.", stored.describe()),
                         };
-                        tell(&stored.maiterm_tab_id, msg);
+                        if stored.scope == Scope::Tab { tell(&stored.target_id, msg); }
                         // The human linked it in Chrome; maiTerm says so where they'll see it (a
                         // notification from the window holding that tab). Not for a tab that
                         // joined: a sign-in flow would ring once per popup.
@@ -368,17 +391,6 @@ fn handle(v: &Value, conn_id: &str, browser: &str, version: &str, state: &Arc<Ap
     id.map(|i| reply(&i, result))
 }
 
-fn is_queen(t: &crate::state::Tab) -> bool {
-    t.hive_role.as_deref() == Some(crate::hive::ROLE_COORDINATOR)
-}
-
-/// Whether the popup offers a tab: an agent tab, never a stack service's. Of a Hive's tabs only
-/// the Queen, a normal agent tab that may drive a browser (docs/hive.md §7.1); a worker is
-/// sandboxed and its settings deny the browser tools, so a link to one could never be used.
-fn offered(t: &crate::state::Tab) -> bool {
-    t.runtime.is_some() && !t.is_service_tab() && (t.hive_role.is_none() || is_queen(t))
-}
-
 /// The agent tabs the popup offers to link to, with what each holds now. Most recently used first,
 /// and each window's front tab above everything else: the agent the human is looking at is the one
 /// they most likely mean.
@@ -397,7 +409,7 @@ fn list_tabs(state: &Arc<AppState>, app: &AppHandle) -> Value {
                 }
                 let linked: Vec<Value> = links
                     .iter()
-                    .filter(|l| l.maiterm_tab_id == t.id)
+                    .filter(|l| l.visible_to(&t.id))
                     .map(|l| serde_json::json!({ "handle": l.handle, "title": l.title, "browser": l.browser }))
                     .collect();
                 let is_front = front == Some(t.id.as_str());
@@ -424,12 +436,25 @@ fn list_tabs(state: &Arc<AppState>, app: &AppHandle) -> Value {
     // Stable: tabs never used since launch keep their tree order below the rest.
     tabs.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
     let windows = data.windows.iter().filter(|w| w.label != "preferences" && w.label != "help").count();
-    serde_json::json!({ "tabs": tabs.into_iter().map(|t| t.2).collect::<Vec<_>>(), "windows": windows })
+    serde_json::json!({ "tabs": tabs.into_iter().map(|t| t.2).collect::<Vec<_>>(), "windows": windows, "targets": shared_targets(&data) })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_shared_targets_are_accepted() {
+        let parse = |v: Value| parse_link(&v, "browser", "Chrome");
+        let tab = parse(serde_json::json!({"maitermTabId":"t","chromeTabId":1})).unwrap();
+        assert_eq!(tab.scope, Scope::Tab);
+        let ws = parse(serde_json::json!({"targetId":"w","scope":"workspace","chromeTabId":1})).unwrap();
+        let win = parse(serde_json::json!({"targetId":"w","scope":"window","chromeTabId":1})).unwrap();
+        assert!(!ws.same_target(&win));
+        assert!(!ws.same_target(&tab));
+        assert!(parse(serde_json::json!({"maitermTabId":"t","scope":"workspace","chromeTabId":1})).is_none());
+        assert!(parse(serde_json::json!({"maitermTabId":"t","scope":"unknown","chromeTabId":1})).is_none());
+    }
 
     fn origin(v: &str) -> HeaderMap {
         let mut h = HeaderMap::new();

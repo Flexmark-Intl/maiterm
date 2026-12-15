@@ -1,5 +1,5 @@
 // The popup: the ONE place the human links a tab (docs/browser-link.md §1.1) — on the Chrome tab
-// being linked, they pick the maiTerm agent tab that may drive it. Agent tabs are listed most
+// being linked, they choose an agent tab, workspace or window. Agent tabs are listed most
 // recently used first, each window's front tab on top (maiTerm orders them).
 
 const $ = (id) => document.getElementById(id);
@@ -9,6 +9,21 @@ const RUNTIME = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini' };
 
 let chromeTab;
 let groups = [];
+let scope = 'tab';
+
+function targetLabel(link) {
+  const name = link.maitermTabName ?? 'an agent tab';
+  if (link.scope === 'workspace') return `Workspace · ${name}`;
+  if (link.scope === 'window') return `Window · ${name}`;
+  return link.maitermWorkspaceName ? `${link.maitermWorkspaceName}/${name}` : name;
+}
+
+function accessText(kind) {
+  const who = kind === 'workspace' || kind === 'window'
+    ? `Current and future eligible agents in this ${kind}`
+    : 'Only the selected agent';
+  return `${who} can control this page as you and read its console and network logs. Popups it opens for agents share the same access.`;
+}
 /** Just linked: the purpose box takes the keyboard, since writing one is the next step. */
 let justLinked = false;
 /** The purpose box on screen: its input, what was last sent, and its pending save. Dropped (the
@@ -82,13 +97,13 @@ async function render() {
         'div',
         { class: 'card' },
         el('span', { class: 'label' }, `Linked · ${where}`),
-        el('span', { class: 'name' }, link.maitermTabName ?? 'an agent tab'),
+        el('span', { class: 'name' }, targetLabel(link)),
         link.handle
-          ? el('span', { class: 'meta' }, [`The agent knows this tab as ${link.handle}`, link.openedBy ? `opened by ${link.openedBy}` : null].filter(Boolean).join(' · '))
+          ? el('span', { class: 'meta' }, [`Handle ${link.handle}`, link.openedBy ? `opened by ${link.openedBy}` : null].filter(Boolean).join(' · '))
           : null,
         purposeField(link),
-        el('span', { class: 'hint' }, 'That agent can diagnose this tab (console, network) and drive it (read, click, type), and no other tab. While it does, Chrome shows its “debugging this browser” bar in every tab: that bar is Chrome’s and covers the whole browser. Cancelling it unlinks every linked tab.'),
-        el('button', { class: 'primary', onclick: unlink }, 'Unlink'),
+        el('span', { class: 'hint' }, `${accessText(link.scope)} Chrome’s debugging bar appears in every tab. Only linked tabs are attached. Cancelling the bar unlinks them all.`),
+        el('button', { class: 'primary', onclick: unlink }, link.targetId ? 'Unlink for everyone' : 'Unlink'),
       ),
     );
     $('picker').hidden = true;
@@ -97,9 +112,7 @@ async function render() {
     return;
   }
 
-  $('current').replaceChildren(
-    el('p', { class: 'hint' }, 'Choose the maiTerm agent tab that may diagnose and drive this page, signed in as you. An agent can hold several linked tabs; tabs this page opens for it (a sign-in popup) join it too.'),
-  );
+  $('current').replaceChildren();
   if (!known.some((i) => i.status === 'connected')) {
     $('picker').hidden = true;
     return;
@@ -107,8 +120,8 @@ async function render() {
   const r = await ask({ type: 'listTabs' });
   groups = r.groups ?? [];
   $('picker').hidden = false;
-  drawGroups();
-  $('filter').focus();
+  $('scopes').hidden = !groups.some((g) => g.targets);
+  chooseScope('tab');
 }
 
 /** What this tab is for, in the human's words: the agent reads it to tell its tabs apart. Saved
@@ -139,7 +152,7 @@ function purposeField(link) {
       if (box.sent === sending) box.sent = before;
       return showError(r.error);
     }
-    status.textContent = sending.trim() ? 'Saved: the agent is told' : 'Cleared';
+    status.textContent = sending.trim() ? 'Saved' : 'Cleared';
   };
   // Saved as they type: the popup closes the moment it loses focus, before a change event.
   input.addEventListener('input', () => {
@@ -158,7 +171,7 @@ function purposeField(link) {
     { class: 'purpose' },
     el('span', { class: 'label' }, 'What is this tab for?'),
     input,
-    el('span', { class: 'hint' }, 'Optional. With several tabs linked, the agent uses this to load each page in the right one.'),
+    el('span', { class: 'hint' }, 'Optional. Agents use this note to tell linked tabs apart.'),
     status,
   );
 }
@@ -175,7 +188,7 @@ function drawLinked(links) {
         'button',
         { class: 'tab', onclick: () => goTo(l.chromeTabId) },
         el('span', { class: 'name' }, l.title || l.url || 'A linked tab'),
-        el('span', { class: 'meta' }, [l.maitermTabName ?? 'an agent tab', l.handle, l.purpose ? `for “${l.purpose}”` : null].filter(Boolean).join(' · ')),
+        el('span', { class: 'meta' }, [targetLabel(l), l.handle, l.purpose ? `for “${l.purpose}”` : null].filter(Boolean).join(' · ')),
       ),
     ),
   );
@@ -197,12 +210,30 @@ async function goTo(chromeTabId) {
   }
 }
 
+function chooseScope(next) {
+  scope = next;
+  showError('');
+  for (const button of $('scopes').querySelectorAll('button')) {
+    button.setAttribute('aria-pressed', String(button.dataset.scope === scope));
+  }
+  $('access').textContent = accessText(scope);
+  $('filter').value = '';
+  $('filter').placeholder = scope === 'tab' ? 'Filter agent tabs' : `Filter ${scope}s`;
+  drawGroups();
+  $('filter').focus();
+}
+
+for (const button of $('scopes').querySelectorAll('button')) {
+  button.addEventListener('click', () => chooseScope(button.dataset.scope));
+}
+
 function drawGroups() {
   const q = $('filter').value.trim().toLowerCase();
   const multi = groups.length > 1;
   const out = [];
   for (const g of groups) {
-    const tabs = g.tabs.filter((t) => !q || `${t.name} ${t.workspace} ${t.window}`.toLowerCase().includes(q));
+    const entries = scope === 'tab' ? g.tabs : (g.targets ?? []).filter((t) => t.scope === scope);
+    const tabs = entries.filter((t) => !q || [t.name, t.workspace, t.window].join(' ').toLowerCase().includes(q));
     if (!tabs.length && !g.error) continue;
     out.push(
       el(
@@ -211,7 +242,10 @@ function drawGroups() {
         multi ? el('h2', {}, g.instance) : null,
         ...tabs.map((t) => {
           const linked = t.linked ?? [];
-          const meta = [
+          const meta = scope !== 'tab' ? [
+            scope === 'workspace' ? t.window : null,
+            `Agents · ${t.agents}`,
+          ] : [
             RUNTIME[t.runtime] ?? t.runtime,
             g.windows > 1 ? `${t.workspace} · ${t.window}` : t.workspace,
             linked.length ? `${linked.length} linked tab${linked.length > 1 ? 's' : ''}` : null,
@@ -227,12 +261,18 @@ function drawGroups() {
     );
     if (g.error) out.push(el('p', { class: 'error' }, `${g.instance}: ${g.error}`));
   }
-  if (!out.length) out.push(el('p', { class: 'hint' }, q ? 'No agent tab matches.' : 'No agent tabs are open in maiTerm.'));
+  const kind = scope === 'tab' ? 'agent tab' : scope;
+  if (!out.length) out.push(el('p', { class: 'hint' }, q ? `No ${kind} matches.` : `No ${kind}s are open in maiTerm.`));
   $('groups').replaceChildren(...out);
 }
 
-async function doLink(host, maitermTab) {
-  const r = await ask({ type: 'link', host, maitermTab: { id: maitermTab.id, name: maitermTab.name, workspace: maitermTab.workspace }, chromeTab: { id: chromeTab.id, title: chromeTab.title, url: chromeTab.url } });
+async function doLink(host, target) {
+  const r = await ask({
+    type: 'link',
+    host,
+    target: { scope: target.scope ?? 'tab', id: target.id, name: target.name, workspace: target.workspace },
+    chromeTab: { id: chromeTab.id, title: chromeTab.title, url: chromeTab.url },
+  });
   if (r?.error) return showError(r.error);
   justLinked = true;
   await render();

@@ -68,7 +68,7 @@ fn with_news(mut v: Value, news: Vec<String>) -> Value {
 /// land on another when the agent's current tab has moved. A bare `e42` is taken as before.
 fn split_ref(r: &str) -> (Option<&str>, &str) {
     match r.split_once(':') {
-        Some((tab, rest)) if tab.starts_with('b') && tab[1..].chars().all(|c| c.is_ascii_digit()) => (Some(tab), rest),
+        Some((tab, rest)) if tab.starts_with(['b', 's']) && tab.len() > 1 && tab[1..].chars().all(|c| c.is_ascii_digit()) => (Some(tab), rest),
         _ => (None, r),
     }
 }
@@ -173,6 +173,7 @@ pub async fn handle_tool(tool: &str, arguments: &Value, state: &Arc<AppState>, a
                     "title": l.title,
                     "url": l.url,
                     "browser": l.browser,
+                    "scope": l.scope,
                     "opened_by": l.opened_by,
                     "purpose": (!l.purpose.is_empty()).then_some(&l.purpose),
                     "current": current.as_deref() == Some(l.handle.as_str()),
@@ -219,7 +220,7 @@ pub async fn handle_tool(tool: &str, arguments: &Value, state: &Arc<AppState>, a
         ("navigate", Some(url)) => same_site_warning(&links_of(tab_id), &link, url),
         _ => None,
     };
-    let out = match command(&link, action, args).await {
+    let out = match command(state, tab_id, &link, action, args).await {
         Err(e) if e.is_dead_tab(action) => {
             let msg = if drop_dead_link(app, &link, false) {
                 "That Chrome tab is no longer open and has been unlinked.".to_string()
@@ -267,9 +268,18 @@ pub async fn handle_tool(tool: &str, arguments: &Value, state: &Arc<AppState>, a
 mod tests {
     use super::*;
 
+    #[test]
+    fn references_keep_their_private_or_shared_handle() {
+        assert_eq!(split_ref("s13:e42"), (Some("s13"), "e42"));
+        assert_eq!(split_ref("b1:e42"), (Some("b1"), "e42"));
+        assert_eq!(split_ref("e42"), (None, "e42"));
+    }
+
     fn tab(handle: &str, url: &str, purpose: &str) -> Link {
         Link {
-            maiterm_tab_id: "t".into(),
+            target_id: "t".into(),
+            scope: super::super::Scope::Tab,
+            member_ids: vec![],
             chrome_tab_id: 1,
             handle: handle.into(),
             opened_by: None,

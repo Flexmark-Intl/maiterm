@@ -3425,9 +3425,12 @@ export async function mcpServerAdoptNative(id: string): Promise<string[]> {
 // ── Browser link: the maiTerm Chrome extension (docs/browser-link.md) ──
 
 export interface BrowserLinkView {
-  maiterm_tab_id: string;
+  target_id: string;
+  scope: 'tab' | 'workspace' | 'window';
+  /** Eligible agent tabs for a shared target. */
+  member_ids: string[];
   chrome_tab_id: number;
-  /** What the agent calls this Chrome tab: b1, b2… (an agent tab can hold several). */
+  /** Private handles start with b, shared handles with s. */
   handle: string;
   /** The handle of the linked tab that opened this one, when it joined that way. */
   opened_by: string | null;

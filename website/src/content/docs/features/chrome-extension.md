@@ -5,7 +5,7 @@ description: Link tabs in your own Chrome to a maiTerm agent, and it can diagnos
 
 An agent fixing a bug in a web app usually can't see the bug. It reads the code, guesses, and asks you to reload the page and tell it what happened. Tools that give an agent a browser give it a *new* one: no logins, none of your data, often not the state the bug needs.
 
-The **maiTerm extension for Chrome** lets an agent work in **your** browser instead, in the tabs you choose. Link a tab to an agent tab in maiTerm, and that agent can:
+The **maiTerm extension for Chrome** lets an agent work in **your** browser instead, in the tabs you choose. Choose a maiTerm agent tab, workspace or window. Agents with access can do the following.
 
 **Diagnose it**
 
@@ -29,7 +29,7 @@ All of it in your real, signed-in session, and in the background: the tab doesn'
 ## You stay in control
 
 - **Only you link a tab**, from the extension's icon in the browser. No agent can link one, pick one, or see your other tabs.
-- **Each tab has one agent.** An agent can use only the tabs linked to it, and a tab is linked to one agent at a time. The one tab you don't link by hand is one a linked page opens for its agent, such as a sign-in popup ([below](#several-tabs-and-popups)).
+- **You choose who has access.** A link can belong to one agent, a workspace or a window. A [popup](#several-tabs-and-popups) the page opens for an agent inherits that choice.
 - **Chrome shows that it's happening.** While a linked tab is in use, Chrome shows its "started debugging this browser" bar. Chrome shows it in **every** tab of every window, because it's about the whole browser, but only the tabs you linked are attached; the rest stay out of the agent's reach. **Cancel** on that bar ends every link at once. To end one, close the tab, click **Unlink**, or turn the feature off in maiTerm.
 - **Nothing leaves your computer through the extension.** It talks only to maiTerm on your own machine. What the agent reads from the tab goes to that agent, as everything else it reads does. See the [privacy policy](/chrome-extension/privacy/).
 
@@ -68,8 +68,12 @@ It works in Chrome and other Chromium browsers: Brave, Edge, Vivaldi, and Arc on
 </figure>
 
 1. Open the page in your browser.
-2. Click the maiTerm icon in the toolbar. The popup lists your agent tabs in maiTerm, the one in front in each maiTerm window first (marked **in front**), then the rest by when you last used them, with a filter.
-3. Choose one. The page is now that agent's to use. Chrome's tab strip shows it: the tab moves into a coloured tab group named after the agent's workspace and tab, **api/nova-agent** say (a tab you haven't renamed goes by its title, without the spinning status mark; the name follows when you rename the tab or move it to another workspace), and the extension's icon shows on the tab the name the agent knows it by: **b1**, **b2** and so on. In maiTerm, a notification says so, and the agent's tab shows a browser icon (with a count when it holds several); hover it to see which pages, or click it to bring the page to the front in Chrome.
+2. Click the maiTerm icon in the toolbar. Choose **Agent tab** (the default), **Workspace** or **Window**. These last two choices need extension 0.3.0 and a maiTerm build that supports sharing.
+3. Filter the list and click a destination. **Agent tab** lists the front tab of each window first. **Workspace** and **Window** show how many eligible agents are there now.
+
+Sharing gives every eligible agent in that maiTerm workspace or window access to **the same signed-in page**, including its purpose note, console and network history. New agents gain access when they join. Agents that leave lose access. A workspace link follows the workspace if you move it to another window. Closing the last agent leaves the shared link in place until you unlink it or close its workspace or window.
+
+Chrome groups private tabs under names like **api/nova-agent** and shared tabs under names like **Workspace · api** or **Window · Work**. The toolbar badge shows the handle all agents use for the page. In maiTerm, each eligible tab gets a browser icon. Hover to see its pages or click to show one in Chrome. Use **Unlink for everyone** to end a shared link.
 
 When a link ends, however it ends, the tab leaves the group and goes back where it was. A tab already in a tab group of your own stays in your group, and one you've dragged somewhere else since stays where you put it. The extension's menu lists every linked tab, from whatever page you open it on, with a click to go to each.
 
@@ -79,11 +83,11 @@ A link follows the tab: navigating, or reloading the page, keeps it. Reloading t
 
 ### Several tabs and popups
 
-An agent can hold up to eight linked tabs: an app and its admin panel, two users in a chat app, a page and the docs it's built from. Link each one as above. The agent knows them as **b1**, **b2** and so on, the name on each tab's maiTerm icon, and works in whichever one it names. Until it names another, it stays on the one it named last: a tab you link beside it, or one that joins, doesn't pull it away.
+Each agent tab, workspace and window can have up to eight links of its own. For example, you can link an app and its admin panel, two users in a chat app, a page and the docs it's built from. Link each one as above. Private handles start with **b** and shared ones with **s**. Each agent selects its own current tab. If two agents try to use a shared tab at once, one gets a busy message. Linking another tab leaves each agent’s current selection in place.
 
-A tab a linked page opens joins that page's agent by itself, so a flow like "Sign in with Google" can finish in its popup. That happens when the page opens a popup window, or opens a tab as the agent clicks, types or presses a key in it. A tab you open yourself from a linked page, with a middle-click say, stays yours, even while the agent is reading that page. The agent is told on its next step when a tab joins, closes, or is unlinked or moved to another agent.
+A tab a linked page opens inherits the same audience, so a flow like "Sign in with Google" can finish in its popup. That happens when the page opens a popup window, or opens a tab as the agent clicks, types or presses a key in it. A tab you open yourself from a linked page, with a middle-click say, stays yours, even while the agent is reading that page. The agent is told on its next step when a tab joins, closes, or is unlinked or moved to another agent.
 
-Linking a tab that's already linked to another agent moves it to the one you choose.
+To change who has access, unlink the tab and choose a new destination.
 
 A Claude Code agent is told which tabs you've linked with your next message to it: each tab's name, its site and what you said it's for, and again whenever that changes. So "check the page" can mean the tab you linked without you naming it. It's told when none is linked any more, too. Agents in other runtimes see their tabs through `browserStatus`.
 
@@ -95,11 +99,11 @@ Several tabs per agent and popups joining need maiTerm 3.12.0 or later. Purpose 
 
 ## The tools
 
-Agents in an agent tab get these while the feature is on. Every one acts on the caller's own linked tabs: the one it names with `tab` (**b1**, **b2**…), or the one it named last. An agent with no linked tab is told to ask you to link one.
+Agents in an agent tab get these while the feature is on. Every one acts on the caller's own linked tabs: the one it names with `tab` (**b1**, **s1**…), or the one it named last. An agent with no linked tab is told to ask you to link one.
 
 | Tool | What it does |
 |------|-------------|
-| `browserStatus` | This agent's linked tabs, each with its name, title and address, what you said it's for, which one opened it, and which is current |
+| `browserStatus` | This agent's linked tabs, each with its scope, handle, title and address, what you said it's for, which one opened it, and which is current |
 | `browserConsole` | Console messages, uncaught exceptions with their source, and the browser's warnings since the link — or only errors |
 | `browserNetwork` | Requests since the link: method, address, status, failure, size and time; failed ones only, or one request's response body |
 | `browserSnapshot` | The page as an accessibility tree, each element it can act on numbered for the tools below |

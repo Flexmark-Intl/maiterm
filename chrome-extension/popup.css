@@ -134,6 +134,33 @@ button.primary {
   align-self: flex-start;
 }
 
+#scopes:not([hidden]) {
+  display: flex;
+  gap: 3px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 3px;
+  margin-bottom: 8px;
+}
+
+#scopes button {
+  flex: 1;
+  font-size: 12px;
+  border-color: transparent;
+  padding: 5px 2px;
+}
+
+#scopes button:hover {
+  border-color: var(--dim);
+}
+
+#scopes [aria-pressed="true"] {
+  background: var(--fg);
+  color: var(--bg);
+  font-weight: 600;
+}
+
 #filter {
   background: var(--surface);
   border: 1px solid var(--border);

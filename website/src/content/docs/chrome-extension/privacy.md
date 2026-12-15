@@ -3,7 +3,7 @@ title: Privacy Policy — maiTerm for Chrome
 description: What the maiTerm Chrome extension reads, where it goes, and what it keeps.
 ---
 
-Last updated: 22 October 2026
+Last updated: 15 December 2026
 
 ## The short version
 
@@ -11,21 +11,23 @@ The extension sends nothing to Flexmark, to us, or to any server of ours. It tal
 place only: the maiTerm app running on your own computer (`127.0.0.1`). It has no analytics, no
 telemetry and no account.
 
-What it reads from a tab you linked goes to that maiTerm app, and from there to the AI agent you
-linked the tab to. That agent may send it on to its AI provider, for example Anthropic or
+What it reads from a tab you linked goes to that maiTerm app, and from there to each authorized AI agent
+that requests it. Each agent may send it on to its AI provider, for example Anthropic or
 OpenAI, as part of its conversation. That provider's policy governs what happens to it there.
 
 ## Which tabs it touches
 
 Only tabs you link yourself, and the tabs those pages open for the agent:
 
-- **You link a tab** by clicking the extension's icon on it and choosing one maiTerm agent tab.
-  One agent can hold several linked tabs; each tab belongs to one agent.
-- **A tab a linked page opens joins that page's agent**: a popup window it opens (a sign-in
-  window, for example), or a tab it opens within a few seconds of the agent acting on it. A tab
-  you open yourself from a linked page, such as with a middle-click, is not linked.
+- **You choose who has access** in the popup. The default is one maiTerm agent tab.
+  Choosing a workspace or window lets all eligible agents there use the same signed-in
+  page, including agents that join later. They can also read the purpose note and any
+  console and network history still held for that link. An agent loses shared access
+  when it leaves. Closing the workspace or window ends its links.
+- **Popups inherit access.** This includes a sign-in window a linked page opens and tabs
+  it opens within a few seconds of an agent acting on it.
 
-An agent cannot link a tab or choose one, and reaches only the tabs linked to it.
+An agent cannot create a link or change the audience you selected.
 
 The extension uses Chrome's debugger (the DevTools Protocol) on linked tabs only. While it does,
 Chrome shows its "started debugging this browser" bar, in every tab of every window: the bar is
@@ -40,7 +42,7 @@ part of a linked tab's information sent to your local maiTerm.
 
 ## What it reads from a linked tab
 
-Only when the agent linked to that tab asks for it:
+An authorized agent can request any of the following.
 
 - the page's accessibility tree: its headings, text, links, buttons and form fields, with their
   values;
@@ -56,20 +58,19 @@ It can also click, type, press keys and navigate in that tab, in your logged-in 
 
 In `chrome.storage.session`, which Chrome clears when the browser closes:
 
-- your links: the Chrome tab's id, title and address, the maiTerm tab's id and name, the short
-  handle the agent knows the tab by (`b1`, `b2`…), which linked tab opened it, and where the tab
-  sat before it joined the agent's tab group, so it can go back there;
-- the highest handle each maiTerm tab has used, so a closed tab's handle is never given to a new
-  page.
+- each linked Chrome tab's id, title, address, optional purpose note, handle, opener
+  and original position, along with the type, id and name of its maiTerm destination
+  and the workspace name for an individual agent
+- the highest private handle per agent and highest shared handle per app, so a closed
+  tab's handle stays retired.
 
 Console and network logs are kept in memory only while a tab is linked (the last 200 console
 messages and 300 requests), and are discarded when the link ends.
 
-In `chrome.storage.local`, which survives a browser restart: the names of the tab groups it
-made (an agent's workspace and tab name as maiTerm showed them, such as "api/nova-agent"; the
-last 100), so it can tell its
-own groups from yours and ungroup ones a restart left behind. Nothing else is kept there, and
-nothing in synced storage.
+In `chrome.storage.local`, the extension keeps a random browser profile id to recognize
+reconnections and the last 100 group titles it assigned. These titles can include agent,
+workspace and window names. It uses them to remove leftover groups after a restart.
+It uses no synced storage.
 
 ## How it finds maiTerm
 

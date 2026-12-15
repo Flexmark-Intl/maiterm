@@ -23,8 +23,8 @@ is versioned on its own (`chrome-extension/manifest.json`, tags `ext-v*`).
    tab, from its stated identity (`OWN_TAB_ONLY_TOOLS` + `PEER_ADDRESSING_TOOLS`): there is no
    `chromeTabId` argument, an explicit `tabId` naming another tab is refused, and `tab` is a
    handle among the caller's OWN links.
-3. **A Chrome tab has one agent; an agent may hold several** (`MAX_LINKS_PER_TAB` = 8). Each link
-   gets a handle, `b1`, `b2`…, never reused within its maiTerm tab, so a stale handle fails
+3. **A Chrome tab has one destination.** Each agent tab, workspace or window can hold up to eight links.
+   A private link gets a handle, `b1`, `b2`…, never reused within its maiTerm tab, so a stale handle fails
    instead of reaching another page. Linking a Chrome tab again moves it; the agent that lost it
    is told. A tool without `tab` acts on the agent's CURRENT tab (`Registry.current`): set by its
    first link the human makes (never a re-announced one) and by naming a tab, and by nothing else — a tab the human links beside it, or one
@@ -46,6 +46,20 @@ is versioned on its own (`chrome-extension/manifest.json`, tags `ext-v*`).
    into a tab that isn't on it, answers with a `warning` naming that tab and the URL to go back
    to (after the fact: the page has loaded; it isn't refused, since two tabs on one site is
    legitimate — two users of a chat app).
+
+   **Sharing (extension 0.3.0).** A shared link names a stable workspace or window id.
+   All eligible agents in it, including future arrivals, can use the same page and logs.
+   Eligibility matches the individual picker, including Hive Queens and excluding workers,
+   shells and stack services. Workspace links follow workspace moves. Window links stay
+   with the window. Empty destinations keep their links. Closing a destination ends its links.
+   The backend refreshes members before every browser tool call and on the five-second
+   UI tick. It also checks live membership when sending a command and composing prompt context.
+   Shared handles (`s1`, `s2`…) are unique across the app. Each agent has its own current
+   handle across private and shared links. Snapshot refs like `s1:e42` use the same rules
+   as private refs. A second command to a busy shared page fails so its caller can recheck
+   the page. The shared Chrome group title is `Workspace · <name>` or `Window · <name>`.
+   Unlinking ends access for everyone.
+
 4. **The human can always see and stop it.** Chrome's own "started debugging this browser" bar
    shows while a linked tab is attached — in EVERY tab of every window (Chrome's choice: it is
    browser-wide, no extension can scope or hide it; only Chrome's `--silent-debugger-extension-api`
@@ -58,18 +72,18 @@ is versioned on its own (`chrome-extension/manifest.json`, tags `ext-v*`).
 5. **Links are in memory.** Chrome tab ids do not survive a browser restart, so nothing is
    persisted on a `Tab`. The extension keeps its links in `chrome.storage.session` (lives as long
    as the browser) and re-announces them on every (re)connect; maiTerm accepts a re-announced
-   link only for a maiTerm tab that still exists. A maiTerm tab RELOAD carries its link to the new
+   link only for a maiTerm destination that still exists. A maiTerm tab RELOAD carries its link to the new
    id (`browser_link::remap_tab`, called from `reloadTab`'s remaps). Every reload's old→new id is remembered (`Registry.renamed`), and both a re-announced
    link and the 5 s prune follow that chain, so a link that missed the remap (the extension was
    disconnected, or its `hello` was in flight) still reaches the reloaded tab.
-6. **A tab a linked page opens joins that page's agent** (the extension,
+6. **A tab a linked page opens inherits its scope and destination** (the extension,
    `webNavigation.onCreatedNavigationTarget`'s `sourceTabId` — NOT `tabs.onCreated`'s
    `openerTabId`, which names the tab in FRONT when a background tab opens one, i.e. exactly when
    an agent works in a tab the human isn't looking at): when it is a popup window (a sign-in window), or an action that can
    open a tab (click, type, press, navigate, eval — never a read) STARTED on the opener under 5 s
    ago, running or done: Chrome lets a page open a tab only within 5 s of a user action, and an
    action now runs on while the page settles, long enough to sweep up a tab the human opens. A tab the HUMAN opens from a linked page (a middle-click) stays theirs,
-   even while the agent reads that page. maiTerm refuses an opener that isn't the same agent's link.
+   even while the agent reads that page. maiTerm checks the opener's scope and id.
    An extension older than 0.2.0 (still running in a Chrome that hasn't reloaded it) keeps one tab
    per agent: maiTerm drops that agent's other links when it links one, as that extension does.
    The other way round, a maiTerm from before several tabs (3.11.0, the store's extension can be
@@ -77,7 +91,7 @@ is versioned on its own (`chrome-extension/manifest.json`, tags `ext-v*`).
    link, so the extension joins nothing to it: a sign-in popup would take the human's tab.
 8. **A linked tab is marked in Chrome's own tab strip** (`chrome-extension/marker.js`), because
    Chrome's debugging bar shows in every tab and says nothing about which one is linked: each
-   agent's linked tabs share a tab group per window, "<workspace>/<agent tab>" (the human's choice,
+   agent's private tabs share a tab group per window, "<workspace>/<agent tab>" (the human's choice,
    2026-11-27; the tab name alone when the workspace is unknown; an unrenamed tab's name is its
    live title without the leading status glyph, and the title follows renames, title changes and
    moves between workspaces through `relinked`), in a colour fixed
@@ -144,9 +158,9 @@ Extension → maiTerm:
 
 | method | params | result |
 |---|---|---|
-| `hello` (first frame, within 5 s) | `{token, protocol, version, browser, clientId?, links:[Link], handleFloors?:{maitermTabId: n}}` | `{instance, protocol, accepted:[chromeTabId], handles:{chromeTabId: handle}}` (handles beside `accepted`, not in it: an older extension reads `accepted` as ids; `clientId` lets a reconnecting profile replace any stale half-open socket instead of duplicating links) |
-| `listTabs` | — | `{tabs:[{id, name, workspace, window, runtime, front, linked:[{handle, title, browser}]}], windows}` agent tabs only, in §1.7 order |
-| `link` | `{maitermTabId, chromeTabId, title, url, purpose?, openerChromeTabId?}` | `{ok, handle}` / error (cap, closed tab, opener not that agent's) |
+| `hello` (first frame, within 5 s) | `{token, protocol, version, browser, clientId?, links:[Link], handleFloors?:{maitermTabId: n}, sharedHandleFloor?}` | `{instance, protocol, accepted:[chromeTabId], handles:{chromeTabId: handle}, sharedLinks:true}` (handles beside `accepted`, not in it: an older extension reads `accepted` as ids; `clientId` lets a reconnecting profile replace any stale half-open socket instead of duplicating links) |
+| `listTabs` | — | `{tabs:[{id, name, workspace, window, runtime, front, linked:[{handle, title, browser}]}], windows, targets:[{scope,id,name,window,agents}]}` with agent tabs in §1.7 order |
+| `link` | `{scope?, targetId?, maitermTabId?, chromeTabId, title, url, purpose?, openerChromeTabId?}` | `{ok, handle}` / error (cap, closed tab, opener has a different destination) |
 | `purpose` | `{chromeTabId, purpose}` — the human wrote (or cleared, `""`) what the tab is for | `{ok}`; an older maiTerm answers unknown method and the note stays in the extension |
 | `unlink` | `{chromeTabId, reason?}` — `unlinked` \| `closed` \| `cancelled` \| `moved`, for the agent's notice | `{ok}` |
 | `tabUpdated` (notif) | `{chromeTabId, title, url}` | |
@@ -156,9 +170,9 @@ maiTerm → extension:
 
 | method | params | result |
 |---|---|---|
-| `command` | `{chromeTabId, action, args}` | action-specific, or `{error}` |
+| `command` | `{chromeTabId, scope, targetId, handle, action, args}` | action-specific, or `{error}` |
 | `unlinked` (notif) | `{chromeTabId, reason}` | maiTerm dropped a link: its tab closed (checked every 5 s while connected), the human unlinked it in maiTerm, or turned the feature off |
-| `relinked` (notif) | `{chromeTabId, maitermTabId, maitermTabName, maitermWorkspaceName}` | its maiTerm tab was reloaded under a new id (without this the next `hello` re-announces the old id and maiTerm refuses it as a closed tab), renamed by the human, or moved to another workspace (the prune tick compares the names it last sent). The tab name is the one `listTabs` gave at link time too (`group_tab_name`): a Hive's "Queen", a name the human chose, or else the terminal's live title without its leading status glyph (an agent animates it every second), so every link of one agent carries the same name; the extension re-titles the group |
+| `relinked` (notif) | `{chromeTabId, scope, targetId, maitermTabId?, maitermTabName, maitermWorkspaceName}` | its maiTerm tab was reloaded under a new id (without this the next `hello` re-announces the old id and maiTerm refuses it as a closed tab), renamed by the human, or moved to another workspace (the prune tick compares the names it last sent). The tab name is the one `listTabs` gave at link time too (`group_tab_name`): a Hive's "Queen", a name the human chose, or else the terminal's live title without its leading status glyph (an agent animates it every second), so every link of one agent carries the same name; the extension re-titles the group |
 
 Every change the extension makes to its stored links goes through one queue (`mutateLinks`): each
 is read → await → write, and two interleaved lost the newer write (a re-link racing maiTerm's
@@ -172,7 +186,10 @@ browser mark never stays stuck even with an older extension.
 `unlinked`, every connection closed, a new `hello` is refused, and the tools refuse too — an
 agent's tool list is cached, so hiding the tools alone left them working.
 
-`Link = {maitermTabId, chromeTabId, handle, openedBy?, title, url, purpose?}`. The toolbar badge shows a linked tab's handle.
+`Link = {scope?, targetId?, maitermTabId?, chromeTabId, handle, openedBy?, title, url, purpose?}`. The toolbar badge shows a linked tab's handle.
+The popup offers sharing only when maiTerm advertises `sharedLinks`. A private link carries
+`maitermTabId` and defaults to scope `tab`. A shared link carries `scope` (`workspace` or `window`)
+and `targetId` without `maitermTabId`, so an older app rejects it on reconnect.
 
 A major-version mismatch in `protocol` is refused with a sentence the popup shows ("update the
 extension" / "update maiTerm"). Additive changes don't bump it.
@@ -185,7 +202,7 @@ from (`tab`, or a `Tab: bN` line on the snapshot and screenshot).
 
 | MCP tool | action | notes |
 |---|---|---|
-| `browserStatus` | — (Rust only) | every linked tab: handle, title, url, `opened_by`, `purpose`, which is `current`; or how to get linked |
+| `browserStatus` | — (Rust only) | every accessible tab: scope, handle, title, url, `opened_by`, `purpose`, which is `current`; or how to get linked |
 | `browserNavigate` | `navigate` | `url`, or `back`/`forward`/`reload`; waits for load (≤15 s), then settles (below). `tab` required with several linked; a same-site `warning` (§1.3) |
 | `browserSnapshot` | `snapshot` | accessibility tree as indented text; interactive/named nodes carry `[ref=eN]` |
 | `browserClick` | `click` | `ref`; real mouse events at the element's centre, `this.click()` fallback |

@@ -6,12 +6,7 @@ import { workspacesStore } from '$lib/stores/workspaces.svelte';
 import { dispatch } from '$lib/stores/notificationDispatch';
 
 /** A link as the extension reported it when the human made it (`browser-link-linked`). */
-interface LinkedEvent {
-  maiterm_tab_id: string;
-  handle: string;
-  title: string;
-  url: string;
-}
+type LinkedEvent = Omit<BrowserLinkView, 'tab_name'>;
 
 /** Which tabs hold linked Chrome tabs (docs/browser-link.md), so the tab strip can show it: a link
  *  is made in Chrome, and nothing in maiTerm said so. Rust owns the links; this mirrors them on
@@ -41,7 +36,7 @@ function createBrowserLinkStore() {
     /** A tab's linked Chrome tabs, b1 first. */
     linksFor(tabId: string): BrowserLinkView[] {
       const num = (h: string) => Number(h.slice(1)) || 0;
-      return links.filter((l) => l.maiterm_tab_id === tabId).sort((a, b) => num(a.handle) - num(b.handle));
+      return links.filter((l) => l.scope === 'tab' ? l.target_id === tabId : l.member_ids.includes(tabId)).sort((a, b) => num(a.handle) - num(b.handle));
     },
 
     init() {
@@ -51,10 +46,16 @@ function createBrowserLinkStore() {
       void listen('browser-link-changed', () => void load());
       // Every window hears it; only the one holding the tab says so.
       void listen<LinkedEvent>('browser-link-linked', ({ payload: l }) => {
-        const name = inThisWindow(l.maiterm_tab_id);
-        if (name == null) return;
         const page = l.title || l.url;
-        void dispatch('Linked to Chrome', `${name} can now use ${l.handle}: ${page}`, 'info', { tabId: l.maiterm_tab_id });
+        if (l.scope === 'tab') {
+          const name = inThisWindow(l.target_id);
+          if (name != null) void dispatch('Linked to Chrome', `${name} can now use ${l.handle}: ${page}`, 'info', { tabId: l.target_id });
+          return;
+        }
+        const name = l.scope === 'workspace'
+          ? workspacesStore.workspaces.find((ws) => ws.id === l.target_id)?.name
+          : workspacesStore.windowId === l.target_id ? workspacesStore.windowName ?? workspacesStore.windowLabel : null;
+        if (name != null) void dispatch('Shared Chrome tab', `${l.handle} shared with ${l.scope} “${name}” · ${page}`, 'info');
       });
     },
   };

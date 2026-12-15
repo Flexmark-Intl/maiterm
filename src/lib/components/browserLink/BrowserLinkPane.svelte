@@ -102,8 +102,8 @@
 <div class="pane">
   <h3>Chrome extension</h3>
   <p class="hint">
-    Link a tab in your own Chrome (or Brave, Edge, Arc) to one of your agent tabs, and that agent
-    can diagnose it (console errors, network requests and their responses) and drive it (read the
+    Link a Chrome tab to one agent or share it with a maiTerm workspace or window.
+    Current and future agents in that workspace or window can diagnose it (console errors, network requests and their responses) and drive it (read the
     page, click, type, navigate), signed in as you, even while you look at another tab. Only you can
     link a tab, from the extension’s icon in the browser, and an agent can use only the tabs linked
     to it. While a linked tab is in use, Chrome shows its “debugging this browser” bar in every
@@ -226,21 +226,21 @@
     <div class="card">
       <div class="label">Linked tabs</div>
       {#if status.links.length}
-        {#each status.links as l (`${l.maiterm_tab_id}/${l.handle}`)}
+        {#each status.links as l (`${l.target_id}/${l.handle}`)}
           <div class="link">
             <div class="link-text">
-              <div class="name">{l.tab_name ?? 'A closed tab'} · {l.handle}{l.purpose ? ` · for “${l.purpose}”` : ''}</div>
+              <div class="name">{l.scope === 'tab' ? '' : l.scope === 'window' ? 'Window · ' : 'Workspace · '}{l.tab_name ?? 'Closed'} · {l.handle}{l.purpose ? ` · for “${l.purpose}”` : ''}</div>
               <div class="hint">
                 {l.browser}: {l.title || l.url}{l.opened_by ? ` (opened by ${l.opened_by})` : ''}
               </div>
             </div>
-            <Button variant="ghost" onclick={() => unlink(l.maiterm_tab_id, l.handle)}>Unlink</Button>
+            <Button variant="ghost" onclick={() => unlink(l.target_id, l.handle)}>{l.scope === 'tab' ? 'Unlink' : 'Unlink for everyone'}</Button>
           </div>
         {/each}
       {:else}
         <p class="hint">
-          None. In the browser, open the page, click the maiTerm icon in the toolbar, and choose the
-          agent tab.
+          None. In the browser, open the page, click the maiTerm icon in the toolbar, and choose an
+          agent tab, workspace or window.
         </p>
       {/if}
     </div>
