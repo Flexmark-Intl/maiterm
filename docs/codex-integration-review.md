@@ -260,6 +260,32 @@ or hook traffic. The remote resume used a disposable home and synthetic
 listeners on `ews@nova`. These tests do not exercise a deployed build's
 first-login timing or the user's hook trust settings.
 
+**Deployment hold after review of `0c1c6487`**
+
+The isolated tests above passed, but the second review identified five
+cases that still need to be resolved before shipping.
+
+- With relative or empty entries in `PATH`, changing to the target project
+  before looking up executables can run a different program with the tab's
+  credentials. Resolve the executable and its helpers in the original
+  launch environment before consulting project settings.
+- Changing just the URL and two header mappings can retain credentials from
+  a user-supplied CLI table. A stale Claude IDE header takes priority over
+  the verified maiTerm header and can cause an authentication failure.
+- If Python is missing during an upgrade, replacing a stamped hook with the
+  desktop copy removes ownership checks on `~/.aiterm`. A direct launch
+  outside the wrapper can then use an unrelated saved port and token.
+- In the shell fallback, a warning on stderr or an extra tool restriction
+  in the display output can cause an enabled stdio command to be disabled.
+- Codex 0.177.4 rejects profiles on `features list`. A timeout looking up
+  an absent server under a named profile can still prevent startup with
+  an invalid transport error.
+
+Reconsider how the launcher identifies managed entries before extending
+the two lookup paths. Keep transport credentials separate from tool policy.
+The existing installer also replaces saved HTTP tables, which can remove
+user restrictions independently of the launcher's CLI overrides.
+
 **Known regression, accepted:** on a remote where the Codex bridge is enabled but the Claude one
 is not, nothing writes `~/.aiterm`, so an env-less shell (tmux, `su`) has no `$MAITERM_AUTH` and
 its hooks no longer authenticate. They used to, via the baked token. A stable trusted definition
