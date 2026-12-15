@@ -13,6 +13,11 @@ describe.skipIf(process.platform === 'win32')('Codex in a bridged login shell', 
     expect(login).not.toContain('\\');
     const line = buildSshCommand('test-host', '/srv/app', 'ab-12', { port: 1234, auth: 'scratch', codex: true });
     expect(line).not.toContain("'\\''");
+    const flavor = `export MAITERM_CODEX_SERVER=${import.meta.env.DEV ? 'maiterm-dev' : 'maiterm'};`;
+    expect(line).toContain(flavor);
+    expect(remoteCodexAlias).toContain(flavor);
+    expect(buildSshCommand('test-host', '/srv/app', 'ab-12', { port: 1234, auth: 'scratch', codex: false }))
+      .not.toContain('MAITERM_CODEX_SERVER');
   });
 
   for (const shell of ['/bin/bash', '/bin/zsh']) {

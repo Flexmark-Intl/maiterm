@@ -199,11 +199,24 @@ idempotent, so an unchanged file is compared and not written. `unregister` final
 `port` argument: it leaves the shared hooks and shim alone while `another_maiterm_is_live(port)`,
 so quitting one instance no longer strips them from under the other.
 
-**Not fixed, and not fixable this way: the MCP entry.** The port must be baked, so
-`~/.codex/config.toml` stays per-instance. Dev and prod do not contend (distinct server names),
-but two machines bridging one remote account still overwrite each other's
-`[mcp_servers.maiterm]`. Options left: a per-instance `CODEX_HOME` (relocates the whole Codex
-home — the review says not to default to it), or upstream support for an env-var port.
+**SSH MCP routing.** On December 15, Codex on `ews@nova` retried two closed
+ports from the shared config while the SSH forward was healthy on a third port.
+The setup cache remembered a successful installation, so opening another tab
+did not repair the changed files.
+
+For interactive Codex, resume and fork, the SSH launcher supplies a process-local
+`-c` override for the login's maiTerm server. The URL uses the tab's numeric
+`MAITERM_PORT`. The launcher applies the same host and token fingerprint check as
+the hook before following a moved forward. Codex reads the authorization and
+tab headers from the environment. The other build's server is disabled only
+in that process. Codex requires a valid transport even for a disabled entry.
+The shared config remains a fallback for direct CLI calls outside the wrapper.
+An older client replacing the launcher or hook can still undo the fix.
+
+Codex CLI 0.177.4 with two isolated loopback endpoints sent initialization
+and tool discovery only to the selected server, with the environment token
+overriding a stale literal header. A synthetic resume on the SSH host restored
+the saved turn. A separate SessionStart probe verified the hook route.
 
 **Known regression, accepted:** on a remote where the Codex bridge is enabled but the Claude one
 is not, nothing writes `~/.aiterm`, so an env-less shell (tmux, `su`) has no `$MAITERM_AUTH` and
