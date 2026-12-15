@@ -214,22 +214,28 @@ connection from the same computer updated the shared files.
 
 The launcher asks `codex mcp get <name> --json` about each of the two
 reserved names, `maiterm` and `maiterm-dev`, with the launch profile and
-working directory. Codex resolves its own config layers. A stdio command
-keeps its transport. An absent entry can be supplied for the verified
-server. A failed or timed-out lookup disables that entry for this launch.
-The other HTTP entry is disabled even if it predates tab headers. Codex
-requires a transport even for a disabled entry, so the override supplies
-an inert loopback URL. No lookup output is logged.
+working directory. The probe runs in the selected directory because
+`mcp get` accepts `-C` but still reads the invoking project's settings.
+A stdio command keeps its transport. An absent entry can be supplied for
+the verified server. A failed or timed-out lookup disables that entry
+for this launch. The other HTTP entry is disabled even if it predates
+tab headers. Codex requires a transport even for a disabled entry. The
+launcher supplies an inert loopback URL only for an absent entry. If a
+lookup fails, it checks whether Codex can validate the disabled entry
+using `features list`. If both probes fail to establish whether the entry
+exists, Codex may reject a missing transport. No lookup output is logged.
 
 Codex reads the selected server's authorization and tab headers from the
-environment. The launcher places its overrides after user options and
-before any literal prompt delimiter. If neither listener verifies, the
+environment. The launcher places individual field overrides after user
+options and before any literal prompt delimiter, preserving explicit
+tool restrictions and disabled servers. If neither listener verifies, the
 launcher warns and sets `MAITERM_CODEX_ROUTE=unavailable`. Both copies of
 the hook drain stdin and skip delivery in that state, even with a saved
 `~/.aiterm` environment.
 
-SSH integration requires Python 3.6 or later. Without it, setup installs
-only the guarded shell launchers and returns a failure so setup can retry.
+SSH integration requires Python 3.6 or later. Without it, setup replaces
+an existing hook with the guarded copy or removes it if hooks are off.
+It installs the guarded shell launchers and returns a failure so setup can retry.
 The launcher checks again on the interactive PATH. Without a verifier it
 starts Codex with both maiTerm HTTP servers disabled and skips hook delivery.
 Older clients that do not set

@@ -51,32 +51,14 @@ def route():
         time.sleep(0.3)
 
 
-def config_options(args):
-    # Query the same profile and working directory as the interactive CLI.
-    options = []
-    args = iter(args)
-    for arg in args:
-        if arg == "--":
-            break
-        if arg in ("-p", "--profile", "-C", "--cd", "-c", "--config"):
-            options.extend([arg, next(args, "")])
-        elif arg.startswith(("--profile=", "--cd=", "--config=", "-p", "-C", "-c")):
-            options.append(arg)
-        elif arg in ("--enable", "--disable", "-i", "--image", "-m", "--model",
-                     "--local-provider", "-s", "--sandbox", "--add-dir", "-a",
-                     "--ask-for-approval", "--remote-auth-token-env"):
-            next(args, None)
-    return options
-
-
-def entry(name, options):
+def entry(name, options, directory):
     # Let Codex resolve its own config layers, including BOMs and profiles.
     # 'get' reads one transport without starting any MCP servers. Its output
     # can include credentials, so never print it or pass it on the command line.
     try:
         result = subprocess.run(["codex"] + options + ["mcp", "get", name, "--json"],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, timeout=2)
+                                stderr=subprocess.PIPE, timeout=2, cwd=directory or None)
         if result.returncode:
             missing = "Error: No MCP server named '{}' found.".format(name).encode()
             return "absent" if result.stderr.strip().splitlines()[-1:] == [missing] else "unknown"
@@ -90,6 +72,19 @@ def entry(name, options):
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
         pass
     return "unknown"
+
+
+def needs_transport(key, options, directory):
+    # A timeout says nothing about existence. Ask the config validator
+    # whether disabling this name would create a transportless table.
+    try:
+        result = subprocess.run(["codex"] + options + ["-c", key + ".enabled=false", "features", "list"],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, timeout=2, cwd=directory or None)
+        return (result.returncode != 0 and b"invalid transport" in result.stderr
+                and ("in `" + key + "`").encode() in result.stderr)
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 # Bound the entire probe even if an unrelated service trickles a reply.
@@ -117,24 +112,30 @@ if server:
 else:
     print("maiTerm could not verify the SSH forward. Starting Codex without the bridge.", file=sys.stderr)
 
-user_args = sys.argv[2:]
-options = config_options(user_args)
+# ssh.sh passes the original argv, then just the options for mcp get.
+directory = sys.argv[2]
+split = 4 + int(sys.argv[3])
+user_args, options = sys.argv[4:split], sys.argv[split:]
 overrides = []
 for name in NAMES:
-    kind = entry(name, options)
+    kind = entry(name, options, directory)
     if kind == "stdio":
         continue
     key = "mcp_servers." + name
-    if kind == "unknown":
-        print("maiTerm could not read the Codex entry for " + name + ". Disabling it.", file=sys.stderr)
-    if name == server and kind != "unknown":
-        overrides.extend(["-c", key + '={url="http://127.0.0.1:' + port +
-                          '/mcp",env_http_headers={x-maiterm-authorization="MAITERM_AUTH",x-maiterm-tab="MAITERM_TAB_ID"}}'])
+    if name == server and kind in ("http", "absent"):
+        # A whole table would erase user -c restrictions on tools or enabled.
+        overrides.extend(["-c", key + '.url="http://127.0.0.1:' + port + '/mcp"',
+                          "-c", key + '.env_http_headers.x-maiterm-authorization="MAITERM_AUTH"',
+                          "-c", key + '.env_http_headers.x-maiterm-tab="MAITERM_TAB_ID"'])
     else:
-        # Cover both reserved HTTP names even if setup replaces the file
-        # after this lookup. Old entries lack a tab header. Codex requires
-        # a transport even for disabled entries that don't exist yet.
-        overrides.extend(["-c", key + '={enabled=false,url="http://127.0.0.1:1/mcp"}'])
+        if kind == "unknown":
+            print("maiTerm could not read the Codex entry for " + name + ". Disabling it.", file=sys.stderr)
+        # On a failed lookup disable either existing transport, without
+        # adding an HTTP URL to a possible stdio command. Only a confirmed
+        # absence needs an inert transport for Codex to validate the table.
+        if kind == "absent" or (kind == "unknown" and needs_transport(key, options, directory)):
+            overrides.extend(["-c", key + '.url="http://127.0.0.1:1/mcp"'])
+        overrides.extend(["-c", key + ".enabled=false"])
 
 # Codex merges -c options in order. A user-supplied URL must never inherit
 # the authorization header intended for the verified listener. Respect the
