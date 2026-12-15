@@ -212,11 +212,27 @@ listener without any credentials. The response must match the instance's
 token and server name. A healthy original route wins even when another SSH
 connection from the same computer updated the shared files.
 
-Codex reads the authorization and tab headers for the selected server from
-the environment. The launcher disables other entries it recognizes by the
-tab header for this process. A manual stdio entry keeps its transport.
-If neither listener verifies, the launcher warns and sets
-`MAITERM_CODEX_ROUTE=unavailable`. Older clients that do not set
+The launcher asks `codex mcp get <name> --json` about each of the two
+reserved names, `maiterm` and `maiterm-dev`, with the launch profile and
+working directory. Codex resolves its own config layers. A stdio command
+keeps its transport. An absent entry can be supplied for the verified
+server. A failed or timed-out lookup disables that entry for this launch.
+The other HTTP entry is disabled even if it predates tab headers. Codex
+requires a transport even for a disabled entry, so the override supplies
+an inert loopback URL. No lookup output is logged.
+
+Codex reads the selected server's authorization and tab headers from the
+environment. The launcher places its overrides after user options and
+before any literal prompt delimiter. If neither listener verifies, the
+launcher warns and sets `MAITERM_CODEX_ROUTE=unavailable`. Both copies of
+the hook drain stdin and skip delivery in that state, even with a saved
+`~/.aiterm` environment.
+
+SSH integration requires Python 3.6 or later. Without it, setup installs
+only the guarded shell launchers and returns a failure so setup can retry.
+The launcher checks again on the interactive PATH. Without a verifier it
+starts Codex with both maiTerm HTTP servers disabled and skips hook delivery.
+Older clients that do not set
 `MAITERM_CODEX_VERIFY` continue to use their previous installation behavior.
 The shared config remains a fallback for direct CLI calls outside the wrapper.
 An older client replacing the launcher or hook can still undo the fix.
@@ -229,20 +245,14 @@ the saved turn. A separate SessionStart probe verified the hook route. Two
 simultaneous CLI processes sharing a home received their own development
 and release endpoints, tokens and tab IDs.
 
-**Release blockers found in the second review of `33bbcaac`**
-
-- A verified connection can coexist with an unverified one. Codex also
-  contacted a legacy development entry with a stored authorization header
-  and no tab header. A UTF-8 byte order mark can make Python reject a
-  config Codex accepts. A failed lookup can also leave the launcher with
-  an empty server list. Check the servers Codex actually enables, including
-  when the launcher cannot read the config.
-- The SSH hook installed with a tunnel port honors `unavailable`. A desktop
-  maiTerm sharing that home can restore the bundled hook without a port.
-  That copy still attempts delivery. Test both copies with a stubbed HTTP client.
-- The wrapper exits with status 127 if `python3` is missing. Its port check
-  also calls `str.isascii()`, which Python 3.6 lacks. Verify startup, resume
-  and fork with an unavailable or older interpreter.
+Follow-up isolation tests included a UTF-8 byte order mark, a legacy
+development token, and a stale command-line URL. Fresh launch, resume and
+fork reached only the verified endpoint. A simulated SessionStart using
+the launch environment reached the same tab. With the wrong token or a
+failed interpreter check, resume restored the saved message with no MCP
+or hook traffic. The remote resume used a disposable home and synthetic
+listeners on `ews@nova`. These tests do not exercise a deployed build's
+first-login timing or the user's hook trust settings.
 
 **Known regression, accepted:** on a remote where the Codex bridge is enabled but the Claude one
 is not, nothing writes `~/.aiterm`, so an env-less shell (tmux, `su`) has no `$MAITERM_AUTH` and

@@ -31,6 +31,14 @@
 # instructions reach an agent that never calls initSession — including a resumed one,
 # which takes no turn until its human types.
 
+# Always drain the event. Even a desktop-installed copy without a port stamp
+# must honor the launcher's decision before consulting any saved credentials.
+payload="$(cat)"
+if [ "${MAITERM_CODEX_ROUTE:-}" = unavailable ]; then
+  printf '{}'
+  exit 0
+fi
+
 bridge_port=''
 bridge_digest=''
 bridge_node='__MAITERM_NODE__'
@@ -48,14 +56,10 @@ port="${MAITERM_PORT:-}"
 token="${MAITERM_AUTH:-}"
 tab="${MAITERM_TAB_ID:-}"
 
-# Read the event payload from stdin regardless, so the pipe never blocks Codex.
-payload="$(cat)"
-
 # A verified launch has already selected the live forward. The last setup
 # on this node may belong to a different route with the same owner.
 if [ -n "$bridge_port" ]; then
   case "${MAITERM_CODEX_ROUTE:-}" in
-    unavailable) printf '{}'; exit 0 ;;
     "$port")
       # A later installation on a moved tunnel must still be able to
       # correct the port of a running agent through the checks below.

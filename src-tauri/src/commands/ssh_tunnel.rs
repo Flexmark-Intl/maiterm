@@ -1303,7 +1303,8 @@ const CODEX_TOML_MERGE_PY: &str = concat!(
     "p=os.path.expanduser(\"~/.codex/config.toml\")\n",
     "name=os.environ.get(\"__codex_name\",\"\")\n",
     "block=sys.stdin.read()\n",
-    "try:\n src=open(p).read()\nexcept Exception:\n src=\"\"\n",
+    "try:\n src=open(p,encoding=\"utf-8\").read()\nexcept FileNotFoundError:\n src=\"\"\n",
+    "bom=src[:1] if src.startswith(chr(65279)) else \"\"\nsrc=src[len(bom):]\n",
     // Recognise the table header in every form TOML allows for it, not just the exact string
     // we happen to emit: leading/inner whitespace, a trailing comment, and a quoted key.
     // Matching literally meant `[mcp_servers.maiterm] # note` survived the strip and the block
@@ -1324,7 +1325,10 @@ const CODEX_TOML_MERGE_PY: &str = concat!(
     "while i<len(lines):\n",
     " if is_target(lines[i]):\n",
     "  i+=1\n",
-    "  while i<len(lines) and not hdr.match(lines[i]):\n   i+=1\n",
+    "  while i<len(lines) and not hdr.match(lines[i]):\n",
+    "   if lines[i].split(\"=\",1)[0].strip().strip(chr(34)+chr(39))==\"command\":\n",
+    "    sys.stderr.write(\"maiterm: leaving user stdio server unchanged\\n\")\n    sys.exit(0)\n",
+    "   i+=1\n",
     "  continue\n",
     " out.append(lines[i])\n i+=1\n",
     "base=\"\".join(out).rstrip()\n",
@@ -1335,7 +1339,7 @@ const CODEX_TOML_MERGE_PY: &str = concat!(
     "if n!=1:\n",
     " sys.stderr.write(\"maiterm: refusing config.toml merge, mcp_servers.\"+name+\" would appear \"+str(n)+\" times\\n\")\n",
     " sys.exit(1)\n",
-    "open(p,\"w\").write(res)\n",
+    "open(p,\"w\",encoding=\"utf-8\").write(bom+res)\n",
 );
 
 /// python3 merge for `~/.codex/hooks.json`: replace the shim placeholder with the
@@ -1441,12 +1445,14 @@ node=hashlib.sha256(os.fsencode(os.uname().nodename)+boot).hexdigest() if boot e
 
     // Single-quote shell-var payloads (escape embedded single quotes the POSIX way).
     let q = |s: &str| s.replace('\'', "'\\''");
-    let route = include_str!("../../resources/codex/route.py");
+    let python_check = "python3 -I -c 'import http.client, secrets, sys; sys.exit(sys.version_info < (3, 6))' 2>/dev/null";
+    let ssh = include_str!("../../resources/codex/ssh.sh")
+        .replace("__MAITERM_PYTHON_CHECK__", python_check)
+        .replace("__MAITERM_PORT__", &remote_port.to_string())
+        .replace("__MAITERM_ROUTE__", &q(include_str!("../../resources/codex/route.py")));
     let launcher = crate::claude_code::codex::CODEX_LAUNCH_SH.replace(
         "# __MAITERM_SSH_LAUNCH__",
-        &format!(r#"if [ "${{MAITERM_CODEX_VERIFY:-}}" = 1 ] && [ -n "${{MAITERM_AUTH:-}}" ]; then
-    exec python3 -I -c '{}' {remote_port} "$@"
-fi"#, q(route)),
+        ssh.trim_end(),
     );
 
     let toml_py = CODEX_TOML_MERGE_PY;
@@ -1464,13 +1470,17 @@ fi"#, q(route)),
     );
     // No-op cleanly on hosts without the Codex CLI. Use if/then/fi (NOT `|| exit`).
     lines.push("if command -v codex >/dev/null 2>&1; then".to_string());
-    lines.push("mkdir -p ~/.codex/hooks ~/.codex/prompts".to_string());
+    // Install the guarded shell launcher even without Python. Never cache
+    // partial setup as successful or write a new token-bearing config then.
+    lines.push(format!("python_ok=0; if {python_check}; then python_ok=1; fi"));
     lines.push("mkdir -p ~/.maiterm/codex && launch_tmp=$(mktemp ~/.maiterm/codex/launch.XXXXXX) && cat > \"$launch_tmp\" <<'MAITERM_CODEX_LAUNCH_EOF' && mv -f \"$launch_tmp\" ~/.maiterm/codex/launch.sh || exit 1".into());
     lines.push(launcher.trim_end().into());
     lines.push("MAITERM_CODEX_LAUNCH_EOF".into());
     lines.push("login_tmp=$(mktemp ~/.maiterm/codex/login.XXXXXX) && cat > \"$login_tmp\" <<'MAITERM_CODEX_LOGIN_EOF' && mv -f \"$login_tmp\" ~/.maiterm/codex/login.sh || exit 1".into());
     lines.push(crate::claude_code::codex::CODEX_LOGIN_SH.trim_end().into());
     lines.push("MAITERM_CODEX_LOGIN_EOF".into());
+    lines.push("[ \"$python_ok\" = 1 ] || { echo 'maiterm: Codex SSH integration needs Python 3.6 or later' >&2; exit 1; }".into());
+    lines.push("mkdir -p ~/.codex/hooks ~/.codex/prompts || exit 1".into());
     lines.push("shim_abs=\"$HOME/.codex/hooks/agent-hook.sh\"".to_string());
     if hooks {
         // Hook shim — literal bytes via a quoted heredoc (no expansion of $1/$HOME/etc).
@@ -2910,6 +2920,19 @@ mod tests {
     }
 
     #[test]
+    fn codex_merge_preserves_bom_and_leaves_stdio_alone() {
+        let block = "[mcp_servers.maiterm]\nurl=\"http://127.0.0.1:2/mcp\"\n";
+        for body in ["command=\"my-tool\"", "url=\"http://127.0.0.1:1/mcp\""] {
+            let before = format!("\u{feff}[mcp_servers.maiterm]\n{body}\n");
+            let (ok, err, after) = run_snippet(CODEX_TOML_MERGE_PY, "config.toml", Some(&before),
+                                              block, &[("__codex_name", "maiterm")]);
+            assert!(ok, "{err}");
+            let expected = if body.starts_with("command") { before } else { format!("\u{feff}{block}") };
+            assert_eq!(after.unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn toml_merge_matches_a_quoted_table_key_too() {
         let before = "[mcp_servers.\"maiterm-dev\"]\nurl = \"http://127.0.0.1:1/mcp\"\n";
         let block = "[mcp_servers.maiterm-dev]\nurl = \"http://127.0.0.1:9/mcp\"\n";
@@ -3006,8 +3029,11 @@ mod tests {
         assert!(run(&verified, "test-current", None).contains(":40122/hooks"));
         let reconnected = verified.replace("MAITERM_CODEX_INSTALLED_PORT=40123", "MAITERM_CODEX_INSTALLED_PORT=40122");
         assert!(run(&reconnected, "test-current", None).contains(expected));
-        let unavailable = format!("MAITERM_CODEX_ROUTE=unavailable\n{shim}");
-        assert_eq!(run(&unavailable, "test-current", None), "{}");
+        for copy in [shim.as_str(), crate::claude_code::lockfile::AGENT_HOOK_SHIM] {
+            let unavailable = format!("MAITERM_CODEX_ROUTE=unavailable\n{copy}");
+            assert_eq!(run(&unavailable, "test-current", None), "{}");
+            assert_eq!(run(&unavailable, "test-current", Some(40123)), "{}");
+        }
         let fallback = run(&shim, "test-current", Some(40123));
         if identified {
             assert!(fallback.contains(":40123/hooks"));
@@ -3047,7 +3073,18 @@ mod tests {
         std::fs::create_dir_all(dir.join(".codex")).unwrap();
         let cli = dir.join("codex");
         std::fs::write(&cli, r#"#!/bin/sh
-if [ "$1" = --help ]; then echo "  --no-daemon"; else printf '%s\n' "$@"; fi
+if [ "$1" = --help ]; then echo "  --no-daemon"; exit 0; fi
+if [ "$1 $2" = "mcp get" ] && [ "$4" = --json ]; then
+    case "$(cat "$HOME/$3")" in
+        timeout) exec sleep 10 ;;
+        error) echo 'config error' >&2; exit 1 ;;
+        absent) echo "Error: No MCP server named '$3' found." >&2; exit 1 ;;
+        stdio) echo "{\"name\":\"$3\",\"transport\":{\"type\":\"stdio\",\"command\":\"my-tool\"}}" ;;
+        *) echo "{\"name\":\"$3\",\"transport\":{\"type\":\"streamable_http\",\"http_headers\":{\"x-maiterm-authorization\":\"old-token\"}}}" ;;
+    esac
+    exit 0
+fi
+printf '%s\n' "$@"
 "#).unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
         let launcher = dir.join(".maiterm/codex/launch.sh");
@@ -3061,9 +3098,9 @@ if [ "$1" = --help ]; then echo "  --no-daemon"; else printf '%s\n' "$@"; fi
             assert!(out.status.success(), "{:?}", out.stderr);
             String::from_utf8(out.stdout).unwrap()
         };
-        let config = dir.join(".codex/config.toml");
-        let entry = |name: &str| format!("[mcp_servers.{name}]\nurl=\"http://127.0.0.1:1/mcp\"\nenv_http_headers={{x-maiterm-tab=\"MAITERM_TAB_ID\"}}\n");
-        std::fs::write(&config, entry("maiterm") + &entry("maiterm-dev")).unwrap();
+        let config = dir.join("maiterm-dev");
+        std::fs::write(dir.join("maiterm"), "http").unwrap();
+        std::fs::write(&config, "http").unwrap();
         let script = build_codex_setup_script(second, "owner-token".into(), "tab".into(), false);
         let install = &script[script.find("mkdir -p ~/.maiterm/codex").unwrap()..script.find("login_tmp=").unwrap()];
         assert!(std::process::Command::new("sh").arg("-c").arg(install)
@@ -3071,24 +3108,79 @@ if [ "$1" = --help ]; then echo "  --no-daemon"; else printf '%s\n' "$@"; fi
         assert!(!std::fs::read_to_string(&launcher).unwrap().contains("owner-token"));
         let own = run(first, "owner-token", &["resume", "two words"]);
         assert!(own.contains(&format!("mcp_servers.maiterm={{url=\"http://127.0.0.1:{first}/mcp\"")));
-        assert!(own.contains("mcp_servers.maiterm-dev.enabled=false"));
+        assert!(own.contains("mcp_servers.maiterm-dev={enabled=false,url="));
         assert!(own.contains("x-maiterm-authorization=\"MAITERM_AUTH\""));
         assert!(own.contains("x-maiterm-tab=\"MAITERM_TAB_ID\""));
         assert!(!own.contains("owner-token"));
-        assert!(own.ends_with("resume\ntwo words\n"));
+        assert!(!own.contains("old-token"));
+        assert!(own.contains("resume\ntwo words\n"));
+        let literal = run(first, "owner-token", &["--", "-c fake"]);
+        assert!(literal.ends_with("--\n-c fake\n"));
         let other = run(dev, "dev-token", &["--no-daemon", "fork", "id"]);
         assert!(other.contains(&format!("mcp_servers.maiterm-dev={{url=\"http://127.0.0.1:{dev}/mcp\"")));
-        assert!(other.contains("mcp_servers.maiterm.enabled=false"));
+        assert!(other.contains("mcp_servers.maiterm={enabled=false,url="));
         assert_eq!(other.matches("--no-daemon").count(), 1);
         let moved = run(dev, "owner-token", &[]);
         assert!(moved.contains(&format!(":{second}/mcp")));
         let unavailable = run(dev, "neither-token", &[]);
-        assert_eq!(unavailable.matches(".enabled=false").count(), 2);
+        assert_eq!(unavailable.matches("enabled=false").count(), 2);
         assert!(!unavailable.contains("MAITERM_AUTH"));
-        std::fs::write(&config, "[mcp_servers.maiterm-dev]\ncommand=\"my-tool\"\n").unwrap();
+        std::fs::write(&config, "absent").unwrap();
+        assert!(run(dev, "dev-token", &[]).contains(&format!(":{dev}/mcp")));
+        std::fs::write(&config, "error").unwrap();
+        std::fs::write(dir.join("maiterm"), "timeout").unwrap();
+        let unknown = run(first, "owner-token", &[]);
+        assert_eq!(unknown.matches("enabled=false").count(), 2);
+        assert!(!unknown.contains("MAITERM_AUTH"));
+        std::fs::write(dir.join("maiterm"), "http").unwrap();
+        std::fs::write(&config, "stdio").unwrap();
         assert!(!run(first, "owner-token", &[]).contains("maiterm-dev"));
         for args in [&["exec", "help"][..], &["resume", "--remote=ws://example"], &["mcp", "list"]] {
             assert_eq!(run(dev, "dev-token", args), args.join("\n") + "\n");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_without_python_installs_only_guarded_launchers_and_starts_offline() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("codex-no-python-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cli = dir.join("codex");
+        std::fs::write(&cli, r#"#!/bin/sh
+if [ "$1" = --help ]; then echo "  --no-daemon"; exit 0; fi
+if [ "$3 $4" = "mcp get" ]; then exit 1; fi
+printf '%s\n' "$MAITERM_CODEX_ROUTE" "$@"
+"#).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Fail the interpreter check even when setup appends system bins.
+        let python = dir.join("python3");
+        std::fs::write(&python, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let setup = build_codex_setup_script(40123, "test-token".into(), "tab".into(), true);
+        let out = std::process::Command::new("sh").arg("-c").arg(setup)
+            .env_clear().env("HOME", &dir).env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("needs Python"));
+        assert!(!dir.join(".codex").exists());
+        std::fs::remove_file(python).unwrap();
+        for args in [&["--no-daemon"][..], &["--no-daemon", "resume", "a b"], &["--no-daemon", "fork", "id"],
+                     &["--no-daemon", "--", "-c fake"]] {
+            let out = std::process::Command::new("/bin/sh").arg(dir.join(".maiterm/codex/launch.sh"))
+                .args(args).env_clear().env("HOME", &dir).env("PATH", &dir)
+                .env("MAITERM_TAB_ID", "test-tab").env("MAITERM_PORT", "40123")
+                .env("MAITERM_CODEX_VERIFY", "1").env("MAITERM_AUTH", "test-token")
+                .output().unwrap();
+            assert!(out.status.success(), "{:?}", out.stderr);
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let before_prompt = args.split(|arg| *arg == "--").next().unwrap();
+            assert!(stdout.starts_with(&format!("unavailable\n{}\n-c\n", before_prompt.join("\n"))));
+            assert_eq!(stdout.matches("enabled=false").count(), 2);
+            if args.contains(&"--") {
+                assert!(stdout.ends_with("--\n-c fake\n"));
+            }
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
