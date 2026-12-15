@@ -35,7 +35,18 @@ if [ "${MAITERM_CODEX_VERIFY:-}" = 1 ]; then
         # entire executable search (including timeout and env shebangs)
         # before entering a potentially untrusted project.
         lookup_path=$PATH
+        lookup_home=${CODEX_HOME:-}
         if [ -n "$directory" ]; then
+            # The TUI resolves a relative CODEX_HOME before honoring -C.
+            # Preserve trailing newlines in the physical directory name.
+            base=
+            case "$lookup_home" in
+                ''|/*) ;;
+                *)
+                    base=$(pwd -P && printf .) || exit 1
+                    base=${base%??}
+                    lookup_home=$base/$lookup_home ;;
+            esac
             rest=$PATH:
             lookup_path=
             while [ -n "$rest" ]; do
@@ -45,9 +56,10 @@ if [ "${MAITERM_CODEX_VERIFY:-}" = 1 ]; then
                     /*) ;;
                     *)
                         # An empty component also means the launch directory.
-                        # Preserve trailing newlines in its physical name.
-                        base=$(pwd -P && printf .) || exit 1
-                        base=${base%??}
+                        if [ -z "$base" ]; then
+                            base=$(pwd -P && printf .) || exit 1
+                            base=${base%??}
+                        fi
                         case "$base" in
                             *:*) echo 'maiTerm cannot anchor a relative PATH in a directory containing a colon.' >&2; exit 1 ;;
                         esac
@@ -59,7 +71,7 @@ if [ "${MAITERM_CODEX_VERIFY:-}" = 1 ]; then
 
         # PATH may have changed since setup (pyenv, sudo, a login shell).
         if __MAITERM_PYTHON_CHECK__; then
-            exec python3 -I -c '__MAITERM_ROUTE__' __MAITERM_PORT__ "$directory" "$lookup_path" "$original" "$@"
+            exec python3 -I -c '__MAITERM_ROUTE__' __MAITERM_PORT__ "$directory" "$lookup_path" "$lookup_home" "$original" "$@"
         fi
 
         # No verifier. Keep both reserved HTTP endpoints offline. Only
@@ -69,6 +81,7 @@ if [ "${MAITERM_CODEX_VERIFY:-}" = 1 ]; then
         printf '%s\n' 'maiTerm needs Python 3.6 or later for SSH. Starting Codex without the bridge.' >&2
         lookup_codex() (
             export PATH="$lookup_path"
+            if [ -n "$lookup_home" ]; then export CODEX_HOME="$lookup_home"; fi
             if [ -n "$directory" ]; then CDPATH= cd -P -- "$directory" >/dev/null || exit 1; fi
             if command -v timeout >/dev/null 2>&1; then
                 timeout 2 codex "$@" </dev/null

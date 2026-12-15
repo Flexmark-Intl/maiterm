@@ -1,40 +1,7 @@
-"""Embedded in the SSH launcher. argv[1] is the last installed tunnel port."""
-import hashlib
-import hmac
-import http.client
+# Embedded after bridge.py. argv[1] is the last installed tunnel port.
 import json
-import os
-import secrets
-import signal
 import subprocess
-import sys
 import time
-
-NAMES = ("maiterm", "maiterm-dev")
-
-
-def identify(port):
-    # The shell can carry a prediction and the installer can belong to a
-    # different machine. Never give either listener a token to test ownership.
-    if not port or len(port) > 5 or not all("0" <= c <= "9" for c in port) or not 0 < int(port) <= 65535:
-        return None
-    nonce = secrets.token_hex(16)
-    conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=1)
-    try:
-        conn.request("GET", "/codex-bridge/" + nonce)
-        response = conn.getresponse()
-        if response.status != 200:
-            return None
-        answer = response.read(65)
-        for name in NAMES:
-            challenge = "maiterm-codex-v1:{}:{}:{}".format(nonce, name, os.environ["MAITERM_AUTH"])
-            if hmac.compare_digest(answer, hashlib.sha256(challenge.encode()).hexdigest().encode()):
-                return name
-    except (OSError, http.client.HTTPException):
-        pass
-    finally:
-        conn.close()
-    return None
 
 
 def route():
@@ -130,10 +97,12 @@ else:
     print("maiTerm could not verify the SSH forward. Starting Codex without the bridge.", file=sys.stderr)
 
 # ssh.sh passes the original argv, then just the options for mcp get.
-directory = sys.argv[2]
-lookup_env = dict(os.environ, PATH=sys.argv[3])
-split = 5 + int(sys.argv[4])
-user_args, options = sys.argv[5:split], sys.argv[split:]
+directory, lookup_path, lookup_home, original = sys.argv[2:6]
+lookup_env = dict(os.environ, PATH=lookup_path)
+if lookup_home:
+    lookup_env["CODEX_HOME"] = lookup_home
+split = 6 + int(original)
+user_args, options = sys.argv[6:split], sys.argv[split:]
 overrides = []
 for name in NAMES:
     kind = entry(name)

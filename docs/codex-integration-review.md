@@ -216,8 +216,10 @@ The launcher asks `codex mcp get <name> --json` about each of the two
 reserved names, `maiterm` and `maiterm-dev`, with the launch profile and
 working directory. The probe runs in the selected directory because
 `mcp get` accepts `-C` but still reads the invoking project's settings.
-The probes resolve relative and empty PATH components against the original
-launch directory, including for helpers such as `timeout`. If that directory
+The probes resolve a relative `CODEX_HOME` and relative or empty PATH
+components against the original launch directory, including for helpers
+such as `timeout`. The interactive CLI keeps its original environment
+for both settings. If the launch directory
 contains a colon, the launcher cannot encode a relative component as an
 absolute PATH entry and stops before changing directories.
 A stdio command keeps its transport. An absent entry can be supplied for
@@ -243,10 +245,11 @@ the hook drain stdin and skip delivery in that state, even with a saved
 `~/.aiterm` environment.
 
 SSH integration requires Python 3.6 or later. Without it, setup replaces
-an existing hook with a guard that requires a complete live environment
-and a matching verified route. This keeps verified sessions on other hosts
-sharing the home working without using saved credentials. Setup removes the
-hook if hooks are off.
+an existing hook with a recovery hook. Verified sessions on another host
+sharing the home may still have Python. At delivery, the hook challenges
+the session port and then the previous stamped port, if any. It skips
+delivery without a valid proof or a complete verified launch environment.
+It never uses saved credentials. Setup removes the hook if hooks are off.
 It installs the guarded shell launchers and returns a failure so setup can retry.
 The launcher checks again on the interactive PATH. Without a verifier it
 starts Codex with both maiTerm HTTP servers disabled and skips hook delivery.

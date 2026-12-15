@@ -1446,10 +1446,12 @@ node=hashlib.sha256(os.fsencode(os.uname().nodename)+boot).hexdigest() if boot e
     // Single-quote shell-var payloads (escape embedded single quotes the POSIX way).
     let q = |s: &str| s.replace('\'', "'\\''");
     let python_check = "python3 -I -c 'import http.client, secrets, sys; sys.exit(sys.version_info < (3, 6))' 2>/dev/null";
+    let bridge = include_str!("../../resources/codex/bridge.py");
+    let route = include_str!("../../resources/codex/route.py");
     let ssh = include_str!("../../resources/codex/ssh.sh")
         .replace("__MAITERM_PYTHON_CHECK__", python_check)
         .replace("__MAITERM_PORT__", &remote_port.to_string())
-        .replace("__MAITERM_ROUTE__", &q(include_str!("../../resources/codex/route.py")));
+        .replace("__MAITERM_ROUTE__", &q(&format!("{bridge}\n{route}")));
     let launcher = crate::claude_code::codex::CODEX_LAUNCH_SH.replace(
         "# __MAITERM_SSH_LAUNCH__",
         ssh.trim_end(),
@@ -1473,16 +1475,17 @@ node=hashlib.sha256(os.fsencode(os.uname().nodename)+boot).hexdigest() if boot e
     // Install the guarded shell launcher even without Python. Never cache
     // partial setup as successful or write a new token-bearing config then.
     lines.push(format!("python_ok=0; if {python_check}; then python_ok=1; fi"));
-    // Without Python we cannot stamp the SSH owner. Another host sharing
-    // this home may still have verified sessions. Accept only their complete
-    // live environment, never a saved ~/.aiterm or an unverified port.
+    // A different host sharing HOME may still have a verified session.
+    // Keep the previous reconnect port only as a hint. A launch-time
+    // environment cannot prove who owns a listener at hook delivery.
     lines.push("shim_abs=\"$HOME/.codex/hooks/agent-hook.sh\"".into());
     if hooks {
-        lines.push("if [ \"$python_ok\" = 0 ] && [ -f \"$shim_abs\" ]; then".into());
+        lines.push(r#"if [ "$python_ok" = 0 ] && [ -f "$shim_abs" ]; then
+last_port=$(sed -n "/^bridge_port='[0-9][0-9]*'$/ { s/[^0-9]//g; p; q; }" "$shim_abs")"#.into());
         lines.push("guard_tmp=$(mktemp \"$shim_abs.XXXXXX\") || exit 1".into());
-        lines.push("cat > \"$guard_tmp\" <<'MAITERM_CODEX_GUARD_EOF' || exit 1".into());
-        lines.push(r#"#!/usr/bin/env bash
-skip_unverified() { cat >/dev/null; printf '{}'; exit 0; }
+        lines.push(r#"printf '%s\n' '#!/usr/bin/env bash' "bridge_port='$last_port'" > "$guard_tmp" || exit 1"#.into());
+        lines.push("cat >> \"$guard_tmp\" <<'MAITERM_CODEX_GUARD_EOF' || exit 1".into());
+        lines.push(r#"skip_unverified() { cat >/dev/null; printf '{}'; exit 0; }
 case "${MAITERM_CODEX_ROUTE:-}" in
   ''|*[!0-9]*) skip_unverified ;;
 esac
@@ -1490,6 +1493,15 @@ if [ "$MAITERM_CODEX_ROUTE" != "${MAITERM_PORT:-}" ] ||
    [ -z "${MAITERM_TAB_ID:-}" ] || [ -z "${MAITERM_AUTH:-}" ]; then
   skip_unverified
 fi"#.into());
+        lines.push(format!(r#"verified_port=$(python3 -I -c '{bridge}
+signal.alarm(2)
+for candidate in sys.argv[1:]:
+    if identify(candidate):
+        print(int(candidate))
+        break
+' "$MAITERM_PORT" "$bridge_port" </dev/null 2>/dev/null) || skip_unverified
+[ -n "$verified_port" ] || skip_unverified
+MAITERM_PORT=$verified_port"#, bridge = q(bridge)));
         lines.push(crate::claude_code::lockfile::AGENT_HOOK_SHIM.trim_end().into());
         lines.push("MAITERM_CODEX_GUARD_EOF".into());
         lines.push("chmod 755 \"$guard_tmp\" && mv -f \"$guard_tmp\" \"$shim_abs\" || exit 1".into());
@@ -3184,6 +3196,31 @@ printf '%s\n' "$@"
         for args in [&["exec", "help"][..], &["resume", "--remote=ws://example"], &["mcp", "list"]] {
             assert_eq!(run(dev, "dev-token", args), args.join("\n") + "\n");
         }
+        // The fallback hook runs on the active session's host. Recheck
+        // ownership there, including when a reconnect moved the listener.
+        let setup = build_codex_setup_script(dev, "dev-token".into(), "tab".into(), true);
+        let guard = &setup[setup.find("if [ \"$python_ok\" = 0 ]").unwrap()..setup.find("mkdir -p ~/.maiterm/codex").unwrap()];
+        let hook = dir.join("hook");
+        for (stamp, live, expected) in [("", first, Some(first)), ("", dev, None),
+            (format!("bridge_port='{second}'").as_str(), dev, Some(second))] {
+            std::fs::write(&hook, stamp).unwrap();
+            for _ in 0..2 {
+                assert!(std::process::Command::new("sh").arg("-c").arg(guard)
+                    .env("shim_abs", &hook).env("python_ok", "0").status().unwrap().success());
+            }
+            let out = std::process::Command::new("bash").env_clear().env("HOME", &dir)
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("MAITERM_PORT", live.to_string()).env("MAITERM_CODEX_ROUTE", live.to_string())
+                .env("MAITERM_AUTH", "owner-token").env("MAITERM_TAB_ID", "test-tab")
+                .arg("-c").arg(r#"curl() { printf '{"url":"%s"}' "${!#}"; }
+. "$1" <<< '{"hook_event_name":"SessionStart"}'"#).arg("hook").arg(&hook).output().unwrap();
+            assert!(out.status.success());
+            let reply = String::from_utf8(out.stdout).unwrap();
+            match expected {
+                Some(port) => assert!(reply.contains(&format!(":{port}/hooks")), "{reply}"),
+                None => assert_eq!(reply, "{}"),
+            }
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3194,6 +3231,8 @@ printf '%s\n' "$@"
         let dir = std::env::temp_dir().join(format!("codex-path-{}", uuid::Uuid::new_v4()));
         let project = dir.join("target project");
         std::fs::create_dir_all(project.join("my bin")).unwrap();
+        std::fs::create_dir_all(project.join("profile data")).unwrap();
+        std::fs::create_dir_all(dir.join("profile data")).unwrap();
         let executable = |file: &std::path::Path, body: &str| {
             std::fs::write(file, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3207,10 +3246,12 @@ printf '%s\n' "$@"
         executable(&dir.join("codex"), r#"
 if [ "$1 $2" = "mcp get" ]; then
     [ "$PWD" -ef "$HOME/target project" ] || exit 1
+    [ "$CODEX_HOME" -ef "$HOME/profile data" ] || exit 1
     helper
     printf '{"name":"%s","transport":{"type":"streamable_http"}}\n' "$3"
     exit 0
 fi
+[ "$CODEX_HOME" = "profile data" ] || exit 1
 printf '%s\n' "$PATH" "$@""#);
         let script = build_codex_setup_script(40123, "test-token".into(), "tab".into(), false);
         let install = &script[script.find("mkdir -p ~/.maiterm/codex").unwrap()..script.find("login_tmp=").unwrap()];
@@ -3225,6 +3266,7 @@ printf '%s\n' "$PATH" "$@""#);
                 std::fs::write(dir.join("log"), "").unwrap();
                 let out = std::process::Command::new("/bin/sh").current_dir(&dir)
                     .env_clear().env("HOME", &dir).env("PATH", &path)
+                    .env("CODEX_HOME", "profile data")
                     .env("MAITERM_TAB_ID", "test-tab").env("MAITERM_CODEX_VERIFY", "1")
                     .arg(".maiterm/codex/launch.sh").args(["--no-daemon", "-C", "target project"])
                     .output().unwrap();
@@ -3276,7 +3318,7 @@ printf '%s\n' "$MAITERM_CODEX_ROUTE" "$@"
         std::fs::write(&python, "#!/bin/sh\nexit 1\n").unwrap();
         std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
         let setup = build_codex_setup_script(40123, "test-token".into(), "tab".into(), true);
-        let out = std::process::Command::new("sh").arg("-c").arg(setup)
+        let out = std::process::Command::new("sh").arg("-c").arg(&setup)
             .env_clear().env("HOME", &dir).env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
             .output().unwrap();
         assert!(!out.status.success());
@@ -3284,8 +3326,21 @@ printf '%s\n' "$MAITERM_CODEX_ROUTE" "$@"
         assert!(!dir.join(".codex").exists());
         let shim = dir.join(".codex/hooks/agent-hook.sh");
         std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+        // A different host sharing HOME reconnected on a new port. Its
+        // stamp is the only way its running processes can learn the move.
+        let moved = build_codex_setup_script(40124, "other-token".into(), "other-tab".into(), true);
+        let install = &moved[moved.find("shim_tmp=$(mktemp").unwrap()..moved.find("python3 -I - <<").unwrap()];
+        assert!(std::process::Command::new("sh").arg("-c").arg(install)
+            .env("shim_abs", &shim).env("HOME", &dir).status().unwrap().success());
+        let stamped = std::fs::read_to_string(&shim).unwrap();
+        assert!(stamped.contains("bridge_port='40124'"));
+        let out = std::process::Command::new("sh").arg("-c").arg(&setup)
+            .env_clear().env("HOME", &dir).env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .output().unwrap();
+        assert!(!out.status.success());
+        assert!(std::fs::read_to_string(&shim).unwrap().contains("bridge_port='40124'"));
         for hooks in [true, false] {
-            std::fs::write(&shim, "old shim").unwrap();
+            std::fs::write(&shim, crate::claude_code::lockfile::AGENT_HOOK_SHIM).unwrap();
             let setup = build_codex_setup_script(40123, "test-token".into(), "tab".into(), hooks);
             let out = std::process::Command::new("sh").arg("-c").arg(setup)
                 .env_clear().env("HOME", &dir).env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
@@ -3296,7 +3351,7 @@ printf '%s\n' "$MAITERM_CODEX_ROUTE" "$@"
                     "export MAITERM_TAB_ID=old MAITERM_PORT=40122 MAITERM_AUTH=old-token\n").unwrap();
                 for route in [None, Some("unavailable"), Some("40122"), Some("40123")] {
                     let mut cmd = std::process::Command::new("bash");
-                    cmd.env_clear().env("HOME", &dir).env("PATH", "/usr/bin:/bin");
+                    cmd.env_clear().env("HOME", &dir).env("PATH", format!("{}:/usr/bin:/bin", dir.display()));
                     if let Some(route) = route {
                         cmd.env("MAITERM_CODEX_ROUTE", route).env("MAITERM_TAB_ID", "test-tab")
                             .env("MAITERM_PORT", "40123").env("MAITERM_AUTH", "test-token");
@@ -3305,12 +3360,7 @@ printf '%s\n' "$MAITERM_CODEX_ROUTE" "$@"
 . "$1" <<< '{"hook_event_name":"SessionStart"}'"#).arg("hook").arg(&shim).output().unwrap();
                     assert!(out.status.success());
                     assert_eq!(out.stdout, b"{}");
-                    if route == Some("40123") {
-                        let url = std::fs::read_to_string(dir.join("sent")).unwrap();
-                        assert!(url.contains(":40123/hooks") && url.contains("tab_id=test-tab"));
-                    } else {
-                        assert!(!dir.join("sent").exists());
-                    }
+                    assert!(!dir.join("sent").exists());
                 }
             } else {
                 assert!(!shim.exists());
