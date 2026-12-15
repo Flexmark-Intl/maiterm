@@ -926,6 +926,8 @@ pub async fn serve_server(app_handle: AppHandle, state: Arc<AppState>, setup: Se
         .route("/", get(ws_upgrade_handler))
         // Streamable HTTP — modern MCP transport (POST returns JSON or SSE)
         .route("/mcp", post(streamable_http_handler))
+        // Verify a predicted reverse forward without sending it a token.
+        .route("/codex-bridge/{nonce}", get(codex_bridge_identity))
         // Legacy SSE — older MCP clients (GET /sse + POST /message)
         .route("/sse", get(sse_get_handler))
         .route("/message", post(sse_message_handler))
@@ -3408,6 +3410,22 @@ async fn handle_ws_connection(socket: WebSocket, srv: ServerState, ws_declared_t
 }
 
 // ─── Streamable HTTP handler (modern MCP transport) ────────────────────────
+
+// Fixed-length random challenge and per-process 32-character secret. A response
+// identifies a listener to the launcher only. It cannot authorize a request.
+async fn codex_bridge_identity(State(srv): State<ServerState>, Path(nonce): Path<String>) -> Response {
+    if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let name = crate::state::agent_runtime::mcp_server_name(crate::state::AgentRuntime::Codex);
+    codex_bridge_proof(&nonce, name, &srv.expected_auth).into_response()
+}
+
+pub(crate) fn codex_bridge_proof(nonce: &str, name: &str, auth: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let proof = Sha256::digest(format!("maiterm-codex-v1:{nonce}:{name}:{auth}"));
+    format!("{proof:x}")
+}
 
 /// Handles POST /mcp — the Streamable HTTP MCP transport.
 /// Each request is a JSON-RPC message. The response is returned as JSON

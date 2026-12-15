@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,11 +13,6 @@ describe.skipIf(process.platform === 'win32')('Codex in a bridged login shell', 
     expect(login).not.toContain('\\');
     const line = buildSshCommand('test-host', '/srv/app', 'ab-12', { port: 1234, auth: 'scratch', codex: true });
     expect(line).not.toContain("'\\''");
-    const flavor = `export MAITERM_CODEX_SERVER=${import.meta.env.DEV ? 'maiterm-dev' : 'maiterm'};`;
-    expect(line).toContain(flavor);
-    expect(remoteCodexAlias).toContain(flavor);
-    expect(buildSshCommand('test-host', '/srv/app', 'ab-12', { port: 1234, auth: 'scratch', codex: false }))
-      .not.toContain('MAITERM_CODEX_SERVER');
   });
 
   for (const shell of ['/bin/bash', '/bin/zsh']) {
@@ -59,6 +54,22 @@ describe.skipIf(process.platform === 'win32')('Codex in a bridged login shell', 
         encoding: 'utf8',
       });
       expect(result).toContain('TAB=ab-12');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('does not launch the login shell in HOME when the remote project disappeared', () => {
+    const home = mkdtempSync(join(tmpdir(), 'codex-missing-'));
+    try {
+      const line = buildSshCommand('test-host', join(home, 'missing'), 'ab-12', { port: 1234, auth: 'scratch', codex: true });
+      const remote = execFileSync('/bin/sh', ['-c', 'ssh() { shift 4; printf "%s" "$1"; }; ' + line], { encoding: 'utf8' });
+      const result = spawnSync('/bin/sh', ['-c', remote], {
+        env: { HOME: home, SHELL: '/bin/echo', PATH: process.env.PATH },
+        encoding: 'utf8',
+      });
+      expect(result.status).not.toBe(0);
+      expect(result.stdout).toBe('');
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

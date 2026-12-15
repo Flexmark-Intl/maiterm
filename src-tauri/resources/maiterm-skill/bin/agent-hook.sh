@@ -51,6 +51,20 @@ tab="${MAITERM_TAB_ID:-}"
 # Read the event payload from stdin regardless, so the pipe never blocks Codex.
 payload="$(cat)"
 
+# A verified launch has already selected the live forward. The last setup
+# on this node may belong to a different route with the same owner.
+if [ -n "$bridge_port" ]; then
+  case "${MAITERM_CODEX_ROUTE:-}" in
+    unavailable) printf '{}'; exit 0 ;;
+    "$port")
+      # A later installation on a moved tunnel must still be able to
+      # correct the port of a running agent through the checks below.
+      if [ "$fallback" = 0 ] && [ "${MAITERM_CODEX_INSTALLED_PORT:-}" = "$bridge_port" ]; then
+        bridge_port=''
+      fi ;;
+  esac
+fi
+
 # A tunnel-only reconnect cannot update an open shell. Use the new port for
 # that instance, but keep another live instance's complete environment intact.
 # Never move a saved tab identity to another port. A different tab from

@@ -205,18 +205,27 @@ The setup cache remembered a successful installation, so opening another tab
 did not repair the changed files.
 
 For interactive Codex, resume and fork, the SSH launcher supplies a process-local
-`-c` override for the login's maiTerm server. The URL uses the tab's numeric
-`MAITERM_PORT`. The launcher applies the same host and token fingerprint check as
-the hook before following a moved forward. Codex reads the authorization and
-tab headers from the environment. The other build's server is disabled only
-in that process. Codex requires a valid transport even for a disabled entry.
+`-c` override for the login's maiTerm server. Before passing a URL to Codex,
+the launcher checks the tab's `MAITERM_PORT` and then the most recently
+installed port. Each probe sends a fresh random challenge to a loopback
+listener without any credentials. The response must match the instance's
+token and server name. A healthy original route wins even when another SSH
+connection from the same computer updated the shared files.
+
+Codex reads the authorization and tab headers from the environment. Only
+this process disables the other managed entry. A manual stdio entry keeps
+its transport. If neither listener verifies, the launcher warns, suppresses
+the managed entries and skips hook delivery. Older clients that do not set
+`MAITERM_CODEX_VERIFY` continue to use their previous installation behavior.
 The shared config remains a fallback for direct CLI calls outside the wrapper.
 An older client replacing the launcher or hook can still undo the fix.
 
 Codex CLI 0.177.4 with two isolated loopback endpoints sent initialization
 and tool discovery only to the selected server, with the environment token
 overriding a stale literal header. A synthetic resume on the SSH host restored
-the saved turn. A separate SessionStart probe verified the hook route.
+the saved turn. A separate SessionStart probe verified the hook route. Two
+simultaneous CLI processes sharing a home received their own development
+and release endpoints, tokens and tab IDs.
 
 **Known regression, accepted:** on a remote where the Codex bridge is enabled but the Claude one
 is not, nothing writes `~/.aiterm`, so an env-less shell (tmux, `su`) has no `$MAITERM_AUTH` and
