@@ -7,11 +7,17 @@
   <body>
     <header>
       <img src="icons/icon32.png" alt="" width="20" height="20" />
-      <h1>Link this tab to an agent</h1>
+      <h1>Link this tab to maiTerm</h1>
     </header>
     <section id="instances"></section>
     <section id="current"></section>
     <section id="picker" hidden>
+      <div id="scopes" role="group" aria-label="Link to" hidden>
+        <button data-scope="tab" aria-pressed="true">Agent tab</button>
+        <button data-scope="workspace" aria-pressed="false">Workspace</button>
+        <button data-scope="window" aria-pressed="false">Window</button>
+      </div>
+      <p id="access" class="hint"></p>
       <input id="filter" type="search" placeholder="Filter agent tabs" autocomplete="off" />
       <div id="groups"></div>
     </section>

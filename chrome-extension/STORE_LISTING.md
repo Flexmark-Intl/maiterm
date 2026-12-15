@@ -25,7 +25,7 @@ maiTerm
 **Summary** (132 characters max)
 
 ```
-Let a maiTerm AI agent debug and drive the browser tabs you link to it: console, network, page, clicks and typing.
+Link a Chrome tab to a maiTerm agent, workspace or window so agents can inspect the page, diagnose errors and interact with it.
 ```
 
 **Category:** Developer Tools
@@ -34,7 +34,7 @@ Let a maiTerm AI agent debug and drive the browser tabs you link to it: console,
 **Detailed description**
 
 ```
-maiTerm for Chrome connects browser tabs you choose to an AI agent running in maiTerm, the terminal for working with coding agents (https://maiterm.dev). You choose the tabs and the agent; the agent can then diagnose and drive them, in your own browser with your own logins.
+maiTerm for Chrome connects a browser tab you choose to maiTerm, the terminal for working with coding agents (https://maiterm.dev). Link it to one agent or share it with a maiTerm workspace or window. Sharing gives current and future agents there access to the same page, signed in as you.
 
 DIAGNOSE
 - Console errors and warnings, with the file and line they came from
@@ -50,7 +50,7 @@ Typical uses: an agent fixing a bug reproduces it in your real, signed-in app an
 
 YOU STAY IN CONTROL
 - Only you link a tab, from this extension's icon. An agent cannot pick or reach any other tab.
-- Each agent can use only the tabs linked to it. A popup a linked page opens for it, such as a sign-in window, joins it too.
+- Each agent can use only the tabs linked to it. Popups a linked page opens for an agent inherit the same access.
 - Chrome shows its "started debugging this browser" bar while a linked tab is in use. Chrome shows it in every tab, but only the tabs you linked are attached. Cancel it to end every link, or close a tab or click Unlink to end that one.
 - It works in the background: you can keep using other tabs while an agent works in its own.
 
@@ -76,7 +76,7 @@ https://maiterm.dev/chrome-extension/privacy/
 **Single purpose**
 
 ```
-Lets an AI agent running in the maiTerm desktop app diagnose and operate the browser tabs that the user has explicitly linked to that agent, and popup windows those tabs open.
+Lets an AI agent running in the maiTerm desktop app diagnose and operate the browser tabs that the user has explicitly linked to that agent, its workspace or its window, including popups those tabs open.
 ```
 
 **Permission justifications**
@@ -102,19 +102,19 @@ The popup needs the current tab's id, title and address to link it, and the exte
 `tabGroups`
 
 ```
-Puts the tabs the user linked to an agent into a tab group named after that agent, so the user can see in their tab strip which tabs are linked (Chrome's debugging bar shows in every tab and can't say which). When the link ends, the tab is taken out of the group and put back where it was. Only linked tabs are grouped; tabs already in one of the user's own groups are left alone.
+Puts linked tabs into groups named for the selected agent, workspace or window, so the user can see in their tab strip which tabs are linked (Chrome's debugging bar shows in every tab and can't say which). When the link ends, the tab is taken out of the group and put back where it was. Only linked tabs are grouped; tabs already in one of the user's own groups are left alone.
 ```
 
 `webNavigation`
 
 ```
-Tells the extension which tab opened a new tab or popup, so a sign-in popup opened by a linked page can join the same agent, and a tab the user opens themselves from a linked page is kept out of that agent's tab group. Chrome's tab opener information names the wrong tab when a background tab opens one; navigation events name the right one. Nothing from these events leaves the user's computer.
+Tells the extension which tab opened a new tab or popup, so a sign-in popup opened by a linked page can inherit the same access, and a tab the user opens themselves from a linked page is kept out of that agent's tab group. Chrome's tab opener information names the wrong tab when a background tab opens one; navigation events name the right one. Nothing from these events leaves the user's computer.
 ```
 
 `storage`
 
 ```
-Keeps the user's links (tab ids, titles, addresses, and the maiTerm agent tab each is linked to) in session storage, so a link survives Chrome restarting the extension's background worker. It is cleared when the browser closes. Local storage keeps only the names of the tab groups the extension made (the last 100), so it can ungroup ones a browser restart left behind without touching the user's own groups.
+Keeps the user's links (tab ids, titles, addresses, purpose notes and the agent tab, workspace or window each is linked to) in session storage, so a link survives Chrome restarting the extension's background worker. It is cleared when the browser closes. Local storage keeps a random profile id for reconnects and the names of the tab groups the extension made (the last 100), so it can ungroup ones a browser restart left behind without touching the user's own groups.
 ```
 
 `alarms`

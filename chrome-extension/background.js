@@ -1,7 +1,7 @@
 // The maiTerm extension's service worker (docs/browser-link.md): finds each running maiTerm over
 // native messaging, holds one WebSocket to each, keeps the human's links, and runs the actions
-// maiTerm relays from an agent on its linked tabs. A Chrome tab is linked to one agent; an agent
-// can hold several, each under a handle (b1, b2…) maiTerm gives it.
+// maiTerm relays from an agent on its linked tabs. Each Chrome tab has one target. Private
+// handles are local to one agent (b1…), shared handles are unique within maiTerm (s1…).
 
 import { runAction, detach, forget, release } from './driver.js';
 import { mark, unmark, retitle, releaseIfOurs, sweepOrphans } from './marker.js';
@@ -20,19 +20,19 @@ const conns = new Map(HOSTS.map((h) => [h, { status: 'disconnected', pending: ne
 
 // ── links (chrome.storage.session: survives a service-worker restart, not the browser) ─────
 
-/** @returns {Promise<Array<{host, maitermTabId, maitermTabName, maitermWorkspaceName?, chromeTabId, handle, openedBy, title, url, purpose?, placement?}>>} */
+/** @returns {Promise<Array<{host, scope?, targetId?, maitermTabId?, maitermTabName, maitermWorkspaceName?, chromeTabId, handle, openedBy, title, url, purpose?, placement?}>>} */
 async function getLinks() {
   const { links } = await chrome.storage.session.get('links');
   return links ?? [];
 }
 
 async function setLinks(links) {
-  // The highest handle each agent tab has had, per maiTerm: sent on `hello` so a restarted maiTerm
+  // Private handle floors per agent and one shared floor per maiTerm, sent on `hello` so a restarted maiTerm
   // never gives a closed tab's handle to a new page.
   const { handleFloors = {} } = await chrome.storage.session.get('handleFloors');
   for (const l of links) {
-    const n = Number(/^b(\d+)$/.exec(l.handle ?? '')?.[1] ?? 0);
-    const key = `${l.host} ${l.maitermTabId}`;
+    const n = Number(/^[bs](\d+)$/.exec(l.handle ?? '')?.[1] ?? 0);
+    const key = `${l.host} ${l.maitermTabId ?? '@shared'}`;
     if (n > (handleFloors[key] ?? 0)) handleFloors[key] = n;
   }
   await chrome.storage.session.set({ links, handleFloors });
@@ -238,6 +238,8 @@ async function connect(host) {
     if (c.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
     const links = (await getLinks()).filter((l) => l.host === host && (!open || open.has(l.chromeTabId)));
     const handleFloors = await handleFloorsFor(host);
+    const sharedHandleFloor = handleFloors['@shared'];
+    delete handleFloors['@shared'];
     const clientId = await getClientId().catch(() => undefined);
     if (c.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
     const id = c.nextId++;
@@ -252,6 +254,7 @@ async function connect(host) {
         // A maiTerm from before several tabs per agent (3.11.0) sends no `handles`: to it a link
         // REPLACES the agent's tab, so nothing may join (a sign-in popup would take the human's).
         c.several = 'handles' in r;
+        c.sharedLinks = r.sharedLinks === true;
         // Links maiTerm didn't take back (their tab closed meanwhile) are gone; the rest carry
         // the handle maiTerm kept or gave them.
         const accepted = new Set(r.accepted ?? []);
@@ -297,7 +300,9 @@ async function connect(host) {
             version: VERSION,
             browser: browserName(),
             clientId,
-            links: links.map(({ maitermTabId, chromeTabId, handle, openedBy, title, url, purpose }) => ({ maitermTabId, chromeTabId, handle, openedBy, title, url, purpose })),
+            links: links.map(({ scope, targetId, maitermTabId, chromeTabId, handle, openedBy, title, url, purpose }) =>
+              ({ scope, targetId, maitermTabId, chromeTabId, handle, openedBy, title, url, purpose })),
+            sharedHandleFloor,
             handleFloors,
           },
         }),
@@ -315,6 +320,10 @@ async function connect(host) {
   };
   ws.onerror = () => {};
 }
+
+// Never interleave two agents' input in the same page. A queued action could land on
+// a different page after navigation, so ask the second caller to check the page again.
+const busySharedTabs = new Set();
 
 async function onFrame(host, raw) {
   const c = conns.get(host);
@@ -341,6 +350,10 @@ async function onFrame(host, raw) {
     if (!link) {
       return reply({ error: 'That Chrome tab is no longer linked.', deadTab: true });
     }
+    if (msg.params.handle && (msg.params.handle !== link.handle || msg.params.scope !== (link.scope ?? 'tab')
+        || msg.params.targetId !== (link.targetId ?? link.maitermTabId))) {
+      return reply({ error: 'This link changed. Check browserStatus again.' });
+    }
     // The human, from maiTerm: show me that tab. Not an agent action, and needs no debugger.
     if (action === 'reveal') {
       try {
@@ -361,6 +374,11 @@ async function onFrame(host, raw) {
         return reply({ error: String(e?.message ?? e) });
       }
     }
+    const shared = link.targetId != null;
+    if (shared && busySharedTabs.has(chromeTabId)) {
+      return reply({ error: 'This shared tab is busy. Check the page again before retrying.' });
+    }
+    if (shared) busySharedTabs.add(chromeTabId);
     const acts = OPENING_ACTIONS.has(action);
     // Its own token: two actions can start in the same millisecond, and one ending must not end both.
     const started = { at: Date.now() };
@@ -387,6 +405,7 @@ async function onFrame(host, raw) {
         reply({ error: String(e?.message ?? e) });
       }
     } finally {
+      if (shared) busySharedTabs.delete(chromeTabId);
       if (acts) {
         const left = (agentActing.get(chromeTabId) ?? []).filter((t) => t !== started);
         if (left.length) agentActing.set(chromeTabId, left);
@@ -406,10 +425,16 @@ async function onFrame(host, raw) {
   } else if (msg.method === 'relinked') {
     // Its maiTerm tab was reloaded under a new id, renamed, or moved to another workspace: the
     // link follows it, and so does its group's title. (maiTerm before 0.2.5's sends no workspace.)
-    const { chromeTabId, maitermTabId, maitermTabName, maitermWorkspaceName } = msg.params ?? {};
+    const { chromeTabId, scope = 'tab', targetId, maitermTabId, maitermTabName, maitermWorkspaceName } = msg.params ?? {};
     await mutateLinks(async (links) => {
       const l = links.find((x) => x.host === host && x.chromeTabId === chromeTabId);
-      if (!l) return null;
+      if (!l || (l.scope ?? 'tab') !== scope) return null;
+      if (scope !== 'tab') {
+        if (l.targetId !== targetId) return null;
+        l.maitermTabName = maitermTabName ?? l.maitermTabName;
+        await retitle(l);
+        return links;
+      }
       // Its handle floor moves with it (inside the queue: setLinks writes the same key).
       const { handleFloors = {} } = await chrome.storage.session.get('handleFloors');
       const from = `${host} ${l.maitermTabId}`;
@@ -505,18 +530,20 @@ async function setPurpose(chromeTabId, text) {
 }
 const PURPOSE_MAX = 200;
 
-/** Link a Chrome tab to an agent. An agent may hold several Chrome tabs; a Chrome tab has one
- *  agent, so linking it again moves it (§1.3). `openerChromeTabId`: it joins the agent of the
- *  linked tab that opened it. */
-async function link(host, maitermTab, chromeTab, openerChromeTabId) {
+/** A shared link never sends a maitermTabId. An older app must reject it on reconnect. */
+async function link(host, target, chromeTab, openerChromeTabId) {
+  const scope = target.scope ?? 'tab';
+  const address = scope === 'tab' ? { scope, maitermTabId: target.id } : { scope, targetId: target.id };
   // Inside the queue, so a frame from maiTerm about this tab (queued behind the reply) applies
   // after the new link is written, not over it.
   await mutateLinks(async (all) => {
+    if (scope !== 'tab' && !conns.get(host)?.sharedLinks) throw new Error('Update maiTerm to share tabs.');
     const previous = all.filter((l) => l.chromeTabId === chromeTab.id);
+    if (openerChromeTabId != null && previous.length) return null;
     // What the human said the tab is for describes the tab, so it stays with it through a move.
     const purpose = previous.find((l) => l.purpose)?.purpose ?? '';
     const r = await request(host, 'link', {
-      maitermTabId: maitermTab.id,
+      ...address,
       chromeTabId: chromeTab.id,
       title: chromeTab.title ?? '',
       url: chromeTab.url ?? '',
@@ -533,10 +560,10 @@ async function link(host, maitermTab, chromeTab, openerChromeTabId) {
     const rest = all.filter((l) => !previous.includes(l));
     const entry = {
       host,
-      maitermTabId: maitermTab.id,
-      maitermTabName: maitermTab.name,
-      // The group's title is "<workspace>/<tab>" (marker.js).
-      maitermWorkspaceName: maitermTab.workspace,
+      ...address,
+      maitermTabName: target.name,
+      // Private groups also show the workspace name (marker.js).
+      maitermWorkspaceName: target.workspace,
       chromeTabId: chromeTab.id,
       handle: r?.handle ?? '',
       openedBy: opener?.handle,
@@ -554,7 +581,7 @@ async function link(host, maitermTab, chromeTab, openerChromeTabId) {
 }
 
 // ── tabs a linked page opens ────────────────────────────────────────────────
-// A sign-in popup, or a page an agent's click opened, joins the agent of the tab that opened it:
+// A sign-in popup or a page an agent opened inherits the exact destination of its opener.
 // it comes from a page the human already handed over, and the flow can't finish without it. A tab
 // the HUMAN opens from a linked page (a middle-click while the agent is idle) stays theirs: it
 // joins only when it is a popup window, or the agent acted on the opener in the last few seconds.
@@ -592,7 +619,13 @@ chrome.webNavigation.onCreatedNavigationTarget.addListener(async ({ sourceTabId,
   await connect(opener.host).catch(() => {});
   for (let i = 0; i < 20 && conns.get(opener.host).status !== 'connected'; i++) await new Promise((r) => setTimeout(r, 100));
   if (!conns.get(opener.host).several) return;
-  await link(opener.host, { id: opener.maitermTabId, name: opener.maitermTabName, workspace: opener.maitermWorkspaceName }, tab, sourceTabId).catch(() => {});
+  const target = {
+    scope: opener.scope,
+    id: opener.targetId ?? opener.maitermTabId,
+    name: opener.maitermTabName,
+    workspace: opener.maitermWorkspaceName,
+  };
+  await link(opener.host, target, tab, sourceTabId).catch(() => {});
 });
 
 // A tab that ends up in one of our groups without being linked to it (Chrome groups a tab opened
@@ -708,7 +741,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           if (c.status !== 'connected') continue;
           try {
             const r = await request(h, 'listTabs');
-            out.push({ host: h, instance: c.instance, tabs: r.tabs ?? [], windows: r.windows ?? 1 });
+            out.push({ host: h, instance: c.instance, tabs: r.tabs ?? [], targets: c.sharedLinks ? r.targets : undefined, windows: r.windows ?? 1 });
           } catch (e) {
             out.push({ host: h, instance: c.instance, tabs: [], error: String(e?.message ?? e) });
           }
@@ -716,7 +749,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return { groups: out };
       }
       case 'link':
-        await link(msg.host, msg.maitermTab, msg.chromeTab);
+        await link(msg.host, msg.target, msg.chromeTab);
         return { ok: true };
       case 'unlink':
         await unlinkChromeTab(msg.chromeTabId, msg.reason ?? 'unlinked');
