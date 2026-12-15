@@ -216,25 +216,34 @@ The launcher asks `codex mcp get <name> --json` about each of the two
 reserved names, `maiterm` and `maiterm-dev`, with the launch profile and
 working directory. The probe runs in the selected directory because
 `mcp get` accepts `-C` but still reads the invoking project's settings.
+The probes resolve relative and empty PATH components against the original
+launch directory, including for helpers such as `timeout`. If that directory
+contains a colon, the launcher cannot encode a relative component as an
+absolute PATH entry and stops before changing directories.
 A stdio command keeps its transport. An absent entry can be supplied for
 the verified server. A failed or timed-out lookup disables that entry
 for this launch. The other HTTP entry is disabled even if it predates
 tab headers. Codex requires a transport even for a disabled entry. The
 launcher supplies an inert loopback URL only for an absent entry. If a
 lookup fails, it checks whether Codex can validate the disabled entry
-using `features list`. If both probes fail to establish whether the entry
+using a separate `mcp get` on a validation name with the same profile.
+If both probes fail to establish whether the entry
 exists, Codex may reject a missing transport. No lookup output is logged.
 
 Codex reads the selected server's authorization and tab headers from the
 environment. The launcher places individual field overrides after user
 options and before any literal prompt delimiter, preserving explicit
-tool restrictions and disabled servers. If neither listener verifies, the
+tool restrictions and disabled servers. If the effective transport has
+extra credentials, header helpers or unrelated headers, the launcher
+disables that MCP entry for this process and warns instead of forwarding
+those settings to a new destination. Verified hooks remain available.
+If neither listener verifies, the
 launcher warns and sets `MAITERM_CODEX_ROUTE=unavailable`. Both copies of
 the hook drain stdin and skip delivery in that state, even with a saved
 `~/.aiterm` environment.
 
 SSH integration requires Python 3.6 or later. Without it, setup replaces
-an existing hook with the guarded copy or removes it if hooks are off.
+an existing hook with a no-op until setup succeeds or removes it if hooks are off.
 It installs the guarded shell launchers and returns a failure so setup can retry.
 The launcher checks again on the interactive PATH. Without a verifier it
 starts Codex with both maiTerm HTTP servers disabled and skips hook delivery.
@@ -260,31 +269,16 @@ or hook traffic. The remote resume used a disposable home and synthetic
 listeners on `ews@nova`. These tests do not exercise a deployed build's
 first-login timing or the user's hook trust settings.
 
-**Deployment hold after review of `0c1c6487`**
+**Follow-up verification after review of `0c1c6487`**
 
-The isolated tests above passed, but the second review identified five
-cases that still need to be resolved before shipping.
-
-- With relative or empty entries in `PATH`, changing to the target project
-  before looking up executables can run a different program with the tab's
-  credentials. Resolve the executable and its helpers in the original
-  launch environment before consulting project settings.
-- Changing just the URL and two header mappings can retain credentials from
-  a user-supplied CLI table. A stale Claude IDE header takes priority over
-  the verified maiTerm header and can cause an authentication failure.
-- If Python is missing during an upgrade, replacing a stamped hook with the
-  desktop copy removes ownership checks on `~/.aiterm`. A direct launch
-  outside the wrapper can then use an unrelated saved port and token.
-- In the shell fallback, a warning on stderr or an extra tool restriction
-  in the display output can cause an enabled stdio command to be disabled.
-- Codex 0.177.4 rejects profiles on `features list`. A timeout looking up
-  an absent server under a named profile can still prevent startup with
-  an invalid transport error.
-
-Reconsider how the launcher identifies managed entries before extending
-the two lookup paths. Keep transport credentials separate from tool policy.
-The existing installer also replaces saved HTTP tables, which can remove
-user restrictions independently of the launcher's CLI overrides.
+With Codex 0.177.4, a named profile loaded for absent, stdio and HTTP
+entries with and without Python, including simulated lookup timeouts.
+The shell fallback reads the JSON transport tag separately from warnings.
+An enabled stdio command retained its disabled tool list. An unreadable
+entry stayed disabled on timeout. With a synthetic Claude IDE header and
+bearer setting, resume restored the turn and only the verified hook ran.
+The separate SSH installer still replaces saved HTTP tables, which can
+remove user restrictions independently of the launcher's CLI overrides.
 
 **Known regression, accepted:** on a remote where the Codex bridge is enabled but the Claude one
 is not, nothing writes `~/.aiterm`, so an env-less shell (tmux, `su`) has no `$MAITERM_AUTH` and

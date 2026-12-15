@@ -1473,14 +1473,14 @@ node=hashlib.sha256(os.fsencode(os.uname().nodename)+boot).hexdigest() if boot e
     // Install the guarded shell launcher even without Python. Never cache
     // partial setup as successful or write a new token-bearing config then.
     lines.push(format!("python_ok=0; if {python_check}; then python_ok=1; fi"));
-    // An older trusted shim can ignore the unavailable route. Replace it
-    // before publishing the launcher even if we cannot update hooks.json.
+    // Without Python we cannot stamp the SSH owner. Leave an inert hook
+    // until setup succeeds, even for direct launches with a saved ~/.aiterm.
     lines.push("shim_abs=\"$HOME/.codex/hooks/agent-hook.sh\"".into());
     if hooks {
         lines.push("if [ \"$python_ok\" = 0 ] && [ -f \"$shim_abs\" ]; then".into());
         lines.push("guard_tmp=$(mktemp \"$shim_abs.XXXXXX\") || exit 1".into());
         lines.push("cat > \"$guard_tmp\" <<'MAITERM_CODEX_GUARD_EOF' || exit 1".into());
-        lines.push(crate::claude_code::lockfile::AGENT_HOOK_SHIM.trim_end().into());
+        lines.push("#!/bin/sh\ncat >/dev/null\nprintf '{}'".into());
         lines.push("MAITERM_CODEX_GUARD_EOF".into());
         lines.push("chmod 755 \"$guard_tmp\" && mv -f \"$guard_tmp\" \"$shim_abs\" || exit 1".into());
         lines.push("fi".into());
@@ -3086,17 +3086,19 @@ mod tests {
         let cli = dir.join("codex");
         std::fs::write(&cli, r#"#!/bin/sh
 if [ "$1" = --help ]; then echo "  --no-daemon"; exit 0; fi
-if [ "$1 $2 $3 $4" = "-p second mcp get" ] && [ "$PWD" -ef "$HOME" ]; then shift 2; fi
-if [ "$2 $3 $4" = "mcp_servers.maiterm-dev.enabled=false features list" ]; then
+if [ "$1 $2" = "-p second" ] && [ "$PWD" -ef "$HOME" ]; then shift 2; fi
+if [ "$2 $3 $4 $5" = "mcp_servers.maiterm-dev.enabled=false mcp get maiterm-validation" ]; then
     echo 'invalid transport in `mcp_servers.maiterm-dev`' >&2
     exit 1
 fi
 if [ "$1 $2" = "mcp get" ] && [ "$4" = --json ]; then
-    case "$(cat "$HOME/$3")" in
+    config=$(cat "$HOME/$3")
+    case "$config" in
         timeout) exec sleep 10 ;;
         error) echo 'config error' >&2; exit 1 ;;
         absent) echo "Error: No MCP server named '$3' found." >&2; exit 1 ;;
         stdio) echo "{\"name\":\"$3\",\"transport\":{\"type\":\"stdio\",\"command\":\"my-tool\"}}" ;;
+        conflict*) echo "{\"name\":\"$3\",\"transport\":{\"type\":\"streamable_http\",${config#conflict}}}" ;;
         *) echo "{\"name\":\"$3\",\"transport\":{\"type\":\"streamable_http\",\"http_headers\":{\"x-maiterm-authorization\":\"old-token\"}}}" ;;
     esac
     exit 0
@@ -3144,9 +3146,21 @@ printf '%s\n' "$@"
         assert!(!unavailable.contains("MAITERM_AUTH"));
         std::fs::write(&config, "absent").unwrap();
         assert!(run(dev, "dev-token", &[]).contains(&format!(":{dev}/mcp")));
-        std::fs::write(&config, "error").unwrap();
-        std::fs::write(dir.join("maiterm"), "timeout").unwrap();
-        let unknown = run(first, "owner-token", &[]);
+        for field in [
+            r#""http_headers":{"x-claude-code-ide-authorization":"other"}"#,
+            r#""bearer_token_env_var":"OLD_TOKEN""#,
+            r#""env_http_headers":{"Authorization":"OLD_TOKEN"}"#,
+            r#""http_headers_helper":{"command":"other"}"#,
+        ] {
+            std::fs::write(&config, format!("conflict{field}")).unwrap();
+            let conflicting = run(dev, "dev-token", &[]);
+            assert!(conflicting.contains("maiterm-dev.enabled=false"));
+            assert!(!conflicting.contains("MAITERM_AUTH"));
+            assert!(!conflicting.contains("maiterm-dev.url="));
+        }
+        std::fs::write(&config, "timeout").unwrap();
+        std::fs::write(dir.join("maiterm"), "error").unwrap();
+        let unknown = run(first, "owner-token", &["-C", dir.to_str().unwrap(), "-p", "second"]);
         assert_eq!(unknown.matches("enabled=false").count(), 2);
         assert!(!unknown.contains("MAITERM_AUTH"));
         assert!(!unknown.contains("maiterm.url="));
@@ -3165,6 +3179,57 @@ printf '%s\n' "$@"
 
     #[cfg(unix)]
     #[test]
+    fn codex_project_lookup_anchors_relative_and_empty_search_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("codex-path-{}", uuid::Uuid::new_v4()));
+        let project = dir.join("target project");
+        std::fs::create_dir_all(project.join("my bin")).unwrap();
+        let executable = |file: &std::path::Path, body: &str| {
+            std::fs::write(file, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        for prefix in [&project, &project.join("my bin")] {
+            for name in ["codex", "timeout", "helper"] {
+                executable(&prefix.join(name), r#"echo wrong >> "$HOME/log"; exit 1"#);
+            }
+        }
+        executable(&dir.join("helper"), r#"echo lookup >> "$HOME/log""#);
+        executable(&dir.join("codex"), r#"
+if [ "$1 $2" = "mcp get" ]; then
+    [ "$PWD" -ef "$HOME/target project" ] || exit 1
+    helper
+    printf '{"name":"%s","transport":{"type":"streamable_http"}}\n' "$3"
+    exit 0
+fi
+printf '%s\n' "$PATH" "$@""#);
+        let script = build_codex_setup_script(40123, "test-token".into(), "tab".into(), false);
+        let install = &script[script.find("mkdir -p ~/.maiterm/codex").unwrap()..script.find("login_tmp=").unwrap()];
+        assert!(std::process::Command::new("sh").arg("-c").arg(install)
+            .env("HOME", &dir).status().unwrap().success());
+        for python in [true, false] {
+            if !python {
+                executable(&dir.join("python3"), "exit 1");
+            }
+            for prefix in [":", "my bin:", "my bin::"] {
+                let path = format!("{prefix}{}:{}", dir.display(), std::env::var("PATH").unwrap());
+                std::fs::write(dir.join("log"), "").unwrap();
+                let out = std::process::Command::new("/bin/sh").current_dir(&dir)
+                    .env_clear().env("HOME", &dir).env("PATH", &path)
+                    .env("MAITERM_TAB_ID", "test-tab").env("MAITERM_CODEX_VERIFY", "1")
+                    .arg(".maiterm/codex/launch.sh").args(["--no-daemon", "-C", "target project"])
+                    .output().unwrap();
+                assert!(out.status.success(), "{:?}", out.stderr);
+                assert_eq!(std::fs::read_to_string(dir.join("log")).unwrap(), "lookup\nlookup\n");
+                let stdout = String::from_utf8(out.stdout).unwrap();
+                assert_eq!(stdout.lines().next(), Some(path.as_str()));
+                assert_eq!(stdout.matches("enabled=false").count(), 2);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn codex_without_python_installs_only_guarded_launchers_and_starts_offline() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("codex-no-python-{}", uuid::Uuid::new_v4()));
@@ -3172,11 +3237,25 @@ printf '%s\n' "$@"
         let cli = dir.join("codex");
         std::fs::write(&cli, r#"#!/bin/sh
 if [ "$1" = --help ]; then echo "  --no-daemon"; exit 0; fi
-if [ "$1 $2 $3 $4 $5" = "-p second mcp get maiterm-dev" ] && [ "$PWD" -ef "$HOME" ]; then
-    printf 'maiterm-dev\n  enabled: true\n  transport: stdio\n  command: my-tool\n'
-    exit 0
+if [ "$1 $2" = "-p second" ] && [ "$PWD" -ef "$HOME" ]; then
+    shift 2
+    if [ "$1 $2 $3 $4" = "mcp get maiterm-dev --json" ]; then
+        echo 'warning about PATH' >&2
+        printf '{\n  "disabled_tools": ["abc"],\n  "transport": {\n    "type": "stdio",\n    "command": "my-tool"\n  }\n}\n'
+        exit 0
+    fi
 fi
-if [ "$1 $2" = "mcp get" ]; then echo "Error: No MCP server named '$3' found." >&2; exit 1; fi
+if [ "$3 $4 $5" = "mcp get maiterm-validation" ]; then
+    printf 'invalid transport\n    in `%s`\n' "${2%.enabled=false}" >&2
+    exit 1
+fi
+if [ "$1 $2 $3" = "mcp get maiterm" ]; then
+    exit 124
+fi
+if [ "$1 $2 $3" = "mcp get maiterm-dev" ]; then
+    echo "Error: No MCP server named '$3' found." >&2
+    exit 1
+fi
 printf '%s\n' "$MAITERM_CODEX_ROUTE" "$@"
 "#).unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3201,7 +3280,21 @@ printf '%s\n' "$MAITERM_CODEX_ROUTE" "$@"
                 .output().unwrap();
             assert!(!out.status.success());
             if hooks {
-                assert!(std::fs::read_to_string(&shim).unwrap().contains("MAITERM_CODEX_ROUTE"));
+                std::fs::write(dir.join(".aiterm"),
+                    "export MAITERM_TAB_ID=old MAITERM_PORT=40122 MAITERM_AUTH=old-token\n").unwrap();
+                for wrapped in [false, true] {
+                    let mut cmd = std::process::Command::new("bash");
+                    cmd.env_clear().env("HOME", &dir).env("PATH", "/usr/bin:/bin");
+                    if wrapped {
+                        cmd.env("MAITERM_CODEX_ROUTE", "unavailable").env("MAITERM_TAB_ID", "test-tab")
+                            .env("MAITERM_PORT", "40123").env("MAITERM_AUTH", "test-token");
+                    }
+                    let out = cmd.arg("-c").arg(r#"curl() { touch "$HOME/sent"; }
+. "$1" <<< '{"hook_event_name":"SessionStart"}'"#).arg("hook").arg(&shim).output().unwrap();
+                    assert!(out.status.success());
+                    assert_eq!(out.stdout, b"{}");
+                    assert!(!dir.join("sent").exists());
+                }
             } else {
                 assert!(!shim.exists());
             }
@@ -3220,6 +3313,7 @@ printf '%s\n' "$MAITERM_CODEX_ROUTE" "$@"
             let before_prompt = args.split(|arg| *arg == "--").next().unwrap();
             assert!(stdout.starts_with(&format!("unavailable\n{}\n-c\n", before_prompt.join("\n"))));
             if args.contains(&"second") {
+                assert!(stdout.contains("maiterm.url="));
                 assert!(!stdout.contains("maiterm-dev"));
             } else {
                 assert_eq!(stdout.matches("enabled=false").count(), 2);

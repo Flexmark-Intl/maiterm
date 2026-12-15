@@ -31,9 +31,35 @@ if [ "${MAITERM_CODEX_VERIFY:-}" = 1 ]; then
         done
         if [ -n "$profile" ]; then set -- "$@" -p "$profile"; fi
 
+        # Only the configuration probes change directory. Anchor their
+        # entire executable search (including timeout and env shebangs)
+        # before entering a potentially untrusted project.
+        lookup_path=$PATH
+        if [ -n "$directory" ]; then
+            rest=$PATH:
+            lookup_path=
+            while [ -n "$rest" ]; do
+                part=${rest%%:*}
+                rest=${rest#*:}
+                case "$part" in
+                    /*) ;;
+                    *)
+                        # An empty component also means the launch directory.
+                        # Preserve trailing newlines in its physical name.
+                        base=$(pwd -P && printf .) || exit 1
+                        base=${base%??}
+                        case "$base" in
+                            *:*) echo 'maiTerm cannot anchor a relative PATH in a directory containing a colon.' >&2; exit 1 ;;
+                        esac
+                        part=$base/$part ;;
+                esac
+                lookup_path=${lookup_path:+$lookup_path:}$part
+            done
+        fi
+
         # PATH may have changed since setup (pyenv, sudo, a login shell).
         if __MAITERM_PYTHON_CHECK__; then
-            exec python3 -I -c '__MAITERM_ROUTE__' __MAITERM_PORT__ "$directory" "$original" "$@"
+            exec python3 -I -c '__MAITERM_ROUTE__' __MAITERM_PORT__ "$directory" "$lookup_path" "$original" "$@"
         fi
 
         # No verifier. Keep both reserved HTTP endpoints offline. Only
@@ -42,6 +68,7 @@ if [ "${MAITERM_CODEX_VERIFY:-}" = 1 ]; then
         export MAITERM_CODEX_ROUTE=unavailable
         printf '%s\n' 'maiTerm needs Python 3.6 or later for SSH. Starting Codex without the bridge.' >&2
         lookup_codex() (
+            export PATH="$lookup_path"
             if [ -n "$directory" ]; then CDPATH= cd -P -- "$directory" >/dev/null || exit 1; fi
             if command -v timeout >/dev/null 2>&1; then
                 timeout 2 codex "$@" </dev/null
@@ -50,22 +77,27 @@ if [ "${MAITERM_CODEX_VERIFY:-}" = 1 ]; then
             fi
         )
         offline_options=
+        # The JSON can include credentials. Do not inherit an export
+        # attribute from a login shell variable of the same name.
+        unset info
         for name in maiterm maiterm-dev; do
             key=mcp_servers.$name
-            if ! info=$(lookup_codex "$@" mcp get "$name" 2>&1); then
+            if info=$(lookup_codex "$@" mcp get "$name" --json 2>/dev/null); then
+                # Codex writes the transport tag first. Match the object
+                # boundary too, never a header or environment key named type.
                 case "$info" in
-                    *"Error: No MCP server named '$name' found.") ;;
-                    *) info=$(lookup_codex "$@" -c "$key.enabled=false" features list 2>&1 >/dev/null) ;;
+                    *'"transport": {
+    "type": "stdio",'*|*'"transport":{"type":"stdio",'* ) continue ;;
+                esac
+            else
+                # Validate independently of the timed-out name. mcp get
+                # loads the whole profile without starting any server.
+                info=$(lookup_codex "$@" -c "$key.enabled=false" mcp get maiterm-validation --json 2>&1 >/dev/null)
+                case "$info" in
+                    *"invalid transport"*"in \`$key\`"*)
+                        offline_options="$offline_options $key.url=http://127.0.0.1:1/mcp" ;;
                 esac
             fi
-            case "$info" in
-                "$name
-  enabled: true
-  transport: stdio
-"*) continue ;;
-                *"Error: No MCP server named '$name' found."|*"invalid transport"*"in \`$key\`"*)
-                    offline_options="$offline_options $key.url=http://127.0.0.1:1/mcp" ;;
-            esac
             offline_options="$offline_options $key.enabled=false"
         done
     }
