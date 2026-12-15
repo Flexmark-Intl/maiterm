@@ -286,6 +286,14 @@ bearer setting, resume restored the turn and only the verified hook ran.
 The separate SSH installer still replaces saved HTTP tables, which can
 remove user restrictions independently of the launcher's CLI overrides.
 
+**Release hold after review of `aee36367`.** The recovery hook in that
+commit closes the connection that proved ownership and opens another
+one for the event. If a tunnel moves between requests, the new listener
+can receive the credentials. Before deploying, verify that the recovery
+hook uses a single connection, skips delivery if it closes and never
+replays a partially delivered event. The ordinary Bash hook's proxy
+settings and the fallback port after partial setup are separate follow-ups.
+
 **Known regression, accepted:** on a remote where the Codex bridge is enabled but the Claude one
 is not, nothing writes `~/.aiterm`, so an env-less shell (tmux, `su`) has no `$MAITERM_AUTH` and
 its hooks no longer authenticate. They used to, via the baked token. A stable trusted definition
