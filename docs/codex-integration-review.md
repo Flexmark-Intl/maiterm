@@ -212,20 +212,37 @@ listener without any credentials. The response must match the instance's
 token and server name. A healthy original route wins even when another SSH
 connection from the same computer updated the shared files.
 
-Codex reads the authorization and tab headers from the environment. Only
-this process disables the other managed entry. A manual stdio entry keeps
-its transport. If neither listener verifies, the launcher warns, suppresses
-the managed entries and skips hook delivery. Older clients that do not set
+Codex reads the authorization and tab headers for the selected server from
+the environment. The launcher disables other entries it recognizes by the
+tab header for this process. A manual stdio entry keeps its transport.
+If neither listener verifies, the launcher warns and sets
+`MAITERM_CODEX_ROUTE=unavailable`. Older clients that do not set
 `MAITERM_CODEX_VERIFY` continue to use their previous installation behavior.
 The shared config remains a fallback for direct CLI calls outside the wrapper.
 An older client replacing the launcher or hook can still undo the fix.
 
-Codex CLI 0.177.4 with two isolated loopback endpoints sent initialization
-and tool discovery only to the selected server, with the environment token
-overriding a stale literal header. A synthetic resume on the SSH host restored
+In a test with two isolated loopback endpoints and current-format entries,
+Codex CLI 0.177.4 sent initialization and tool discovery only to the selected
+server. The environment token overrode a stale literal header.
+A synthetic resume on the SSH host restored
 the saved turn. A separate SessionStart probe verified the hook route. Two
 simultaneous CLI processes sharing a home received their own development
 and release endpoints, tokens and tab IDs.
+
+**Release blockers found in the second review of `33bbcaac`**
+
+- A verified connection can coexist with an unverified one. Codex also
+  contacted a legacy development entry with a stored authorization header
+  and no tab header. A UTF-8 byte order mark can make Python reject a
+  config Codex accepts. A failed lookup can also leave the launcher with
+  an empty server list. Check the servers Codex actually enables, including
+  when the launcher cannot read the config.
+- The SSH hook installed with a tunnel port honors `unavailable`. A desktop
+  maiTerm sharing that home can restore the bundled hook without a port.
+  That copy still attempts delivery. Test both copies with a stubbed HTTP client.
+- The wrapper exits with status 127 if `python3` is missing. Its port check
+  also calls `str.isascii()`, which Python 3.6 lacks. Verify startup, resume
+  and fork with an unavailable or older interpreter.
 
 **Known regression, accepted:** on a remote where the Codex bridge is enabled but the Claude one
 is not, nothing writes `~/.aiterm`, so an env-less shell (tmux, `su`) has no `$MAITERM_AUTH` and
