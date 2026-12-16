@@ -1106,7 +1106,7 @@ export interface HiveDetectedTool {
 export interface HiveMediaCover {
   tool_id: string;
   provider: string;
-  /** "ready" | "needs_sign_in" | "unreachable" | "installed". A String on the wire: an unknown
+  /** "ready" | "needs_sign_in" | "move_required" | "unreachable" | "installed". A String on the wire: an unknown
    *  one is present but unconfirmed (`stateLabel` in lib/hive/media.ts says "Found"). */
   state: string;
 }

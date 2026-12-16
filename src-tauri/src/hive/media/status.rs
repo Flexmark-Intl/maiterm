@@ -27,6 +27,9 @@ use crate::hive::create::DetectedTool;
 pub const READY: &str = "ready";
 /// The server answered that its human has to sign in.
 pub const NEEDS_SIGN_IN: &str = "needs_sign_in";
+/// A proxy server whose saved credential is still waiting for its Keychain move: every call fails
+/// until the human moves it in Preferences → MCP servers. Never `ready`, never a sign-in.
+pub const MOVE_REQUIRED: &str = "move_required";
 /// Present, but not for this Hive: a proxy server that is off, scoped to other workspaces, or
 /// down. Never `ready`.
 pub const UNREACHABLE: &str = "unreachable";
@@ -92,7 +95,7 @@ pub struct ProxyInput {
     pub enabled: bool,
     /// Workspaces whose tabs see its tools; empty means every workspace (`ProxyServer.workspaces`).
     pub workspaces: Vec<String>,
-    /// `Status.state`: `connecting` | `connected` | `needs_sign_in` | `unreachable` | `error` | `disabled`.
+    /// `Status.state`: `connecting` | `connected` | `idle` | `move_required` | `needs_sign_in` | `unreachable` | `error` | `disabled`.
     pub status: String,
 }
 
@@ -126,6 +129,7 @@ pub fn proxy_state(s: &ProxyInput, workspace: Option<&str>) -> &'static str {
         // the first call (docs/hive-media.md §12.1).
         "connected" | "idle" => READY,
         "needs_sign_in" => NEEDS_SIGN_IN,
+        "move_required" => MOVE_REQUIRED,
         "unreachable" | "error" | "disabled" => UNREACHABLE,
         // `connecting`, or a state a later build adds: present, not confirmed.
         _ => INSTALLED,

@@ -56,7 +56,7 @@ fn detection_looks_for_the_three_new_programs() {
 #[test]
 fn a_proxy_servers_state_follows_its_status_and_its_scope() {
     let fal = "https://mcp.fal.ai/mcp-relay";
-    for (status, want) in [("connected", READY), ("idle", READY), ("needs_sign_in", NEEDS_SIGN_IN), ("unreachable", UNREACHABLE), ("error", UNREACHABLE), ("disabled", UNREACHABLE), ("connecting", INSTALLED)] {
+    for (status, want) in [("connected", READY), ("idle", READY), ("needs_sign_in", NEEDS_SIGN_IN), ("move_required", MOVE_REQUIRED), ("unreachable", UNREACHABLE), ("error", UNREACHABLE), ("disabled", UNREACHABLE), ("connecting", INSTALLED)] {
         assert_eq!(proxy_state(&server("fal", fal, status), None), want, "{status}");
     }
     let mut off = server("fal", fal, "connected");
@@ -402,7 +402,7 @@ fn a_ready_tool_means_nothing_to_recommend() {
 
 #[test]
 fn a_tool_that_is_not_ready_still_leaves_the_capability_to_set_up() {
-    for state in [NEEDS_SIGN_IN, UNREACHABLE, INSTALLED] {
+    for state in [NEEDS_SIGN_IN, MOVE_REQUIRED, UNREACHABLE, INSTALLED] {
         assert_eq!(rec("voice", &[cover("mcp:elevenlabs", "elevenlabs", state)], &[]).0.as_deref(), Some("elevenlabs"), "{state}");
     }
 }

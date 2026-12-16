@@ -13,6 +13,7 @@ import type { HiveDetectedTool, HiveMediaCapability, HiveMediaCatalogue, HiveMed
 const STATE_LABELS = new Map<string, string>([
   ['ready', 'Ready'],
   ['needs_sign_in', 'Needs sign-in'],
+  ['move_required', 'Waiting for Keychain move'],
   ['unreachable', 'Not reachable'],
   ['installed', 'Installed'],
 ]);
@@ -26,10 +27,11 @@ export function stateLabel(state: string): string {
 }
 
 /** How a cover's state is drawn: "ok" (ready), "warn" (there but not usable yet: needs a sign-in,
- *  or not enabled for this workspace) or "neutral" (installed, or a state this build doesn't know). */
+ *  its saved credential waits for a Keychain move, or not enabled for this workspace) or "neutral"
+ *  (installed, or a state this build doesn't know). */
 export function stateTone(state: string): 'ok' | 'warn' | 'neutral' {
   if (state === 'ready') return 'ok';
-  if (state === 'needs_sign_in' || state === 'unreachable') return 'warn';
+  if (state === 'needs_sign_in' || state === 'move_required' || state === 'unreachable') return 'warn';
   return 'neutral';
 }
 
@@ -206,6 +208,7 @@ export function recommendedSetupNote(row: Pick<PanelRow, 'covers' | 'recommended
   if (!id) return null;
   const states = row.covers.filter((c) => c.providerId === id).map((c) => c.state);
   if (states.includes('needs_sign_in')) return 'Set up, needs sign-in';
+  if (states.includes('move_required')) return 'Set up, waiting for a Keychain move: Preferences → MCP servers';
   if (states.includes('unreachable')) return 'Set up, but not reachable from here: check Preferences → MCP servers';
   return null;
 }

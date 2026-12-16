@@ -49,6 +49,7 @@ describe('stateLabel', () => {
   it('says the four states in maiTerm\'s words', () => {
     expect(stateLabel('ready')).toBe('Ready');
     expect(stateLabel('needs_sign_in')).toBe('Needs sign-in');
+    expect(stateLabel('move_required')).toBe('Waiting for Keychain move');
     expect(stateLabel('unreachable')).toBe('Not reachable');
     expect(stateLabel('installed')).toBe('Installed');
   });
@@ -411,6 +412,7 @@ describe('stateTone', () => {
   it('draws ready as ok, blocked states as warn, the rest neutral', () => {
     expect(stateTone('ready')).toBe('ok');
     expect(stateTone('needs_sign_in')).toBe('warn');
+    expect(stateTone('move_required')).toBe('warn');
     expect(stateTone('unreachable')).toBe('warn');
     expect(stateTone('installed')).toBe('neutral');
     expect(stateTone('something_new')).toBe('neutral');
@@ -425,6 +427,9 @@ describe('recommendedSetupNote', () => {
   });
   it('says one waiting for a sign-in is set up and needs it', () => {
     expect(recommendedSetupNote({ recommended: rec, covers: [cover('higgsfield', 'needs_sign_in')] })).toBe('Set up, needs sign-in');
+  });
+  it('says one whose credential waits for a Keychain move where to move it', () => {
+    expect(recommendedSetupNote({ recommended: rec, covers: [cover('higgsfield', 'move_required')] })).toBe('Set up, waiting for a Keychain move: Preferences → MCP servers');
   });
   it('lets the sign-in win when the provider has covers in both states, in either order', () => {
     expect(recommendedSetupNote({ recommended: rec, covers: [cover('higgsfield', 'needs_sign_in'), cover('higgsfield', 'unreachable')] })).toBe('Set up, needs sign-in');
