@@ -381,15 +381,44 @@ fn independent_ssh_args_with(connect_timeout: u32) -> Vec<String> {
         .collect()
 }
 
-/// End our own dead session on the remote if it is what holds `port`. True when the port
-/// should now be free.
-async fn evict_dead_holder(host_key: &str, ssh_args: &str, port: u16) -> bool {
+/// What one eviction check came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Eviction {
+    /// Our dead session was ended: ask for the port again at once.
+    Freed,
+    /// The check ran and the answer won't change on a second run (still live, not ours, denied),
+    /// or there is nothing recorded to check.
+    Settled,
+    /// The check never answered. The network change that dropped the tunnel can strand this
+    /// check's own connection too (2026-12-16: a WAN failover and back, 25 s lost to a dead
+    /// connection), so this is no answer, and the next reclaim attempt may check again.
+    NoAnswer,
+}
+
+impl Eviction {
+    fn from_verdict(verdict: &str) -> Self {
+        match verdict {
+            "evicted" => Eviction::Freed,
+            "live" | "gone" | "denied" => Eviction::Settled,
+            _ => Eviction::NoAnswer,
+        }
+    }
+}
+
+/// A healthy check is a connect, two `ps`, a curl capped at 3 s and a 1 s pause. Tunnelled
+/// agents' MCP clients give up roughly 30 s after the drop, so a stalled check must end well
+/// inside that to leave room for a second one.
+const EVICT_CONNECT_SECS: u32 = 5;
+const EVICT_BUDGET_SECS: u64 = 10;
+
+/// End our own dead session on the remote if it is what holds `port`.
+async fn evict_dead_holder(host_key: &str, ssh_args: &str, port: u16) -> Eviction {
     let Some(holder) = remote_holders().lock().get(host_key).cloned().filter(|h| h.port == port) else {
         log::info!("SSH tunnel: nothing recorded holds remote port {port} on {host_key} — cannot free it");
-        return false;
+        return Eviction::Settled;
     };
     let script = evict_script(&holder);
-    let verdict = ssh_capture(independent_ssh_args(), ssh_args, &[&script], 25)
+    let verdict = ssh_capture(independent_ssh_args_with(EVICT_CONNECT_SECS), ssh_args, &[&script], EVICT_BUDGET_SECS)
         .await
         .map(|(_, out)| out.trim().to_string())
         .unwrap_or_default();
@@ -401,10 +430,10 @@ async fn evict_dead_holder(host_key: &str, ssh_args: &str, port: u16) -> bool {
             "live" => "it still answers, so it was left alone",
             "gone" => "that process is gone, so something else holds the port",
             "denied" => "it could not be ended",
-            _ => "the check did not run",
+            _ => "the check did not answer",
         }
     );
-    verdict == "evicted"
+    Eviction::from_verdict(&verdict)
 }
 
 /// A stable correlation label across attempts within one app run. Keep SSH option
@@ -886,7 +915,8 @@ async fn establish_tunnel(
     let mut established: Option<(tokio::process::Child, u16)> = None;
     let mut plan: std::collections::VecDeque<(Option<u16>, u64)> =
         port_attempt_plan(preferred, reclaim_port).into();
-    // Once per connect: an eviction that did not free the port will not free it a second time.
+    // Once per connect: an eviction check that answered will answer the same a second time.
+    // One that never answered (its own connection died) has not been tried.
     let mut eviction_tried = false;
     while let Some((listen, wait_secs)) = plan.pop_front() {
         if wait_secs > 0 {
@@ -945,9 +975,13 @@ async fn establish_tunnel(
                 // The port agents are pinned to, held by the session we just lost: free it
                 // and ask again at once, rather than waiting on a remote that may never notice.
                 if let Some(port) = listen.filter(|p| Some(*p) == reclaim_port && !eviction_tried) {
-                    eviction_tried = true;
-                    if evict_dead_holder(&host_key, &ssh_args, port).await {
-                        plan.push_front((Some(port), 0));
+                    match evict_dead_holder(&host_key, &ssh_args, port).await {
+                        Eviction::Freed => {
+                            eviction_tried = true;
+                            plan.push_front((Some(port), 0));
+                        }
+                        Eviction::Settled => eviction_tried = true,
+                        Eviction::NoAnswer => {}
                     }
                 }
             }
@@ -2745,6 +2779,23 @@ mod tests {
         assert!(script.contains("http://127.0.0.1:28630/"));
         let (ok, err) = pipe_ok("sh", &["-n"], &script);
         assert!(ok, "not valid sh: {err}");
+    }
+
+    /// Only an answer settles the eviction for this connect. A check whose own connection died
+    /// (no output, or output cut short) leaves the next reclaim attempt free to check again.
+    #[test]
+    fn an_eviction_check_that_never_answered_is_not_a_verdict() {
+        assert_eq!(Eviction::from_verdict("evicted"), Eviction::Freed);
+        for settled in ["live", "gone", "denied"] {
+            assert_eq!(Eviction::from_verdict(settled), Eviction::Settled, "{settled}");
+        }
+        for silent in ["", "evic", "ssh: connect to host nova port 22: Operation timed out"] {
+            assert_eq!(Eviction::from_verdict(silent), Eviction::NoAnswer, "{silent:?}");
+        }
+        // Healthy: a connect, two ps, a curl capped at 3 s and a 1 s pause fit the budget,
+        // and a stalled check ends early enough for a second inside an MCP client's ~30 s.
+        assert!(EVICT_BUDGET_SECS >= u64::from(EVICT_CONNECT_SECS) + 3 + 1 + 1);
+        assert!(EVICT_BUDGET_SECS * 2 + 2 < 30);
     }
 
     #[test]
