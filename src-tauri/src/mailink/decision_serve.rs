@@ -4,7 +4,7 @@
 //!
 //! Served by asset id only, never a path: the webview can't name a file, and an ssh tab's option
 //! path isn't on this computer anyway; the staged copy is. Only a `decision` asset is served, and
-//! only to a window that holds the tab that asked, so one window can't read another's questions.
+//! only to a window showing an open question that offers it, so one window can't read another's.
 //! The bytes go out through the gallery's own file answer (`hive::gallery::serve::serve_file`):
 //! `nosniff`, `sandbox`, nothing as HTML, and `Range` for seeking a long take.
 //!
@@ -42,15 +42,21 @@ pub fn parse_uri(uri: &Uri) -> Option<String> {
     is_asset_id(id).then(|| id.to_string())
 }
 
-/// Whether window `label` holds tab `tab_id` in any of its workspaces.
-pub fn window_holds_tab(data: &AppData, label: &str, tab_id: &str) -> bool {
-    data.window(label)
-        .is_some_and(|w| w.workspaces.iter().any(|ws| ws.panes.iter().any(|p| p.tabs.iter().any(|t| t.id == tab_id))))
+/// Whether window `label` shows an open question offering asset `asset_id`: a blocked task in
+/// one of its workspaces whose blocker names it. Keyed on the question, not on the tab that
+/// asked: a reload gives that tab a new id and carries its tasks over, and a closed tab's tasks
+/// stay on the board, while the record keeps the old id for good.
+pub fn window_shows_asset(data: &AppData, label: &str, asset_id: &str) -> bool {
+    data.window(label).is_some_and(|w| {
+        w.workspaces.iter().flat_map(|ws| ws.tasks.iter()).any(|t| {
+            t.status == "blocked" && t.blocker.as_ref().is_some_and(|b| b.asset_ids().any(|id| id == asset_id))
+        })
+    })
 }
 
-/// Whether this record may be served to a window holding `holds(tab)`.
-fn servable(r: &AssetRecord, holds: impl Fn(&str) -> bool) -> bool {
-    r.decision && r.available && holds(&r.tab_id)
+/// Whether this record may be served to a window for which `shows(asset id)`.
+fn servable(r: &AssetRecord, shows: impl Fn(&str) -> bool) -> bool {
+    r.decision && r.available && shows(&r.asset_id)
 }
 
 fn serve(app: &AppHandle, label: &str, req: &Request<Vec<u8>>) -> Response<Vec<u8>> {
@@ -61,7 +67,7 @@ fn serve(app: &AppHandle, label: &str, req: &Request<Vec<u8>>) -> Response<Vec<u
     let Some(id) = parse_uri(req.uri()) else { return empty(StatusCode::NOT_FOUND) };
     let Some((record, path)) = assets::resolve(&id) else { return empty(StatusCode::NOT_FOUND) };
     let Some(state) = app.try_state::<Arc<AppState>>() else { return empty(StatusCode::NOT_FOUND) };
-    if !servable(&record, |tab| window_holds_tab(&state.app_data.read(), label, tab)) {
+    if !servable(&record, |id| window_shows_asset(&state.app_data.read(), label, id)) {
         return empty(StatusCode::NOT_FOUND);
     }
     let range = req.headers().get(header::RANGE).and_then(|v| v.to_str().ok());
@@ -89,9 +95,10 @@ pub struct DecisionFileInfo {
     pub available: bool,
 }
 
-/// The facts for each id that is a decision asset; anything else is left out.
-pub fn file_infos(ids: &[String]) -> Vec<DecisionFileInfo> {
-    let set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+/// The facts for each id that is a decision asset the window shows (`shows`, as the scheme
+/// decides); anything else is left out.
+pub fn file_infos(ids: &[String], shows: impl Fn(&str) -> bool) -> Vec<DecisionFileInfo> {
+    let set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).filter(|id| shows(id)).collect();
     let found = assets::by_ids(&set);
     ids.iter()
         .filter_map(|id| found.get(id))
@@ -128,11 +135,11 @@ mod tests {
     }
 
     #[test]
-    fn only_a_decision_file_of_a_tab_the_window_holds_is_served() {
-        let holds = |t: &str| t == "tab1";
-        assert!(servable(&record(true, true), holds));
-        assert!(!servable(&record(false, true), holds), "a sent file is not this scheme's");
-        assert!(!servable(&record(true, false), holds), "evicted");
-        assert!(!servable(&record(true, true), |_| false), "another window's question");
+    fn only_a_decision_file_on_a_question_the_window_shows_is_served() {
+        let shows = |id: &str| id == "a1";
+        assert!(servable(&record(true, true), shows));
+        assert!(!servable(&record(false, true), shows), "a sent file is not this scheme's");
+        assert!(!servable(&record(true, false), shows), "evicted");
+        assert!(!servable(&record(true, true), |_| false), "another window's question, or one answered");
     }
 }
