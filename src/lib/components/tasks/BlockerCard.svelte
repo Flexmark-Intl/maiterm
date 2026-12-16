@@ -23,7 +23,10 @@
   import Tooltip from '$lib/components/Tooltip.svelte';
   import TaskMarkdown from './TaskMarkdown.svelte';
   import TaskText from './TaskText.svelte';
-  import type { Task } from '$lib/tauri/types';
+  import CompareView from './CompareView.svelte';
+  import { compareKindOf, decisionUrl, optionAssetIds, type CompareKind } from '$lib/tasks/compare';
+  import { mailinkDecisionFiles } from '$lib/tauri/commands';
+  import type { DecisionFileInfo, Task } from '$lib/tauri/types';
 
   interface Props {
     task: Task;
@@ -246,6 +249,55 @@
     const r = overlordStore.dismissBlocker(task.id, b.asked_at);
     onnote?.(r.dismissed ? 'Dismissed and moved to Active. Nothing was sent to the agent.' : (r.detail ?? 'Could not dismiss.'));
   }
+
+  /** Options with files to compare (maiLink 0.37): images side by side, audio or video takes on
+   *  one timeline (CompareView). Only when EVERY option has a staged file of the same kind:
+   *  anything else keeps the plain list. Keyed on the ids, not the objects, which are replaced
+   *  on every task refresh. */
+  const assetIds = $derived(b?.kind === 'decision' ? optionAssetIds(b) : null);
+  const idsKey = $derived(assetIds?.join('|') ?? '');
+  let fileInfos = $state<{ key: string; infos: DecisionFileInfo[] }>({ key: '', infos: [] });
+  $effect(() => {
+    const key = idsKey;
+    if (!key || fileInfos.key === key) return;
+    let live = true;
+    void mailinkDecisionFiles(key.split('|'))
+      .then((infos) => { if (live) fileInfos = { key, infos }; })
+      .catch(() => {});
+    return () => { live = false; };
+  });
+  const compareKind = $derived<CompareKind | null>(
+    assetIds && fileInfos.key === idsKey ? compareKindOf(assetIds, fileInfos.infos) : null,
+  );
+  const infoOf = (id: string) => fileInfos.infos.find((f) => f.asset_id === id);
+  const compareOptions = $derived(
+    compareKind && b?.options
+      ? b.options.map((o) => ({ label: o.label, detail: o.detail, recommended: o.recommended, asset_id: o.file!.asset_id!, start_at: o.file?.start_at, info: infoOf(o.file!.asset_id!) }))
+      : [],
+  );
+
+  /** The open view belongs to the question it was opened on: a re-ask closes it. */
+  let comparing = $state<{ askedAt: string; at: number | null } | null>(null);
+  const compareOpen = $derived(!!comparing && comparing.askedAt === b?.asked_at && !!compareKind);
+  function openCompare(at: number | null) {
+    if (b) comparing = { askedAt: b.asked_at, at };
+  }
+
+  /** A pick in the view is the card's own answer or tick, with their guards. Pick-one answers
+   *  at once (as a click on the list does), so the view closes; pick-several only ticks. */
+  function comparePick(i: number, e: MouseEvent) {
+    if (many) {
+      toggle(e, i);
+      return;
+    }
+    if (secondClick(e)) return;
+    if (isFresh()) {
+      onnote?.('The agent just changed its question. Read it again before answering.');
+      return;
+    }
+    comparing = null;
+    void answer(i);
+  }
 </script>
 
 {#if b}
@@ -265,6 +317,42 @@
     {#if held}<span class="with">{withCoordinatorText(route?.due_ms, clock)}</span>{/if}
     <span class="q"><TaskText text={b.question} of={task.id} /></span>
     {#if b.context}<div class="ctx"><TaskMarkdown text={b.context} of={task.id} /></div>{/if}
+    {#if compareKind && b.options}
+      <div class="compare-row">
+        {#if compareKind === 'image'}
+          {#each compareOptions as o, i (i)}
+            <Tooltip text="View {o.label}">
+              <button class="thumb" class:rec={o.recommended} onclick={() => openCompare(i)} aria-label="View {o.label}">
+                {#if o.info?.available !== false}<img src={decisionUrl(o.asset_id)} alt="" draggable="false" />{:else}<span>gone</span>{/if}
+              </button>
+            </Tooltip>
+          {/each}
+        {/if}
+        <button class="compare-btn" onclick={() => openCompare(null)}>
+          {compareKind === 'audio'
+            ? `Listen and compare ${b.options.length} takes`
+            : compareKind === 'video'
+              ? `Watch and compare ${b.options.length} takes`
+              : `Compare ${b.options.length} side by side`}
+        </button>
+      </div>
+    {/if}
+    {#if compareOpen && compareKind}
+      {#key b.asked_at}
+        <CompareView
+          question={b.question}
+          of={task.id}
+          kind={compareKind}
+          options={compareOptions}
+          {many}
+          picked={many ? ticked : []}
+          readonly={held || sending}
+          startAt={comparing?.at ?? null}
+          onpick={comparePick}
+          onclose={() => (comparing = null)}
+        />
+      {/key}
+    {/if}
     {#if many && b.options?.length}
       <div class="opts" role="group" aria-label="Choose any">
         {#each b.options as o, i (i)}
@@ -442,6 +530,35 @@
   .cmdrow { display: flex; gap: 4px; align-items: flex-start; }
   .cmdrow .cmd { flex: 1; min-width: 0; overflow-wrap: anywhere; }
   .cmdrow :global(.tooltip-wrapper) { flex-shrink: 0; }
+  .compare-row { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+  .thumb {
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border: 1px solid var(--bg-light);
+    border-radius: 4px;
+    background: var(--bg-dark);
+    overflow: hidden;
+    cursor: zoom-in;
+    display: grid;
+    place-items: center;
+    color: var(--fg-dim);
+    font-size: 9px;
+  }
+  .card .thumb { width: 64px; height: 64px; border-radius: 6px; }
+  .thumb.rec { border-color: var(--yellow, #e0af68); }
+  .thumb:hover, .thumb:focus-visible { border-color: var(--kind); }
+  .thumb img { width: 100%; height: 100%; object-fit: cover; }
+  .compare-btn {
+    background: none;
+    border: 1px solid var(--kind);
+    border-radius: 4px;
+    color: var(--fg);
+    font-size: inherit;
+    padding: 3px 8px;
+    cursor: pointer;
+  }
+  .compare-btn:hover, .compare-btn:focus-visible { background: color-mix(in srgb, var(--kind) 18%, transparent); }
   .answer { display: flex; gap: 4px; }
   .answer input {
     flex: 1;
