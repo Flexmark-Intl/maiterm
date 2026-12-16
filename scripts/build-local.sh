@@ -17,6 +17,12 @@
 
 set -uo pipefail
 
+# It takes no arguments: refuse any (even --help) rather than start a build.
+if (($#)); then
+  echo "usage: scripts/build-local.sh   (no arguments; builds the .app for deploy-local-build.sh)" >&2
+  exit 2
+fi
+
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 LOGS="${TMPDIR:-/tmp}/maiterm-build-local"
