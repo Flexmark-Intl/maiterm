@@ -195,6 +195,17 @@
       trapTab(e);
       return;
     }
+    // A Cmd/Ctrl key's DEFAULT is the native menu's accelerator (Window ▸ Close on Cmd+W kills
+    // every terminal in the window), and the app's handler that used to cancel them stands aside
+    // while this is open. So this view cancels them all, except copy, select-all and what the OS
+    // itself owns (quit, hide, minimize). Cmd+W closes the view, as it would any viewer.
+    if (e.metaKey || e.ctrlKey) {
+      const k = e.key.toLowerCase();
+      if (!e.shiftKey && !e.altKey && ['c', 'a', 'q', 'h', 'm'].includes(k)) return;
+      e.preventDefault();
+      if (k === 'w') onclose();
+      return;
+    }
     // Only this view's keys from here; anything else is left to the focused control in it.
     const inRange = e.target instanceof HTMLInputElement && e.target.type === 'range';
     if (player) {
