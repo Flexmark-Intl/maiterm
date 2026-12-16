@@ -390,9 +390,10 @@ a stdio key. On macOS several prompts can display the same service name after a 
 team change. Each approval applies to one item. The [Stronghold evaluation](stronghold-probe.md)
 documents why the app still uses separate items. Provisioned macOS releases use
 the Data Protection Keychain. In **Preferences → MCP servers**, choose **Move**
-for each existing login Keychain item. A server waiting for one of these
-items reports `move_required` and keeps its tools listed. Calls explain
-where to move the credential. Move a manual OAuth client secret before
+for each existing login Keychain item. A read that finds a pending item
+reports `move_required` and keeps the server's tools listed. An idle stdio
+server may need **Refresh** to check the current state of its key. Calls
+explain where to move the credential. Move a manual OAuth client secret before
 its sign-in token so that refresh has both. Protected HTTP items carry a server
 fingerprint to guard against name reuse after a downgrade. A refresh checks for
 access before contacting the provider. If the Mac locks during rotation, keep

@@ -202,6 +202,7 @@ impl Probe for ProxyProbe {
         let read = crate::mcp_proxy::refresh(id).await;
         let st = crate::mcp_proxy::status(id);
         match read {
+            Ok(_) if st.state == "move_required" => Err(Failure::from_up(&UpErr::MoveRequired)),
             // A good read reports `needs_sign_in` only while an earlier call stays refused.
             Ok(_) => Ok(Listed {
                 tools: crate::mcp_proxy::get(id).and_then(|s| s.catalog).map(|c| c.tools).unwrap_or_default(),

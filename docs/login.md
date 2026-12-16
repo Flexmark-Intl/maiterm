@@ -895,9 +895,10 @@ bundle ID stays the same. [MCP credentials](mcp-proxy.md) use a separate service
 On provisioned macOS releases, open **Preferences → Accounts** and choose **Move**
 for each existing setup token. When restoring SSH tabs covered by the
 active account, maiTerm also offers to move its pending token before launch.
-Deferring allows the host's existing login to take over. Every affected
-tab keeps its own account warning. Moving a token affects future handoffs
-only. The [migration procedure](mac-keychain-check.md)
+Deferring allows the host's existing login to take over. Each affected
+tab shows a warning when the SSH handoff binds. Reattaching a live tab
+after a window reload or transfer can lose that indicator. Moving a token
+affects future handoffs only. The [migration procedure](mac-keychain-check.md)
 explains the change and what happens on a downgrade. If Accounts cannot read
 the item, it offers a retry and removal. It requires a readable, recorded,
 unexpired token before enabling local use or adding SSH coverage.

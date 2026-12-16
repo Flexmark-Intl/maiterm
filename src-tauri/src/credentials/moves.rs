@@ -135,8 +135,9 @@ pub(crate) async fn move_keychain_item(
             // Other windows may be waiting on the same setup token.
             use tauri::Emitter;
             let _ = app.emit("setup-token-moved", &id);
+        } else if kind == Kind::Client {
+            mcp_proxy::after_client_secret_move(&id);
         } else {
-            // The last item moved may be the manual client secret required for refresh.
             mcp_proxy::after_keychain_move(&id);
         }
         Ok(())

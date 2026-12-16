@@ -404,7 +404,7 @@ async fn client_for(server: &ProxyServer, redirect_uri: &str) -> Result<(String,
     let plan = server.oauth.clone().unwrap_or(Value::Null);
     // A client id the human supplied is used as is, on any redirect.
     if let Some(id) = plan.get("manual_client_id").and_then(Value::as_str) {
-        return Ok((id.to_string(), manual_client_secret(server).await?, false));
+        return Ok((id.to_string(), manual_client_secret(server, false).await?, false));
     }
     // The document's URL is the client id: a public client, nothing registered, nothing stored.
     if uses_metadata_document(&plan) {
@@ -448,7 +448,7 @@ async fn client_for(server: &ProxyServer, redirect_uri: &str) -> Result<(String,
 
 /// A missing secret is valid for public clients. A refused read must stop
 /// the exchange before an incomplete request reaches the provider.
-async fn manual_client_secret(server: &ProxyServer) -> Result<Option<String>, String> {
+async fn manual_client_secret(server: &ProxyServer, refreshing: bool) -> Result<Option<String>, String> {
     let id = server.id.clone();
     let binding = secrets::binding(server);
     super::blocking(move || {
@@ -457,7 +457,11 @@ async fn manual_client_secret(server: &ProxyServer) -> Result<Option<String>, St
         let lock = super::credential_lock(&id);
         let _guard = lock.lock();
         let current = super::current_server(&id, &binding)?;
-        secrets::read_client_secret(&current).map_err(|e| e.to_string())
+        let result = secrets::read_client_secret(&current);
+        if refreshing {
+            super::observe_client_secret(&id, &result);
+        }
+        result.map_err(|e| e.to_string())
     }).await
 }
 
@@ -465,7 +469,7 @@ async fn manual_client_secret(server: &ProxyServer) -> Result<Option<String>, St
 /// from a different registration under this server name.
 async fn refresh_secret(server: &ProxyServer, client_id: &str, cred: &Cred) -> Result<Option<String>, String> {
     if cred.client_secret.is_none() && plan_str(server, "manual_client_id").as_deref() == Some(client_id) {
-        return manual_client_secret(server).await;
+        return manual_client_secret(server, true).await;
     }
     Ok(cred.client_secret.clone())
 }
@@ -1386,8 +1390,8 @@ mod tests {
         assert!(client_for(&server, &redirect).await.unwrap_err().contains("replaced"));
         assert!(refresh_secret(&server, "manual", &public).await.unwrap_err().contains("replaced"));
         // Neither stale operation even attempted to read the new item.
-        assert!(manual_client_secret(&replacement).await.unwrap_err().contains("locked"));
-        assert_eq!(manual_client_secret(&replacement).await.unwrap().as_deref(), Some("new-secret"));
+        assert!(manual_client_secret(&replacement, false).await.unwrap_err().contains("locked"));
+        assert_eq!(manual_client_secret(&replacement, false).await.unwrap().as_deref(), Some("new-secret"));
         crate::mcp_proxy::SERVERS.write().retain(|v| v.id != server.id);
         secrets::delete_all(&server.id).unwrap();
     }

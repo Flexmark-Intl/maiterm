@@ -81,6 +81,7 @@
    *  destroyed webview) leaves a live one-year credential with no metadata pointing at it. Keyed
    *  on metadata, the strip would show "not set up" and hide the only control that removes it. */
   let hasToken = $state<Record<string, TokenPresence>>({});
+  let movesReady = $state(false);
   const presenceChecks = new Map<string, symbol>();
 
   async function checkPresence(id: string): Promise<TokenPresence> {
@@ -161,6 +162,7 @@
 
   $effect(() => {
     // Re-run whenever the account list changes identity-wise.
+    if (!movesReady) return;
     const ids = accounts.map(a => a.id).join(',');
     void ids;
     void refreshTokenPresence();
@@ -964,7 +966,7 @@
 
 <div class="pane">
   <h3>Accounts</h3>
-  <KeychainMoves accounts onmoved={refreshTokenPresence} />
+  <KeychainMoves accounts onready={() => { movesReady = true; }} onmoved={checkPresence} />
   <p class="hint">
     Hold more than one agent login and choose which one new tabs start under. Off by default — maiTerm
     does not touch your sign-in unless you turn this on.

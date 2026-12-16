@@ -31,8 +31,11 @@ item in the app's private group. Development profiles still use the login
 Keychain. Windows, Linux and runtime-owned login stores are unchanged.
 
 In **Preferences → MCP servers** or **Preferences → Accounts**, choose **Move**
-beside a saved credential. macOS can request permission for that item. You can
-stop between items. Until moved, the affected credential is unavailable.
+beside a saved credential. This is a one-time choice for each old item.
+macOS can request permission for that item. If maiTerm already has access,
+the move can succeed without a password prompt. Use the app's verification
+message to confirm success. You can stop between items. Until moved, the
+affected credential is unavailable.
 Move a manual OAuth client secret first if its server also has a sign-in token.
 On denial, unlock the Mac if necessary and retry from the same pane.
 When an SSH restore needs a pending setup token, the affected window also

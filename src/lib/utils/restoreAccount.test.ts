@@ -1,13 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { pendingRestoreMove, restoreSshCommand } from './restoreAccount';
+import { pendingRestoreMove, restoreDecision, restoreSshCommand, waitForRestoreMoves } from './restoreAccount';
 import { acknowledgeDeferredMove, clearMoveNotice, remoteAccountExport } from './remoteAccountToken';
-import { listKeychainMoves, prepareRemoteAccountToken, type RemoteTokenPrep } from '$lib/tauri/commands';
+import { listKeychainMoves, moveKeychainItem, prepareRemoteAccountToken, type RemoteTokenPrep } from '$lib/tauri/commands';
 import { canNotifyTab, dispatch } from '$lib/stores/notificationDispatch';
 
 vi.mock('@tauri-apps/plugin-log', () => ({ error: vi.fn(), info: vi.fn() }));
 vi.mock('$lib/tauri/commands', () => ({
   cleanSshCommand: (cmd: string) => cmd.replace(/^ssh /, ''),
   listKeychainMoves: vi.fn(),
+  moveKeychainItem: vi.fn(),
   prepareRemoteAccountToken: vi.fn(),
 }));
 vi.mock('$lib/stores/notificationDispatch', () => ({ canNotifyTab: vi.fn(), dispatch: vi.fn() }));
@@ -23,6 +24,37 @@ describe('SSH account recovery on upgrade', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     vi.mocked(canNotifyTab).mockReturnValue(true);
+  });
+
+  it('a late move response cannot resolve the next account after a broadcast', async () => {
+    const item = { kind: 'setup', id: 'first', label: 'Work' } as const;
+    let finish!: () => void;
+    vi.mocked(moveKeychainItem).mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    const next = vi.fn();
+    let decision = restoreDecision(item, vi.fn());
+    const response = decision.move();
+    decision.resume();
+    decision = restoreDecision({ ...item, id: 'second' }, next);
+    finish();
+    await response;
+    expect(next).not.toHaveBeenCalled();
+    vi.mocked(moveKeychainItem).mockRejectedValueOnce(new Error('denied'));
+    await expect(decision.move()).rejects.toThrow('denied');
+    expect(next).not.toHaveBeenCalled();
+    decision.resume();
+    expect(next).toHaveBeenCalledOnce();
+  });
+
+  it('checks the new account after a switch and honors only resolved accounts', async () => {
+    const first = { kind: 'setup', id: 'one', label: 'One' } as const;
+    const second = { ...first, id: 'two', label: 'Two' };
+    vi.mocked(listKeychainMoves).mockResolvedValueOnce([first]).mockResolvedValue([second]);
+    const ask = vi.fn(async () => {});
+    await waitForRestoreMoves(() => ['test'], new Set(), ask);
+    expect(ask.mock.calls).toEqual([[first], [second]]);
+    ask.mockClear();
+    await waitForRestoreMoves(() => ['test'], new Set(['two']), ask);
+    expect(ask).not.toHaveBeenCalled();
   });
 
   it('checks only distinct launch targets and skips local restores', async () => {

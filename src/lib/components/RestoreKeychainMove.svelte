@@ -1,9 +1,9 @@
 <script lang="ts">
   import Button from '$lib/components/ui/Button.svelte';
-  import { moveKeychainItem, type KeychainMove } from '$lib/tauri/commands';
+  import type { restoreDecision } from '$lib/utils/restoreAccount';
   import { acknowledgeDeferredMove } from '$lib/utils/remoteAccountToken';
 
-  let { item, oncontinue }: { item: KeychainMove; oncontinue: () => void } = $props();
+  let { decision }: { decision: ReturnType<typeof restoreDecision> } = $props();
   let busy = $state(false);
   let error = $state('');
 
@@ -12,25 +12,23 @@
     busy = true;
     error = '';
     try {
-      await moveKeychainItem(item);
+      await decision.move();
     } catch (e) {
       error = String(e);
       busy = false;
-      return;
     }
-    oncontinue();
   }
 
   function defer() {
     if (busy) return;
-    acknowledgeDeferredMove(item.id);
-    oncontinue();
+    acknowledgeDeferredMove(decision.item.id);
+    decision.resume();
   }
 </script>
 
 <section aria-labelledby="move-heading" aria-busy={busy}>
   <h2 id="move-heading">Before restoring SSH tabs</h2>
-  <p>Move the setup token for <strong>{item.label || item.id}</strong> to keep using this account.
+  <p>Move the setup token for <strong>{decision.item.label || decision.item.id}</strong> to keep using this account.
     macOS may ask for permission. maiTerm verifies the new copy on this Mac before removing
     the login Keychain item. Older versions will need a new token.</p>
   <p>If you continue without moving it, affected tabs may use the remote host’s existing login.

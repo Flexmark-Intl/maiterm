@@ -202,13 +202,39 @@ struct Live {
     /// (langsys.dev) list their tools to anyone and refuse only calls, so a good `tools/list`
     /// must not report the server healthy again while this holds.
     calls_refused: bool,
+    /// A public tools/list can work with a cached grant even when a call's
+    /// forced refresh is blocked on a manual client secret.
+    call_needs_move: bool,
 }
 
 /// One list read at a time per server, so an older read can't land after a newer one.
 static REFRESHING: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
 
 fn set_calls_refused(id: &str, refused: bool) {
-    LIVE.lock().entry(id.to_string()).or_default().calls_refused = refused;
+    let mut live = LIVE.lock();
+    let l = live.entry(id.to_string()).or_default();
+    l.calls_refused = refused;
+    if !refused {
+        l.call_needs_move = false;
+    }
+}
+
+/// Called under the server credential lock. A verified copy can become
+/// readable even if the last inspection failed after deleting the original.
+/// A locked Keychain tells us nothing about whether a move is still needed.
+fn observe_client_secret(id: &str, result: &Result<Option<String>, crate::credentials::VaultError>) {
+    let pending = match result {
+        Ok(_) => false,
+        Err(crate::credentials::VaultError::MoveRequired) => true,
+        Err(_) => return,
+    };
+    LIVE.lock().entry(id.to_string()).or_default().call_needs_move = pending;
+}
+
+fn record_call_failure(id: &str, status: &Status) {
+    if status.state != "move_required" {
+        set_calls_refused(id, true);
+    }
 }
 
 static SERVERS: LazyLock<RwLock<Vec<ProxyServer>>> = LazyLock::new(Default::default);
@@ -334,15 +360,36 @@ pub fn status(id: &str) -> Status {
 
 /// Record a server's health. An outage starting, or ending, is told to the frontend once.
 fn set_status(id: &str, next: Status) {
-    let prev = {
+    update_status(id, |_| Some(next));
+}
+
+// A call can complete with an old bearer after another request discovered a
+// blocked refresh. Only a credential change or observation clears that marker.
+fn call_succeeded(server: &ProxyServer, probe: bool) {
+    update_status(&server.id, |live| {
+        live.calls_refused = false;
+        if live.call_needs_move {
+            return Some(status_for(server, &UpErr::MoveRequired));
+        }
+        let state = live.status.as_ref().map(|s| s.state.as_str());
+        if state == Some("connected") || (probe && !matches!(state, Some("needs_sign_in" | "move_required"))) {
+            return None;
+        }
+        Some(Status::new("connected", ""))
+    });
+}
+
+fn update_status(id: &str, next: impl FnOnce(&mut Live) -> Option<Status>) {
+    let (prev, next) = {
         let mut live = LIVE.lock();
         let l = live.entry(id.to_string()).or_default();
+        let Some(next) = next(l) else { return };
         let prev = l.status.clone();
         if prev.as_ref().is_some_and(|p| p.state == next.state && p.detail == next.detail) {
             return;
         }
         l.status = Some(next.clone());
-        prev
+        (prev, next)
     };
     let was_out = prev.as_ref().is_some_and(Status::is_outage);
     if next.is_outage() {
@@ -419,6 +466,17 @@ fn signed_in(id: &str) {
 fn forget_cached_cred(id: &str) {
     if let Some(l) = LIVE.lock().get_mut(id) {
         l.cred = None;
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn after_client_secret_move(id: &str) {
+    // This did not replace the grant. Preserve a genuine upstream 401/403.
+    if let Some(l) = LIVE.lock().get_mut(id) {
+        l.call_needs_move = false;
+    }
+    if get(id).is_some_and(|s| s.enabled) {
+        start_watcher(id);
     }
 }
 
@@ -541,17 +599,22 @@ fn catalog_from(init: &Value, tools: Vec<Value>) -> Catalog {
     }
 }
 
+fn catalog_status(server: &ProxyServer, live: &Live, count: usize) -> Status {
+    if live.call_needs_move {
+        status_for(server, &UpErr::MoveRequired)
+    } else if live.calls_refused {
+        needs_sign_in(server, "it refuses tool calls")
+    } else {
+        Status::new("connected", format!("{count} tools"))
+    }
+}
+
 /// A list that was read: persisted, the status set, and a change announced.
 fn store_catalog(id: &str, server: &ProxyServer, next: Catalog) -> Result<bool, String> {
     let changed = !server.catalog.as_ref().is_some_and(|c| c.same_as(&next));
     let count = next.tools.len();
     update(id, |s| s.catalog = Some(next))?;
-    if LIVE.lock().get(id).is_some_and(|l| l.calls_refused) {
-        // Listing works, calls don't: the server is reachable, and what it needs is a sign-in.
-        set_status(id, needs_sign_in(&server, "it refuses tool calls"));
-    } else {
-        set_status(id, Status::new("connected", format!("{count} tools")));
-    }
+    update_status(id, |live| Some(catalog_status(server, live, count)));
     if changed {
         log::info!("[mcp-proxy] {id}: tool list {} ({count} tools)", if server.catalog.is_some() { "changed" } else { "read" });
         announce_list_changed(id);
@@ -929,18 +992,16 @@ async fn call(server: &ProxyServer, sid: Option<&str>, rid: Value, params: Value
                     continue;
                 }
                 Err(why) => {
-                    set_calls_refused(&server.id, true);
-                    return fail(rid, needs_sign_in(server, &why));
+                    let st = needs_sign_in(server, &why);
+                    record_call_failure(&server.id, &st);
+                    return fail(rid, st);
                 }
             },
             Err(e) => return fail(rid, status_for(server, &e)),
         };
         match up.call_tool(auth.as_deref(), &session, params.clone()).await {
             Ok((result, list_changed)) => {
-                set_calls_refused(&server.id, false);
-                if status(&server.id).state != "connected" {
-                    set_status(&server.id, Status::new("connected", ""));
-                }
+                call_succeeded(server, false);
                 if list_changed {
                     let id = server.id.clone();
                     tokio::spawn(async move { let _ = refresh(&id).await; });
@@ -958,8 +1019,9 @@ async fn call(server: &ProxyServer, sid: Option<&str>, rid: Value, params: Value
             Err(UpErr::Unauthorized { .. }) if attempt == 0 && server.auth == AUTH_OAUTH => match oauth::access_token(server, auth.as_deref()).await {
                 Ok(fresh) => auth = Some(fresh),
                 Err(why) => {
-                    set_calls_refused(&server.id, true);
-                    return fail(rid, needs_sign_in(server, &why));
+                    let st = needs_sign_in(server, &why);
+                    record_call_failure(&server.id, &st);
+                    return fail(rid, st);
                 }
             },
             // The server's own JSON-RPC error goes back as it was sent: an unknown tool, bad
@@ -1066,9 +1128,7 @@ pub async fn call_once(id: &str, params: Value) -> Result<Value, UpErr> {
     }
     let refused = |server: &ProxyServer, st: Status| {
         let pending = st.state == "move_required";
-        if !pending {
-            set_calls_refused(&server.id, true);
-        }
+        record_call_failure(&server.id, &st);
         set_status(&server.id, st);
         if pending { UpErr::MoveRequired } else { UpErr::Unauthorized { challenge: None } }
     };
@@ -1087,10 +1147,7 @@ pub async fn call_once(id: &str, params: Value) -> Result<Value, UpErr> {
         .await;
         match result {
             Ok((v, _)) => {
-                set_calls_refused(&server.id, false);
-                if status(&server.id).state == "needs_sign_in" {
-                    set_status(&server.id, Status::new("connected", ""));
-                }
+                call_succeeded(&server, true);
                 return Ok(v);
             }
             // A 401 ran nothing upstream, so one retry after a refresh is safe.
@@ -1753,6 +1810,42 @@ pub async fn mcp_server_refresh(id: String) -> Result<ServerView, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_tools_does_not_clear_a_blocked_call_or_confuse_a_move_with_a_refusal() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let server: ProxyServer = serde_json::from_value(json!({
+            "id": id, "url": "https://example.org", "auth": AUTH_OAUTH,
+        })).unwrap();
+        let listed = || catalog_status(&server, &LIVE.lock()[&id], 1).state;
+        let pending = status_for(&server, &UpErr::MoveRequired);
+        let blocked = Err(crate::credentials::VaultError::MoveRequired);
+        observe_client_secret(&id, &blocked);
+        record_call_failure(&id, &pending);
+        assert_eq!(listed(), "move_required");
+        for probe in [false, true] {
+            call_succeeded(&server, probe);
+            assert_eq!(status(&id).state, "move_required");
+            assert_eq!(listed(), "move_required");
+        }
+        after_client_secret_move(&id);
+        record_call_failure(&id, &pending); // late result of the same read
+        assert_eq!(listed(), "connected");
+        record_call_failure(&id, &needs_sign_in(&server, "403"));
+        after_client_secret_move(&id);
+        assert_eq!(listed(), "needs_sign_in");
+        observe_client_secret(&id, &blocked);
+        record_call_failure(&id, &pending);
+        assert_eq!(listed(), "move_required");
+        observe_client_secret(&id, &Err(crate::credentials::VaultError::Unavailable("locked".into())));
+        assert_eq!(listed(), "move_required");
+        // The transfer's final inspection failed, so no move event arrived.
+        observe_client_secret(&id, &Ok(Some("synthetic".into())));
+        assert_eq!(listed(), "needs_sign_in");
+        set_calls_refused(&id, false);
+        assert_eq!(listed(), "connected");
+        LIVE.lock().remove(&id);
+    }
 
     #[test]
     fn pending_keychain_items_do_not_request_new_credentials() {

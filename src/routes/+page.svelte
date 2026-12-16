@@ -20,7 +20,7 @@
   import ChangelogModal from '$lib/components/ChangelogModal.svelte';
   import SessionRestoreModal from '$lib/components/SessionRestoreModal.svelte';
   import RestoreKeychainMove from '$lib/components/RestoreKeychainMove.svelte';
-  import { pendingRestoreMove, restoreSshCommand } from '$lib/utils/restoreAccount';
+  import { restoreDecision, waitForRestoreMoves, restoreSshCommand } from '$lib/utils/restoreAccount';
   import { clearMoveNotice } from '$lib/utils/remoteAccountToken';
   import { listen } from '@tauri-apps/api/event';
   import { navHistoryStore } from '$lib/stores/navHistory.svelte';
@@ -38,7 +38,7 @@
   import * as commands from '$lib/tauri/commands';
 
   let loading = $state(true);
-  let restoreMove = $state<{ item: commands.KeychainMove; resume: () => void } | null>(null);
+  let restoreMove = $state.raw<ReturnType<typeof restoreDecision> | null>(null);
   let showChangelog = $state(false);
   let appVersion = $state('');
   getVersion().then(v => { appVersion = v; });
@@ -385,10 +385,10 @@
   onMount(() => {
     // Subscribe before inspection so a move in Preferences or a sibling
     // window can release this window too, even while its list is in flight.
-    const movedDuringLoad = new Set<string>();
+    const resolvedDuringLoad = new Set<string>();
     const offMoved = isMac() ? listen<string>('setup-token-moved', ({ payload: id }) => {
       clearMoveNotice(id);
-      if (loading) movedDuringLoad.add(id);
+      if (loading) resolvedDuringLoad.add(id);
       if (restoreMove?.item.id === id) restoreMove.resume();
     }).catch(() => null) : null;
     workspacesStore.load().then(async () => {
@@ -398,13 +398,15 @@
       // reattaches to existing PTYs without reading or moving credentials.
       if (isMac()) {
         await offMoved;
-        const item = await pendingRestoreMove(buildRestoreList(true).map(row => row.ssh))
-          .catch(() => null); // The per-tab handoff still reports genuine read errors.
-        if (item && !movedDuringLoad.has(item.id)) {
-          await new Promise<void>(resume => { restoreMove = { item, resume }; });
-          restoreMove = null;
-        }
-        movedDuringLoad.clear();
+        await waitForRestoreMoves(
+          () => buildRestoreList(true).map(row => row.ssh),
+          resolvedDuringLoad,
+          async item => {
+            await new Promise<void>(resume => { restoreMove = restoreDecision(item, resume); });
+            restoreMove = null;
+          },
+        );
+        resolvedDuringLoad.clear();
       }
       loading = false;
 
@@ -675,7 +677,7 @@
     {#if loading}
       <div class="loading">
         {#if restoreMove}
-          <RestoreKeychainMove item={restoreMove.item} oncontinue={restoreMove.resume} />
+          <RestoreKeychainMove decision={restoreMove} />
         {:else}
           <div class="loading-logo" role="img" aria-label="maiTerm"></div>
         {/if}
