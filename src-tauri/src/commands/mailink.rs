@@ -128,6 +128,16 @@ pub fn mailink_rename_device(
     Ok(())
 }
 
+/// The type, size and availability of the files behind a decision card's options, by asset id
+/// (`mailink/decision_serve.rs`): the card compares them only when every one is the same kind.
+/// Ids that aren't decision files are left out. Async: it reads the asset manifest from disk.
+#[tauri::command]
+pub async fn mailink_decision_files(asset_ids: Vec<String>) -> Result<Vec<crate::mailink::decision_serve::DecisionFileInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::mailink::decision_serve::file_infos(&asset_ids))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// v0.32 (docs/mailink-protocol.md §13.6): this window's auto-continue reasons (tab id → the
 /// panel's sentence), served as `Chat.queueNote`. The whole map each time: it replaces the
 /// window's last one (`mailink/queue.rs`). The reason lives only in the webview's

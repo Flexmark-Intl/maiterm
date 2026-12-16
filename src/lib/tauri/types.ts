@@ -492,6 +492,14 @@ export interface OptionFile {
   start_at?: number | null;
 }
 
+/** mailink/decision_serve.rs `DecisionFileInfo`: a staged option file's facts, for the compare view. */
+export interface DecisionFileInfo {
+  asset_id: string;
+  mime: string;
+  bytes: number;
+  available: boolean;
+}
+
 export interface TaskBlocker {
   kind: BlockerKind;
   /** One line: the question, the action, or what is being waited on. */

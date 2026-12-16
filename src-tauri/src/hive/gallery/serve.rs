@@ -102,7 +102,7 @@ pub fn parse_range(h: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, ()> 
 
 /// The stored type, unless it could render as a page: then opaque bytes. SVG stays an image,
 /// which `sandbox` keeps from running script if it's ever opened as a document.
-fn safe_mime(m: &str) -> &str {
+pub(crate) fn safe_mime(m: &str) -> &str {
     let lower = m.to_ascii_lowercase();
     if m.is_empty() || lower.starts_with("text/") || lower.contains("html") || (lower.contains("xml") && lower != "image/svg+xml") {
         OCTET
@@ -123,7 +123,7 @@ fn base(status: StatusCode) -> tauri::http::response::Builder {
         .header(header::CONTENT_SECURITY_POLICY, "sandbox")
 }
 
-fn empty(status: StatusCode) -> Response<Vec<u8>> {
+pub(crate) fn empty(status: StatusCode) -> Response<Vec<u8>> {
     base(status).header(header::CACHE_CONTROL, "no-store").body(Vec::new()).unwrap_or_default()
 }
 
@@ -171,7 +171,14 @@ pub fn respond(hive_known: bool, gallery: Option<&Gallery>, part: Part, id: &str
         Part::Strip => (g.thumbs_dir().join(strip_name(id)), "image/jpeg".to_string()),
         Part::Wave => (g.thumbs_dir().join(wave_name(id)), "image/png".to_string()),
     };
-    let mut f = match open(&path) {
+    serve_file(&path, &mime, range, &format!("gallery {}", g.root().display()))
+}
+
+/// One stored file whose path and type the caller has already settled, whole or as one range.
+/// Also the `decision://` scheme's (mailink/decision_serve.rs). `place` names where it's from,
+/// for the log only.
+pub(crate) fn serve_file(path: &Path, mime: &str, range: Option<&str>, place: &str) -> Response<Vec<u8>> {
+    let mut f = match open(path) {
         Ok(f) => f,
         Err(_) => return empty(StatusCode::NOT_FOUND),
     };
@@ -193,7 +200,7 @@ pub fn respond(hive_known: bool, gallery: Option<&Gallery>, part: Part, id: &str
     let body = match body {
         Ok(b) => b,
         Err(e) => {
-            log::warn!("gallery {}: {} not read to serve: {e}", g.root().display(), path.display());
+            log::warn!("{place}: {} not read to serve: {e}", path.display());
             return empty(StatusCode::INTERNAL_SERVER_ERROR);
         }
     };

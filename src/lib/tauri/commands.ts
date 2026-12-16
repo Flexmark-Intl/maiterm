@@ -3,6 +3,7 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 import type { AgentRuntime } from '$lib/agents/types';
 import type { AgentMarkAbs, Baseline, BaselineStat, DeleteTicket, DirReq, FileOp, LedgerEntry, OpResult, OpenAck, PlaceHints, StatInfo, TabTurn, TreeEnvelope, TreePlace, TreeSearchResult } from './types';
 import type { MissingRoot, RelocateOutcome, RelocatePreview } from './types';
+import type { DecisionFileInfo } from './types';
 import type { StackHeldAction, StackLeaseState } from './types';
 import type { Hive, HiveBoard, HiveCreated, HiveDeletePreview, HiveDeleteResult, HiveDetectedTool, HiveDiffStat, HiveFolderInfo, HiveLandLog, HiveLiveCwd, HiveMediaCatalogue, HiveMediaRow, HiveRequestedMedia, HiveMediaVerifyResult, HiveNewGoalPreview, HiveNewGoalSpec, HivePreflight, HiveSpec, HiveUndoPreview, RunQueueSettings } from './types';
 import type { HiveMemoryFileText, HiveMemoryView } from './types';
@@ -1635,6 +1636,11 @@ export async function mailinkRemoveDevice(deviceId: string): Promise<void> {
 /** Rename a paired device; the phone's own name no longer replaces it afterwards. */
 export async function mailinkRenameDevice(deviceId: string, name: string): Promise<void> {
   return invoke('mailink_rename_device', { deviceId, name });
+}
+
+/** The type, size and availability of decision option files, by asset id (mailink/decision_serve.rs). */
+export async function mailinkDecisionFiles(assetIds: string[]): Promise<DecisionFileInfo[]> {
+  return invoke('mailink_decision_files', { assetIds });
 }
 
 /** Test a comms (Mattermost) server URL + bot token before saving them. */

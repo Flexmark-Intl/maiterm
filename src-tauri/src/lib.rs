@@ -387,6 +387,10 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol(hive::gallery::serve::SCHEME, |ctx, req, responder| {
             hive::gallery::serve::handle(ctx.app_handle().clone(), ctx.webview_label().to_string(), req, responder)
         })
+        // The files behind a decision card's options, read by asset id only (mailink/decision_serve.rs).
+        .register_asynchronous_uri_scheme_protocol(mailink::decision_serve::SCHEME, |ctx, req, responder| {
+            mailink::decision_serve::handle(ctx.app_handle().clone(), ctx.webview_label().to_string(), req, responder)
+        })
         // A Channel to a page that reloaded still "sends" without an error, so a reload is the
         // only signal that the window's Files subscriptions are gone.
         .on_page_load(|webview, payload| {
@@ -1141,6 +1145,7 @@ pub fn run() {
             commands::mailink::mailink_list_devices,
             commands::mailink::mailink_remove_device,
             commands::mailink::mailink_rename_device,
+            commands::mailink::mailink_decision_files,
             commands::mailink::publish_queue_notes,
             commands::mailink::mailink_ring_queue_stopped,
             commands::overlord::get_overlord_tab_facts,

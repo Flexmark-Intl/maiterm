@@ -46,6 +46,7 @@ mod question_keys;
 pub(crate) mod tasks;
 pub(crate) mod board;
 pub(crate) mod decision_files;
+pub(crate) mod decision_serve;
 pub(crate) mod follow_ups;
 pub(crate) mod inline_image;
 pub(crate) mod draft_hold;
