@@ -282,7 +282,7 @@
       class="round"
       onclick={() => (focus === null ? onclose() : (focus = null))}
       aria-label={focus === null ? 'Close' : 'Show all'}
-    >{focus === null ? '✕' : '▦'}</button>
+    >{focus === null ? '✕' : '←'}</button>
     <p class="q selectable"><TaskText text={question} {of} links={false} /></p>
     <span class="count">
       {#if readonly}Read only{:else if many}{picked.length} of {options.length} included{:else}Pick one{/if}
@@ -556,7 +556,9 @@
     background: none;
     cursor: zoom-in;
   }
-  .open img { max-width: 100%; max-height: 100%; object-fit: contain; }
+  /* Pinned to the tile: as a grid item in a <button>, WebKit sized the row to the picture's own
+     height and it overflowed under the caption. */
+  .open img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
   .caption {
     position: absolute;
     inset: auto 0 0 0;
@@ -601,7 +603,7 @@
   }
   .stage.zoomed { cursor: grab; }
   .stage.dragging { cursor: grabbing; }
-  .stage img { max-width: 100%; max-height: 100%; object-fit: contain; user-select: none; -webkit-user-drag: none; }
+  .stage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; user-select: none; -webkit-user-drag: none; }
   .flip {
     position: absolute;
     top: 50%;
