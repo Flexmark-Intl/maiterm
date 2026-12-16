@@ -1559,6 +1559,8 @@
 
     function handleKeyupAlt(e: KeyboardEvent) {
       if (e.key !== 'Alt') return;
+      // Not under an open compare view: Quick Open would open behind it and outlive it.
+      if (document.querySelector('[data-compare]')) return;
       if (!altPressClean) {
         altPressClean = true;
         return;

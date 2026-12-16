@@ -197,13 +197,16 @@
     }
     // A Cmd/Ctrl key's DEFAULT is the native menu's accelerator (Window ▸ Close on Cmd+W kills
     // every terminal in the window), and the app's handler that used to cancel them stands aside
-    // while this is open. So this view cancels them all, except copy, select-all and what the OS
-    // itself owns (quit, hide, minimize). Cmd+W closes the view, as it would any viewer.
+    // while this is open. So this view cancels them all, except copy, what opens a window of its
+    // own (new/duplicate window, Preferences, Help) and what the OS owns (quit, hide, minimize).
+    // Cmd+W does nothing here, not "close the view": held, its repeats would land on the tab
+    // behind the view once it closed. Select-all only in a field: on the view it would select
+    // the page behind it, and a copy would carry that hidden text.
     if (e.metaKey || e.ctrlKey) {
       const k = e.key.toLowerCase();
-      if (!e.shiftKey && !e.altKey && ['c', 'a', 'q', 'h', 'm'].includes(k)) return;
+      const own = ['c', 'q', 'h', 'm', 'n', ',', '/'].includes(k) || (k === 'a' && document.activeElement instanceof HTMLInputElement);
+      if (own) return;
       e.preventDefault();
-      if (k === 'w') onclose();
       return;
     }
     // Only this view's keys from here; anything else is left to the focused control in it.
