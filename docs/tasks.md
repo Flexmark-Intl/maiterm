@@ -475,7 +475,11 @@ An agent that wants the human to choose by looking or listening (logo variants, 
 takes) gives each option a `file`: an absolute path, on the host for an ssh tab, one file per
 option. `start_at` (seconds, audio/video) says where in that file the moment shared by all
 options starts. maiLink shows the images side by side and plays audio or video on one timeline
-the human switches between; the desktop card shows each option's file name.
+the human switches between. The desktop card does the same (`components/tasks/CompareView.svelte`,
+opened from the card's thumbnails or its Compare button, the player ported from the phone's), reading
+the copies through the `decision://` scheme (`mailink/decision_serve.rs`), by asset id, only in a
+window showing that open question. A tab kept out of maiLink gets no copies, so its card keeps the
+plain list with each option's file name.
 
 - **The files are copied when the question is asked, in Rust** (`mailink/decision_files.rs`,
   called from `process_message` for createTasks/updateTasks before the window sees the call):

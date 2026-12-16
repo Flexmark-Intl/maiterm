@@ -15,7 +15,7 @@
   import { BLOCKER_LABEL, picksMany, runPlace } from '$lib/tasks/model';
   import { workspacesStore, tabDisplayName } from '$lib/stores/workspaces.svelte';
 
-  /** An option's file as the card names it (maiLink 0.37 compares them; here, just which one). */
+  /** An option's file as the plain list names it (when the files can't be compared, below). */
   const fileName = (p: string) => p.split('/').pop() || p;
   import { parseSshHost } from '$lib/stores/sshDisconnect.svelte';
   import { runInTarget } from '$lib/tasks/runIn';

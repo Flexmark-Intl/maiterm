@@ -1138,6 +1138,10 @@
       // Everything else goes on to the tree's or the gallery's own keydown (which stops what it
       // handles) — without this, Cmd+D in the tree would split the pane (docs/file-tree.md
       // §11.1; the gallery, docs/hive.md §4.6).
+      // A decision's compare view is open (components/tasks/CompareView.svelte): every key is its,
+      // app shortcuts included. Cmd+1-9 or the Loom toggle would focus a terminal under it.
+      if (document.querySelector('[data-compare]')) return;
+
       const treeFocused = !!(document.activeElement as Element | null)?.closest('[data-filetree], [data-gallery]');
       if (treeFocused && !isAppShortcut(e)) return;
 

@@ -17,6 +17,8 @@
   area is never overlaid by anything that opens on its own.
 
   Keys stay here while it is open: Space, digits and arrows must never reach a terminal behind it.
+  They are read on the window (capture), the app's shortcut handler stands aside for `data-compare`
+  (+layout), Tab goes round the view's own controls, and focus that falls out is taken back.
 -->
 <script lang="ts">
   import { onDestroy, onMount, untrack } from 'svelte';
@@ -176,9 +178,24 @@
     return { update: put, destroy: () => node.replaceChildren() };
   }
 
+  /** Keys are read on the window, in the capture phase, whatever has focus: the app's own
+   *  shortcut handler stands aside while this view is open (`data-compare`, +layout), and nothing
+   *  reaches a terminal or a field behind it. Focus is brought back in if it got out. */
   function key(e: KeyboardEvent) {
-    // Everything stays here while the view is open, except what a text field needs.
+    if (!root) return;
     e.stopPropagation();
+    if (!root.contains(document.activeElement)) {
+      root.focus();
+      if (e.key !== 'Escape') {
+        e.preventDefault();
+        return;
+      }
+    }
+    if (e.key === 'Tab') {
+      trapTab(e);
+      return;
+    }
+    // Only this view's keys from here; anything else is left to the focused control in it.
     const inRange = e.target instanceof HTMLInputElement && e.target.type === 'range';
     if (player) {
       if (e.key === 'Escape') onclose();
@@ -208,20 +225,42 @@
     }
   }
 
+  /** Tab and Shift+Tab go round this view's own controls, never out to what is behind it. */
+  function trapTab(e: KeyboardEvent) {
+    e.preventDefault();
+    const els = [...root!.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled)')];
+    if (!els.length) return;
+    const at = els.indexOf(document.activeElement as HTMLElement);
+    const next = e.shiftKey ? (at <= 0 ? els.length - 1 : at - 1) : (at + 1) % els.length;
+    els[next].focus();
+  }
+
+  /** A focused control that goes away (a grid tile opened from the keyboard) drops focus to the
+   *  page: take it back, or Escape and the arrows would stop working. */
+  function focusout(e: FocusEvent) {
+    const to = e.relatedTarget as Node | null;
+    if (to && root?.contains(to)) return;
+    queueMicrotask(() => {
+      if (root?.isConnected && !root.contains(document.activeElement)) root.focus();
+    });
+  }
+
   const cols = $derived(options.length <= 4 ? 2 : 3);
   const rows = $derived(Math.ceil(options.length / cols));
 </script>
 
-<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<svelte:window onkeydowncapture={key} />
+
 <div
   use:portal
   bind:this={root}
+  data-compare
   class="compare"
   role="dialog"
   aria-modal="true"
   aria-label="Compare: {question}"
   tabindex="-1"
-  onkeydown={key}
+  onfocusout={focusout}
 >
   <header>
     <button
