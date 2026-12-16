@@ -36,6 +36,27 @@ stop between items. Until moved, the affected credential is unavailable.
 Move a manual OAuth client secret first if its server also has a sign-in token.
 On denial, unlock the Mac if necessary and retry from the same pane.
 
+### Repeated warnings during session restore
+
+In the December 16 deployment, one pending setup token produced 116
+“Agent account not applied” notifications during SSH restore. The message
+“move this login Keychain item in maiTerm Preferences first” means the
+item is still waiting for a move. It can appear before anyone has tried
+to move the item. Check **Move saved credentials** in **Accounts** first.
+
+An affected SSH session can use the remote host's existing login. Check
+the account before continuing work. Moving the setup token only affects
+future handoffs. Save work and reopen affected SSH sessions after the move,
+then verify the account. For MCP servers showing the same message, use
+**Move** in **MCP servers** before attempting a fresh sign-in.
+
+For upgrade testing, restore multiple SSH tabs sharing one pending account.
+Check the number of notices, the account indicator on every affected tab,
+and the next connection after a successful move. Include a pending MCP
+credential, a declined move and a genuine Keychain access error.
+
+### How moves protect the original item
+
 At startup, maiTerm checks login item attributes without asking for the
 password data. While a login item exists, ordinary reads and writes for that
 address are blocked. A move reads the selected item, compares the protected
