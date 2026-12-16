@@ -50,6 +50,8 @@ impl std::fmt::Debug for Secret {
 /// What went wrong, in terms that are safe to log and to show a user.
 #[derive(Debug)]
 pub enum VaultError {
+    /// The login item is still present. No transfer has been attempted by this read.
+    MoveRequired,
     /// No usable keychain on this machine — a headless Linux box with no Secret Service
     /// provider, a locked login keychain, a platform with no backend compiled in. **The caller
     /// must degrade to local-only, never to a file.**
@@ -63,6 +65,7 @@ pub enum VaultError {
 impl std::fmt::Display for VaultError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            VaultError::MoveRequired => f.write_str("move the saved credential in maiTerm Preferences first"),
             VaultError::Unavailable(why) => write!(f, "no OS keychain is available ({why})"),
             VaultError::Failed { op, detail } => write!(f, "keychain {op} failed: {detail}"),
             VaultError::NotFound => write!(f, "no token stored for that account"),

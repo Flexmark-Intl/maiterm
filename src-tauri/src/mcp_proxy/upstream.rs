@@ -35,6 +35,8 @@ pub struct Session {
 /// What can go wrong talking to an upstream, in words that are safe to log and to show.
 #[derive(Debug, Clone)]
 pub enum UpErr {
+    /// The call stopped locally before a saved credential could be used.
+    MoveRequired,
     /// 401. `challenge` is the `WWW-Authenticate` header, which names the resource metadata and
     /// the scope the server wants (§5).
     Unauthorized { challenge: Option<String> },
@@ -55,6 +57,7 @@ pub enum UpErr {
 impl std::fmt::Display for UpErr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            UpErr::MoveRequired => f.write_str("Move the saved credential in Preferences → MCP servers"),
             UpErr::Unauthorized { .. } => f.write_str("the server refused the credentials (401)"),
             UpErr::Forbidden { .. } => f.write_str("the server refused this request (403)"),
             UpErr::SessionExpired => f.write_str("the server ended the session"),

@@ -151,7 +151,7 @@ pub fn plan_check(p: &Provider, tools: &[Value]) -> Option<(&'static CheckTool, 
 /// A failed read or call, as Verify words it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Failure {
-    /// `needs_sign_in` | `unreachable` | `error`.
+    /// `move_required` | `needs_sign_in` | `unreachable` | `error`.
     pub state: String,
     /// The HTTP status the server answered with, when that is what failed.
     pub http: Option<u16>,
@@ -163,6 +163,7 @@ pub struct Failure {
 impl Failure {
     pub fn from_up(e: &UpErr) -> Self {
         let (state, http, rpc) = match e {
+            UpErr::MoveRequired => ("move_required", None, None),
             UpErr::Unauthorized { .. } => (NEEDS_SIGN_IN, Some(401), None),
             UpErr::Forbidden { .. } => (NEEDS_SIGN_IN, Some(403), None),
             UpErr::Http { status, .. } => (UNREACHABLE, Some(*status), None),
@@ -209,6 +210,7 @@ impl Probe for ProxyProbe {
             Err(why) => {
                 let detail = if st.detail.is_empty() { why } else { st.detail };
                 let state = match st.state.as_str() {
+                    "move_required" => "move_required",
                     "needs_sign_in" => NEEDS_SIGN_IN,
                     "error" => ERROR,
                     _ => UNREACHABLE,
@@ -471,6 +473,7 @@ pub fn failed(p: &Provider, f: &Failure, during: &str) -> VerifyResult {
         return needs_credit(p, f.http == Some(402) || says_402(&f.detail));
     }
     match f.state.as_str() {
+        "move_required" => VerifyResult::new(ERROR, format!("Move the saved credential for {name} in Preferences → MCP servers, then verify again.")),
         NEEDS_SIGN_IN => {
             let code = f.http.map(|c| format!(" ({c})")).unwrap_or_default();
             if takes_key(p) {

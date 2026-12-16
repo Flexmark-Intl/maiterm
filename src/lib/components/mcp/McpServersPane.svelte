@@ -157,6 +157,7 @@
   function dot(state: string): 'green' | 'yellow' | 'red' | 'dim' | 'accent' {
     switch (state) {
       case 'connected': return 'green';
+      case 'move_required':
       case 'needs_sign_in': return 'yellow';
       case 'unreachable':
       case 'error': return 'red';
@@ -170,6 +171,7 @@
     switch (st.state) {
       case 'connected': return `Connected · ${s.tools.length} tool${s.tools.length === 1 ? '' : 's'}`;
       case 'connecting': return 'Connecting…';
+      case 'move_required': return 'Move the saved credential above to reconnect.';
       case 'needs_sign_in': return `Needs ${s.auth === 'token' ? 'a new token' : 'a sign-in'}${st.detail ? ` — ${st.detail}` : ''}`;
       case 'unreachable': return `Unreachable${st.detail ? ` — ${st.detail}` : ''}. Its tools stay listed.`;
       // A server maiTerm runs itself (MiniMax, Meshy) stops while unused and keeps its tools.
@@ -248,7 +250,7 @@
             ><span class="toggle-knob"></span></button>
           </div>
           <p class="sub url">{s.url}</p>
-          <p class="sub" class:warn={s.status.state === 'needs_sign_in'} class:bad={s.status.state === 'unreachable' || s.status.state === 'error'}>
+          <p class="sub" class:warn={s.status.state === 'needs_sign_in' || s.status.state === 'move_required'} class:bad={s.status.state === 'unreachable' || s.status.state === 'error'}>
             {stateLabel(s)}
           </p>
 
@@ -265,11 +267,11 @@
           {/if}
 
           <div class="card-actions">
-            {#if s.auth === 'oauth'}
+            {#if s.auth === 'oauth' && s.status.state !== 'move_required'}
               <Button variant={s.status.state === 'needs_sign_in' ? 'primary' : 'ghost'} disabled={busyId === s.id} onclick={() => signIn(s)}>
                 {s.status.state === 'needs_sign_in' ? 'Sign in' : 'Sign in again'}
               </Button>
-            {:else if s.auth === 'token'}
+            {:else if s.auth === 'token' && s.status.state !== 'move_required'}
               <Button variant={s.status.state === 'needs_sign_in' ? 'primary' : 'ghost'} onclick={() => { tokenFor = tokenFor === s.id ? null : s.id; newToken = ''; }}>
                 Replace token
               </Button>

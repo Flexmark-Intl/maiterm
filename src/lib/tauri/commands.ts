@@ -3172,8 +3172,8 @@ export interface KeychainMove {
   label: string;
 }
 
-export function listKeychainMoves(accounts: boolean) {
-  return invoke<KeychainMove[]>('list_keychain_moves', { accounts });
+export function listKeychainMoves(accounts: boolean, restoreSsh?: string[]) {
+  return invoke<KeychainMove[]>('list_keychain_moves', { accounts, restoreSsh });
 }
 
 export function moveKeychainItem({ kind, id }: KeychainMove) {
@@ -3193,7 +3193,9 @@ export async function hasAccountToken(accountId: string): Promise<boolean> {
  *  expression the remote shell runs to pick it up. Nothing here has ever held token bytes, which
  *  is what keeps §9.3 true — agents can reach the frontend. */
 export interface RemoteTokenPrep {
-  status: 'not_applicable' | 'ready' | 'missing_credential' | 'failed';
+  status: 'not_applicable' | 'ready' | 'move_required' | 'missing_credential' | 'failed';
+  /** Preferences row id, present only while a setup token awaits a move. */
+  move_id?: string;
   export: string | null;
   account_label: string | null;
   host: string | null;
@@ -3293,7 +3295,7 @@ export async function pickFolder(startIn?: string | null): Promise<string | null
 
 // MCP servers through maiTerm (docs/mcp-proxy.md)
 export interface McpServerStatus {
-  /** `connecting` | `connected` | `needs_sign_in` | `unreachable` | `error` | `disabled`, or `idle` for a stdio server stopped while unused */
+  /** `connecting` | `connected` | `move_required` | `needs_sign_in` | `unreachable` | `error` | `disabled`, or `idle` for a stdio server stopped while unused */
   state: string;
   detail: string;
   since: number;

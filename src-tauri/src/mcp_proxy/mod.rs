@@ -166,7 +166,7 @@ pub fn id_from_path(name: &str) -> Option<&str> {
 /// A server's health as maiTerm last saw it. Never persisted.
 #[derive(Clone, Debug, Serialize)]
 pub struct Status {
-    /// `connecting` | `connected` | `needs_sign_in` | `unreachable` | `error` | `disabled`.
+    /// `connecting` | `connected` | `move_required` | `needs_sign_in` | `unreachable` | `error` | `disabled`.
     pub state: String,
     pub detail: String,
     pub since: u64,
@@ -440,6 +440,11 @@ pub(crate) fn after_keychain_move(id: &str) {
 
 /// What a refused or missing credential means for this server, in the status's words.
 fn needs_sign_in(server: &ProxyServer, why: &str) -> Status {
+    // OAuth, bearer and stdio all carry redacted strings at this boundary.
+    // Match only the exact local marker. A denied read or failed transfer is different.
+    if why == crate::credentials::VaultError::MoveRequired.to_string() {
+        return status_for(server, &UpErr::MoveRequired);
+    }
     Status::new("needs_sign_in", match server.auth.as_str() {
         AUTH_NONE => format!("the server asks for a sign-in ({why})"),
         AUTH_TOKEN => format!("the token was refused or is missing ({why})"),
@@ -450,6 +455,7 @@ fn needs_sign_in(server: &ProxyServer, why: &str) -> Status {
 
 fn status_for(server: &ProxyServer, e: &UpErr) -> Status {
     match e {
+        UpErr::MoveRequired => Status::new("move_required", e.to_string()),
         UpErr::Unauthorized { .. } => needs_sign_in(server, "401"),
         UpErr::Forbidden { .. } => needs_sign_in(server, "403"),
         UpErr::Net(detail) => Status::new("unreachable", detail.clone()),
@@ -462,6 +468,7 @@ fn status_for(server: &ProxyServer, e: &UpErr) -> Status {
 fn call_failure_text(server: &ProxyServer, st: &Status) -> String {
     let fix = "The human can fix this in maiTerm → Preferences → MCP servers.";
     match st.state.as_str() {
+        "move_required" => format!("The {} MCP server is waiting for a Keychain move. {}.", server.id, st.detail),
         "needs_sign_in" => format!("maiTerm could not call the {} MCP server: {}. {fix}", server.id, st.detail),
         "unreachable" => format!(
             "maiTerm could not reach the {} MCP server ({}). Its tools stay listed; try again shortly, or tell the human if it keeps failing.",
@@ -1044,6 +1051,9 @@ pub async fn call_once(id: &str, params: Value) -> Result<Value, UpErr> {
                 let st = stdio_status(&server, &e);
                 let unauthorized = st.state == "needs_sign_in";
                 set_status(id, st.clone());
+                if st.state == "move_required" {
+                    return Err(UpErr::MoveRequired);
+                }
                 return Err(if unauthorized { UpErr::Unauthorized { challenge: None } } else { UpErr::Net(st.detail) });
             }
         };
@@ -1055,15 +1065,16 @@ pub async fn call_once(id: &str, params: Value) -> Result<Value, UpErr> {
         });
     }
     let refused = |server: &ProxyServer, st: Status| {
-        set_calls_refused(&server.id, true);
+        let pending = st.state == "move_required";
+        if !pending {
+            set_calls_refused(&server.id, true);
+        }
         set_status(&server.id, st);
+        if pending { UpErr::MoveRequired } else { UpErr::Unauthorized { challenge: None } }
     };
     let mut auth = match bearer(&server).await {
         Ok(a) => a,
-        Err(why) => {
-            refused(&server, needs_sign_in(&server, &why));
-            return Err(UpErr::Unauthorized { challenge: None });
-        }
+        Err(why) => return Err(refused(&server, needs_sign_in(&server, &why))),
     };
     let up = Upstream::new(&server.url);
     for attempt in 0..2 {
@@ -1085,10 +1096,7 @@ pub async fn call_once(id: &str, params: Value) -> Result<Value, UpErr> {
             // A 401 ran nothing upstream, so one retry after a refresh is safe.
             Err(UpErr::Unauthorized { .. }) if attempt == 0 && server.auth == AUTH_OAUTH => match oauth::access_token(&server, auth.as_deref()).await {
                 Ok(fresh) => auth = Some(fresh),
-                Err(why) => {
-                    refused(&server, needs_sign_in(&server, &why));
-                    return Err(UpErr::Unauthorized { challenge: None });
-                }
+                Err(why) => return Err(refused(&server, needs_sign_in(&server, &why))),
             },
             Err(e) => {
                 if matches!(e, UpErr::Unauthorized { .. } | UpErr::Forbidden { .. }) {
@@ -1446,7 +1454,7 @@ pub fn set_key(id: &str, key: &str) -> Result<(), String> {
     secrets::store_env_key(id, &crate::credentials::Secret::new(key)).map_err(|e| {
         // No Preferences row exists for a key left by an abandoned setup.
         // Give Hive a distinct recovery action only for that case.
-        if existing.is_none() && matches!(e, crate::credentials::VaultError::Failed { op: "migration", .. }) {
+        if existing.is_none() && matches!(e, crate::credentials::VaultError::MoveRequired) {
             "unconfigured_legacy_key".to_string()
         } else {
             e.to_string()
@@ -1745,6 +1753,22 @@ pub async fn mcp_server_refresh(id: String) -> Result<ServerView, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_keychain_items_do_not_request_new_credentials() {
+        for auth in [AUTH_OAUTH, AUTH_TOKEN, AUTH_KEY] {
+            let server: ProxyServer = serde_json::from_value(json!({
+                "id": "test", "url": "https://example.org", "auth": auth,
+            })).unwrap();
+            let marker = crate::credentials::VaultError::MoveRequired.to_string();
+            let st = needs_sign_in(&server, &marker);
+            assert_eq!(st.state, "move_required");
+            assert!(!st.is_outage());
+            assert!(call_failure_text(&server, &st).contains("Preferences → MCP servers"));
+            assert_eq!(needs_sign_in(&server, "401").state, "needs_sign_in");
+            assert_ne!(needs_sign_in(&server, "keychain migration failed").state, "move_required");
+        }
+    }
 
     #[test]
     fn names_are_entry_safe_and_never_maiterms_own() {

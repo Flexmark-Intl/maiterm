@@ -19,6 +19,10 @@
   import OverlordBoard from '$lib/components/overlord/OverlordBoard.svelte';
   import ChangelogModal from '$lib/components/ChangelogModal.svelte';
   import SessionRestoreModal from '$lib/components/SessionRestoreModal.svelte';
+  import RestoreKeychainMove from '$lib/components/RestoreKeychainMove.svelte';
+  import { pendingRestoreMove, restoreSshCommand } from '$lib/utils/restoreAccount';
+  import { clearMoveNotice } from '$lib/utils/remoteAccountToken';
+  import { listen } from '@tauri-apps/api/event';
   import { navHistoryStore } from '$lib/stores/navHistory.svelte';
   import { pendingResumePanes, resumePane } from '$lib/stores/resumeGate.svelte';
   import Resizer from '$lib/components/Resizer.svelte';
@@ -30,10 +34,11 @@
   import { FILE_TREE_MAX_WIDTH, FILE_TREE_MIN_WIDTH } from '$lib/stores/workspaces.svelte';
   import { getVersion } from '@tauri-apps/api/app';
   import { getCurrentWindow } from '@tauri-apps/api/window';
-  import { modLabel, modSymbol, altLabel } from '$lib/utils/platform';
+  import { isMac, modLabel, modSymbol, altLabel } from '$lib/utils/platform';
   import * as commands from '$lib/tauri/commands';
 
   let loading = $state(true);
+  let restoreMove = $state<{ item: commands.KeychainMove; resume: () => void } | null>(null);
   let showChangelog = $state(false);
   let appVersion = $state('');
   getVersion().then(v => { appVersion = v; });
@@ -211,6 +216,7 @@
   });
 
   interface RestoreItem {
+    ssh?: string | null;
     workspaceId: string;
     paneId: string;
     tabId: string;
@@ -227,7 +233,7 @@
   // active tab (the activation effect mounts it regardless). Active workspace
   // first so the view the user is looking at comes back fastest; suspended
   // workspaces stay dormant.
-  function buildRestoreList(): RestoreItem[] {
+  function buildRestoreList(inspectSsh = false): RestoreItem[] {
     const respawnLive = preferencesStore.restoreSession;
     const wss = workspacesStore.workspaces;
     const activeWsId = workspacesStore.activeWorkspaceId;
@@ -257,6 +263,7 @@
           const isActiveVisible = ws.id === activeWsId && tab.id === pane.active_tab_id;
           if (!needsReattach && !wasLive && !pendingWake && !isActiveVisible) continue;
           list.push({
+            ssh: inspectSsh && !terminalsStore.canReattach(tab.pty_id) ? restoreSshCommand(tab) : null,
             workspaceId: ws.id,
             paneId: pane.id,
             tabId: tab.id,
@@ -376,7 +383,29 @@
   }
 
   onMount(() => {
-    workspacesStore.load().then(() => {
+    // Subscribe before inspection so a move in Preferences or a sibling
+    // window can release this window too, even while its list is in flight.
+    const movedDuringLoad = new Set<string>();
+    const offMoved = isMac() ? listen<string>('setup-token-moved', ({ payload: id }) => {
+      clearMoveNotice(id);
+      if (loading) movedDuringLoad.add(id);
+      if (restoreMove?.item.id === id) restoreMove.resume();
+    }).catch(() => null) : null;
+    workspacesStore.load().then(async () => {
+      // Task tools may be called while this window waits for a Keychain decision.
+      import('$lib/stores/tasks.svelte').then(m => m.tasksStore.rehydrate()).catch(() => {});
+      // Hold even the visible tab until the operator has chosen. A reload
+      // reattaches to existing PTYs without reading or moving credentials.
+      if (isMac()) {
+        await offMoved;
+        const item = await pendingRestoreMove(buildRestoreList(true).map(row => row.ssh))
+          .catch(() => null); // The per-tab handoff still reports genuine read errors.
+        if (item && !movedDuringLoad.has(item.id)) {
+          await new Promise<void>(resume => { restoreMove = { item, resume }; });
+          restoreMove = null;
+        }
+        movedDuringLoad.clear();
+      }
       loading = false;
 
       // Session restore: respawn the tabs that were live at last shutdown — by
@@ -403,10 +432,6 @@
       agentBridgeStore.rehydrate();
       // Rebuild Mesh routers + topic registries from persisted state.
       import('$lib/stores/agentMesh.svelte').then(m => m.agentMeshStore.rehydrate()).catch(() => {});
-      // Load this window's tasks (docs/tasks.md). Hydrated unconditionally: the panel,
-      // the MCP tools and the Overlord board all read the same store, and MCP calls can
-      // arrive before any of those surfaces has been opened.
-      import('$lib/stores/tasks.svelte').then(m => m.tasksStore.rehydrate()).catch(() => {});
       // Start the Overlord engine for this window (no-ops each tick unless enabled).
       import('$lib/stores/overlord.svelte').then(m => m.overlordStore.rehydrate()).catch(() => {});
     });
@@ -458,6 +483,7 @@
     window.addEventListener('workspace-resume-tabs', handleWorkspaceResumeTabs);
 
     return () => {
+      void offMoved?.then(off => off?.());
       window.removeEventListener('deactivate-tabs', handleDeactivateTabs);
       window.removeEventListener('activate-tab', handleActivateTab);
       window.removeEventListener('workspace-resume-tabs', handleWorkspaceResumeTabs);
@@ -648,7 +674,11 @@
   <div class="app-body">
     {#if loading}
       <div class="loading">
-        <div class="loading-logo" role="img" aria-label="maiTerm"></div>
+        {#if restoreMove}
+          <RestoreKeychainMove item={restoreMove.item} oncontinue={restoreMove.resume} />
+        {:else}
+          <div class="loading-logo" role="img" aria-label="maiTerm"></div>
+        {/if}
       </div>
     {:else}
       <div

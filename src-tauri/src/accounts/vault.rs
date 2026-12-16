@@ -39,6 +39,7 @@ const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(5);
 
 enum CachedToken {
     Present(Secret),
+    MoveRequired(Instant),
     Absent(Instant),
     Failed { at: Instant, detail: String },
 }
@@ -53,7 +54,7 @@ enum CachedToken {
 static CACHE: LazyLock<Mutex<HashMap<String, CachedToken>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn after_keychain_move(account_id: &str) {
     // The migration lock is released before acquiring CACHE. Cold readers
     // take these locks in the opposite order.
@@ -96,7 +97,22 @@ pub fn store(account_id: &str, token: &Secret) -> Result<(), VaultError> {
 /// which is ordinary. Serialized under `CACHE` so an older read cannot overwrite a newer `store`
 /// or resurrect a token after `delete`, while reflecting external Keychain Access edits at once.
 pub fn read(account_id: &str) -> Result<Option<Secret>, VaultError> {
+    read_fresh(account_id, false)
+}
+
+/// Coalesce only the pending marker during bulk SSH restore. Never forward a
+/// cached secret or let a cached failure mask a newly accessible Keychain.
+pub fn read_for_remote(account_id: &str) -> Result<Option<Secret>, VaultError> {
+    read_fresh(account_id, true)
+}
+
+fn read_fresh(account_id: &str, reuse_pending: bool) -> Result<Option<Secret>, VaultError> {
     let mut cache = CACHE.lock();
+    if reuse_pending && matches!(cache.get(account_id),
+        Some(CachedToken::MoveRequired(at)) if at.elapsed() < NEGATIVE_CACHE_TTL)
+    {
+        return Err(VaultError::MoveRequired);
+    }
     match Record::ManagedSetup(account_id).read() {
         Ok(Some(secret)) => {
             cache.insert(account_id.to_string(), CachedToken::Present(secret.clone()));
@@ -105,6 +121,10 @@ pub fn read(account_id: &str) -> Result<Option<Secret>, VaultError> {
         Ok(None) => {
             cache.remove(account_id);
             Ok(None)
+        }
+        Err(VaultError::MoveRequired) => {
+            cache.insert(account_id.to_string(), CachedToken::MoveRequired(Instant::now()));
+            Err(VaultError::MoveRequired)
         }
         Err(e) => Err(e),
     }
@@ -117,6 +137,9 @@ pub fn read_cached(account_id: &str) -> Result<Option<Secret>, VaultError> {
     let mut cache = CACHE.lock();
     match cache.get(account_id) {
         Some(CachedToken::Present(secret)) => return Ok(Some(secret.clone())),
+        Some(CachedToken::MoveRequired(at)) if at.elapsed() < NEGATIVE_CACHE_TTL => {
+            return Err(VaultError::MoveRequired);
+        }
         Some(CachedToken::Absent(at)) if at.elapsed() < NEGATIVE_CACHE_TTL => return Ok(None),
         Some(CachedToken::Failed { at, detail }) if at.elapsed() < NEGATIVE_CACHE_TTL => {
             return Err(VaultError::Failed {
@@ -136,7 +159,9 @@ pub fn read_cached(account_id: &str) -> Result<Option<Secret>, VaultError> {
             Ok(None)
         }
         Err(err) => {
-            if let VaultError::Failed { op: "read", ref detail } = err {
+            if matches!(err, VaultError::MoveRequired) {
+                cache.insert(account_id.to_string(), CachedToken::MoveRequired(Instant::now()));
+            } else if let VaultError::Failed { op: "read", ref detail } = err {
                 cache.insert(
                     account_id.to_string(),
                     CachedToken::Failed {
@@ -169,6 +194,24 @@ pub fn delete(account_id: &str) -> Result<(), VaultError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_reuses_only_pending_markers_and_a_move_immediately_invalidates_them() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let record = Record::ManagedSetup(&id);
+        let token = Secret::new("sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789");
+        record.store(&token).unwrap();
+        CACHE.lock().insert(id.clone(), CachedToken::MoveRequired(Instant::now()));
+        for _ in 0..116 {
+            assert!(matches!(read_for_remote(&id), Err(VaultError::MoveRequired)));
+        }
+        after_keychain_move(&id);
+        assert_eq!(read_for_remote(&id).unwrap().unwrap().expose(), token.expose());
+        record.fail_next(keyring::Error::NoStorageAccess("locked".into()));
+        assert!(matches!(read_for_remote(&id), Err(VaultError::Unavailable(_))));
+        record.delete().unwrap();
+        assert!(read_for_remote(&id).unwrap().is_none());
+    }
 
     #[test]
     fn a_secret_never_prints_itself() {

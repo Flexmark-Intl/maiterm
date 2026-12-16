@@ -1573,10 +1573,16 @@ pub(crate) fn spawn_env_for_pty_with(
                 set,
                 unset,
                 used_local_token: false,
-                local_token_warning: Some(format!(
-                    "could not read 1-year token for {} from OS keychain ({e}) — falling back to browser login",
-                    account.label
-                )),
+                local_token_warning: Some(match e {
+                    vault::VaultError::MoveRequired => format!(
+                        "move the setup token for {} in Preferences → Accounts. Using browser login until then",
+                        account.label
+                    ),
+                    _ => format!(
+                        "could not read 1-year token for {} from OS keychain ({e}) — falling back to browser login",
+                        account.label
+                    ),
+                }),
             }
         }
     }
@@ -1739,6 +1745,17 @@ pub fn remote_account_for_host<'a>(
     let covered = account.remote_all_hosts
         || account.remote_hosts.iter().any(|h| host_matches(h, host));
     covered.then_some(account)
+}
+
+/// Limit the pre-restore offer to a token an upcoming SSH handoff would actually request.
+/// The real handoff checks the then-current preferences and vault independently.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn restore_token_id(prefs: &crate::state::Preferences, commands: &[String]) -> Option<String> {
+    let account = commands.iter().find_map(|cmd| {
+        let target = crate::commands::ssh_tunnel::ssh_command_target(cmd);
+        remote_account_for_host(prefs, &target)
+    })?;
+    (!is_token_expired(account.token_minted_at?, now_unix_secs())).then(|| account.id.clone())
 }
 
 /// Does an enabled entry cover this ssh target?
@@ -2362,6 +2379,18 @@ mod tests {
             p.active_account_ids.insert("claude".into(), a.to_string());
         }
         p
+    }
+
+    #[test]
+    fn restore_offer_only_covers_eligible_ssh_handoffs() {
+        let mut p = prefs_with_remotes(&[("work", &["nova"], false, true)], Some("work"));
+        let args = ["other".into(), "-p 2222 ews@nova".into()];
+        assert_eq!(restore_token_id(&p, &args), None, "expired");
+        p.managed_accounts[0].token_minted_at = Some(now_unix_secs());
+        assert_eq!(restore_token_id(&p, &args[..1]), None);
+        assert_eq!(restore_token_id(&p, &args).as_deref(), Some("work"));
+        p.accounts_enabled = false;
+        assert_eq!(restore_token_id(&p, &args), None);
     }
 
     #[test]

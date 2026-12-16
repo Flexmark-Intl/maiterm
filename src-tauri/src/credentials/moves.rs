@@ -1,4 +1,4 @@
-//! Preferences is the only caller allowed to initiate a login Keychain read.
+//! Only explicit Move actions in Preferences or the SSH restore prompt request a login item.
 //! Rebuild the eligible list from Rust state on every request. The webview
 //! cannot name arbitrary services, supply a destination or receive any value.
 use super::{app_data_slug, migration, Record};
@@ -84,8 +84,13 @@ fn configured(state: &AppState, accounts: bool) -> Vec<Candidate> {
 pub(crate) async fn list_keychain_moves(
     state: tauri::State<'_, Arc<AppState>>,
     accounts: bool,
+    restore_ssh: Option<Vec<String>>,
 ) -> Result<Vec<Candidate>, String> {
-    let candidates = configured(&state, accounts);
+    let mut candidates = configured(&state, accounts);
+    if let Some(commands) = restore_ssh {
+        let id = accounts::restore_token_id(&state.app_data.read().preferences, &commands);
+        candidates.retain(|c| c.kind == Kind::Setup && Some(&c.id) == id.as_ref());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let mut result = Vec::new();
         for item in candidates {
@@ -102,6 +107,7 @@ pub(crate) async fn list_keychain_moves(
 
 #[tauri::command]
 pub(crate) async fn move_keychain_item(
+    app: tauri::AppHandle,
     state: tauri::State<'_, Arc<AppState>>,
     kind: Kind,
     id: String,
@@ -126,7 +132,11 @@ pub(crate) async fn move_keychain_item(
         migration::transfer(&service, &user, prefix).map_err(|e| e.to_string())?;
         if kind == Kind::Setup {
             accounts::vault::after_keychain_move(&id);
-        } else if kind != Kind::Client {
+            // Other windows may be waiting on the same setup token.
+            use tauri::Emitter;
+            let _ = app.emit("setup-token-moved", &id);
+        } else {
+            // The last item moved may be the manual client secret required for refresh.
             mcp_proxy::after_keychain_move(&id);
         }
         Ok(())

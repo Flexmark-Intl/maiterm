@@ -33,9 +33,7 @@ impl Pair {
         operation: impl FnOnce(&Entry) -> Result<T, VaultError>,
     ) -> Result<T, VaultError> {
         if pending {
-            return Err(failed(
-                "move this login Keychain item in maiTerm Preferences first",
-            ));
+            return Err(VaultError::MoveRequired);
         }
         operation(&self.protected)
     }

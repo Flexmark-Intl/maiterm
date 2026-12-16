@@ -41,11 +41,13 @@ fn startup_blocks_legacy_items_without_consuming_the_approval() {
         pair.login.set_password("old").unwrap();
         pair.login.fail_next(denied());
         for _ in 0..3 {
-            assert!(pair
-                .access::<()>(true, |_| panic!("read or write before migration"))
-                .is_err());
+            assert!(matches!(
+                pair.access::<()>(true, |_| panic!("read or write before migration")),
+                Err(VaultError::MoveRequired)
+            ));
         }
         let error = pair.transfer("").unwrap_err();
+        assert!(!matches!(error, VaultError::MoveRequired));
         assert!(!format!("{error:?}").contains("CANARY"));
         assert!(absent(&pair.protected));
         assert_eq!(pair.login.get_password().unwrap(), "old");

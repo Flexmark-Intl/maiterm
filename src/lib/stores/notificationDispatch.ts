@@ -113,6 +113,11 @@ function tabInWindow(tabId: string): Tab | null {
   return null;
 }
 
+/** A muted or closed tab must not consume a notice shared by multiple tabs. */
+export function canNotifyTab(tabId: string): boolean {
+  return preferencesStore.notificationMode !== 'disabled' && !!tabInWindow(tabId) && !workspacesStore.isTabMuted(tabId);
+}
+
 /**
  * Central notification dispatch. Routes to in-app toast or OS notification
  * based on the user's notification_mode preference and window focus state.

@@ -35,6 +35,10 @@ beside a saved credential. macOS can request permission for that item. You can
 stop between items. Until moved, the affected credential is unavailable.
 Move a manual OAuth client secret first if its server also has a sign-in token.
 On denial, unlock the Mac if necessary and retry from the same pane.
+When an SSH restore needs a pending setup token, the affected window also
+offers **Move and continue** before mounting terminals. The move requires
+an explicit click. Moving that token releases other windows waiting for it.
+**Continue without moving** accepts the host login fallback in this window.
 
 ### Repeated warnings during session restore
 
@@ -51,9 +55,18 @@ then verify the account. For MCP servers showing the same message, use
 **Move** in **MCP servers** before attempting a fresh sign-in.
 
 For upgrade testing, restore multiple SSH tabs sharing one pending account.
-Check the number of notices, the account indicator on every affected tab,
-and the next connection after a successful move. Include a pending MCP
-credential, a declined move and a genuine Keychain access error.
+
+1. Confirm the window offers the move before the first SSH command. Deny the
+   macOS prompt. The original should remain, with retry and deferral available.
+2. Defer. Expect no extra move notifications and a warning on each affected
+   SSH tab. Outside startup, expect at most one notice per pending account
+   per window. A genuine read error must still be visible.
+3. Move the token in Accounts. Verify that existing sessions keep their
+   warning and the next eligible SSH handoff reads the new item immediately.
+4. Repeat with two windows and move the token in one. Both should resume.
+   A webview reload with only live PTYs should skip the offer entirely.
+5. Include a pending MCP credential. Verify that the server directs the
+   operator to **Move**, keeps its tools listed and retries after the move.
 
 ### How moves protect the original item
 

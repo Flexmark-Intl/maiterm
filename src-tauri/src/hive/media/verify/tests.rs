@@ -702,6 +702,15 @@ async fn minimax_s_failure_text_is_a_failure_and_a_wrong_key_points_at_the_regio
 }
 
 #[test]
+fn pending_move_is_not_an_upstream_refusal() {
+    let failure = Failure::from_up(&UpErr::MoveRequired);
+    assert!(failure.http.is_none());
+    let result = failed(fal(), &failure, "listing its tools");
+    assert_eq!(result.state, ERROR);
+    assert!(result.message.contains("Preferences → MCP servers"));
+}
+
+#[test]
 fn a_key_servers_refusal_words_are_about_the_key() {
     let f = Failure { state: NEEDS_SIGN_IN.into(), http: Some(401), rpc: None, detail: "401".into() };
     let r = failed(provider("meshy").unwrap(), &f, "listing its tools");

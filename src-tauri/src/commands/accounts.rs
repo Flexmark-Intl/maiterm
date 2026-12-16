@@ -519,6 +519,23 @@ mod tests {
     use super::{extract_login_url, redact_secrets, transcript_tail};
 
     #[test]
+    fn pending_move_keeps_per_tab_reason_and_never_sends_a_handoff() {
+        use crate::credentials::VaultError;
+        let prep = |err| super::RemoteTokenPrep::vault_error("acct".into(), "Work".into(), "host".into(), err);
+        let pending = prep(VaultError::MoveRequired);
+        assert_eq!(pending.account_id.as_deref(), Some("acct"));
+        let json = serde_json::to_value(pending).unwrap();
+        assert_eq!(json["status"], "move_required");
+        assert_eq!(json["move_id"], "acct");
+        assert!(json["detail"].as_str().unwrap().contains("Preferences → Accounts"));
+        assert!(json["export"].is_null() && json["handle"].is_null());
+        assert!(json.get("account_id").is_none());
+        let failed = prep(VaultError::Unavailable("locked".into()));
+        assert_eq!(failed.status, "failed");
+        assert!(failed.move_id.is_none());
+    }
+
+    #[test]
     fn finds_the_token_wherever_the_runtime_prints_it() {
         use super::extract_setup_token;
         let tok = "sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789";
@@ -2319,7 +2336,10 @@ pub async fn verify_account_local_token(
         Err(e) => {
             return Ok(LocalTokenCheck {
                 status: "error",
-                detail: Some(format!("Could not read the OS keychain ({e}).")),
+                detail: Some(match e {
+                    accounts::vault::VaultError::MoveRequired => MOVE_SETUP_TOKEN.into(),
+                    _ => format!("Could not read the OS keychain ({e})."),
+                }),
             });
         }
     };
@@ -2351,11 +2371,13 @@ pub fn get_account_auth_failures(
     state.account_auth_failures.read().clone()
 }
 
+const MOVE_SETUP_TOKEN: &str = "Move the setup token in Preferences → Accounts → Move saved credentials";
+
 /// What a caller should do about this tab's remote identity. **No field ever carries the
 /// token** — `export` names a file, and Rust is the only thing that ever holds the bytes.
 #[derive(Debug, Clone, Serialize)]
 pub struct RemoteTokenPrep {
-    /// `not_applicable` | `ready` | `missing_credential` | `failed`
+    /// `not_applicable` | `ready` | `move_required` | `missing_credential` | `failed`
     pub status: &'static str,
     /// The shell fragment to splice into the remote command, when `status == "ready"`.
     pub export: Option<String>,
@@ -2364,8 +2386,10 @@ pub struct RemoteTokenPrep {
     pub host: Option<String>,
     /// Why nothing is being injected, for the states that need saying out loud.
     pub detail: Option<String>,
-    /// Which account this is about, for the per-tab record (maiLink §14). Never serialized: the
-    /// frontend has no use for it and the record is written here, in Rust.
+    /// Only a pending move sends its Preferences row id for grouping alerts across tabs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub move_id: Option<String>,
+    /// The per-tab record (maiLink §14) stays in Rust.
     #[serde(skip)]
     pub account_id: Option<String>,
     /// The handoff's own name (`remote::handoff_handle`). Sent to the frontend so a discard can
@@ -2374,6 +2398,26 @@ pub struct RemoteTokenPrep {
 }
 
 impl RemoteTokenPrep {
+    fn vault_error(id: String, label: String, target: String, error: accounts::vault::VaultError) -> Self {
+        let pending = matches!(error, accounts::vault::VaultError::MoveRequired);
+        let detail = if pending {
+            MOVE_SETUP_TOKEN.into()
+        } else {
+            log::warn!("accounts: could not read the token for {id}: {error}");
+            format!("the keychain could not be read ({error})")
+        };
+        Self {
+            status: if pending { "move_required" } else { "failed" },
+            export: None,
+            account_label: Some(label),
+            host: Some(target),
+            detail: Some(detail),
+            move_id: pending.then(|| id.clone()),
+            account_id: Some(id),
+            handle: None,
+        }
+    }
+
     /// This host is not covered, the feature is off, or there is no active account with a
     /// token. The overwhelmingly common answer, and a silent one: a host that was never opted
     /// in is not a problem to report.
@@ -2384,6 +2428,7 @@ impl RemoteTokenPrep {
             account_label: None,
             host: None,
             detail: None,
+            move_id: None,
             account_id: None,
             handle: None,
         }
@@ -2595,6 +2640,7 @@ async fn prepare_inner(
                 account_label: Some(label),
                 host: Some(target),
                 detail: Some("its remote token has expired — mint a new one in Preferences → Accounts".into()),
+                move_id: None,
                 account_id: Some(account_id),
                 handle: None,
             }, minted_at));
@@ -2606,7 +2652,7 @@ async fn prepare_inner(
     // Keychain Access — and `remote_account_for_host` keys on metadata, so it can answer
     // "propagate" for an account whose credential is gone.
     let vault_id = account_id.clone();
-    let token = match tauri::async_runtime::spawn_blocking(move || accounts::vault::read(&vault_id))
+    let token = match tauri::async_runtime::spawn_blocking(move || accounts::vault::read_for_remote(&vault_id))
         .await
         .map_err(|e| format!("vault task failed: {e}"))?
     {
@@ -2626,22 +2672,12 @@ async fn prepare_inner(
                      Preferences → Accounts"
                         .into(),
                 ),
+                move_id: None,
                 account_id: Some(account_id.clone()),
                 handle: None,
             }, minted_at));
         }
-        Err(e) => {
-            log::warn!("accounts: could not read the token for {account_id}: {e}");
-            return Ok((RemoteTokenPrep {
-                status: "failed",
-                export: None,
-                account_label: Some(label),
-                host: Some(target),
-                detail: Some(format!("the keychain could not be read ({e})")),
-                account_id: Some(account_id.clone()),
-                handle: None,
-            }, minted_at));
-        }
+        Err(e) => return Ok((RemoteTokenPrep::vault_error(account_id, label, target, e), minted_at)),
     };
 
     // A last shape check before a credential leaves this machine. Nothing should be able to put
@@ -2655,6 +2691,7 @@ async fn prepare_inner(
             account_label: Some(label),
             host: Some(target),
             detail: Some("its stored remote token is not in the expected form — mint it again".into()),
+            move_id: None,
             account_id: Some(account_id.clone()),
             handle: None,
         }, minted_at));
@@ -2672,6 +2709,7 @@ async fn prepare_inner(
             account_label: Some(label),
             host: Some(target),
             detail: Some(e),
+            move_id: None,
             account_id: Some(account_id.clone()),
             handle: None,
         }, minted_at));
@@ -2683,6 +2721,7 @@ async fn prepare_inner(
         account_label: Some(label),
         host: Some(target),
         detail: None,
+        move_id: None,
         account_id: Some(account_id),
         handle: Some(handle),
     }, minted_at))

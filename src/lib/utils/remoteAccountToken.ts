@@ -16,7 +16,19 @@ import {
   getPtyInfo,
 } from '$lib/tauri/commands';
 import type { RemoteTokenPrep } from '$lib/tauri/commands';
-import { dispatch } from '$lib/stores/notificationDispatch';
+import { canNotifyTab, dispatch } from '$lib/stores/notificationDispatch';
+
+// One notice per pending Preferences row in this window, even across a long
+// restore. Rust still records NotApplied and the reason for every affected tab.
+const announcedMoves = new Set<string>();
+
+export function acknowledgeDeferredMove(id: string) {
+  announcedMoves.add(id);
+}
+
+export function clearMoveNotice(id: string) {
+  announcedMoves.delete(id);
+}
 
 /** Say that this host is about to be somebody else. Shared so the wording cannot drift. */
 async function announceMiss(
@@ -79,7 +91,24 @@ export function beginRemoteAccount(
 
   const prep: Promise<RemoteTokenPrep | null> = prepareRemoteAccountToken(tabId, sshArgs, bindNow)
     .then(async (p) => {
-      if (p.status === 'missing_credential' || p.status === 'failed') {
+      if (p.status === 'move_required' && p.move_id) {
+        if (!announcedMoves.has(p.move_id) && canNotifyTab(tabId)) {
+          // Claim before awaiting so simultaneous handoffs do not race.
+          announcedMoves.add(p.move_id);
+          try {
+            await dispatch(
+              'SSH setup token needs a Keychain move',
+              `SSH tabs using ${p.account_label ?? 'the active account'} may use the host’s existing login. ` +
+                'Move the setup token in Preferences → Accounts, then reopen affected SSH sessions.',
+              'error',
+              { tabId },
+            );
+          } catch (e) {
+            clearMoveNotice(p.move_id);
+            logError(`accounts: could not announce pending setup token move: ${e}`);
+          }
+        }
+      } else if (p.status === 'missing_credential' || p.status === 'failed' || p.status === 'move_required') {
         // Announced here rather than at the call site, because this is the §6.1 state: nothing
         // downstream fails, the session just comes up as somebody else. If it is not said now it
         // is never said at all.
