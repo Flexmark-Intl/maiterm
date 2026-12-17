@@ -33,6 +33,7 @@
   let outcome = $state<RelocateOutcome | null>(null);
   let runError = $state<string | null>(null);
   let input = $state<HTMLInputElement | null>(null);
+  let dialogEl = $state<HTMLDivElement | null>(null);
 
   const busy = $derived(running || closing);
 
@@ -89,24 +90,29 @@
   }
 
   async function run() {
-    if (!req || !preview || busy) return;
+    const activeReq = req;
+    if (!activeReq || !preview || busy) return;
+    // Move focus to the dialog container before disabling controls so Escape stays
+    // scoped inside this modal without needing a global window keydown listener.
+    dialogEl?.focus();
     running = true;
     runError = null;
     relocateStore.markRan();
     try {
-      outcome = await commands.relocateProject(req.old, target.trim(), req.mode === 'move');
-      const n = outcome.state.tabs.length;
+      const res = await commands.relocateProject(activeReq.old, target.trim(), activeReq.mode === 'move');
+      if (relocateStore.request === activeReq) outcome = res;
+      const n = res.state.tabs.length;
       dispatch(
         repoint ? 'Project located' : 'Project moved',
         `${n} tab${n === 1 ? '' : 's'} now in ${preview.new}`,
-        outcome.agents.warnings.length ? 'error' : 'success',
+        res.agents.warnings.length ? 'error' : 'success',
       );
       if (repoint) await relocateStore.scan();
     } catch (e) {
       logError(`relocate: ${e}`);
-      runError = String(e);
+      if (relocateStore.request === activeReq) runError = String(e);
     } finally {
-      running = false;
+      if (relocateStore.request === activeReq || relocateStore.request === null) running = false;
     }
   }
 
@@ -148,6 +154,9 @@
   async function closeTabs(tabIds: string[]) {
     const activeReq = req;
     if (!activeReq || busy || tabIds.length === 0 || terminalsStore.shuttingDown) return;
+    // Keep focus on the dialog container before disabling/removing tab rows so Escape
+    // and Enter keep working inside this modal without intercepting other modals.
+    dialogEl?.focus();
     closing = true;
     runError = null;
     try {
@@ -177,10 +186,20 @@
       }
     } catch (e) {
       logError(`relocate: close tab failed: ${e}`);
-      runError = String(e);
+      if (relocateStore.request === activeReq) runError = String(e);
     } finally {
-      if (relocateStore.request === activeReq) await relocateStore.refreshRequest();
-      closing = false;
+      if (relocateStore.request === activeReq) {
+        await relocateStore.refreshRequest();
+      }
+      if (relocateStore.request === activeReq || relocateStore.request === null) {
+        closing = false;
+      }
+      if (relocateStore.request === activeReq) {
+        const active = document.activeElement;
+        if (!active || active === document.body || active === document.documentElement) {
+          dialogEl?.focus();
+        }
+      }
     }
   }
 
@@ -190,7 +209,7 @@
   }
 
   function onkeydown(e: KeyboardEvent) {
-    if (!req) return;
+    if (e.defaultPrevented) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       close();
@@ -222,16 +241,21 @@
   });
 </script>
 
-<svelte:window {onkeydown} />
-
 {#if req}
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
     class="backdrop"
     onclick={(e) => { if (e.target === e.currentTarget) close(); }}
+    {onkeydown}
     role="presentation"
   >
-    <div class="modal" role="dialog" aria-modal="true" aria-label={repoint ? 'Locate moved project' : 'Move project'}>
+    <div
+      class="modal"
+      bind:this={dialogEl}
+      role="dialog"
+      aria-modal="true"
+      aria-label={repoint ? 'Locate moved project' : 'Move project'}
+      tabindex="-1"
+    >
       <div class="header">
         <h2>{repoint ? 'Locate moved project' : 'Move project'}</h2>
         <IconButton tooltip="Close" style="font-size: 1.538rem;padding:4px 8px;width:auto;height:auto" onclick={close}>&times;</IconButton>
@@ -381,6 +405,7 @@
     display: flex;
     flex-direction: column;
     box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+    outline: none;
   }
   .header {
     display: flex;
