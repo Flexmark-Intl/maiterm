@@ -126,14 +126,7 @@ mod native {
         user: &str,
         op: impl FnOnce(&Entry) -> Result<T, VaultError>,
     ) -> Result<T, VaultError> {
-        with_pair(service, user, |pair, pending| {
-            let result = pair.access(pending, op);
-            if result.is_ok() {
-                // Under the item's lock, so no write races the class change.
-                mac::readable_while_locked(service, user);
-            }
-            result
-        })
+        with_pair(service, user, |pair, pending| pair.access(pending, op))
     }
 
     pub(crate) fn delete(service: &str, user: &str) -> Result<(), VaultError> {
