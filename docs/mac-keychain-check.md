@@ -30,6 +30,30 @@ tokens in the Data Protection Keychain. Each record has its own device-only
 item in the app's private group. Development profiles still use the login
 Keychain. Windows, Linux and runtime-owned login stores are unchanged.
 
+Since 2026-12-17 those items are readable after the first unlock since
+startup (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`), not only while
+the Mac is unlocked. With "when unlocked", a locked screen failed every read:
+SSH tabs that reconnected came up on the host's own login and every proxied
+MCP server needed a sign-in, while the human worked from the phone. An item
+saved by an earlier build changes class the first time it is used while the
+Mac is unlocked (`credentials/mac.rs`, `readable_while_locked`); the value is
+not read or rewritten for that. The synthetic probe below still checks the old
+class and its locked-read denial.
+
+`scripts/mac-keychain-relax-probe.swift` makes the same Keychain calls on
+`org.maiterm.synthetic.relax.<UUID>` items (sign it as below; `seed`, then
+`wait-lock`, then `clean`). On 2026-12-17, macOS 27.2, signed Flexmark:
+- storing with the new access control onto an old-class item succeeds and
+  keeps the old class, so the access control in the update query does not
+  filter the match;
+- the in-place access-control update switches the class and keeps the value;
+- an older build's store (old access control) onto a switched item succeeds;
+- with the screen locked, the old-class item returns -25308, while switched
+  and new items read and store normally. A class lookup or switch on an old
+  item while locked returns -25308, which `readable_while_locked` retries.
+- Locked-read denial starts some time after the screen locks: a 15-second
+  lock was not always seen.
+
 In **Preferences → MCP servers** or **Preferences → Accounts**, choose **Move**
 beside a saved credential. This is a one-time choice for each old item.
 macOS can request permission for that item. If maiTerm already has access,
