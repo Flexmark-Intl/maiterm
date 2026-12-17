@@ -33,6 +33,7 @@
   let outcome = $state<RelocateOutcome | null>(null);
   let runError = $state<string | null>(null);
   let input = $state<HTMLInputElement | null>(null);
+  let backdropEl = $state<HTMLDivElement | null>(null);
   let dialogEl = $state<HTMLDivElement | null>(null);
 
   const busy = $derived(running || closing);
@@ -92,8 +93,9 @@
   async function run() {
     const activeReq = req;
     if (!activeReq || !preview || busy) return;
-    // Move focus to the dialog container before disabling controls so Escape stays
-    // scoped inside this modal without needing a global window keydown listener.
+    const isRepoint = activeReq.mode === 'repoint';
+    const dest = preview.new;
+    // Move focus off the about-to-be-disabled input onto the dialog container.
     dialogEl?.focus();
     running = true;
     runError = null;
@@ -103,11 +105,11 @@
       if (relocateStore.request === activeReq) outcome = res;
       const n = res.state.tabs.length;
       dispatch(
-        repoint ? 'Project located' : 'Project moved',
-        `${n} tab${n === 1 ? '' : 's'} now in ${preview.new}`,
+        isRepoint ? 'Project located' : 'Project moved',
+        `${n} tab${n === 1 ? '' : 's'} now in ${dest}`,
         res.agents.warnings.length ? 'error' : 'success',
       );
-      if (repoint) await relocateStore.scan();
+      if (isRepoint) await relocateStore.scan();
     } catch (e) {
       logError(`relocate: ${e}`);
       if (relocateStore.request === activeReq) runError = String(e);
@@ -208,20 +210,49 @@
     relocateStore.close();
   }
 
+  function overlayZ(el: HTMLElement): number {
+    let best = 0;
+    let cur: HTMLElement | null = el;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      const z = Number.parseInt(getComputedStyle(cur).zIndex, 10);
+      if (!Number.isNaN(z)) best = z;
+      cur = cur.parentElement;
+    }
+    return best;
+  }
+
+  /** True when no other visible `aria-modal="true"` dialog is stacked above this backdrop. */
+  function isTopmostModal(backdrop: HTMLElement): boolean {
+    const myZ = overlayZ(backdrop);
+    for (const other of document.querySelectorAll<HTMLElement>('[aria-modal="true"]')) {
+      if (backdrop.contains(other) || !other.isConnected) continue;
+      if (getComputedStyle(other).display === 'none') continue;
+      const otherZ = overlayZ(other);
+      if (otherZ > myZ) return false;
+      if (otherZ === myZ && (backdrop.compareDocumentPosition(other) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function onkeydown(e: KeyboardEvent) {
-    if (e.defaultPrevented) return;
+    if (!req || !backdropEl || e.defaultPrevented || !isTopmostModal(backdropEl)) return;
     if (e.key === 'Escape') {
       e.preventDefault();
+      e.stopPropagation();
       close();
-    } else if (
-      e.key === 'Enter' &&
-      !outcome &&
-      preview &&
-      !busy &&
-      !(e.target instanceof HTMLElement && e.target.closest('button'))
-    ) {
-      e.preventDefault();
-      run();
+    } else if (e.key === 'Enter') {
+      const onButton = e.target instanceof HTMLElement && !!e.target.closest('button');
+      if (!outcome && preview && !busy && !onButton) {
+        e.preventDefault();
+        e.stopPropagation();
+        run();
+      } else if (e.target instanceof Node && !backdropEl.contains(e.target)) {
+        // Background terminal/editor stole focus behind the open modal: don't leak Enter into it.
+        e.preventDefault();
+        e.stopPropagation();
+      }
     }
   }
 
@@ -241,11 +272,14 @@
   });
 </script>
 
+<svelte:window onkeydowncapture={onkeydown} />
+
 {#if req}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
     class="backdrop"
+    bind:this={backdropEl}
     onclick={(e) => { if (e.target === e.currentTarget) close(); }}
-    {onkeydown}
     role="presentation"
   >
     <div
