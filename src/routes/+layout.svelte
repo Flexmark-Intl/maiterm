@@ -1368,9 +1368,13 @@
       // Cmd+W - Close current tab (or pane if last tab). Terminal tabs require
       // two presses within 2s to prevent accidental close; editor/diff tabs close
       // on the first press since their state is recoverable from disk.
+      // Key-repeat keydowns from HOLDING the keys are not presses: counted, they
+      // armed and then closed the tab (killing its PTY) ~30 ms apart, and closed
+      // editor tab after editor tab.
       if (isMeta && e.key.toLowerCase() === 'w') {
         e.preventDefault();
         e.stopPropagation();
+        if (e.repeat) return;
         const ws = workspacesStore.activeWorkspace;
         const pane = workspacesStore.activePane;
         const tab = workspacesStore.activeTab;
