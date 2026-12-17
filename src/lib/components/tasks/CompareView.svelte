@@ -108,7 +108,8 @@
   function pick(i: number, e: MouseEvent) {
     if (readonly) return;
     if (many) ontick(i, e);
-    else chosen = chosen === i ? null : i;
+    // A double-click's second click would undo the first.
+    else if (e.detail <= 1) chosen = chosen === i ? null : i;
   }
 
   // Pick-one with nothing chosen sends the note alone, as the card's own field does.
@@ -234,7 +235,9 @@
     const typing = e.target instanceof HTMLInputElement && e.target.type === 'text';
     if (e.metaKey || e.ctrlKey) {
       const k = e.key.toLowerCase();
-      const own = ['c', 'q', 'h', 'm', 'n', ',', '/'].includes(k) || (typing && ['a', 'v', 'x', 'z'].includes(k));
+      const own =
+        ['c', 'q', 'h', 'm', 'n', ',', '/'].includes(k) ||
+        (typing && (['a', 'v', 'x', 'z'].includes(k) || ['backspace', 'delete', 'arrowleft', 'arrowright', 'arrowup', 'arrowdown'].includes(k)));
       if (own) return;
       e.preventDefault();
       return;
