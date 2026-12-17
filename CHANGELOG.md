@@ -1,25 +1,54 @@
 # Changelog
 
-## v3.25.0
+## v3.26.0
 
-maiLink can send audio and video to your agents and let you choose between files an agent offers, Codex works better with the Overlord and over SSH, and maiTerm is now signed by Flexmark International.
+maiLink can send audio and video to your agents and let you choose between files an agent offers (now on the desktop too), Codex works better with the Overlord and over SSH, saved sign-ins move to a safer part of the macOS Keychain, and maiTerm is now signed by Flexmark International.
 
 ### Signed by Flexmark International
 
-- **maiTerm is now signed and notarized by Flexmark International LLC** instead of ENAGIC USA. macOS ties some permissions to the signing company, so after this update you may need to turn **Full Disk Access** on again for maiTerm (System Settings → Privacy & Security), and macOS may ask once to let maiTerm read its keychain item. Updates keep installing as usual.
+- **maiTerm is now signed and notarized by Flexmark International LLC** instead of ENAGIC USA. macOS ties some permissions to the signing company, so after this update you may need to turn **Full Disk Access** on again for maiTerm (System Settings → Privacy & Security). Updates keep installing as usual.
+
+### Saved sign-ins (macOS)
+
+- **maiTerm keeps its saved sign-ins in the app's own protected Keychain** — MCP server sign-ins and the setup tokens it hands your SSH tabs. Ones saved by an earlier version stay where they were until you choose **Move** beside them in **Preferences → MCP servers** or **Preferences → Accounts**; until then that server or account shows it is waiting for the move. macOS may ask once per item to allow it.
+- **When restoring SSH tabs needs a token that hasn't moved yet**, the window offers to move it first, and the warning about tabs not running as your account comes once per account instead of once per tab.
+- **Sign-ins stay readable while your Mac's screen is locked**, once you've unlocked it after starting up. SSH tabs that reconnect while you work from maiLink keep your account, and MCP servers don't ask you to sign in again.
+- **Signing in to an MCP server is sturdier**: a stale registration or an empty grant from the server is refused instead of being saved, and the browser sign-in stays offered alongside a Keychain warning.
 
 ### maiLink
 
 - **Send audio and video from maiLink.** Recordings and videos up to 2 GB are uploaded to your Mac and handed to Claude Code and Antigravity agents as files, including agents on SSH hosts, where the file is copied over for them. Files you send now stay listed in a re-opened conversation, even when you sent a file with no message.
 - **Pick between files on a decision card.** When an agent offers logo variants, mixes of a song or video takes, maiLink shows the images side by side and plays audio or video on one timeline you can switch between, starting each take at the same moment. The agent is told which file you picked.
+- **Compare those files on the desktop too.** The same decision card in maiTerm opens a full-window compare view: pictures side by side, audio and video on one switchable timeline.
+- **Tell your phones apart.** Paired devices in Preferences show each phone's model and iOS version, and you can rename one there.
 
 ### Codex
 
 - **The Overlord follows Codex like Claude.** It sees Codex's commits, imports Codex's plan as tasks on the board, and notices when Codex compacts its context.
 - **Approvals from maiLink are safer.** maiLink only alerts for a Codex approval, and only answers it, while Codex's own approval menu is really on screen, and its choices match the menu Codex is showing.
 - **Codex now opens in Scrollback** rather than its own full-screen view, wherever you haven't chosen a screen yourself, so its output stays in the terminal's scrollback. Switch it back under **Screen** in Agent Defaults; the setting also reaches the SSH hosts you bridge to.
-- **Codex over SSH stays connected** when the SSH tunnel's port changes on reconnect.
+- **Codex over SSH stays connected** when the SSH tunnel's port changes on reconnect, reaches maiTerm through its own tab's connection, and keeps the host's project settings and tool limits.
 - **maiTerm honors `CODEX_HOME`** if you keep Codex's files somewhere other than `~/.codex`.
+- **A compact status line for Codex**: ask Codex for maiTerm's status line and it shows the folder, git branch, model with effort, and how much context is used. The skill is there locally and on SSH hosts.
+
+### SSH
+
+- **Reconnecting after a network drop is quicker.** When the connection drops for a moment, tabs get their old tunnel back sooner, so remote agents keep their MCP servers, and hosts reached by more than one name share one connection.
+
+### Browser link
+
+- **Share a Chrome tab with a workspace or a whole window**, not just one agent, with the maiTerm Chrome extension 0.3.0. Pop-ups follow the tab they came from.
+
+### Overlord, tasks and requests
+
+- **The Overlord leaves suspended and archived sessions out** of its views and summaries.
+- **Mark all good** approves everything waiting in **For you to check** on the task board at once.
+- **A request an agent files for a tab in another window** shows on that tab, names it, and is listed in that window's Loom, so you can answer it on the desktop, not only from maiLink.
+- **Locate moved project** has **Show tab** and **Close tab** buttons for the tab it is asking about.
+
+### Windows
+
+- **Preferences stays responsive** while maiTerm looks for Git Bash, which it now finds once at launch.
 
 ### Composer, preview and settings
 
