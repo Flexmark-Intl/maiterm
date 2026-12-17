@@ -569,17 +569,40 @@ pub fn decide(app: &AppHandle, id: &str, approve: bool, by: &str) -> Option<Agen
 
 /// The executing window's report. Only an approved request settles, once.
 pub fn settle(app: &AppHandle, id: &str, ok: bool, outcome: String) -> Option<AgentRequest> {
-    let r = {
+    let (r, moot) = {
         let mut list = REQUESTS.lock();
         let r = list.iter_mut().find(|r| r.id == id && r.status == "approved")?;
         r.status = if ok { "done" } else { "failed" }.into();
         r.outcome = Some(outcome);
-        r.clone()
+        let r = r.clone();
+        let moot = if ok { fail_moot_reloads(&mut list, &r, now_ms()) } else { Vec::new() };
+        (r, moot)
     };
     log::info!("[requests] {} {}: {}", r.kind, r.status, r.outcome.as_deref().unwrap_or(""));
     let _ = app.emit("agent-request-settled", &r);
+    for m in &moot {
+        log::info!("[requests] {} failed ({}): {}", m.kind, m.id, m.outcome.as_deref().unwrap_or(""));
+        let _ = app.emit("agent-request-settled", m);
+    }
     changed(app);
     Some(r)
+}
+
+/// Once a tab is reloaded it has a new id, so every other reload of it still waiting is moot:
+/// approving one could only fail ("the tab is gone"). Two agents asking for the same reload is
+/// ordinary (the Overlord and a deploy tab, 2026-12-17), and the leftovers stayed on the phone
+/// until they lapsed half an hour later.
+fn fail_moot_reloads(list: &mut [AgentRequest], done: &AgentRequest, now: u64) -> Vec<AgentRequest> {
+    if done.kind != "tab_reload" {
+        return Vec::new();
+    }
+    let Some(target) = done.args.get("tab_id").and_then(Value::as_str) else { return Vec::new() };
+    fail_open_where(
+        list,
+        |r| r.status == "pending" && r.kind == "tab_reload" && r.args.get("tab_id").and_then(Value::as_str) == Some(target),
+        "another request already reloaded that tab; nothing was done",
+        now,
+    )
 }
 
 /// Every request those tabs filed that hasn't settled ends as failed, with `why` (their Hive was
@@ -857,5 +880,33 @@ mod tests {
         assert_eq!(l[0].status, "approved");
         sweep(&mut l, RESTART_APPROVED_TTL_MS);
         assert_eq!(l[0].status, "failed");
+    }
+
+    #[test]
+    fn a_done_reload_settles_only_the_other_waiting_reloads_of_that_tab() {
+        let reload = |id: &str, status: &str, target: &str| AgentRequest {
+            id: id.into(),
+            kind: "tab_reload".into(),
+            args: serde_json::json!({ "tab_id": target, "resumes": true }),
+            ..req(status, 0, None)
+        };
+        let done = reload("done", "done", "a");
+        let mut l = vec![
+            done.clone(),
+            reload("same-pending", "pending", "a"),
+            reload("same-approved", "approved", "a"),
+            reload("other-tab", "pending", "b"),
+            AgentRequest { id: "other-kind".into(), kind: "tab_move".into(), args: serde_json::json!({ "tab_id": "a" }), ..req("pending", 0, None) },
+        ];
+        let moot: Vec<String> = fail_moot_reloads(&mut l, &done, 5).into_iter().map(|r| r.id).collect();
+        assert_eq!(moot, ["same-pending"]);
+        let status = |id: &str| l.iter().find(|r| r.id == id).unwrap().status.clone();
+        assert_eq!(status("same-pending"), "failed");
+        assert_eq!(status("same-approved"), "approved", "one being carried out is left to finish or fail itself");
+        assert_eq!(status("other-tab"), "pending");
+        assert_eq!(status("other-kind"), "pending");
+        // Nothing else settles anything.
+        let restart = req("done", 0, None);
+        assert!(fail_moot_reloads(&mut l, &restart, 5).is_empty());
     }
 }
