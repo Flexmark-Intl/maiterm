@@ -32,8 +32,11 @@ for f in "$DMG" "$TGZ" "$TGZ.sig"; do
   [[ -f "$f" ]] || die "missing $f (run scripts/build-release.sh)"
   (( $(stat -f %m "$f") > tagged )) || die "$f is older than the $TAG commit: a stale build"
 done
-spctl -a -t install -vv "$DMG" 2>&1 | grep -q 'source=Notarized Developer ID' || die "$DMG is not notarized"
-codesign -dv "$B/macos/maiTerm.app" 2>&1 | grep -q 'TeamIdentifier=DZW3HRLJUU' || die "the app is not signed by Flexmark"
+# Capture first: `cmd | grep -q` fails under pipefail when grep exits early.
+gate=$(spctl -a -t install -vv "$DMG" 2>&1)
+[[ "$gate" == *'source=Notarized Developer ID'* ]] || die "$DMG is not notarized"
+sig=$(codesign -dv "$B/macos/maiTerm.app" 2>&1)
+[[ "$sig" == *'TeamIdentifier=DZW3HRLJUU'* ]] || die "the app is not signed by Flexmark"
 
 # --- Release notes: this version's CHANGELOG section -------------------------------------------
 NOTES=$(awk -v h="## $TAG" '$0==h {on=1; next} on && /^## v/ {exit} on' CHANGELOG.md)
