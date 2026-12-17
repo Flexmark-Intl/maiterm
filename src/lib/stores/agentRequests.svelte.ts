@@ -67,6 +67,24 @@ function locateTab(tabId: string): { ws: Workspace; paneId: string; tab: Tab } |
   return null;
 }
 
+/** The asking tab is somewhere in this window's tree (in a pane, or archived here). */
+export function askerInWindow(r: AgentRequest): boolean {
+  return workspacesStore.workspaces.some((ws) =>
+    ws.panes.some((p) => p.tabs.some((t) => t.id === r.tab_id)) || ws.archived_tabs?.some((t) => t.id === r.tab_id));
+}
+
+/** The tab in THIS window a request's corner card and notice go on. A request is carried out by
+ *  the window holding what it acts on (`target_owner_window` in claude_code/server.rs), which is
+ *  not always the asker's: the Overlord in one window asking to reload a tab in another
+ *  (2026-12-17). Its card then goes on the tab it acts on; with no such tab here, on none (the
+ *  Loom still lists it). Before this, neither window drew those cards and only the phone could
+ *  answer them. */
+export function requestShownOn(r: AgentRequest): string | null {
+  if (askerInWindow(r)) return r.tab_id;
+  const target = typeof r.args?.tab_id === 'string' ? r.args.tab_id : null;
+  return target && locateTab(target) ? target : null;
+}
+
 // A Hive agent is never a mesh member (docs/hive.md §5), so no card counts it as one.
 const agentTabs = (ws: Workspace) => ws.panes.flatMap((p) => p.tabs).filter((t) => !!t.runtime && !isServiceTab(t) && !t.hive_role);
 const names = (xs: { name: string }[]) => xs.map((x) => `“${x.name}”`).join(', ');
@@ -132,9 +150,12 @@ async function file(
 /** One request notice per request, in the window that filed it; clicking opens the asking tab's
  *  corner card on it. Dynamic: waiting.svelte imports this store. */
 function announce(r: AgentRequest) {
-  void notify('An agent asks for your approval', r.summary, 'info', { tabId: r.tab_id }, {
+  // A notice whose tab isn't in this window is dropped (notificationDispatch), so it names the
+  // tab the card is on here, or none.
+  const on = requestShownOn(r);
+  void notify('An agent asks for your approval', r.summary, 'info', on ? { tabId: on } : undefined, {
     key: `agent-request:${r.id}`,
-    action: () => void import('$lib/stores/waiting.svelte').then(({ waitingStore }) => waitingStore.openOnTab(r.tab_id, r.id)),
+    action: on ? () => void import('$lib/stores/waiting.svelte').then(({ waitingStore }) => waitingStore.openOnTab(on, r.id)) : undefined,
   });
 }
 

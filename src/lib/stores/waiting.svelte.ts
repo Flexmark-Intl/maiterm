@@ -13,7 +13,7 @@
  */
 import { tasksStore } from '$lib/stores/tasks.svelte';
 import { followUpsStore, type PendingApproval } from '$lib/stores/followUps.svelte';
-import { agentRequestsStore } from '$lib/stores/agentRequests.svelte';
+import { agentRequestsStore, requestShownOn } from '$lib/stores/agentRequests.svelte';
 import { overlordStore, type PendingRuleChangeBatch } from '$lib/stores/overlord.svelte';
 import { decisionsQueue } from '$lib/loom/model';
 import { runInTarget } from '$lib/tasks/runIn';
@@ -63,7 +63,8 @@ function byTab(): Map<string, WaitingItem[]> {
     add(approval.tabId, { kind: 'script', key: approval.followUp.id, at: Date.parse(approval.followUp.created_at), approval });
   }
   for (const request of agentRequestsStore.pending) {
-    add(request.tab_id, { kind: 'request', key: request.id, at: request.requested_at, request });
+    // On the asker, or on the tab it acts on when the asker is in another window.
+    add(requestShownOn(request), { kind: 'request', key: request.id, at: request.requested_at, request });
   }
   // The Overlord agent's proposed rule changes, on the Overlord tab that proposed them.
   const batch = overlordStore.pendingRuleChanges;

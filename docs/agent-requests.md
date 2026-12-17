@@ -114,6 +114,8 @@ human sees agents being started. How it works:
 - **Another tab is asked.** Whatever runs there is interrupted. The card says whether its agent
   comes back (the tab's auto-resume), and that is checked again before it runs. A service tab is
   refused (that is `restartService`), and so is a tab with no live terminal (nothing to restart).
+  Once a reload is done, every other reload of that tab still waiting fails at once ("another
+  request already reloaded that tab"): the tab has a new id, so none of them could run.
 - **A window reload is always asked.** Its PTYs live on and every tab reattaches, but what only the
   webview holds does not: unsaved editor buffers (counted on the card for the asker's own window),
   open panels and dialogs. Reloading the asker's own window settles first and tells the agent
@@ -209,7 +211,11 @@ an inferred identity. The ones that file requests, and `getRequestStatus`, are a
    Filing raises a request notice that opens the Loom's Decisions when clicked.
 3. The human answers on `AgentRequestCard` (the Decisions queue of the window that filed it —
    windows are isolated, so another window's Decisions doesn't show it; the phone shows them
-   all). The card has the same click
+   all). That window is the TARGET's, which need not be the asker's: the Overlord in one window
+   asking to reload a tab in another. Its card then goes on the tab it acts on, its notice names
+   that tab, and the Decisions queue lists it whatever the asker's state (`requestShownOn` /
+   `askerInWindow`). Until 2026-12-17 such a card was drawn by no window and could only be
+   answered from the phone. The card has the same click
    guards as `ScriptApprovalCard`:
    - nothing is decided in a card's first 1.5 s after it appears or its list moves;
    - the second click of a double-click is ignored.

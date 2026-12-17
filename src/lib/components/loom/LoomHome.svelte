@@ -18,7 +18,7 @@
   import { decisionsQueue, summarize } from '$lib/loom/model';
   import { overlordStore } from '$lib/stores/overlord.svelte';
   import { followUpsStore } from '$lib/stores/followUps.svelte';
-  import { agentRequestsStore } from '$lib/stores/agentRequests.svelte';
+  import { agentRequestsStore, askerInWindow } from '$lib/stores/agentRequests.svelte';
   import { workspaceIsLive } from '$lib/workspace/liveness';
   import LoomView from './LoomView.svelte';
   import DecisionsView from './DecisionsView.svelte';
@@ -56,7 +56,9 @@
   const approvals = $derived(followUpsStore.pendingApprovals.filter((a) =>
     !a.archived && overlordStore.visibility.includes(a.tabId, a.workspaceId) &&
     (!loomStore.workspaceFilter || a.workspaceId === loomStore.workspaceFilter)));
-  const requests = $derived(agentRequestsStore.pending.filter((r) => overlordStore.visibility.includes(r.tab_id)));
+  // A request this window carries out for an asker in ANOTHER window (the Overlord there reloading
+  // a tab here) is listed whatever that asker's state: this is the only window that draws it.
+  const requests = $derived(agentRequestsStore.pending.filter((r) => overlordStore.visibility.includes(r.tab_id) || !askerInWindow(r)));
   const scripts = $derived(approvals.length);
   /** Programs waiting on the human via OSC 7501 (`state=blocked`), in scope. */
   const blockedPrograms = $derived.by(() => {
