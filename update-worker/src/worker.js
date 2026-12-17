@@ -425,11 +425,14 @@ async function sendMaipush(env, msg, platform) {
   const data = { tabId: msg.tab_id, kind: msg.kind };
   if (server.fp) data.serverFp = server.fp;
   if (server.name) data.serverName = server.name;
-  // Android: always "urgent". maiPush maps "standard" to FCM priority NORMAL, which Doze may hold
-  // until a maintenance window, and a doorbell that rings late has failed (the direct sendFcm path
-  // always sent HIGH for the same reason). The cost: an FYI also shows as a heads-up there.
+  // maiPush's kind sets more than delivery priority: channel ("urgent"/"default"), lock-screen
+  // visibility, TTL and, through `collapse` below, which notification replaces which. So FYIs stay
+  // "standard" on Android too, although there FCM sends them at NORMAL priority and Doze may hold
+  // them until a maintenance window (the old direct sendFcm sent every push HIGH). Forcing
+  // "urgent" let a late FYI replace a pending approval on screen. Fast FYIs on Android need maiPush
+  // to take delivery priority separately from kind.
   const fcm = platform === "fcm";
-  const priority = fcm || kindIsWaiting(msg.kind) ? "urgent" : "standard";
+  const priority = kindIsWaiting(msg.kind) ? "urgent" : "standard";
   const message = {
     to: { devices: [iid] },
     kind: priority,
