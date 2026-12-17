@@ -343,6 +343,9 @@ async fn a_failed_verify_writes_nothing_and_leaves_the_key_for_a_retry() {
     }
 }
 
+/// Unix only: on Windows a stdio server can't start at all, so its status is that error, not
+/// the missing key.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_moved_key_clears_the_stopped_servers_missing_key_status_without_starting_it() {
     let id = fresh_id("move");
