@@ -400,16 +400,22 @@ async function maipushCall(env, method, path, body, extraHeaders = {}) {
   return { status: resp.status, ok: resp.ok, text: await resp.text() };
 }
 
-async function sendMaipush(env, msg) {
+// `platform` is the caller's "apns" | "fcm". Both go through maiPush's `mailink` project, which
+// holds the APNs key and the Firebase service account, so no Apple or Google secret lives here.
+async function sendMaipush(env, msg, platform) {
   const token = String(msg.push_token);
   const iid = await sha256hex(token);
-  const reg = await maipushCall(env, "PUT", `/v1/devices/${iid}`, {
-    provider: "apns",
-    token,
-    platform: "ios",
-    apns_environment: msg.env === "production" ? "production" : "sandbox",
-    client: "plain",
-  });
+  const device =
+    platform === "fcm"
+      ? { provider: "fcm", token, platform: "android", client: "plain" }
+      : {
+          provider: "apns",
+          token,
+          platform: "ios",
+          apns_environment: msg.env === "production" ? "production" : "sandbox",
+          client: "plain",
+        };
+  const reg = await maipushCall(env, "PUT", `/v1/devices/${iid}`, device);
   if (!reg.ok) return { ok: false, status: reg.status, detail: reg.text || "" };
 
   const server = serverFields(msg);
@@ -575,12 +581,13 @@ async function handlePush(request, env, ctx) {
     return new Response("invalid capability\n", { status: 403 });
   }
   try {
-    const result =
-      platform === "fcm"
+    // maiPush once its send key is set (iOS since 135c991b, Android since the maiLink store
+    // release); the direct Apple / Google paths remain only for a relay without it.
+    const result = env.MAIPUSH_SEND_KEY
+      ? await sendMaipush(env, msg, platform)
+      : platform === "fcm"
         ? await sendFcm(env, msg)
-        : env.MAIPUSH_SEND_KEY
-          ? await sendMaipush(env, msg)
-          : await sendApns(env, msg);
+        : await sendApns(env, msg);
     // The JSON carries upstream details. The desktop logs only the outer status.
     return Response.json({ platform, ...result }, { status: result.ok ? 200 : 502 });
   } catch (e) {
