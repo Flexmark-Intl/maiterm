@@ -425,19 +425,25 @@ async function sendMaipush(env, msg, platform) {
   const data = { tabId: msg.tab_id, kind: msg.kind };
   if (server.fp) data.serverFp = server.fp;
   if (server.name) data.serverName = server.name;
-  const priority = kindIsWaiting(msg.kind) ? "urgent" : "standard";
+  // Android: always "urgent". maiPush maps "standard" to FCM priority NORMAL, which Doze may hold
+  // until a maintenance window, and a doorbell that rings late has failed (the direct sendFcm path
+  // always sent HIGH for the same reason). The cost: an FYI also shows as a heads-up there.
+  const fcm = platform === "fcm";
+  const priority = fcm || kindIsWaiting(msg.kind) ? "urgent" : "standard";
   const message = {
     to: { devices: [iid] },
     kind: priority,
     sound: "default",
-    title: msg.title || "maiTerm",
+    // FCM has no subtitle (maiPush drops it), so on Android the desktop's name leads the title, as
+    // sendFcm did: with several desktops paired, the alert must say which one rang.
+    title: fcm && server.name ? `${server.name} · ${msg.title || "maiTerm"}` : msg.title || "maiTerm",
     body: kindBody(msg.kind),
     thread: tabId,
     // A delayed FYI retry must not replace a newer approval. Hash to fit APNs' 64 bytes.
     collapse: await sha256hex(`${priority}:${tabId}`),
     data,
   };
-  if (server.name) message.subtitle = server.name;
+  if (server.name && !fcm) message.subtitle = server.name;
   const sent = await maipushCall(env, "POST", "/v1/messages", message, {
     "idempotency-key": crypto.randomUUID(),
   });
