@@ -38,9 +38,15 @@ Other services don't let apps register either, but accept a **client metadata do
 
 Sign-ins, tokens and client secrets are kept in your system's credential store (the Keychain on macOS), never in a file. The URL itself is saved as you typed it, in plain text, so a key written into a URL isn't protected the way a token is. maiTerm refreshes a sign-in before it expires, and once more if the service refuses it.
 
+On macOS they go in maiTerm's own protected part of the Keychain, kept on this Mac and never synced. They stay readable while the screen is locked, once you've unlocked the Mac after starting it up, so a server keeps working while you're away from the desk and answering from [maiLink](/features/mailink/).
+
+### Moving sign-ins from an earlier version
+
+A sign-in, token, client secret or MiniMax or Meshy key saved by a version before 3.26.0 stays in your login Keychain until you move it. Those items are listed under **Move saved credentials** at the top of **Preferences → MCP servers**, each with a **Move** button; the server reads **Move the saved credential above to reconnect.** until you do. macOS may ask once for each item. maiTerm checks the new copy before it removes the original, and you can move some now and come back for the rest. Once an item has moved, an older version of maiTerm can't read it, and would need you to sign in or paste the key again.
+
 ## The server list
 
-Each server shows its state — **Connected** with a tool count, **Needs a sign-in**, **Unreachable**, or **Off** — and these controls:
+Each server shows its state — **Connected** with a tool count, **Needs a sign-in**, **Unreachable**, **Off**, or, for a sign-in [saved by an earlier version](#moving-sign-ins-from-an-earlier-version), waiting for its move — and these controls:
 
 - **Sign in** / **Sign in again**, or **Replace token**.
 - **Refresh** reads the tool list again; **Tools** shows it.

@@ -67,7 +67,9 @@ When an agent asks which of several changes to make, the options come as checkbo
 
 ### Choosing between files
 
-When the choice is between files — logo variants, mixes of a song, takes of a video — each option can carry the file itself (and, for audio or video, a moment to start from). maiTerm copies the files when the question is asked, from an SSH host too, so the agent rewriting them afterwards can't change what you're comparing; a file it can't copy, or one over 1 GB, refuses the question and the agent is told which file and why. On the desktop each option names its file. In [maiLink](/features/mailink/), images sit side by side and audio or video plays on one timeline you can switch between, each take starting at the same moment. Your answer tells the agent which file you picked, by its path.
+When the choice is between files — logo variants, mixes of a song, takes of a video — each option can carry the file itself (and, for audio or video, a moment to start from). maiTerm copies the files when the question is asked, from an SSH host too, so the agent rewriting them afterwards can't change what you're comparing; a file it can't copy, or one over 1 GB, refuses the question and the agent is told which file and why. In [maiLink](/features/mailink/), images sit side by side and audio or video plays on one timeline you can switch between, each take starting at the same moment.
+
+The card on the desktop does the same when every option's file is an image, or every one is audio, or every one is video. Pictures show as thumbnails on the card, and a button (**Compare 3 side by side**, **Listen and compare 3 takes** or **Watch and compare 3 takes**) opens a full-window compare view: images in a grid or one at a time, keeping your zoom as you flip between them, or the takes on one timeline you switch between, with the agent's pick marked **★ Agent’s pick** and its note on each option. Picking in the view answers the card just as a click on its list does; on a question that lets you pick several, it ticks the option instead. If the agent changes the question, the view closes. Any other mix of files keeps the plain list, with each option naming its file. Your answer tells the agent which file you picked, by its path.
 
 ### Run
 
@@ -177,6 +179,8 @@ The row carries a green strip, *Done · the agent asked you to check it*, with t
 
 - **Looks good** — the flag comes off, and that's all.
 - **Needs changes…** — type what needs changing and press **Send back**. The task goes back to To-do with your words in its log, first in this tab's run order (or first among the tasks with no workstream, which always run last), and the agent is told. With Auto-continue on, the queue hands it over instead, at once if the agent is idle.
+
+**Mark all good**, on the **For you to check** heading in the task panel, does what **Looks good** does for every task listed there at once.
 
 A flagged task shows in **For you to check** even while Done tasks are hidden. Your own move of a task to Done is never flagged for your own check. Tasks that were in **Review: you** in an earlier version become flagged Done tasks when you update, and so do ones that arrive that way in a [shared workspace](/features/workspace-share/) from an older build.
 

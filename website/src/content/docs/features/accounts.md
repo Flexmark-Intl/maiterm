@@ -105,6 +105,10 @@ You can have SSH tabs run as the active account instead. It is opt-in per accoun
 
 maiTerm stores the token in your system keychain under its own entry — the Keychain on macOS, the Secret Service on Linux. Never in its state file, and never reachable by an agent over MCP.
 
+On macOS it goes in maiTerm's own protected part of the Keychain, kept on this Mac and never synced, and it stays readable while the screen is locked once you've unlocked the Mac after starting it up. That matters most when you're away from the desk: an SSH tab that reconnects while you work from [maiLink](/features/mailink/) still gets the account.
+
+A token saved by a version before 3.26.0 stays in your login Keychain until you move it. **Preferences → Accounts** lists it under **Move saved credentials** with a **Move** button, and until then the account's card reads **Check Keychain access or move the saved item above.** macOS may ask once to allow it, and maiTerm checks the new copy before it removes the original. After the move an older version of maiTerm can't read the token and would need a new one. If restoring your SSH tabs needs a token that hasn't moved yet, the window asks first, **Before restoring SSH tabs**: **Move and continue**, or **Continue without moving**, in which case those tabs may come up on the host's own login until you move it and reopen them.
+
 Then choose where it goes. Nothing is sent anywhere until you do one of these:
 
 - **Use on every SSH host** — every SSH tab, while this account is the active one.
@@ -124,7 +128,7 @@ It also tells the agent which plan the account is on. A token on its own does no
 
 To check a session, run `/status` in the remote agent. **Auth token: CLAUDE_CODE_OAUTH_TOKEN** means it is running on the token maiTerm sent.
 
-**Check it, because a wrong answer does not look wrong.** Whenever the token is missing, expired or not accepted, the tab does not fail — it comes up as whatever login the host already has, and the work is billed there. maiTerm sends a notification when it cannot *deliver* the token (unless notifications are off), but it cannot see what happens on the host after that. A token past the year the card counts down is not sent at all — you get the same notification, telling you to mint a new one, instead of a session that quietly runs as someone else.
+**Check it, because a wrong answer does not look wrong.** Whenever the token is missing, expired or not accepted, the tab does not fail — it comes up as whatever login the host already has, and the work is billed there. maiTerm sends a notification when it cannot *deliver* the token (unless notifications are off), once per account and reason rather than once per tab, so a reconnect of many tabs doesn't bring a flood of them, but it cannot see what happens on the host after that. A token past the year the card counts down is not sent at all — you get the same notification, telling you to mint a new one, instead of a session that quietly runs as someone else.
 
 ### Local tabs on the 1-year token
 

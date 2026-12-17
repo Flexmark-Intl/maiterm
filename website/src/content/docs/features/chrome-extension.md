@@ -68,7 +68,7 @@ It works in Chrome and other Chromium browsers: Brave, Edge, Vivaldi, and Arc on
 </figure>
 
 1. Open the page in your browser.
-2. Click the maiTerm icon in the toolbar. Choose **Agent tab** (the default), **Workspace** or **Window**. These last two choices need extension 0.3.0 and a maiTerm build that supports sharing.
+2. Click the maiTerm icon in the toolbar. Choose **Agent tab** (the default), **Workspace** or **Window**. These last two choices need extension 0.3.0 and maiTerm 3.26.0 or later.
 3. Filter the list and click a destination. **Agent tab** lists the front tab of each window first. **Workspace** and **Window** show how many eligible agents are there now.
 
 Sharing gives every eligible agent in that maiTerm workspace or window access to **the same signed-in page**, including its purpose note, console and network history. New agents gain access when they join. Agents that leave lose access. A workspace link follows the workspace if you move it to another window. Closing the last agent leaves the shared link in place until you unlink it or close its workspace or window.

@@ -66,7 +66,7 @@ The folder stays on the same disk: to move one to another volume, move it yourse
 
 #### When a folder has gone missing
 
-If a folder was moved outside maiTerm, a tab whose saved folder is gone opens in your home folder — a tab always opens — but its agent isn't resumed there, where it would find nothing, and the folder it wanted is kept rather than saved over with home. maiTerm asks **Locate moved project**: where the folder is now, suggesting likely matches nearby. Pick one, or browse to it, and **Use this folder** points everything at it and restarts those tabs in the right place. A suggestion is never applied on its own, since a wrong guess would run every agent in the wrong project.
+If a folder was moved outside maiTerm, a tab whose saved folder is gone opens in your home folder — a tab always opens — but its agent isn't resumed there, where it would find nothing, and the folder it wanted is kept rather than saved over with home. maiTerm asks **Locate moved project**: where the folder is now, suggesting likely matches nearby. Pick one, or browse to it, and **Use this folder** points everything at it and restarts those tabs in the right place. A suggestion is never applied on its own, since a wrong guess would run every agent in the wrong project. To see which tab it's asking about first, **Show tab** takes you to it (when it's one open tab), and a tab you no longer need can go with **Close tab** (**Close all 3 tabs** when there are several, or **Delete archived tab** for an archived one) instead of being pointed anywhere.
 
 ### Muting a tab or workspace
 

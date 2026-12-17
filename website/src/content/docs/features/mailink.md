@@ -45,7 +45,7 @@ Pairing is a QR scan, and you stay in control of every device:
 maiLink moved to port **27365** in maiTerm 3.11.0 (it was 8765, a common default for test servers, and stopping one by its port could quit maiTerm). A phone paired before the update can't reach the new port: **pair it again** after updating. The new QR code carries the new port.
 :::
 
-Every paired phone or tablet appears in the **Paired devices** list with its name and platform, and each is **individually revocable** — revoke one and it can no longer connect or ring, without disturbing the others. Each device holds its own token; there is no shared secret to rotate.
+Every paired phone or tablet appears in the **Paired devices** list with its name and platform, and, from a maiLink build that reports them, its model and OS version, so two phones are easy to tell apart. **Rename** gives one a name of your own; until you do, the name follows what the phone calls itself. Each device is **individually revocable** — revoke one and it can no longer connect or ring, without disturbing the others. Each device holds its own token; there is no shared secret to rotate.
 
 Anything that answers for you — a permission, an agent's question, a task's question, a watch script, an agent's request — is accepted only from a paired device. maiLink also has a local developer token, which any program on your computer can read; it is refused for all of these, so no agent can approve its own request or answer a prompt in another tab.
 
