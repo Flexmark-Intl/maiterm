@@ -147,19 +147,20 @@ async function file(
   }
 }
 
-/** One request notice per request, in the window that filed it; clicking opens the asking tab's
- *  corner card on it. Dynamic: waiting.svelte imports this store. */
+/** One request notice per request, in the window that filed it; clicking opens the corner card
+ *  it is on (`requestShownOn`). Dynamic: waiting.svelte imports this store. */
 async function announce(r: AgentRequest) {
-  // A notice whose tab isn't in this window is dropped (notificationDispatch), so it names the
-  // tab the card is on here, or none. Then dispatch checks THAT tab's mute, not the asker's, and
-  // this window's store can't see the asker's: Rust can (docs/mute.md, requests included — the
-  // phone's push already reads the asker's).
   const on = requestShownOn(r);
-  if (on !== r.tab_id && (await commands.isTabMuted(r.tab_id).catch(() => false))) {
+  // A notice is the ASKER's, so the asker's mute decides it (docs/mute.md; the phone's push reads
+  // the same). Here dispatch checks it through `source`. With the asker in another window, dispatch
+  // would drop a notice naming it (not in this window) and would check the wrong tab's mute if it
+  // named the card's: so it names none, and Rust, which sees every window, answers for the asker.
+  const here = on === r.tab_id;
+  if (!here && (await commands.isTabMuted(r.tab_id).catch(() => false))) {
     logInfo(`Notification (muted asker ${r.tab_id} in another window): ${r.summary}`);
     return;
   }
-  void notify('An agent asks for your approval', r.summary, 'info', on ? { tabId: on } : undefined, {
+  void notify('An agent asks for your approval', r.summary, 'info', here ? { tabId: on } : undefined, {
     key: `agent-request:${r.id}`,
     action: on ? () => void import('$lib/stores/waiting.svelte').then(({ waitingStore }) => waitingStore.openOnTab(on, r.id)) : undefined,
   });
