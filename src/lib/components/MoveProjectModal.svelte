@@ -8,21 +8,32 @@
   import * as commands from '$lib/tauri/commands';
   import type { RelocateOutcome, RelocatePreview } from '$lib/tauri/types';
   import { relocateStore, liveTabsUnder } from '$lib/stores/relocate.svelte';
+  import { clearFallback } from '$lib/stores/relocateFallback';
+  import { workspacesStore, navigateToTab } from '$lib/stores/workspaces.svelte';
   import { dispatch } from '$lib/stores/notificationDispatch';
+  import { closeAllTabsLabel, formatMissingAffected, resolveMissingTabs, type MissingTabInfo } from '$lib/relocate/missingTabs';
   import Button from '$lib/components/ui/Button.svelte';
   import IconButton from '$lib/components/ui/IconButton.svelte';
+  import Tooltip from '$lib/components/Tooltip.svelte';
 
   const req = $derived(relocateStore.request);
   const repoint = $derived(req?.mode === 'repoint');
+  const affectedTabs = $derived(repoint && req?.missing ? resolveMissingTabs(req.missing.tab_ids, workspacesStore.workspaces) : []);
+  const affectedSummary = $derived(
+    req?.missing ? formatMissingAffected(affectedTabs.length, req.missing.service_ids.length) : null,
+  );
 
   let target = $state('');
   let preview = $state<RelocatePreview | null>(null);
   let previewError = $state<string | null>(null);
   let restarts = $state<{ name: string; working: boolean }[]>([]);
   let running = $state(false);
+  let closing = $state(false);
   let outcome = $state<RelocateOutcome | null>(null);
   let runError = $state<string | null>(null);
   let input = $state<HTMLInputElement | null>(null);
+
+  const busy = $derived(running || closing);
 
   // A fresh request resets the dialog.
   let seenFor: object | null = null;
@@ -35,6 +46,7 @@
     outcome = null;
     runError = null;
     running = false;
+    closing = false;
     restarts = [];
     // Explicit focus: Svelte's autofocus doesn't move focus off a keyboard opener (CLAUDE.md).
     requestAnimationFrame(() => {
@@ -43,11 +55,12 @@
     });
   });
 
-  // Preview whenever the target settles.
+  // Preview whenever the target settles (or affected tabs change after closing one).
   let previewSeq = 0;
   $effect(() => {
     const r = req;
     const t = target.trim();
+    void affectedTabs.length;
     if (!r || !t || outcome) return;
     // Moving: the field starts as the folder itself, to be edited — not an error yet.
     if (r.mode === 'move' && t.replace(/\/+$/, '') === r.old.replace(/\/+$/, '')) { preview = null; previewError = null; return; }
@@ -75,7 +88,7 @@
   }
 
   async function run() {
-    if (!req || !preview || running) return;
+    if (!req || !preview || busy) return;
     running = true;
     runError = null;
     relocateStore.markRan();
@@ -96,14 +109,67 @@
     }
   }
 
+  async function showTab(t: MissingTabInfo) {
+    if (busy || t.archived) return;
+    // Dismiss before navigating so mounting a suspended tab in the missing folder doesn't
+    // immediately re-open this prompt over the tab the human just asked to inspect.
+    relocateStore.close();
+    try {
+      await navigateToTab(t.tabId);
+      if (t.paneId) {
+        const ws = workspacesStore.workspaces.find((w) => w.id === t.workspaceId);
+        if (ws && ws.active_pane_id !== t.paneId) {
+          await workspacesStore.setActivePane(t.workspaceId, t.paneId);
+        }
+      }
+    } catch (e) {
+      logError(`relocate: show tab failed: ${e}`);
+    }
+  }
+
+  async function closeTabs(tabIds: string[]) {
+    if (busy || tabIds.length === 0) return;
+    closing = true;
+    runError = null;
+    try {
+      // Sequential: each close mutates and persists the window's pane tree, and re-locating
+      // per iteration handles pane collapse when an earlier close removes a split's last tab.
+      for (const id of tabIds) {
+        let handled = false;
+        for (const ws of workspacesStore.workspaces) {
+          for (const pane of ws.panes) {
+            if (pane.tabs.some((t) => t.id === id)) {
+              await workspacesStore.closeTabOrPane(ws.id, pane.id, id);
+              handled = true;
+              break;
+            }
+          }
+          if (handled) break;
+          if ((ws.archived_tabs ?? []).some((t) => t.id === id)) {
+            await workspacesStore.deleteArchivedTab(ws.id, id);
+            handled = true;
+            break;
+          }
+        }
+        clearFallback(id);
+      }
+    } catch (e) {
+      logError(`relocate: close tab failed: ${e}`);
+      runError = String(e);
+    } finally {
+      await relocateStore.refreshRequest();
+      closing = false;
+    }
+  }
+
   function close() {
-    if (running) return;
+    if (busy) return;
     relocateStore.close();
   }
 
   function onkeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') close();
-    if (e.key === 'Enter' && !outcome && preview && !running) run();
+    if (e.key === 'Enter' && !outcome && preview && !busy && !(e.target instanceof HTMLButtonElement)) run();
   }
 
   const working = $derived(restarts.filter((r) => r.working));
@@ -141,14 +207,40 @@
         {#if repoint}
           <p class="lead">
             <code>{req.old}</code> no longer exists.
-            {#if req.missing}{req.missing.tab_ids.length} tab{req.missing.tab_ids.length === 1 ? '' : 's'}{#if req.missing.service_ids.length} and {req.missing.service_ids.length} service{req.missing.service_ids.length === 1 ? '' : 's'}{/if} in this window would open in your home folder instead.{/if}
+            {#if affectedSummary}{affectedSummary} in this window would open in your home folder instead.{/if}
             Where is it now?
           </p>
+          {#if !outcome && affectedTabs.length > 0}
+            <div class="affected-tabs">
+              {#each affectedTabs as t (t.tabId)}
+                <div class="affected-tab">
+                  <Tooltip text={`${t.workspaceName} › ${t.tabName}`}>
+                    <span class="affected-tab-label">
+                      <span class="tab-ws">{t.workspaceName}</span>
+                      <span class="tab-sep">›</span>
+                      <span class="tab-name">{t.tabName}</span>
+                    </span>
+                  </Tooltip>
+                  {#if t.archived}<span class="tab-badge">Archived</span>{/if}
+                  {#if affectedTabs.length > 1}
+                    <div class="affected-tab-actions">
+                      {#if !t.archived}
+                        <button type="button" class="tab-act" onclick={() => showTab(t)} disabled={busy}>Show</button>
+                      {/if}
+                      <button type="button" class="tab-act danger" onclick={() => closeTabs([t.tabId])} disabled={busy}>
+                        {t.archived ? 'Delete' : 'Close'}
+                      </button>
+                    </div>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {/if}
           {#if req.missing?.candidates.length}
             <div class="candidates">
               {#each req.missing.candidates as c (c)}
                 <label class="candidate">
-                  <input type="radio" name="candidate" value={c} bind:group={target} />
+                  <input type="radio" name="candidate" value={c} bind:group={target} disabled={busy || !!outcome} />
                   <code>{c}</code>
                 </label>
               {/each}
@@ -160,8 +252,8 @@
 
         <div class="row">
           <span class="label">{repoint ? 'Folder' : 'To'}</span>
-          <input bind:this={input} bind:value={target} spellcheck="false" autocomplete="off" disabled={running || !!outcome} />
-          <Button variant="secondary" onclick={browse} disabled={running || !!outcome}>Browse…</Button>
+          <input bind:this={input} bind:value={target} spellcheck="false" autocomplete="off" disabled={busy || !!outcome} />
+          <Button variant="secondary" onclick={browse} disabled={busy || !!outcome}>Browse…</Button>
         </div>
 
         {#if previewError && !outcome}
@@ -211,10 +303,24 @@
         {#if outcome}
           <Button onclick={close}>Close</Button>
         {:else}
-          <Button variant="secondary" onclick={close} disabled={running}>Cancel</Button>
-          <Button onclick={run} disabled={!preview || running}>
-            {#if running}Working…{:else if repoint}Use this folder{:else}Move{/if}
-          </Button>
+          {#if repoint && affectedTabs.length > 0}
+            <div class="footer-left">
+              {#if affectedTabs.length === 1 && !affectedTabs[0].archived}
+                <Button variant="secondary" onclick={() => showTab(affectedTabs[0])} disabled={busy}>Show tab</Button>
+              {/if}
+              <span class="danger-action">
+                <Button variant="secondary" onclick={() => closeTabs(affectedTabs.map((t) => t.tabId))} disabled={busy}>
+                  {closing ? 'Closing…' : closeAllTabsLabel(affectedTabs)}
+                </Button>
+              </span>
+            </div>
+          {/if}
+          <div class="footer-right">
+            <Button variant="secondary" onclick={close} disabled={busy}>Cancel</Button>
+            <Button onclick={run} disabled={!preview || busy}>
+              {#if running}Working…{:else if repoint}Use this folder{:else}Move{/if}
+            </Button>
+          </div>
         {/if}
       </div>
     </div>
@@ -301,6 +407,94 @@
     background: var(--bg-dark);
     color: var(--fg);
   }
+  .affected-tabs {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 136px;
+    overflow-y: auto;
+    padding: 6px 8px;
+    background: var(--bg-dark);
+    border: 1px solid var(--bg-light);
+    border-radius: 6px;
+  }
+  .affected-tab {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    font-size: 0.846rem;
+    line-height: 1.4;
+  }
+  .affected-tab > :global(.tooltip-wrapper) {
+    min-width: 0;
+  }
+  .affected-tab-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .tab-ws {
+    color: var(--fg-dim);
+    flex-shrink: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .tab-sep {
+    color: var(--fg-dim);
+    opacity: 0.6;
+    flex-shrink: 0;
+  }
+  .tab-name {
+    color: var(--fg);
+    font-weight: 500;
+    flex-shrink: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .tab-badge {
+    flex-shrink: 0;
+    font-size: 0.692rem;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    padding: 1px 5px;
+    border-radius: 3px;
+    background: var(--bg-light);
+    color: var(--fg-dim);
+  }
+  .affected-tab-actions {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .tab-act {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    color: var(--fg-dim);
+    cursor: pointer;
+    font-size: 0.769rem;
+    padding: 2px 7px;
+    transition: background 0.1s, color 0.1s, border-color 0.1s;
+  }
+  .tab-act:hover:not(:disabled) {
+    background: var(--bg-light);
+    color: var(--fg);
+  }
+  .tab-act.danger:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--red, #f7768e) 14%, transparent);
+    border-color: color-mix(in srgb, var(--red, #f7768e) 45%, transparent);
+    color: var(--red, #f7768e);
+  }
+  .tab-act:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
   .candidates {
     display: flex;
     flex-direction: column;
@@ -341,9 +535,27 @@
   }
   .footer {
     display: flex;
+    flex-wrap: wrap;
+    align-items: center;
     justify-content: flex-end;
     gap: 8px;
     padding: 12px 20px;
     border-top: 1px solid var(--bg-light);
+  }
+  .footer-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-right: auto;
+  }
+  .footer-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .danger-action :global(.btn:hover:not(:disabled)) {
+    background: color-mix(in srgb, var(--red, #f7768e) 14%, transparent);
+    border-color: color-mix(in srgb, var(--red, #f7768e) 55%, var(--bg-light));
+    color: var(--red, #f7768e);
   }
 </style>

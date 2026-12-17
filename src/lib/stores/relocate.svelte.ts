@@ -285,6 +285,24 @@ function createRelocateStore() {
       if (request === r && !still.some((m) => m.root === r.old) && !r.ranHere) request = null;
     },
 
+    /** Re-scan after closing affected tab(s) from the dialog: update the open request in place,
+     *  or close it without dismissing if nothing references this folder anymore. */
+    async refreshRequest() {
+      const r = request;
+      if (r?.mode !== 'repoint' || !r.missing) return;
+      let latest: MissingRoot[];
+      try {
+        latest = await commands.findMissingFolders();
+      } catch {
+        return;
+      }
+      missing = latest;
+      if (request !== r) return;
+      const fresh = latest.find((m) => m.root === r.old);
+      if (!fresh) request = null;
+      else r.missing = fresh;
+    },
+
     /** The dialog marks its own request when it runs, so the patch it causes doesn't close it. */
     // In place: a new object would read as a new request and reset the dialog.
     markRan() { if (request) request.ranHere = true; },
