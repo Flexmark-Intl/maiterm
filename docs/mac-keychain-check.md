@@ -30,6 +30,16 @@ tokens in the Data Protection Keychain. Each record has its own device-only
 item in the app's private group. Development profiles still use the login
 Keychain. Windows, Linux and runtime-owned login stores are unchanged.
 
+Since 2026-12-17 those items are readable after the first unlock since
+startup (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`), not only while
+the Mac is unlocked. With "when unlocked", a locked screen failed every read:
+SSH tabs that reconnected came up on the host's own login and every proxied
+MCP server needed a sign-in, while the human worked from the phone. An item
+saved by an earlier build changes class the first time it is used while the
+Mac is unlocked (`credentials/mac.rs`, `readable_while_locked`); the value is
+not read or rewritten for that. The synthetic probe below still checks the old
+class and its locked-read denial.
+
 In **Preferences → MCP servers** or **Preferences → Accounts**, choose **Move**
 beside a saved credential. This is a one-time choice for each old item.
 macOS can request permission for that item. If maiTerm already has access,

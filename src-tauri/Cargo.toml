@@ -110,6 +110,10 @@ junction = "1.2"
 # The default macOS keyring backend only enables the file-based Keychain.
 apple-native-keyring-store = { version = "1", features = ["protected"] }
 security-framework = "3.7"
+# credentials/mac.rs relaxes an existing item's accessibility, which security-framework's
+# update API can't express. Same versions security-framework already pulls in.
+security-framework-sys = "2.17"
+core-foundation = "0.10"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSColor"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKWebView", "objc2-app-kit"] }
 
