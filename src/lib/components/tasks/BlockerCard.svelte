@@ -283,20 +283,30 @@
     if (b) comparing = { askedAt: b.asked_at, at };
   }
 
-  /** A pick in the view is the card's own answer or tick, with their guards. Pick-one answers
-   *  at once (as a click on the list does), so the view closes; pick-several only ticks. */
-  function comparePick(i: number, e: MouseEvent) {
-    if (many) {
-      toggle(e, i);
-      return;
-    }
-    if (secondClick(e)) return;
+  /** The view's Send is the card's own answer, with its guards: the option chosen there (pick-one)
+   *  or the ticks (pick-several), and the note, which is this card's draft. The view closes, so
+   *  the outcome shows on the card. A re-ask closes the view before anything could be sent. */
+  function compareSend(option: number | undefined, e: MouseEvent | KeyboardEvent) {
+    if (e instanceof MouseEvent && secondClick(e)) return;
     if (isFresh()) {
       onnote?.('The agent just changed its question. Read it again before answering.');
       return;
     }
     comparing = null;
-    void answer(i);
+    void answer(option);
+  }
+
+  /** Typing a note, here or in the compare view. */
+  function typed(e: Event & { currentTarget: HTMLInputElement }) {
+    if (!b) return;
+    // Typing into a question that just appeared: it may have replaced the one being
+    // answered, and the field just emptied under the human's hands.
+    if (isFresh()) {
+      e.currentTarget.value = '';
+      onnote?.('The agent just changed its question. Read it again before answering.');
+      return;
+    }
+    setDraft({ askedAt: b.asked_at, text: e.currentTarget.value });
   }
 </script>
 
@@ -348,7 +358,10 @@
           picked={many ? ticked : []}
           readonly={held || sending}
           startAt={comparing?.at ?? null}
-          onpick={comparePick}
+          note={draftText}
+          ontype={typed}
+          ontick={(i, e) => toggle(e, i)}
+          onsend={compareSend}
           onclose={() => (comparing = null)}
         />
       {/key}
@@ -409,16 +422,7 @@
             ? b.options?.length ? 'Or write an answer…' : 'Your answer…'
             : 'Add a comment (optional)…'}
         value={draftText}
-        oninput={(e) => {
-          // Typing into a question that just appeared: it may have replaced the one being
-          // answered, and the field just emptied under the human's hands.
-          if (isFresh()) {
-            e.currentTarget.value = '';
-            onnote?.('The agent just changed its question. Read it again before answering.');
-            return;
-          }
-          setDraft({ askedAt: b.asked_at, text: e.currentTarget.value });
-        }}
+        oninput={typed}
         onkeydown={(e) => {
           if (e.key === 'Enter' && (many || b.kind !== 'decision' || draftText.trim())) answer(undefined);
         }}

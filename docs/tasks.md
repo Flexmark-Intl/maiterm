@@ -476,7 +476,10 @@ takes) gives each option a `file`: an absolute path, on the host for an ssh tab,
 option. `start_at` (seconds, audio/video) says where in that file the moment shared by all
 options starts. maiLink shows the images side by side and plays audio or video on one timeline
 the human switches between. The desktop card does the same (`components/tasks/CompareView.svelte`,
-opened from the card's thumbnails or its Compare button, the player ported from the phone's), reading
+opened from the card's thumbnails or its Compare button, the player ported from the phone's: a framed
+panel over the dimmed window, its tiles sized to the pictures' shape, and the answer made in it — a
+pick-one click only chooses, ticks tick, a note is the card's own draft, and the bar's Send goes
+through the card's answer with its guards), reading
 the copies through the `decision://` scheme (`mailink/decision_serve.rs`), by asset id, only in a
 window showing that open question. A tab kept out of maiLink gets no copies, so its card keeps the
 plain list with each option's file name.
