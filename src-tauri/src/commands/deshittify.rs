@@ -583,17 +583,32 @@ const PROBE_SEP: &str = "__MAITERM_APIKEY_SEP__";
 #[cfg(unix)]
 fn login_shell_api_key_tail() -> Option<String> {
     use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
     let script = format!(
         "echo; echo {PROBE_START}; printenv ANTHROPIC_API_KEY | tail -c 64; echo; echo {PROBE_END}"
     );
-    let mut child = Command::new(&shell)
-        .args(["-l", "-i", "-c", &script])
+    let mut cmd = Command::new(&shell);
+    cmd.args(["-l", "-i", "-c", &script])
         .env("TERM", "dumb")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    // A session of its own, so no controlling terminal. An interactive zsh opens /dev/tty and
+    // makes its own process group that terminal's foreground; killed below before it hands it
+    // back, it leaves the terminal pointing at a dead group. A Dock-launched maiTerm has no
+    // terminal, but a dev build started from one (the stack's tauri:dev tab) does, and that
+    // stale foreground made every later stop of the service refuse ("cannot tell which job
+    // holds the terminal"), since the stop guard matches the recorded job against it.
+    // SAFETY: setsid is async-signal-safe and touches nothing in the parent.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| log::warn!("Deshittify: could not start {shell} to read ANTHROPIC_API_KEY: {e}"))
         .ok()?;
