@@ -30,6 +30,17 @@ export function clearMoveNotice(id: string) {
   announcedMoves.delete(id);
 }
 
+// One notice per account and reason, not per tab: a locked Keychain during a mass SSH
+// reconnect failed every handoff the same way and sent 99 notices (2026-12-17). Re-armed
+// when a handoff for that account succeeds. Each tab still records its own miss in Rust.
+const announcedMisses = new Set<string>();
+const missKey = (who: string | null, detail: string) => `${who ?? ''}\u0000${detail}`;
+
+function clearMisses(who: string | null) {
+  const prefix = `${who ?? ''}\u0000`;
+  for (const key of announcedMisses) if (key.startsWith(prefix)) announcedMisses.delete(key);
+}
+
 /** Say that this host is about to be somebody else. Shared so the wording cannot drift. */
 async function announceMiss(
   tabId: string,
@@ -37,10 +48,17 @@ async function announceMiss(
   where: string | null,
   detail: string,
 ): Promise<void> {
+  const key = missKey(who, detail);
+  if (announcedMisses.has(key)) {
+    logInfo(`accounts: ${where ?? 'a host'} is not running as ${who ?? 'the active account'} (already announced): ${detail}`);
+    return;
+  }
+  announcedMisses.add(key);
   await dispatch(
     'Agent account not applied',
     `${where ?? 'This host'} is not running as ${who ?? 'the active account'}: ${detail}. ` +
-      `The session will use whatever login that host already has.`,
+      `The session will use whatever login that host already has. ` +
+      `Other SSH tabs that miss the account for the same reason are not announced again until it works.`,
     'error',
     { tabId },
   );
@@ -91,6 +109,7 @@ export function beginRemoteAccount(
 
   const prep: Promise<RemoteTokenPrep | null> = prepareRemoteAccountToken(tabId, sshArgs, bindNow)
     .then(async (p) => {
+      if (p.status === 'ready') clearMisses(p.account_label);
       if (p.status === 'move_required' && p.move_id) {
         if (!announcedMoves.has(p.move_id) && canNotifyTab(tabId)) {
           // Claim before awaiting so simultaneous handoffs do not race.

@@ -106,4 +106,27 @@ describe('SSH account recovery on upgrade', () => {
     await remoteAccountExport('next', 'test');
     expect(dispatch).toHaveBeenCalledTimes(2);
   });
+
+  it('a mass reconnect that misses the account the same way is announced once until it works', async () => {
+    const prep = vi.mocked(prepareRemoteAccountToken);
+    const failed = { ...pending('x'), status: 'failed', detail: 'keychain read failed' } as const;
+    prep.mockResolvedValue({ ...failed, host: 'a' });
+    await remoteAccountExport('t1', 'a');
+    prep.mockResolvedValue({ ...failed, host: 'b' });
+    await remoteAccountExport('t2', 'b');
+    await remoteAccountExport('t3', 'b');
+    expect(dispatch).toHaveBeenCalledOnce();
+    // Another reason, or another account, is still news.
+    prep.mockResolvedValue({ ...failed, detail: 'no token minted' });
+    await remoteAccountExport('t4', 'a');
+    prep.mockResolvedValue({ ...failed, account_label: 'Home' });
+    await remoteAccountExport('t5', 'a');
+    expect(dispatch).toHaveBeenCalledTimes(3);
+    // Once a handoff for the account works, the next miss is announced again.
+    prep.mockResolvedValue({ ...failed, status: 'ready', export: 'fragment', handle: 'h' });
+    await remoteAccountExport('t6', 'a');
+    prep.mockResolvedValue(failed);
+    await remoteAccountExport('t7', 'a');
+    expect(dispatch).toHaveBeenCalledTimes(4);
+  });
 });
