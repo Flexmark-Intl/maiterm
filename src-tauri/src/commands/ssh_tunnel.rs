@@ -368,6 +368,7 @@ async fn ssh_capture(prefix: Vec<String>, ssh_args: &str, tail: &[&str], secs: u
     Some((output.status.success(), String::from_utf8_lossy(&output.stdout).into_owned()))
 }
 
+#[cfg(test)]
 fn independent_ssh_args() -> Vec<String> {
     independent_ssh_args_with(10)
 }
