@@ -56,10 +56,12 @@ one() { # exactly one match, or die
 EXE=$(one "$W"/build-windows/*/maiTerm_${V}_x64-setup.exe)
 APPIMAGE=$(one "$W"/build-linux/*/maiTerm_${V}_amd64.AppImage)
 DEB=$(one "$W"/build-linux/*/maiTerm_${V}_amd64.deb)
-[[ -f "$EXE.sig" && -f "$APPIMAGE.sig" ]] || die "a CI updater signature is missing"
+# Each signature is its own artifact (…-windows-updater), so not beside the installer.
+EXE_SIG=$(one "$W"/build-windows/*/maiTerm_${V}_x64-setup.exe.sig)
+APPIMAGE_SIG=$(one "$W"/build-linux/*/maiTerm_${V}_amd64.AppImage.sig)
 
 # --- latest.json, from the signature files -----------------------------------------------------
-python3 - "$V" "$SUMMARY" "$TGZ.sig" "$APPIMAGE.sig" "$EXE.sig" "$W/latest.json" <<'EOF'
+python3 - "$V" "$SUMMARY" "$TGZ.sig" "$APPIMAGE_SIG" "$EXE_SIG" "$W/latest.json" <<'EOF'
 import json, sys, datetime
 v, notes, mac, linux, win, out = sys.argv[1:]
 sig = lambda p: open(p).read().strip()
@@ -86,7 +88,7 @@ cp "$DEB" "$W/fixed/maiTerm-linux-amd64.deb"
 # --- Publish -----------------------------------------------------------------------------------
 printf '%s\n' "$NOTES" > "$W/notes.md"
 gh release create "$TAG" -R "$REPO" --title "$TAG" --notes-file "$W/notes.md" \
-  "$DMG" "$TGZ" "$TGZ.sig" "$EXE" "$EXE.sig" "$APPIMAGE" "$APPIMAGE.sig" "$DEB" \
+  "$DMG" "$TGZ" "$TGZ.sig" "$EXE" "$EXE_SIG" "$APPIMAGE" "$APPIMAGE_SIG" "$DEB" \
   "$W/latest.json" "$W"/fixed/* || die "gh release create failed"
 
 fail=0
