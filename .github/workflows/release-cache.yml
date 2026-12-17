@@ -1,0 +1,68 @@
+name: Release cache
+
+# Warms the Rust dependency cache that build-windows.yml and build-linux.yml read.
+#
+# Those run on a tag, and a run can only read caches saved on its own ref or on main. Each
+# tag saved its own (~700 MB) that no later tag could see, so every release compiled every
+# dependency from scratch: ~20 min on Windows, ~16 on Linux (v3.24.0, "No cache found").
+# This builds the same thing on main (`tauri build --no-bundle`, so the features and flags
+# match) whenever the dependencies change, and weekly so the cache never ages out (GitHub
+# evicts a cache unused for 7 days). The tag builds restore it and save nothing.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src-tauri/Cargo.lock"
+      - ".github/workflows/release-cache.yml"
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: release-cache
+  cancel-in-progress: true
+
+jobs:
+  warm:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          shared-key: release-${{ runner.os }}
+
+      - name: Install Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build (no bundle)
+        run: npx tauri build --no-bundle
