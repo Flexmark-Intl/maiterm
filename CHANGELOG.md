@@ -6,7 +6,7 @@ maiLink can send audio and video to your agents and let you choose between files
 
 ### Signed by Flexmark International
 
-- **maiTerm is now signed and notarized by Flexmark International LLC** instead of ENAGIC USA. macOS ties some permissions to the signing company, so after this update you may need to turn **Full Disk Access** on again for maiTerm (System Settings → Privacy & Security). Updates keep installing as usual.
+- **maiTerm is now signed and notarized by Flexmark International LLC**. macOS ties some permissions to the signing company, so after this update you may need to turn **Full Disk Access** on again for maiTerm (System Settings → Privacy & Security). Updates keep installing as usual.
 
 ### Saved sign-ins (macOS)
 

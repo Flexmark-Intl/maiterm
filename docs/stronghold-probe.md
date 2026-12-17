@@ -13,7 +13,7 @@ The single read comes from this coordination. Stronghold itself does not
 manage the OS keyring or combine simultaneous opens.
 
 Two hardened Developer ID executables used the same test identifier and
-different teams (ENAGIC and Flexmark). They used a unique synthetic service
+different teams. They used a unique synthetic service
 in the login Keychain. No existing maiTerm item was read or migrated.
 
 | macOS scenario | Explicit keyring reads | Observation |
