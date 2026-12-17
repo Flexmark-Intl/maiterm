@@ -10,6 +10,7 @@
   import { relocateStore, liveTabsUnder } from '$lib/stores/relocate.svelte';
   import { clearFallback } from '$lib/stores/relocateFallback';
   import { workspacesStore, navigateToTab } from '$lib/stores/workspaces.svelte';
+  import { terminalsStore } from '$lib/stores/terminals.svelte';
   import { dispatch } from '$lib/stores/notificationDispatch';
   import { closeAllTabsLabel, formatMissingAffected, resolveMissingTabs, type MissingTabInfo } from '$lib/relocate/missingTabs';
   import Button from '$lib/components/ui/Button.svelte';
@@ -115,26 +116,45 @@
     // immediately re-open this prompt over the tab the human just asked to inspect.
     relocateStore.close();
     try {
+      const ws = workspacesStore.workspaces.find((w) => w.id === t.workspaceId);
+      if (ws?.suspended) {
+        await workspacesStore.resumeWorkspace(t.workspaceId);
+      }
       await navigateToTab(t.tabId);
       if (t.paneId) {
-        const ws = workspacesStore.workspaces.find((w) => w.id === t.workspaceId);
-        if (ws && ws.active_pane_id !== t.paneId) {
+        const liveWs = workspacesStore.workspaces.find((w) => w.id === t.workspaceId);
+        if (liveWs && liveWs.active_pane_id !== t.paneId) {
           await workspacesStore.setActivePane(t.workspaceId, t.paneId);
         }
       }
+      // Refocus explicitly: unmounting the modal drops focus to document.body, and an
+      // already-visible tab doesn't transition `visible` false -> true to refocus itself.
+      terminalsStore.focusTerminal(t.tabId);
     } catch (e) {
       logError(`relocate: show tab failed: ${e}`);
     }
   }
 
+  function tabStillExists(id: string): boolean {
+    for (const ws of workspacesStore.workspaces) {
+      for (const pane of ws.panes) {
+        if (pane.tabs.some((t) => t.id === id)) return true;
+      }
+      if ((ws.archived_tabs ?? []).some((t) => t.id === id)) return true;
+    }
+    return false;
+  }
+
   async function closeTabs(tabIds: string[]) {
-    if (busy || tabIds.length === 0) return;
+    const activeReq = req;
+    if (!activeReq || busy || tabIds.length === 0 || terminalsStore.shuttingDown) return;
     closing = true;
     runError = null;
     try {
       // Sequential: each close mutates and persists the window's pane tree, and re-locating
       // per iteration handles pane collapse when an earlier close removes a split's last tab.
       for (const id of tabIds) {
+        if (terminalsStore.shuttingDown || relocateStore.request !== activeReq) break;
         let handled = false;
         for (const ws of workspacesStore.workspaces) {
           for (const pane of ws.panes) {
@@ -151,13 +171,15 @@
             break;
           }
         }
-        clearFallback(id);
+        // Only drop fallback tracking if the tab was actually removed (e.g. a shutdown
+        // refusal leaves the tab live and still needing its wanted folder).
+        if (!tabStillExists(id)) clearFallback(id);
       }
     } catch (e) {
       logError(`relocate: close tab failed: ${e}`);
       runError = String(e);
     } finally {
-      await relocateStore.refreshRequest();
+      if (relocateStore.request === activeReq) await relocateStore.refreshRequest();
       closing = false;
     }
   }
@@ -168,8 +190,20 @@
   }
 
   function onkeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') close();
-    if (e.key === 'Enter' && !outcome && preview && !busy && !(e.target instanceof HTMLButtonElement)) run();
+    if (!req) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      close();
+    } else if (
+      e.key === 'Enter' &&
+      !outcome &&
+      preview &&
+      !busy &&
+      !(e.target instanceof HTMLElement && e.target.closest('button'))
+    ) {
+      e.preventDefault();
+      run();
+    }
   }
 
   const working = $derived(restarts.filter((r) => r.working));
@@ -188,16 +222,16 @@
   });
 </script>
 
+<svelte:window {onkeydown} />
+
 {#if req}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
     class="backdrop"
     onclick={(e) => { if (e.target === e.currentTarget) close(); }}
-    {onkeydown}
-    role="dialog"
-    aria-modal="true"
-    tabindex="-1"
+    role="presentation"
   >
-    <div class="modal">
+    <div class="modal" role="dialog" aria-modal="true" aria-label={repoint ? 'Locate moved project' : 'Move project'}>
       <div class="header">
         <h2>{repoint ? 'Locate moved project' : 'Move project'}</h2>
         <IconButton tooltip="Close" style="font-size: 1.538rem;padding:4px 8px;width:auto;height:auto" onclick={close}>&times;</IconButton>
