@@ -1376,6 +1376,11 @@ export async function setTabMuted(workspaceId: string, paneId: string, tabId: st
   return invoke('set_tab_muted', { workspaceId, paneId, tabId, muted });
 }
 
+/** Whether a tab in any window is muted, itself or by its workspace (docs/mute.md). */
+export async function isTabMuted(tabId: string): Promise<boolean> {
+  return invoke('is_tab_muted', { tabId });
+}
+
 /** Auto-continue switch + stop line for one tab, written together (docs/tasks-run-order.md §6.3). */
 export async function setTabAutoContinue(tabId: string, autoContinue: boolean, stopAfter: string | null): Promise<void> {
   return invoke('set_tab_auto_continue', { tabId, autoContinue, stopAfter });

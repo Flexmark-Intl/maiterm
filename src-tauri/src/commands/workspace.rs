@@ -1360,6 +1360,13 @@ pub fn set_tab_overlord_exempt(
     save_state(&data_clone)
 }
 
+/// Whether a tab in ANY window is muted, itself or by its workspace (docs/mute.md). For a window
+/// announcing something on behalf of a tab it doesn't hold: its own store sees only its own tabs.
+#[tauri::command]
+pub fn is_tab_muted(state: State<'_, Arc<AppState>>, tab_id: String) -> bool {
+    state.app_data.read().tab_muted(&tab_id)
+}
+
 /// Mute one tab, or unmute it (docs/mute.md): nothing from it notifies the human, the phone's
 /// push included (`AppData::tab_muted`).
 #[tauri::command]

@@ -140,7 +140,7 @@ async function file(
 ): Promise<ToolResult> {
   try {
     const r = await commands.fileAgentRequest(tabId, kind, args, summary, effects, reason?.trim() || null);
-    announce(r);
+    void announce(r);
     return AWAITING(r);
   } catch (e) {
     return { error: String(e) };
@@ -149,10 +149,16 @@ async function file(
 
 /** One request notice per request, in the window that filed it; clicking opens the asking tab's
  *  corner card on it. Dynamic: waiting.svelte imports this store. */
-function announce(r: AgentRequest) {
+async function announce(r: AgentRequest) {
   // A notice whose tab isn't in this window is dropped (notificationDispatch), so it names the
-  // tab the card is on here, or none.
+  // tab the card is on here, or none. Then dispatch checks THAT tab's mute, not the asker's, and
+  // this window's store can't see the asker's: Rust can (docs/mute.md, requests included — the
+  // phone's push already reads the asker's).
   const on = requestShownOn(r);
+  if (on !== r.tab_id && (await commands.isTabMuted(r.tab_id).catch(() => false))) {
+    logInfo(`Notification (muted asker ${r.tab_id} in another window): ${r.summary}`);
+    return;
+  }
   void notify('An agent asks for your approval', r.summary, 'info', on ? { tabId: on } : undefined, {
     key: `agent-request:${r.id}`,
     action: on ? () => void import('$lib/stores/waiting.svelte').then(({ waitingStore }) => waitingStore.openOnTab(on, r.id)) : undefined,
@@ -989,7 +995,7 @@ function createAgentRequestsStore() {
       /* the last list stands; the sweep reads again */
     }
     const me = getCurrentWindow().label;
-    for (const r of unannouncedHiveCards(requests.filter((x) => x.window_label === me), announced)) announce(r);
+    for (const r of unannouncedHiveCards(requests.filter((x) => x.window_label === me), announced)) void announce(r);
   }
 
   return {
