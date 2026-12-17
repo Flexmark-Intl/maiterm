@@ -18,7 +18,7 @@
   import { agentStateStore } from '$lib/stores/agentState.svelte';
   import { BLOCKER_LABEL, effectiveStatus, explainBlocked, hasUnmetDeps, isDropped, isInFlight, isParked, laneName, resolveBlockers, type ParkedLookup } from '$lib/tasks/model';
   import { needsCheck, settleHumanStatus } from '$lib/tasks/reviewer';
-  import { looksGood as checkLooksGood, sendBack as checkSendBack } from '$lib/stores/taskCheck';
+  import { looksGood as checkLooksGood, looksGoodMany as checkLooksGoodMany, sendBack as checkSendBack } from '$lib/stores/taskCheck';
   import { isRunnable, moveTasks, runOrder, skipReason, streamOrder } from '$lib/tasks/runOrder';
   import { isStripHidden } from '$lib/workspace/hiddenTabs';
   import { fmtAge } from '$lib/overlord/format';
@@ -385,7 +385,22 @@
   let changesText = $state('');
 
   function looksGood(t: Task) {
+    if (changesFor === t.id) {
+      changesFor = null;
+      changesText = '';
+    }
     const r = checkLooksGood(t.id);
+    if (!r.ok) say(r.error);
+  }
+
+  function markAllGood() {
+    const ids = toCheck.map((t) => t.id);
+    if (ids.length === 0) return;
+    if (changesFor && ids.includes(changesFor)) {
+      changesFor = null;
+      changesText = '';
+    }
+    const r = checkLooksGoodMany(ids);
     if (!r.ok) say(r.error);
   }
 
@@ -1431,6 +1446,7 @@
         <h4 class="group">
           <span class="group-name">For you to check</span>
           <span class="group-count">{toCheck.length}</span>
+          <button type="button" class="check-all-btn" onclick={markAllGood}>Mark all good</button>
         </h4>
         <ul class="task-list">
           {#each toCheck as t (t.id)}
@@ -1749,6 +1765,28 @@
     margin-top: 8px;
     padding-top: 2px;
   }
+
+  .to-check .group {
+    align-items: center;
+  }
+
+  .check-all-btn {
+    --kind: var(--green, #9ece6a);
+    background: color-mix(in srgb, var(--kind) 18%, transparent);
+    border: 1px solid color-mix(in srgb, var(--kind) 45%, transparent);
+    border-radius: 3px;
+    color: var(--fg);
+    cursor: pointer;
+    flex: none;
+    font: inherit;
+    font-size: 10px;
+    font-weight: 500;
+    letter-spacing: 0;
+    padding: 1px 7px;
+    text-transform: none;
+  }
+  .check-all-btn:hover { background: color-mix(in srgb, var(--kind) 30%, transparent); }
+  .check-all-btn:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
 
   .active-spinner {
     animation: active-spin 1.1s linear infinite;

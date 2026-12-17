@@ -37,6 +37,44 @@ export function looksGood(id: string): CheckResult {
   return { ok: true, title: hit.task.title };
 }
 
+/** Mark several awaiting-check rows good in one commit per workspace. Nothing is typed anywhere. */
+export function looksGoodMany(
+  ids: readonly string[],
+): { ok: true; count: number } | { ok: false; error: string } {
+  const byWorkspace = new Map<string, Set<string>>();
+  for (const id of ids) {
+    const hit = tasksStore.findAnywhere(id);
+    if (!hit || !needsCheck(hit.task)) continue;
+    let set = byWorkspace.get(hit.workspaceId);
+    if (!set) {
+      set = new Set();
+      byWorkspace.set(hit.workspaceId, set);
+    }
+    set.add(id);
+  }
+  if (byWorkspace.size === 0) {
+    return { ok: false, error: 'Those tasks are no longer waiting for your check.' };
+  }
+  const now = new Date().toISOString();
+  let count = 0;
+  for (const [workspaceId, idSet] of byWorkspace) {
+    tasksStore.mutate(workspaceId, (list) => {
+      let changed = false;
+      const next = list.map((t) => {
+        if (!idSet.has(t.id) || !needsCheck(t)) return t;
+        changed = true;
+        count++;
+        return { ...t, awaiting_check: false, updated_at: now };
+      });
+      return changed ? next : null;
+    });
+  }
+  if (count === 0) {
+    return { ok: false, error: 'Those tasks are no longer waiting for your check.' };
+  }
+  return { ok: true, count };
+}
+
 /** Needs changes: the row goes back to To-do with the human's words as a note, first in its
  *  tab's run order (first among the loose tasks for one in no workstream: those run last).
  *  With auto-continue on, the queue hands it over (at once when the agent is idle); otherwise
