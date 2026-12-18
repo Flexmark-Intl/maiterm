@@ -20,6 +20,7 @@ import { setVariable } from '$lib/stores/triggers.svelte';
 import { agentStateStore } from '$lib/stores/agentState.svelte';
 import * as remoteAccount from '$lib/utils/remoteAccountToken';
 import { countedListen as listen } from '$lib/utils/listenCounter';
+import { AGENT_UPLOAD_DIR } from '$lib/utils/scpUpload';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 
 /**
@@ -765,6 +766,19 @@ function buildSetupScript(
     ' s["allowedHttpHookUrls"]=a\n' +
     'else:\n' +
     ' s.pop("allowedHttpHookUrls",None)\n' +
+    // The folder maiTerm uploads files and screenshots into is a working directory for every
+    // Claude here. Without it, a host whose settings say blockReadsOutsideWorkingDirectories
+    // (Claude writes that when someone answers "block" to auto mode's one-time question) refuses
+    // to read anything the human sends, and nothing said in chat lifts it. Measured on Claude
+    // 2.1.353: the block honours additionalDirectories in THIS file and --add-dir at launch, but
+    // not a Read() allow rule, not /add-dir mid-session, and not a project's local settings.
+    // A folder that does not exist yet is harmless. Added only: never removed, never reordered.
+    'pm=s.get("permissions")\n' +
+    'if pm is None:pm=s["permissions"]={}\n' +
+    'if isinstance(pm,dict):\n' +
+    ' ad=pm.get("additionalDirectories")\n' +
+    ' if ad is None:ad=pm["additionalDirectories"]=[]\n' +
+    ' if isinstance(ad,list) and "' + AGENT_UPLOAD_DIR + '" not in ad:ad.append("' + AGENT_UPLOAD_DIR + '")\n' +
     'open(p,"w").write(json.dumps(s,indent=2))';
 
   // Build script with newline separators (semicolons after `do`/`then`/`else` are syntax errors).
