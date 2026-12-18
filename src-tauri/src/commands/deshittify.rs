@@ -25,12 +25,16 @@ const ENV_RULES: &[(&str, &[(&str, &str)])] = &[
         RULE_ARTIFACT_COMMENTS,
         &[("CLAUDE_CODE_ARTIFACT_COMMENTS", "0"), ("CLAUDE_CODE_ARTIFACT_COMMENTS_AUTOREACT", "0")],
     ),
+    (RULE_CLAUDEAI_MCP, &[("ENABLE_CLAUDEAI_MCP_SERVERS", "false")]),
 ];
 
 /// Rule id for switching off artifact comment watchers: comments viewers leave on
 /// a published claude.ai artifact otherwise arrive in the session as turns — text
 /// from outside typed into the agent — and auto-react starts it working on them.
 const RULE_ARTIFACT_COMMENTS: &str = "cc_disable_artifact_comments";
+/// Rule id for switching off cloud MCP connectors synced from claude.ai (Gmail,
+/// Google Calendar, Google Drive, etc.) that Claude Code loads by default.
+const RULE_CLAUDEAI_MCP: &str = "cc_disable_claudeai_mcp";
 
 /// Rule id for `includeCoAuthoredBy: false` in `~/.claude/settings.json`.
 const RULE_CO_AUTHORED: &str = "cc_include_co_authored_by";
@@ -290,9 +294,14 @@ fn env_var_bool(settings: &serde_json::Value, key: &str) -> Option<bool> {
     }
 }
 
-/// True when `env[key]` already means `want` ("1" or "0") to Claude Code.
+/// Whether a rule's declared `ENV_RULES` target value means enabled ("1"/"true") vs disabled ("0"/"false").
+fn env_want_truthy(want: &str) -> bool {
+    matches!(want, "1" | "true")
+}
+
+/// True when `env[key]` already means `want` ("1"/"true" or "0"/"false") to Claude Code.
 fn env_var_applied(settings: &serde_json::Value, key: &str, want: &str) -> bool {
-    env_var_bool(settings, key) == Some(want == "1")
+    env_var_bool(settings, key) == Some(env_want_truthy(want))
 }
 
 fn env_rule_applied(settings: &serde_json::Value, vars: &[(&str, &str)]) -> bool {
@@ -347,7 +356,7 @@ fn set_co_authored(enabled: bool) -> Result<(), String> {
 /// Code can't read as on or off means its default, so it is no choice.
 fn env_rule_chosen_otherwise(settings: &serde_json::Value, vars: &[(&str, &str)]) -> bool {
     vars.iter()
-        .any(|(k, v)| env_var_bool(settings, k).is_some_and(|b| b != (*v == "1")))
+        .any(|(k, v)| env_var_bool(settings, k).is_some_and(|b| b != env_want_truthy(v)))
 }
 
 /// A default-on rule the user already chose against before maiTerm seeded it.
@@ -2371,6 +2380,35 @@ mod tests {
         // The "1" rules are unchanged.
         assert!(env_var_applied(&s(serde_json::json!({"DISABLE_TELEMETRY": 1})), "DISABLE_TELEMETRY", "1"));
         assert!(!env_var_applied(&s(serde_json::json!({"DISABLE_TELEMETRY": "0"})), "DISABLE_TELEMETRY", "1"));
+    }
+
+    #[test]
+    fn claudeai_mcp_rule_is_opt_in_and_matches_falsy_env_values() {
+        assert!(!DEFAULT_ON_RULES.contains(&RULE_CLAUDEAI_MCP));
+        let vars = ENV_RULES.iter().find(|(id, _)| *id == RULE_CLAUDEAI_MCP).unwrap().1;
+        assert_eq!(vars, &[("ENABLE_CLAUDEAI_MCP_SERVERS", "false")]);
+        let s = |env: serde_json::Value| serde_json::json!({ "env": env });
+        assert!(env_rule_applied(&s(serde_json::json!({"ENABLE_CLAUDEAI_MCP_SERVERS": "false"})), vars));
+        assert!(env_rule_applied(&s(serde_json::json!({"ENABLE_CLAUDEAI_MCP_SERVERS": "0"})), vars));
+        assert!(env_rule_applied(&s(serde_json::json!({"ENABLE_CLAUDEAI_MCP_SERVERS": false})), vars));
+        assert!(!env_rule_applied(&s(serde_json::json!({"ENABLE_CLAUDEAI_MCP_SERVERS": "true"})), vars));
+        assert!(!env_rule_applied(&s(serde_json::json!({"ENABLE_CLAUDEAI_MCP_SERVERS": "1"})), vars));
+        assert!(!env_rule_applied(&serde_json::json!({}), vars));
+
+        // Remote script round-trip: sets "false" when applied, removes when switched off.
+        let home = scratch("remote-claudeai-mcp");
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        let settings = home.join(".claude/settings.json");
+        let on = run_remote_script(&render_remote_setup_script_from(&status_with(true), true), &home);
+        assert!(on.status.success(), "stderr: {}", String::from_utf8_lossy(&on.stderr));
+        let after_on: serde_json::Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(after_on["env"]["ENABLE_CLAUDEAI_MCP_SERVERS"], "false");
+
+        let off = run_remote_script(&render_remote_setup_script_from(&status_with(false), true), &home);
+        assert!(off.status.success(), "stderr: {}", String::from_utf8_lossy(&off.stderr));
+        let after_off: serde_json::Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        assert!(after_off.get("env").and_then(|e| e.get("ENABLE_CLAUDEAI_MCP_SERVERS")).is_none());
+        let _ = fs::remove_dir_all(&home);
     }
 
     fn status_with(all_on: bool) -> DeshittifyStatus {
