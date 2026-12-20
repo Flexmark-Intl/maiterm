@@ -16,7 +16,7 @@ const COLORS = ['blue', 'purple', 'cyan', 'green', 'orange', 'pink', 'yellow', '
 /** How groups were titled before 0.2.5: still ours, and still swept. */
 const LEGACY_PREFIX = 'maiTerm · ';
 /** chrome.storage.local key: the titles of groups we made. The title no longer says a group is
- *  ours, and session storage (the links) is cleared while Chrome keeps the groups (§1.8). */
+ *  ours, and a link can end while Chrome keeps its group (§1.8). */
 const TITLES = 'groupTitles';
 const NONE = -1; // chrome.tabGroups.TAB_GROUP_ID_NONE
 
@@ -27,7 +27,7 @@ function colorFor(maitermTabId) {
   return COLORS[h % COLORS.length];
 }
 
-function titleFor(link) {
+export function titleFor(link) {
   if (link.scope === 'workspace') return `Workspace · ${link.maitermTabName}`;
   if (link.scope === 'window') return `Window · ${link.maitermTabName}`;
   const tab = link.maitermTabName || 'agent';
@@ -180,15 +180,18 @@ export async function releaseIfOurs(tab, links) {
   }
 }
 
-/** Groups no link owns: the extension's storage was cleared (reloaded, updated, the browser
- *  restarted) while Chrome kept the groups. Their places are lost; they are at least ungrouped. */
-export async function sweepOrphans(links) {
+/** Groups no link owns: a link ended while Chrome kept its group (the browser closed with the
+ *  worker asleep, an older extension's links were cleared). Their places are lost; they are at least
+ *  ungrouped. `waiting`: links waiting for their tab after a restart, whose groups are left alone,
+ *  since the group's title is how a restored tab is told apart from another at the same address. */
+export async function sweepOrphans(links, waiting = []) {
   try {
     const owned = ourGroups(links);
+    const spared = new Set(waiting.map(titleFor));
     // By title, not id: a browser restart gives the groups it restores new ids.
     const ours = new Set(await recordedTitles());
     for (const g of await chrome.tabGroups.query({})) {
-      if (owned.has(g.id) || !(ours.has(g.title) || g.title?.startsWith(LEGACY_PREFIX))) continue;
+      if (owned.has(g.id) || spared.has(g.title) || !(ours.has(g.title) || g.title?.startsWith(LEGACY_PREFIX))) continue;
       const tabs = await chrome.tabs.query({ groupId: g.id });
       if (tabs.length) await chrome.tabs.ungroup(tabs.map((t) => t.id));
     }

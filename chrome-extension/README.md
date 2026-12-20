@@ -17,8 +17,8 @@ Plain Manifest V3 JavaScript, no build step:
    run on this machine.
 2. `chrome://extensions` → Developer mode → Load unpacked → this folder. The `key` in
    `manifest.json` pins the id to `mdaccealpnngffgibmnijfgakddfgjpa`, the one maiTerm allows.
-3. After editing, click the reload icon on the extension's card. Reloading clears its links
-   (`chrome.storage.session`), so link the tab again.
+3. After editing, click the reload icon on the extension's card. Links are kept: they live in
+   `chrome.storage.local`, and a reload keeps Chrome's tab ids.
 
 Test without touching your own browser: Chrome for Testing (Playwright's) still honours
 `--load-extension`. Give it its own `--user-data-dir` and copy the host manifest into

@@ -4,7 +4,7 @@
 // handles are local to one agent (b1…), shared handles are unique within maiTerm (s1…).
 
 import { runAction, detach, forget, release } from './driver.js';
-import { mark, unmark, retitle, releaseIfOurs, sweepOrphans } from './marker.js';
+import { mark, unmark, retitle, releaseIfOurs, sweepOrphans, titleFor } from './marker.js';
 
 const PROTOCOL = 1;
 const VERSION = chrome.runtime.getManifest().version;
@@ -18,29 +18,41 @@ const PING_MS = 20000;
  */
 const conns = new Map(HOSTS.map((h) => [h, { status: 'disconnected', pending: new Map(), nextId: 1 }]));
 
-// ── links (chrome.storage.session: survives a service-worker restart, not the browser) ─────
+// ── links (chrome.storage.local: kept through a browser restart and an extension update) ────
+// A Chrome tab id lasts only as long as the browser does. When the browser restarts, a link whose
+// tab is gone WAITS (`pendingLinks`) for the tab Chrome restores at the same address, and comes back
+// under the restored tab's id with the same handle (`adoptRestored`). An extension update keeps the
+// tab ids, so those links stay as they are.
 
 /** @returns {Promise<Array<{host, scope?, targetId?, maitermTabId?, maitermTabName, maitermWorkspaceName?, chromeTabId, handle, openedBy, title, url, purpose?, placement?}>>} */
 async function getLinks() {
-  const { links } = await chrome.storage.session.get('links');
+  const { links } = await chrome.storage.local.get('links');
   return links ?? [];
 }
+
+/** Handle floors kept for this many agents, newest first: an agent tab id is never reused. */
+const FLOORS_KEEP = 200;
 
 async function setLinks(links) {
   // Private handle floors per agent and one shared floor per maiTerm, sent on `hello` so a restarted maiTerm
   // never gives a closed tab's handle to a new page.
-  const { handleFloors = {} } = await chrome.storage.session.get('handleFloors');
+  const { handleFloors = {} } = await chrome.storage.local.get('handleFloors');
   for (const l of links) {
     const n = Number(/^[bs](\d+)$/.exec(l.handle ?? '')?.[1] ?? 0);
     const key = `${l.host} ${l.maitermTabId ?? '@shared'}`;
-    if (n > (handleFloors[key] ?? 0)) handleFloors[key] = n;
+    if (n > (handleFloors[key] ?? 0)) {
+      delete handleFloors[key];
+      handleFloors[key] = n;
+    }
   }
-  await chrome.storage.session.set({ links, handleFloors });
+  const keys = Object.keys(handleFloors);
+  for (const k of keys.slice(0, Math.max(0, keys.length - FLOORS_KEEP))) delete handleFloors[k];
+  await chrome.storage.local.set({ links, handleFloors });
   await paintBadges(links);
 }
 
 async function handleFloorsFor(host) {
-  const { handleFloors = {} } = await chrome.storage.session.get('handleFloors');
+  const { handleFloors = {} } = await chrome.storage.local.get('handleFloors');
   const out = {};
   for (const [key, n] of Object.entries(handleFloors)) {
     const [h, id] = key.split(' ');
@@ -140,6 +152,141 @@ async function filterLiveLinks(links) {
 
 async function pruneDeadLinks() {
   await mutateLinks((links) => filterLiveLinks(links));
+}
+
+// ── after a browser restart ─────────────────────────────────────────────────
+
+/** How long a link waits for its tab after a restart. Chrome restores tabs before this worker
+ *  starts, so most match at once; the wait covers "Restore pages?" after a crash. */
+const PENDING_MS = 10 * 60 * 1000;
+
+/** @returns {Promise<Array<link & {pendingSince: number}>>} links waiting for their restored tab */
+async function getPending() {
+  const { pendingLinks } = await chrome.storage.local.get('pendingLinks');
+  return pendingLinks ?? [];
+}
+
+/** A waiting link's name in the popup: the host and the tab id it had before the restart. */
+const pendingKey = (p) => `${p.host} ${p.chromeTabId}`;
+
+/** A restored tab that hasn't loaded yet still reports its address. */
+const tabUrl = (t) => t.url || t.pendingUrl || '';
+
+/** Only a page's own address identifies it; a new tab or a blank page could be anything. */
+const matchable = (url) => /^(https?|file):/i.test(url ?? '');
+
+/** Is session storage empty? Chrome empties it when the browser starts and when the extension is
+ *  updated or reloaded, and never during a session. */
+async function freshSession() {
+  const { alive } = await chrome.storage.session.get('alive');
+  if (alive) return false;
+  await chrome.storage.session.set({ alive: true });
+  return true;
+}
+
+/**
+ * Must run inside `mutateLinks`. At a fresh session (`fresh`), a link whose tab id is still open at
+ * the same address stays (an extension update keeps tab ids) and the rest wait for their tab. Then
+ * each waiting link takes a restored tab at exactly its address when that tab is the only candidate
+ * for it and for no other waiting link (tabs at the same address are told apart by the group title
+ * the link's tab had: "workspace/agent tab"). Anything else waits for the human (the popup), and
+ * gives up after PENDING_MS. Never matches a link that wasn't waiting, so a tab the human closed
+ * during a session never comes back.
+ * @returns {Promise<{links, changed: boolean, matched: Array, expired: number}>}
+ */
+async function adoptRestored(links, { fresh = false, only } = {}) {
+  let pending = await getPending();
+  if (!fresh && !pending.length) return { links, changed: false, matched: [], expired: 0 };
+  let tabs;
+  try {
+    tabs = await chrome.tabs.query({});
+  } catch {
+    return { links, changed: false, matched: [], expired: 0 };
+  }
+  const now = Date.now();
+  let changed = false;
+  if (fresh) {
+    const byId = new Map(tabs.map((t) => [t.id, t]));
+    const kept = [];
+    const waiting = [];
+    for (const l of links) {
+      const t = byId.get(l.chromeTabId);
+      if (t && tabUrl(t) === l.url) kept.push(l);
+      else waiting.push({ ...l, pendingSince: now });
+    }
+    // Still waiting from the session before: they get a new wait in this one.
+    pending = [...pending.map((p) => ({ ...p, pendingSince: now })), ...waiting].filter((p) => matchable(p.url));
+    changed = kept.length !== links.length;
+    links = kept;
+  }
+  const before = pending.length;
+  pending = pending.filter((p) => now - p.pendingSince < PENDING_MS);
+  const expired = before - pending.length;
+
+  const titles = new Map((await chrome.tabGroups.query({}).catch(() => [])).map((g) => [g.id, g.title]));
+  const taken = new Set(links.map((l) => l.chromeTabId));
+  const matched = [];
+  const adopt = async (p, t) => {
+    const { pendingSince: _, ...entry } = { ...p, chromeTabId: t.id, title: t.title || p.title, url: tabUrl(t) };
+    // Back in the group Chrome restored for it: where it was before is gone with the old ids, so
+    // the link's end only ungroups it. Not in it: grouped as a new link would be.
+    entry.placement = t.groupId >= 0 && titles.get(t.groupId) === titleFor(p)
+      ? { windowId: t.windowId, groupId: t.groupId, joined: true }
+      : await mark(entry, links);
+    links = [...links, entry];
+    taken.add(t.id);
+    pending = pending.filter((q) => q !== p);
+    matched.push(entry);
+  };
+  if (only) {
+    // The human chose this tab for this link (the popup).
+    const p = pending.find((q) => pendingKey(q) === only.key);
+    const t = tabs.find((x) => x.id === only.chromeTabId);
+    if (!p) throw new Error('That link is no longer waiting for its tab.');
+    if (!t || taken.has(t.id)) throw new Error('This tab is already linked.');
+    await adopt(p, t);
+  } else {
+    for (let again = true; again; ) {
+      again = false;
+      const candidates = new Map(pending.map((p) => {
+        let c = tabs.filter((t) => !taken.has(t.id) && tabUrl(t) === p.url);
+        if (c.length > 1) c = c.filter((t) => titles.get(t.groupId) === titleFor(p));
+        return [p, c];
+      }));
+      for (const [p, c] of candidates) {
+        if (c.length !== 1 || [...candidates].some(([q, d]) => q !== p && d.includes(c[0]))) continue;
+        await adopt(p, c[0]);
+        again = true;
+        break;
+      }
+    }
+  }
+  if (fresh || expired || matched.length) await chrome.storage.local.set({ pendingLinks: pending });
+  if (expired) await sweepOrphans(links, pending);
+  return { links, changed: changed || matched.length > 0, matched, expired };
+}
+
+/** Links that came back after the session's `hello` went out reach maiTerm by connecting again:
+ *  `hello` gives a link back its handle without telling its agent it is new. */
+function reannounce(matched) {
+  for (const host of new Set(matched.map((l) => l.host))) {
+    const c = conns.get(host);
+    // No socket yet: the connection on its way reads the links after this write.
+    if (!c?.ws) continue;
+    dropSocket(host, c.ws);
+    connect(host).catch(() => {});
+  }
+}
+
+/** Look for waiting links' tabs again (a tab was created or changed address). */
+async function retryPending(opts = {}) {
+  let matched = [];
+  await mutateLinks(async (links) => {
+    const r = await adoptRestored(links, opts);
+    matched = r.matched;
+    return r.changed ? r.links : null;
+  });
+  reannounce(matched);
 }
 
 // ── connections ─────────────────────────────────────────────────────────────
@@ -488,12 +635,12 @@ async function onFrame(host, raw) {
         return links;
       }
       // Its handle floor moves with it (inside the queue: setLinks writes the same key).
-      const { handleFloors = {} } = await chrome.storage.session.get('handleFloors');
+      const { handleFloors = {} } = await chrome.storage.local.get('handleFloors');
       const from = `${host} ${l.maitermTabId}`;
       const to = `${host} ${maitermTabId}`;
       if (handleFloors[from] != null) {
         handleFloors[to] = Math.max(handleFloors[from], handleFloors[to] ?? 0);
-        await chrome.storage.session.set({ handleFloors });
+        await chrome.storage.local.set({ handleFloors });
       }
       l.maitermTabId = maitermTabId;
       if (maitermTabName) l.maitermTabName = maitermTabName;
@@ -530,19 +677,24 @@ chrome.alarms.create('reconnect', { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((a) => {
   if (a.name === 'reconnect') {
     pruneDeadLinks().catch(() => {});
+    retryPending().catch(() => {});
     ensureConnected();
   }
 });
 chrome.runtime.onStartup.addListener(ensureConnected);
 chrome.runtime.onInstalled.addListener(ensureConnected);
 ensureConnected();
-// Prune dead Chrome tabs and sweep groups our links no longer own (§1.8). In the queue, so a
-// link being made right now isn't swept before its placement is stored.
+// Take back links whose tabs Chrome restored, prune dead Chrome tabs, and sweep groups our links
+// no longer own (§1.8). In the queue, and queued before `connect` prunes, so the first `hello`
+// carries the links that came back; and a link being made right now isn't swept before its
+// placement is stored.
 mutateLinks(async (links) => {
-  const next = await filterLiveLinks(links);
-  await sweepOrphans(next ?? links);
-  return next;
-});
+  const adopted = await adoptRestored(links, { fresh: await freshSession() });
+  const next = await filterLiveLinks(adopted.links);
+  const now = next ?? adopted.links;
+  await sweepOrphans(now, await getPending());
+  return adopted.changed || next ? now : null;
+}).catch(() => {});
 
 // ── linking (only from the popup: the human's click) ────────────────────────
 
@@ -688,7 +840,11 @@ function guardGroup(tabId) {
   // read the list just before that and release a tab that is joining.
   setTimeout(() => {
     mutateLinks(async (links) => {
-      if (!links.some((l) => l.chromeTabId === tabId)) await releaseIfOurs({ id: tabId }, links);
+      if (links.some((l) => l.chromeTabId === tabId)) return null;
+      // A restored tab whose link is still waiting for it: its group is how it is recognised.
+      const t = await chrome.tabs.get(tabId).catch(() => null);
+      if (t && (await getPending()).some((p) => p.url === tabUrl(t))) return null;
+      await releaseIfOurs({ id: tabId }, links);
       return null;
     }).catch(() => {});
   }, 600);
@@ -699,6 +855,15 @@ chrome.tabs.onUpdated.addListener((tabId, change) => {
 // A tab Chrome CREATES inside a group never reports a change to it.
 chrome.tabs.onCreated.addListener((tab) => {
   if (tab.groupId >= 0) guardGroup(tab.id);
+});
+
+// A tab restored after the worker started (Chrome's "Restore pages?" after a crash, a window
+// reopened from History) may be one a link is waiting for.
+chrome.tabs.onCreated.addListener(async () => {
+  if ((await getPending()).length) retryPending().catch(() => {});
+});
+chrome.tabs.onUpdated.addListener(async (_tabId, change) => {
+  if (('url' in change || 'groupId' in change) && (await getPending()).length) retryPending().catch(() => {});
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -784,7 +949,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           const c = conns.get(h);
           return { host: h, status: c.status, instance: c.instance, error: c.error };
         });
-        return { instances, links: await readLinksQueued() };
+        const links = await readLinksQueued();
+        return { instances, links, pending: (await getPending()).map((p) => ({ ...p, key: pendingKey(p) })) };
       }
       case 'listTabs': {
         const out = [];
@@ -808,6 +974,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return { ok: true };
       case 'setPurpose':
         await setPurpose(msg.chromeTabId, msg.purpose);
+        return { ok: true };
+      case 'linkBack':
+        // A link waiting since a restart, onto the tab the human says is its own.
+        await retryPending({ only: { key: msg.key, chromeTabId: msg.chromeTabId } });
+        return { ok: true };
+      case 'forgetPending':
+        await mutateLinks(async (links) => {
+          const pending = await getPending();
+          const left = pending.filter((p) => pendingKey(p) !== msg.key);
+          await chrome.storage.local.set({ pendingLinks: left });
+          await sweepOrphans(links, left);
+          return null;
+        });
         return { ok: true };
       default:
         return { error: 'unknown message' };

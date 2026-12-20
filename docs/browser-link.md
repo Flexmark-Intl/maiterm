@@ -69,10 +69,28 @@ is versioned on its own (`chrome-extension/manifest.json`, tags `ext-v*`).
    would overrule them). Closing a Chrome tab unlinks it. The extension stays attached for the
    life of a link, by decision (2026-10-22): idle-detach would hide the bar but lose the console
    and network record of a bug the human reproduces themselves.
-5. **Links are in memory.** Chrome tab ids do not survive a browser restart, so nothing is
-   persisted on a `Tab`. The extension keeps its links in `chrome.storage.session` (lives as long
-   as the browser) and re-announces them on every (re)connect; maiTerm accepts a re-announced
-   link only for a maiTerm destination that still exists. A maiTerm tab RELOAD carries its link to the new
+5. **Links are in memory in maiTerm; the extension keeps them.** Nothing is persisted on a `Tab`.
+   The extension keeps its links in `chrome.storage.local` and re-announces them on every
+   (re)connect; maiTerm accepts a re-announced link only for a maiTerm destination that still
+   exists, and `hello` gives it back its handle without telling the agent it is new.
+   **A browser restart** gives every tab a new id and fires no `tabs.onRemoved` (measured in
+   Chrome for Testing: `Browser.close` and a kill alike), so at a FRESH session (an empty
+   `chrome.storage.session`, the `alive` marker missing: Chrome empties it at browser start and at
+   an extension update or reload, never otherwise) a link whose tab id is still open at the same
+   address stays (an update keeps tab ids) and the rest WAIT (`pendingLinks`, apart from `links`,
+   so no prune, `hello` or `tabs.onRemoved` can touch a stale id that a new tab now has). A waiting
+   link takes a restored tab at EXACTLY its address when that tab is its only candidate and no
+   other waiting link's; tabs at one address are told apart by the restored group title
+   ("workspace/agent tab"), and a still-ambiguous one waits for the human (the popup offers "Link
+   this tab back" on a tab at that address, and Forget). Restored tabs exist with their address
+   before the worker starts; `tabs.onCreated`/address changes retry for tabs restored later ("Restore
+   pages?" after a crash). A link gives up 10 minutes after the restart, and matching never runs on
+   a link that wasn't waiting, so a tab the human closed in a session never comes back. A link
+   that comes back after `hello` went out reaches maiTerm by reconnecting (`hello` again); `link`
+   would hand it a new handle and tell the agent "your human linked a tab". The groups of waiting
+   links are spared by the orphan sweep, since their title is the tie-break.
+   An update from 0.4.1 or older can't carry links over: they were in session storage, which the
+   update empties. A maiTerm tab RELOAD carries its link to the new
    id (`browser_link::remap_tab`, called from `reloadTab`'s remaps). Every reload's old→new id is remembered (`Registry.renamed`), and both a re-announced
    link and the 5 s prune follow that chain, so a link that missed the remap (the extension was
    disconnected, or its `hello` was in flight) still reaches the reloaded tab.
@@ -110,8 +128,9 @@ is versioned on its own (`chrome-extension/manifest.json`, tags `ext-v*`).
    groups; the last 100 are kept, and a title is not dropped when no group has it, since a window
    reopened from History brings its group back later; a group the human titled themselves is
    never touched unless they gave it one of those exact titles) or the pre-0.2.5 "maiTerm · ", because
-   `chrome.storage.session` (the links and their placements) is cleared by an extension reload or
-   update and a browser restart while Chrome keeps the groups. Putting a tab back between two
+   a link can end while Chrome keeps its group (the browser closed with the worker asleep, a waiting
+   link given up, and before 0.5.0 every restart, when links were in session storage). A link back
+   after a restart takes the group Chrome restored (`joined`: its old place went with the old ids). Putting a tab back between two
    tabs still in the group would make Chrome regroup it, so it is then taken out to the group's
    edge. maiTerm's tab-strip mark and the popup's "Linked tabs" list bring a linked tab
    to the front (`reveal`, a command the extension runs without the debugger; no agent tool).

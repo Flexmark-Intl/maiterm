@@ -219,6 +219,18 @@ button.primary {
   overflow-wrap: anywhere;
 }
 
+/* A link waiting for its tab since Chrome restarted: a row, not a button. */
+.tab.waiting:hover {
+  background: none;
+  border-color: transparent;
+}
+
+.tab.waiting button {
+  font-size: 11px;
+  margin-top: 4px;
+  padding: 2px 8px;
+}
+
 /* The agent tab a maiTerm window shows in front: most likely the one the human means. */
 .tab .front {
   border: 1px solid var(--border);

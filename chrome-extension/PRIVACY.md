@@ -60,13 +60,18 @@ memory only until it is given to the page, and for two minutes at most.
 
 ## What it stores
 
-In `chrome.storage.session`, which Chrome clears when the browser closes:
+In `chrome.storage.local`, on this computer only, until the link ends:
 
 - each linked Chrome tab's id, title, address, optional purpose note, handle, opener
   and original position, along with the type, id and name of its maiTerm destination
-  and the workspace name for an individual agent
-- the highest private handle per agent and highest shared handle per app, so a closed
-  tab's handle stays retired.
+  and the workspace name for an individual agent. They are kept through a browser restart
+  so the link can return to the tab Chrome restores at the same address. A link whose tab
+  doesn't come back is forgotten 10 minutes after the restart.
+- the highest private handle per agent and highest shared handle per app (for the last 200
+  agents), so a closed tab's handle stays retired.
+
+In `chrome.storage.session`, which Chrome clears when the browser closes, only a marker that
+tells a browser restart from the extension's own restart.
 
 Console and network logs are kept in memory only while a tab is linked (the last 200 console
 messages and 300 requests), and are discarded when the link ends.

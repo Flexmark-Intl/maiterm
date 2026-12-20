@@ -81,6 +81,7 @@ async function render() {
 
   $('instances').replaceChildren(...known.map(instanceLine));
   drawLinked(state.links);
+  drawWaiting(state.pending ?? []);
   if (!known.length) {
     $('current').replaceChildren(
       el('p', { class: 'hint' }, 'maiTerm isn’t set up for this browser yet. In maiTerm, open Preferences → Chrome extension and turn it on, then open this again.'),
@@ -112,7 +113,18 @@ async function render() {
     return;
   }
 
-  $('current').replaceChildren();
+  // Linked to an agent before Chrome restarted, and not matched to a tab on its own (two tabs at
+  // the same address): the human says this is the one.
+  const back = (state.pending ?? []).filter((p) => p.url === (chromeTab?.url || chromeTab?.pendingUrl));
+  $('current').replaceChildren(...back.map((p) =>
+    el(
+      'div',
+      { class: 'card' },
+      el('span', { class: 'label' }, 'Linked before Chrome restarted'),
+      el('span', { class: 'name' }, targetLabel(p)),
+      el('span', { class: 'meta' }, [p.handle ? `Handle ${p.handle}` : null, p.purpose ? `for “${p.purpose}”` : null].filter(Boolean).join(' · ')),
+      el('button', { class: 'primary', onclick: () => linkBack(p) }, `Link this tab back${p.handle ? ` as ${p.handle}` : ''}`),
+    )));
   if (!known.some((i) => i.status === 'connected')) {
     $('picker').hidden = true;
     return;
@@ -192,6 +204,38 @@ function drawLinked(links) {
       ),
     ),
   );
+}
+
+/** Links waiting for their tab since Chrome restarted. Each one comes back by itself when its
+ *  tab is restored, unless two tabs are at its address. */
+function drawWaiting(pending) {
+  $('waiting').hidden = !pending.length;
+  if (!pending.length) return;
+  $('waiting').replaceChildren(
+    el('h2', {}, 'Waiting for their tabs'),
+    el('p', { class: 'hint' }, 'Linked before Chrome restarted. Open the page and link it back here, or it is forgotten 10 minutes after the restart.'),
+    ...pending.map((p) =>
+      el(
+        'div',
+        { class: 'tab waiting' },
+        el('span', { class: 'name' }, p.title || p.url),
+        el('span', { class: 'meta' }, [targetLabel(p), p.handle, p.url].filter(Boolean).join(' · ')),
+        el('button', { onclick: () => forgetPending(p) }, 'Forget'),
+      ),
+    ),
+  );
+}
+
+async function linkBack(p) {
+  const r = await ask({ type: 'linkBack', key: p.key, chromeTabId: chromeTab.id });
+  if (r?.error) return showError(r.error);
+  await render();
+}
+
+async function forgetPending(p) {
+  const r = await ask({ type: 'forgetPending', key: p.key });
+  if (r?.error) return showError(r.error);
+  await render();
 }
 
 async function goTo(chromeTabId) {
