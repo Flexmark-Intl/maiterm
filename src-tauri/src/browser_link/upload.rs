@@ -465,6 +465,11 @@ pub(super) async fn run(state: &Arc<AppState>, app: &AppHandle, tab_id: &str, li
             return error(format!("{p} looks like a secret ({why}), and maiTerm never uploads one. Nothing was uploaded."));
         }
     }
+    // The extension refuses these too, but only after files were read and (if asked) a card was shown:
+    // a page with no host (file://, about:blank, a data: or blob: page) can't be told apart from another.
+    if page_host(&link.url).is_empty() {
+        return error("This tab isn't on a web site (it has no host, like a file:// or about:blank page), and maiTerm uploads only to a page on a site. Nothing was uploaded.");
+    }
     let place = match place_of(state, tab_id) {
         Ok(p) => p,
         Err(e) => return error(e),
