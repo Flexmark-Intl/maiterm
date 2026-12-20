@@ -167,7 +167,7 @@ async function getPending() {
 }
 
 /** A waiting link's name in the popup: the host and the tab id it had before the restart. */
-const pendingKey = (p) => `${p.host} ${p.chromeTabId}`;
+const pendingKey = (p) => p.pendingId ?? `${p.host} ${p.chromeTabId}`;
 
 /** A restored tab that hasn't loaded yet still reports its address. */
 const tabUrl = (t) => t.url || t.pendingUrl || '';
@@ -212,7 +212,8 @@ async function adoptRestored(links, { fresh = false, only } = {}) {
     for (const l of links) {
       const t = byId.get(l.chromeTabId);
       if (t && tabUrl(t) === l.url) kept.push(l);
-      else waiting.push({ ...l, pendingSince: now });
+      // Its own id: Chrome counts tab ids afresh each launch, so an old id can repeat.
+      else waiting.push({ ...l, pendingSince: now, pendingId: crypto.randomUUID() });
     }
     // Still waiting from the session before: they get a new wait in this one.
     pending = [...pending.map((p) => ({ ...p, pendingSince: now })), ...waiting].filter((p) => matchable(p.url));
@@ -267,15 +268,25 @@ async function adoptRestored(links, { fresh = false, only } = {}) {
 }
 
 /** Links that came back after the session's `hello` went out reach maiTerm by connecting again:
- *  `hello` gives a link back its handle without telling its agent it is new. */
+ *  `hello` gives a link back its handle without telling its agent it is new. Dropping the socket
+ *  ends every command on it in maiTerm, so it waits while one runs or an upload is on its way. */
 function reannounce(matched) {
   for (const host of new Set(matched.map((l) => l.host))) {
     const c = conns.get(host);
     // No socket yet: the connection on its way reads the links after this write.
     if (!c?.ws) continue;
-    dropSocket(host, c.ws);
-    connect(host).catch(() => {});
+    c.reannounce = true;
+    maybeReannounce(host);
   }
+}
+
+function maybeReannounce(host) {
+  const c = conns.get(host);
+  if (!c.reannounce || c.inflight > 0 || uploads.size > 0) return;
+  c.reannounce = false;
+  if (!c.ws) return;
+  dropSocket(host, c.ws);
+  connect(host).catch(() => {});
 }
 
 /** Look for waiting links' tabs again (a tab was created or changed address). */
@@ -384,6 +395,9 @@ async function connect(host) {
       .then((tabs) => new Set(tabs.map((t) => t.id)), () => null);
     if (c.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
     const links = (await getLinks()).filter((l) => l.host === host && (!open || open.has(l.chromeTabId)));
+    // What this `hello` announces: a link that comes back after it (a restored tab) isn't in it,
+    // and must not be taken for one maiTerm refused.
+    const sent = new Set(links.map((l) => l.chromeTabId));
     const handleFloors = await handleFloorsFor(host);
     const sharedHandleFloor = handleFloors['@shared'];
     delete handleFloors['@shared'];
@@ -408,7 +422,9 @@ async function connect(host) {
         const handles = r.handles ?? {};
         try {
           await mutateLinks(async (all) => {
-            const kept = all.filter((l) => l.host !== host || accepted.has(l.chromeTabId));
+            // Replaced meanwhile (a restored link reconnects): the next `hello` reconciles.
+            if (c.ws !== ws) return null;
+            const kept = all.filter((l) => l.host !== host || accepted.has(l.chromeTabId) || !sent.has(l.chromeTabId));
             for (const l of all.filter((l) => !kept.includes(l))) {
               await detach(l.chromeTabId);
               await unmark(l);
@@ -460,7 +476,14 @@ async function connect(host) {
       dropSocket(host, ws);
     }
   };
-  ws.onmessage = (ev) => onFrame(host, ev.data);
+  ws.onmessage = (ev) => {
+    // Counted, so a reconnect for a restored link never cuts off a command maiTerm is waiting on.
+    c.inflight = (c.inflight ?? 0) + 1;
+    onFrame(host, ev.data, ws).finally(() => {
+      c.inflight--;
+      maybeReannounce(host);
+    });
+  };
   ws.onclose = () => {
     clearTimeout(connectTimer);
     dropSocket(host, ws);
@@ -512,7 +535,7 @@ function takeUpload(tabId, uploadId) {
   return Array.from(u.parts, (p) => p ?? []);
 }
 
-async function onFrame(host, raw) {
+async function onFrame(host, raw, ws) {
   const c = conns.get(host);
   let msg;
   try {
@@ -528,7 +551,9 @@ async function onFrame(host, raw) {
     else p.resolve(msg.result);
     return;
   }
-  const reply = (body) => c.ws?.readyState === WebSocket.OPEN && c.ws.send(JSON.stringify({ id: msg.id, ...body }));
+  // On the socket the command came on: maiTerm forgot it with that socket, and a stray frame on a
+  // new socket before its `hello` would make maiTerm close it.
+  const reply = (body) => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ id: msg.id, ...body }));
   if (msg.method === 'command') {
     const { chromeTabId, action } = msg.params ?? {};
     let { args } = msg.params ?? {};
@@ -678,6 +703,8 @@ chrome.alarms.onAlarm.addListener((a) => {
   if (a.name === 'reconnect') {
     pruneDeadLinks().catch(() => {});
     retryPending().catch(() => {});
+    // A reconnect held back by an upload whose files never came is let go here.
+    for (const h of HOSTS) maybeReannounce(h);
     ensureConnected();
   }
 });
