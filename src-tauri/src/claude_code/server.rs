@@ -4489,6 +4489,35 @@ fn seed_session_from_mcp_init(
     );
 }
 
+/// The Claude session a tab last recorded (`claudeSessionId`): the one its auto-resume runs.
+fn tab_claude_session_id(state: &AppState, tab_id: &str) -> Option<String> {
+    let data = state.app_data.read();
+    data.windows
+        .iter()
+        .flat_map(|w| w.workspaces.iter())
+        .flat_map(|ws| ws.panes.iter())
+        .flat_map(|pane| pane.tabs.iter())
+        .find(|t| t.id == tab_id)
+        .and_then(|t| t.trigger_variables.get("claudeSessionId"))
+        .filter(|s| !s.is_empty())
+        .cloned()
+}
+
+/// Whether a later Claude hook may register a session whose SessionStart never arrived. Only the
+/// unambiguous case: the session is unknown, the tab has no session at all, and the session is
+/// the one the tab recorded, so it is the agent its auto-resume started. A `claude -p` run inside
+/// the tab carries the tab's id under a session of its own and is never taken for the agent.
+fn claude_session_to_heal(
+    sessions: &HashMap<String, crate::state::app_state::AgentSessionInfo>,
+    tab_id: &str,
+    session_id: &str,
+    recorded: Option<&str>,
+) -> bool {
+    recorded == Some(session_id)
+        && !sessions.contains_key(session_id)
+        && !sessions.values().any(|s| s.tab_id == tab_id)
+}
+
 /// Remove any provisional session entry seeded from `MCP initialize` for `tab_id`
 /// (`mcp-<tab>` placeholder or an entry still in `MCP_SEEDED_SESSIONS`) once a real hook registers
 /// `keep_session_id`. Never drops a live non-provisional session.
@@ -6622,8 +6651,25 @@ async fn hooks_handler(
     // first hook is `UserPromptSubmit` with the new forked UUID). Every later hook still carries
     // `session_id`, `cwd`, `model`, and `?tab_id=`, so register an unseen session (or rebind one
     // moved to a new tab via reload/duplicate) before processing — never on `SessionEnd`.
+    //
+    // Claude fires SessionStart, but it can be LOST: an ssh tab's command hook posts through the
+    // reverse tunnel, and an agent auto-resumed while that tunnel is being rebuilt (a maiTerm
+    // relaunch) sends it into nothing. Every later hook only updates an existing row, so the tab
+    // stayed unregistered — the phone called it dormant and showed none of its turns — until its
+    // human noticed (2026-12-20, nova). A later hook names the tab (`?tab_id=` from the command
+    // hooks and the mod) and the session, so it may heal that row — but only when nothing about
+    // the tab is in doubt (`claude_session_to_heal`): a `claude -p` an agent runs inherits the
+    // tab's env and posts the same `?tab_id=` under its own session id.
+    let claude_heal = runtime == crate::state::AgentRuntime::Claude
+        && !session_id.is_empty()
+        && hook_event_name != "SessionStart"
+        && hook_event_name != "SessionEnd"
+        && tab_id_from_param.as_deref().is_some_and(|tab_id| {
+            let recorded = tab_claude_session_id(&srv.state, tab_id);
+            claude_session_to_heal(&srv.state.agent_sessions.read(), tab_id, &session_id, recorded.as_deref())
+        });
     let mut auto_registered = false;
-    if matches!(runtime, crate::state::AgentRuntime::Gemini | crate::state::AgentRuntime::Codex)
+    if (claude_heal || matches!(runtime, crate::state::AgentRuntime::Gemini | crate::state::AgentRuntime::Codex))
         && !session_id.is_empty()
         && hook_event_name != "SessionStart"
         && hook_event_name != "SessionEnd"
@@ -9303,6 +9349,43 @@ mod tests {
         assert!(!reprime);
         let (reprime, _) = super::update_agy_prime_state(Some(st_disarmed), t3, false);
         assert!(reprime, "later compaction after disarmed absorb flag must re-prime");
+    }
+
+    // A Claude SessionStart lost in a tunnel gap is healed by the next hook only when the hook
+    // can be nothing but that tab's own agent.
+    #[test]
+    fn a_lost_claude_session_start_heals_only_the_recorded_session() {
+        use crate::state::app_state::{AgentSessionInfo, AgentSessionState};
+        use crate::state::AgentRuntime;
+        let mk = |tab: &str| AgentSessionInfo {
+            runtime: AgentRuntime::Claude,
+            tab_id: tab.to_string(),
+            cwd: None,
+            state: AgentSessionState::Active,
+            tool_name: None,
+            tool_detail: None,
+            pending_question: None,
+            pending_question_at: None,
+            transcript_path: None,
+            pending_approvals: Vec::new(),
+            approval_seq: 0,
+            recent_tool_calls: Vec::new(),
+            claude_gate: Default::default(),
+            model: None,
+            finished_a_turn: false,
+            interrupted: false,
+            connection_id: None,
+        };
+        let heal = super::claude_session_to_heal;
+        let mut map = std::collections::HashMap::new();
+        assert!(heal(&map, "tab-1", "s1", Some("s1")), "unknown session, empty tab, the recorded one");
+        assert!(!heal(&map, "tab-1", "s2", Some("s1")), "a `claude -p` child of the tab");
+        assert!(!heal(&map, "tab-1", "s1", None), "the tab recorded no session");
+        map.insert("other".to_string(), mk("tab-1"));
+        assert!(!heal(&map, "tab-1", "s1", Some("s1")), "the tab already has a session");
+        map.clear();
+        map.insert("s1".to_string(), mk("tab-2"));
+        assert!(!heal(&map, "tab-1", "s1", Some("s1")), "the session is already another tab's");
     }
 
     #[test]
