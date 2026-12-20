@@ -1,6 +1,6 @@
 # Privacy Policy — maiTerm for Chrome
 
-Last updated: 15 December 2026
+Last updated: 19 December 2026
 
 ## The short version
 
@@ -50,6 +50,13 @@ An authorized agent can request any of the following.
 - the result of JavaScript the agent runs in the page.
 
 It can also click, type, press keys and navigate in that tab, in your logged-in session.
+
+It can upload files into that tab's page, the way you would pick them yourself. The extension
+never reads your disk: maiTerm reads each file and decides whether it may go, then hands its
+contents to the extension, which gives them to the page. Files in the agent's own project or
+scratch folder go at once. Any other file waits for you to approve it in maiTerm. Files that
+look like secrets, such as keys and `.env` files, are always refused. A file in transit is held in
+memory only until it is given to the page, and for two minutes at most.
 
 ## What it stores
 

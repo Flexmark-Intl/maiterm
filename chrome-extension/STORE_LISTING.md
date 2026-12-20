@@ -84,7 +84,7 @@ Lets an AI agent running in the maiTerm desktop app diagnose and operate the bro
 `debugger`
 
 ```
-This is how the agent works in the tabs the user linked (and popup windows those tabs open), and only those. Through the DevTools Protocol it reads the page's accessibility tree, console errors and network requests (including a failing request's response body, which is how a developer finds why an API call broke), takes screenshots, and sends clicks and key presses. Content scripts cannot do this: they cannot read network traffic or uncaught errors from other scripts, and their synthetic events are untrusted, so pages ignore them. The debugger is attached only to a tab the user linked through the extension's popup; Chrome's "is debugging this browser" bar shows while it is attached, and cancelling it unlinks the tab.
+This is how the agent works in the tabs the user linked (and popup windows those tabs open), and only those. Through the DevTools Protocol it reads the page's accessibility tree, console errors and network requests (including a failing request's response body, which is how a developer finds why an API call broke), takes screenshots, sends clicks and key presses, and puts files the agent uploads into the page's file field (the file's contents come from the maiTerm app, which reads and authorizes it; the extension reads no files itself). Content scripts cannot do this: they cannot read network traffic or uncaught errors from other scripts, and their synthetic events are untrusted, so pages ignore them. The debugger is attached only to a tab the user linked through the extension's popup; Chrome's "is debugging this browser" bar shows while it is attached, and cancelling it unlinks the tab.
 ```
 
 `nativeMessaging`
