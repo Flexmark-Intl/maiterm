@@ -282,6 +282,15 @@ so **maiTerm reads every file and decides; the extension reads no disk**.
   to that agent, for that site, on that computer or host, until maiTerm quits (in memory,
   `GRANTS`), subfolders included, secrets still refused. The root and the home folder or above are
   too wide to grant.
+- **Checked before asking:** before a card is filed the extension answers `uploadCheck` (the same
+  target rules as `upload`, nothing clicked): no field, several fields and no `ref`, a stale `ref`,
+  or several files for a bare one-file field are refused with no card. A button's picker is known
+  only once clicked, so it is checked at upload. An extension without the action (0.4.0) skips it.
+- **An approval stands for those files:** at carry-out, once the link and the copies check out and
+  before anything reaches the page, each file is recorded (`APPROVED`: agent, site, computer or
+  host, real path, SHA-256), so the same file unchanged goes to that site again without a card
+  until maiTerm quits, and a failure in the page says so. The card states it. From real use on
+  Meta's Business chat (2026-12-20), where a failure after approval cost one card per retry.
 - **What is approved is what goes:** an asked upload is copied at filing into
   `<app data>/browser-upload/<id>/` (0700) with a SHA-256 each; the approval uploads the copy only
   if it still matches and only if the link is the same Chrome tab and still on the site the card
@@ -294,7 +303,11 @@ so **maiTerm reads every file and decides; the extension reads no disk**.
   in its own isolated world (the page's scripts can't see the bytes or swap `DataTransfer`) and:
   a file field gets `files` set plus `input` and `change`; any other `ref` is clicked with
   `Page.setInterceptFileChooserDialog` on, and the picker it opens is filled, never shown (a
-  field the page creates and never attaches works too); `drop: true` dispatches
+  field the page creates and never attaches works too). A picker that takes one file
+  (`selectSingle`) given several is filled with the first and the button clicked again for each of
+  the rest, as a person picks them (Meta's Attach adds each to its list); the result notes it, and
+  a later click that opens nothing reports which files went. A bare one-file field given several is
+  refused, since setting it again replaces the last; `drop: true` dispatches
   `dragenter`/`dragover`/`drop` at its centre and says when nothing handled it. With no `ref`
   the page's one file field is used, and several are listed by ref. Interception is on only for
   that click and the 5 s its user activation lasts (a page can open a picker no later), so the

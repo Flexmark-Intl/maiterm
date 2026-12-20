@@ -60,6 +60,20 @@ struct Grant {
 
 static GRANTS: LazyLock<Mutex<Vec<Grant>>> = LazyLock::new(Default::default);
 
+/// One file the human approved for one agent and one site, as it was then (its SHA-256): until
+/// maiTerm quits the same file, unchanged, goes there again without a card, so an upload that
+/// failed in the page (or is redone) after its approval doesn't ask a second time.
+#[derive(Clone, Debug, PartialEq)]
+struct Approved {
+    tab_id: String,
+    site: String,
+    host: Option<String>,
+    real: String,
+    sha256: String,
+}
+
+static APPROVED: LazyLock<Mutex<Vec<Approved>>> = LazyLock::new(Default::default);
+
 /// Held from a sweep through staging and filing, so one upload's sweep never removes another's
 /// copies between their being written and their request being filed.
 static STAGING: Mutex<()> = Mutex::new(());
@@ -206,6 +220,16 @@ fn granted(tab_id: &str, site: &str, host: &Option<String>, real: &str) -> Optio
         .iter()
         .find(|g| g.tab_id == tab_id && g.site == site && &g.host == host && within(real, &g.folder))
         .map(|g| g.folder.clone())
+}
+
+fn approved(tab_id: &str, site: &str, host: &Option<String>, real: &str, bytes: &[u8]) -> bool {
+    let list = APPROVED.lock();
+    let mine: Vec<&Approved> = list.iter().filter(|a| a.tab_id == tab_id && a.site == site && &a.host == host && a.real == real).collect();
+    // Hashed only when there is an approval to compare with.
+    !mine.is_empty() && {
+        let sha = sha256_hex(bytes);
+        mine.iter().any(|a| a.sha256 == sha)
+    }
 }
 
 // ── Reading ────────────────────────────────────────────────────────────────────────────────────
@@ -508,6 +532,7 @@ pub(super) async fn run(state: &Arc<AppState>, app: &AppHandle, tab_id: &str, li
         read.iter().all(|r| {
             (host.is_none() && (projects.iter().any(|p| within(&r.real, p)) || in_scratchpad(&r.real, &sessions)))
                 || granted(tab_id, &site, &host, &r.real).is_some()
+                || approved(tab_id, &site, &host, &r.real, &r.bytes)
         })
     };
     if free {
@@ -520,6 +545,20 @@ pub(super) async fn run(state: &Arc<AppState>, app: &AppHandle, tab_id: &str, li
             Ok(other) => json!({ "tab": link.handle, "result": other }),
             Err(e) => json!({ "tab": link.handle, "error": e }),
         };
+    }
+    // What the files would go into is checked before the human is asked, so a call that is going
+    // to fail (no field, two fields and no ref, several files for a one-file field, a stale ref)
+    // never puts a card in front of them. An extension older than the check skips it.
+    if !read.is_empty() {
+        let mut args = json!({ "drop": drop, "site": page_host(&link.url), "count": read.len() });
+        if let Some(r) = at.as_str() {
+            args["ref"] = Value::String(r.to_string());
+        }
+        if let Err(e) = command(state, tab_id, link, "uploadCheck", args).await {
+            if !e.message.contains("Unknown action") {
+                return json!({ "tab": link.handle, "error": format!("{} Nothing was uploaded and your human wasn't asked.", e.message.trim_end().trim_end_matches(" Nothing was uploaded.")) });
+            }
+        }
     }
     file_request(state, app, tab_id, link, &place, &site, read, folder_real, at, drop, reason)
 }
@@ -574,6 +613,10 @@ fn file_request(
         });
         effects.push("What goes is a copy made now: a change to the files after this doesn't.".into());
         effects.push(format!("Only if the tab is still on {site} when you approve."));
+        effects.push(format!(
+            "Approving also lets this agent upload {} again to {site}, unchanged, without asking, until maiTerm quits.",
+            if read.len() == 1 { "this file" } else { "these files" }
+        ));
     }
     if let Some(f) = &folder {
         effects.push(format!(
@@ -654,11 +697,29 @@ async fn carry_out_inner(state: &Arc<AppState>, tab_id: &str, a: &Value, staged_
             }
             out.push(Outgoing { name, bytes });
         }
+        // The human approved these files for this site, whatever the page does with them next: a
+        // retry (another ref, the page fixed) goes without a second card, as the card said.
+        {
+            let mut list = APPROVED.lock();
+            for f in &files {
+                let (Some(real), Some(sha256)) = (f.get("source").and_then(Value::as_str), f.get("sha256").and_then(Value::as_str)) else { continue };
+                let ap = Approved { tab_id: tab_id.to_string(), site: site.clone(), host: host.clone(), real: real.to_string(), sha256: sha256.to_string() };
+                if !list.contains(&ap) {
+                    list.push(ap);
+                }
+            }
+        }
         let at = a.get("ref").cloned().unwrap_or(Value::Null);
         let drop = a.get("drop").and_then(Value::as_bool).unwrap_or(false);
         // The page's exact host when the card was filed: the extension checks the page against it.
         let host_then = a.get("page_host").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| page_host(&link.url));
-        let v = deliver(state, tab_id, &link, &out, &at, drop, &host_then).await?;
+        let v = deliver(state, tab_id, &link, &out, &at, drop, &host_then).await.map_err(|e| {
+            format!(
+                "{} {} still approved for {site}: call browserUpload again with the same paths (fixing what went wrong) and it goes without a new card",
+                e.trim_end(),
+                if out.len() == 1 { "The file is" } else { "The files are" }
+            )
+        })?;
         let names: Vec<&str> = out.iter().map(|f| f.name.as_str()).collect();
         let how = match v.get("how").and_then(Value::as_str) {
             Some("drop") => "dropped onto the drop zone",
@@ -739,6 +800,18 @@ mod tests {
         assert!(within("/a/proj/x.txt", "/a/proj"));
         assert!(within("/a/proj", "/a/proj"));
         assert!(!within("/a/project2/x.txt", "/a/proj"));
+    }
+
+    #[test]
+    fn an_approval_is_for_that_file_unchanged_one_agent_one_site() {
+        let (path, bytes) = ("/elsewhere/approved-test/a.pdf", b"the approved bytes".as_slice());
+        APPROVED.lock().push(Approved { tab_id: "t1".into(), site: "meta.com".into(), host: None, real: path.into(), sha256: sha256_hex(bytes) });
+        assert!(approved("t1", "meta.com", &None, path, bytes));
+        assert!(!approved("t1", "meta.com", &None, path, b"changed since"), "the file changed");
+        assert!(!approved("t2", "meta.com", &None, path, bytes), "another agent");
+        assert!(!approved("t1", "evil.com", &None, path, bytes), "another site");
+        assert!(!approved("t1", "meta.com", &Some("me@host".into()), path, bytes), "another computer");
+        assert!(!approved("t1", "meta.com", &None, "/elsewhere/approved-test/b.pdf", bytes), "another file");
     }
 
     #[test]
