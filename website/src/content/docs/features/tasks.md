@@ -122,7 +122,7 @@ Everything you can do to a task is in one menu: right-click the row, click the `
 
 A row held by an unfinished prerequisite can't be started, parked or have its status set: those items are greyed out, because its chip reads **Blocked** whatever is stored, and a control whose label can't move must not move the value either. An unclaimed row's menu offers **Claim for this tab** instead of the run items.
 
-Each workstream heading has a menu of its own (right-click or `⋯`): **Add a task…**, **Rename** (or **Name these tasks as a workstream…** on the loose ones), **Run this workstream next**, **Move up**, **Move down**, **Review now**, **Send workstream to tab**, and **Park all** or **Unpark all**: a workstream with parked tasks offers **Unpark all**, one with to-do tasks **Park all**, and a mixed one both. Neither touches a task still waiting on a prerequisite. Double-click a heading to rename it.
+Each workstream heading has a menu of its own (right-click or `⋯`): **Add a task…**, **Rename** (or **Name these tasks as a workstream…** on the loose ones), **Move to top**, **Move up**, **Move down**, **Move to bottom**, **Review now**, **Send workstream to tab**, and **Park all** or **Unpark all**: a workstream with parked tasks offers **Unpark all**, one with to-do tasks **Park all**, and a mixed one both. Neither touches a task still waiting on a prerequisite. Double-click a heading to rename it.
 
 The `+` in the panel header offers **Add a task…** and **New workstream…**; each workstream heading has its own `+` that files straight into that job, so the destination is never a guess. Adding opens a small dialog that takes a title, an optional description, and the lane the work starts in — **To-do**, **Active**, or **Parked**. Those are the only three offered: *Blocked* needs something to be blocked on, *Review* needs something to review, and *Done* isn't a state a new task can truthfully be in.
 
@@ -137,7 +137,7 @@ Every task the agent would start, in turn, carries its number. A task it would p
 ### Arranging it
 
 - **Drag a task** by its handle to reorder it, drop it into another workstream, or drop it on **Drop here to start a new workstream** at the foot of the list. The order is written once, when you let go; `Escape` cancels a drag.
-- **Drag a workstream** by the handle on its heading to change when it runs, or use **Run this workstream next**, **Move up** and **Move down** from its menu. Workstream order belongs to the workspace, so moving one here moves it for every tab.
+- **Drag a workstream** by the handle on its heading to change when it runs, or use **Move to top**, **Move up**, **Move down**, and **Move to bottom** from its menu. Workstream order belongs to the workspace, so moving one here moves it for every tab.
 - **Select several**: Shift-click selects a range, `Cmd`-click adds or removes one. A bar then offers **Group into new workstream** and **Send to tab**, dragging one selected row carries them all, and the row menu acts on the whole selection (**Start now**, **Stop after this** and **Delete…** take one task at a time).
 - **From the keyboard**, `Opt+↑` / `Opt+↓` moves the focused task one place within its workstream.
 

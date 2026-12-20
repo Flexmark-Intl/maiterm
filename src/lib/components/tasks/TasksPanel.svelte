@@ -922,9 +922,113 @@
     }
   }
 
+  function resolveEdgeTarget(edge: 'top' | 'bottom', listRect: DOMRect, base: number) {
+    if (!drag?.active || !listsEl) return;
+    if (drag.kind === 'ws') {
+      const sections = Array.from(
+        listsEl.querySelectorAll<HTMLElement>(
+          'section[data-group-key]:not([data-group-key="__unclaimed"]):not([data-empty-heading])',
+        ),
+      );
+      if (!sections.length) return;
+      let target: HTMLElement | undefined;
+      if (edge === 'top') {
+        target = sections.find((s) => s.getBoundingClientRect().bottom > listRect.top) ?? sections[0];
+      } else {
+        for (let i = sections.length - 1; i >= 0; i--) {
+          if (sections[i].getBoundingClientRect().top < listRect.bottom) {
+            target = sections[i];
+            break;
+          }
+        }
+        target ??= sections[sections.length - 1];
+      }
+      const group = target.dataset.groupKey!;
+      const r = target.getBoundingClientRect();
+      if (group === '') {
+        dropTarget = { kind: 'group', group, after: false };
+        dropLine = r.top - base;
+      } else {
+        const after = edge === 'bottom';
+        dropTarget = { kind: 'group', group, after };
+        dropLine = (after ? r.bottom : r.top) - base;
+      }
+      return;
+    }
+
+    if (drag.kind === 'stop') {
+      const slotSet = new Set(lineSlots());
+      const rows = Array.from(
+        listsEl.querySelectorAll<HTMLElement>('[data-group-key]:not([data-group-key="__unclaimed"]) [data-row-id]'),
+      ).filter((row) => slotSet.has(row.dataset.rowId!));
+      if (!rows.length) return;
+      let idx: number;
+      if (edge === 'top') {
+        const found = rows.findIndex((row) => row.getBoundingClientRect().bottom > listRect.top);
+        idx = found >= 0 ? found : 0;
+      } else {
+        idx = rows.length - 1;
+        for (let i = rows.length - 1; i >= 0; i--) {
+          if (rows[i].getBoundingClientRect().top < listRect.bottom) {
+            idx = i;
+            break;
+          }
+        }
+      }
+      const target = rows[idx];
+      const group = target.closest<HTMLElement>('[data-group-key]')?.dataset.groupKey;
+      if (group === undefined) return;
+      const r = target.getBoundingClientRect();
+      // A stop line can only sit under a valid slot: at the very top slot, snap under it
+      // rather than above it (where `endDrag` would resolve `ids[-1]` to null and drop it).
+      const after = edge === 'bottom' || idx === 0;
+      dropTarget = { kind: 'row', id: target.dataset.rowId!, after, group };
+      dropLine = (after ? r.bottom : r.top) - base;
+      return;
+    }
+
+    type EdgeItem =
+      | { kind: 'row'; el: HTMLElement; group: string; id: string }
+      | { kind: 'group'; el: HTMLElement; group: string };
+    const items: EdgeItem[] = [];
+    for (const section of listsEl.querySelectorAll<HTMLElement>(
+      'section[data-group-key]:not([data-group-key="__unclaimed"])',
+    )) {
+      const group = section.dataset.groupKey!;
+      const rows = section.querySelectorAll<HTMLElement>('[data-row-id]');
+      if (rows.length) {
+        for (const row of rows) items.push({ kind: 'row', el: row, group, id: row.dataset.rowId! });
+      } else {
+        items.push({ kind: 'group', el: section, group });
+      }
+    }
+    if (!items.length) return;
+    let item: EdgeItem | undefined;
+    if (edge === 'top') {
+      item = items.find((x) => x.el.getBoundingClientRect().bottom > listRect.top) ?? items[0];
+    } else {
+      for (let i = items.length - 1; i >= 0; i--) {
+        if (items[i].el.getBoundingClientRect().top < listRect.bottom) {
+          item = items[i];
+          break;
+        }
+      }
+      item ??= items[items.length - 1];
+    }
+    const r = item.el.getBoundingClientRect();
+    if (item.kind === 'row') {
+      const after = edge === 'bottom';
+      dropTarget = { kind: 'row', id: item.id, after, group: item.group };
+      dropLine = (after ? r.bottom : r.top) - base;
+    } else {
+      dropTarget = { kind: 'group', group: item.group, after: true };
+      dropLine = r.bottom - base;
+    }
+  }
+
   function updateDropTarget(clientX: number, clientY: number) {
     if (!drag?.active) return;
-    let el = document.elementFromPoint(clientX, clientY) as HTMLElement | null;
+    const el = document.elementFromPoint(clientX, clientY) as HTMLElement | null;
     dropTarget = null;
     dropLine = null;
     const tabEl = el?.closest<HTMLElement>('.tab[data-tab-id]') ?? null;
@@ -937,20 +1041,19 @@
     lightTab(null);
     if (!el || !panelEl?.contains(el) || !listsEl) return;
     const listRect = listsEl.getBoundingClientRect();
-    // When hovering the panel header/footer while auto-scrolling, probe inside `.lists`
-    // (past its top/bottom padding) so the drop line stays live at the viewport edge.
-    if (
-      listRect.height > 8 &&
-      clientX >= listRect.left &&
-      clientX <= listRect.right &&
-      (clientY < listRect.top || clientY > listRect.bottom)
-    ) {
-      const rawProbe = clientY < listRect.top ? listRect.top + 6 : listRect.bottom - 14;
-      const probeY = Math.min(listRect.bottom - 1, Math.max(listRect.top + 1, rawProbe));
-      el = document.elementFromPoint(clientX, probeY) as HTMLElement | null;
-      if (!el || !listsEl.contains(el)) return;
-    }
+    if (listRect.height <= 0) return;
     const base = listRect.top - listsEl.scrollTop;
+    // When hovering the panel header/footer while auto-scrolling, resolve the edge target
+    // directly from the flow DOM rather than probing at a fixed Y offset (which can hit
+    // margins, banners, to-check/elsewhere sections, or the scrollbar track).
+    if (
+      clientY < listRect.top ||
+      clientY > listRect.bottom ||
+      (!listsEl.contains(el) && (clientY <= listRect.top || clientY >= listRect.bottom))
+    ) {
+      resolveEdgeTarget(clientY <= listRect.top ? 'top' : 'bottom', listRect, base);
+      return;
+    }
     if (drag.kind === 'task' && el.closest('[data-newws]')) {
       dropTarget = { kind: 'newws' };
       return;
@@ -989,14 +1092,18 @@
   }
 
   function dragScrollVelocity(): number {
-    if (!drag?.active || !listsEl || dropTarget?.kind === 'tab') return 0;
+    if (!drag?.active || !listsEl || !panelEl || dropTarget?.kind === 'tab') return 0;
+    const listRect = listsEl.getBoundingClientRect();
+    const panelRect = panelEl.getBoundingClientRect();
     return computeDragScrollVelocity({
       clientX: drag.x,
       clientY: drag.y,
-      rect: listsEl.getBoundingClientRect(),
+      rect: listRect,
       scrollTop: listsEl.scrollTop,
       scrollHeight: listsEl.scrollHeight,
       clientHeight: listsEl.clientHeight,
+      overshootTopPx: Math.max(0, listRect.top - panelRect.top),
+      overshootBottomPx: Math.max(0, panelRect.bottom - listRect.bottom),
     });
   }
 

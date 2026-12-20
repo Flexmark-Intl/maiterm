@@ -14,8 +14,12 @@ export interface DragScrollInput {
   clientHeight: number;
   /** Distance inside the top/bottom edges where auto-scroll engages (px). */
   edgePx?: number;
-  /** Extra margin outside top/bottom edges (e.g. panel header/footer) that scrolls at peak speed. */
+  /** Extra margin outside top/bottom edges that scrolls at peak speed (fallback for per-side overrides). */
   overshootPx?: number;
+  /** Extra margin above `rect.top` (e.g. panel header height) that scrolls up at peak speed. */
+  overshootTopPx?: number;
+  /** Extra margin below `rect.bottom` (e.g. panel footer height) that scrolls down at peak speed. */
+  overshootBottomPx?: number;
   /** Peak scroll speed in px per second. */
   maxPxPerSec?: number;
 }
@@ -39,6 +43,8 @@ export function computeDragScrollVelocity(input: DragScrollInput): number {
     clientHeight,
     edgePx = DEFAULT_EDGE_PX,
     overshootPx = DEFAULT_OVERSHOOT_PX,
+    overshootTopPx,
+    overshootBottomPx,
     maxPxPerSec = DEFAULT_MAX_PX_PER_SEC,
   } = input;
 
@@ -50,13 +56,16 @@ export function computeDragScrollVelocity(input: DragScrollInput): number {
   const edge = Math.min(edgePx, height / 3);
   if (edge <= 0) return 0;
 
-  if (clientY < rect.top + edge && clientY >= rect.top - overshootPx) {
+  const topOvershoot = Math.max(0, overshootTopPx ?? overshootPx);
+  const bottomOvershoot = Math.max(0, overshootBottomPx ?? overshootPx);
+
+  if (clientY < rect.top + edge && clientY >= rect.top - topOvershoot) {
     if (scrollTop <= 0.5) return 0;
     const t = Math.min(1, Math.max(0, (rect.top + edge - clientY) / edge));
     return -(0.15 + 0.85 * t * t) * maxPxPerSec;
   }
 
-  if (clientY > rect.bottom - edge && clientY <= rect.bottom + overshootPx) {
+  if (clientY > rect.bottom - edge && clientY <= rect.bottom + bottomOvershoot) {
     const maxScroll = scrollHeight - clientHeight;
     if (scrollTop >= maxScroll - 0.5) return 0;
     const t = Math.min(1, Math.max(0, (clientY - (rect.bottom - edge)) / edge));

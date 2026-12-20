@@ -2637,7 +2637,7 @@ function createClaudeCodeStore() {
     stop_after?: unknown;
   }
 
-  /** `updateTasks` `workstreams`: the panel's Rename, Run this workstream next, Move up/down and
+  /** `updateTasks` `workstreams`: the panel's Rename, Move to top/bottom, Move up/down and
    *  heading drag. Workstream order is workspace-wide, as it is in the panel. Each op is checked
    *  whole before it changes anything. */
   function applyWorkstreamOps(workspaceId: string, ops: unknown[]) {

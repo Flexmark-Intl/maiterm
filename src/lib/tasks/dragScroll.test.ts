@@ -44,4 +44,12 @@ describe('computeDragScrollVelocity', () => {
     expect(computeDragScrollVelocity({ clientX: 700, clientY: 105, rect: shortRect, scrollTop: 100, scrollHeight: 500, clientHeight: 90 })).toBeLessThan(0);
     expect(computeDragScrollVelocity({ clientX: 700, clientY: 185, rect: shortRect, scrollTop: 100, scrollHeight: 500, clientHeight: 90 })).toBeGreaterThan(0);
   });
+
+  it('respects asymmetric top and bottom overshoot bounds', () => {
+    const base = { clientX: 700, rect, scrollTop: 200, scrollHeight: 1000, clientHeight: 400, overshootTopPx: 30, overshootBottomPx: 0 };
+    expect(computeDragScrollVelocity({ ...base, clientY: 70 })).toBeCloseTo(-DEFAULT_MAX_PX_PER_SEC);
+    expect(computeDragScrollVelocity({ ...base, clientY: 69 })).toBe(0);
+    expect(computeDragScrollVelocity({ ...base, clientY: 500 })).toBeCloseTo(DEFAULT_MAX_PX_PER_SEC);
+    expect(computeDragScrollVelocity({ ...base, clientY: 501 })).toBe(0);
+  });
 });
