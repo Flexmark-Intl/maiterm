@@ -2,7 +2,8 @@
 
 As built, it differs from the plan below in these ways:
 - The row menu says **Move to top** (not "Run next": loose rows always run last, so for them
-  "next" would have been untrue), and the workstream menu carries **Run this workstream next**.
+  "next" would have been untrue), and the workstream menu carries **Move to top**, **Move up**,
+  **Move down**, and **Move to bottom**.
 - Send to tab has no Undo (the notice is already typed), and the selection bar has no Park
   (the row menu's Park acts on the selection). An Active row can't be sent. A sent row keeps
   its workstream and goes last in it on the other tab, which is not necessarily the end of

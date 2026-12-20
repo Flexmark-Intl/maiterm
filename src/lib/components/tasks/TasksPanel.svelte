@@ -20,6 +20,7 @@
   import { needsCheck, settleHumanStatus } from '$lib/tasks/reviewer';
   import { looksGood as checkLooksGood, looksGoodMany as checkLooksGoodMany, sendBack as checkSendBack } from '$lib/stores/taskCheck';
   import { isRunnable, moveTasks, runOrder, skipReason, streamOrder } from '$lib/tasks/runOrder';
+  import { computeDragScrollVelocity } from '$lib/tasks/dragScroll';
   import { isStripHidden } from '$lib/workspace/hiddenTabs';
   import { fmtAge } from '$lib/overlord/format';
   import type { Task, TaskStatus } from '$lib/tauri/types';
@@ -188,7 +189,7 @@
     );
   }
 
-  /** The named workstreams this tab shows, in order — what Move up / Move down step through. */
+  /** The named workstreams this tab shows, in order — what Move to top / up / down / bottom step through. */
   const shownStreams = $derived(groups.filter((g) => g.wsId).map((g) => g.wsId!));
 
   const STATUS_LABEL: Record<TaskStatus, string> = {
@@ -536,6 +537,20 @@
     tasksStore.moveWorkstream(workspaceId, wsId, before);
   }
 
+  function moveWorkstreamToEdge(wsId: string, edge: 'top' | 'bottom') {
+    if (edge === 'top') {
+      const first = shownStreams[0];
+      if (!first || first === wsId) return;
+      tasksStore.moveWorkstream(workspaceId, wsId, first);
+      return;
+    }
+    const last = shownStreams[shownStreams.length - 1];
+    if (!last || last === wsId) return;
+    const idx = streams.findIndex((w) => w.id === last);
+    const before = idx >= 0 ? (streams[idx + 1]?.id ?? null) : null;
+    tasksStore.moveWorkstream(workspaceId, wsId, before);
+  }
+
   // ── New and renamed workstreams ────────────────────────────────────────────────────────
   /** A workstream being named in place. With `ids`, the rows that move into it once named;
    *  without, it becomes an empty heading to drag rows into. */
@@ -777,9 +792,10 @@
       const i = shownStreams.indexOf(g.wsId);
       items.push(
         { label: '', action: () => {}, separator: true },
-        { label: 'Run this workstream next', action: () => shownStreams[0] && tasksStore.moveWorkstream(workspaceId, g.wsId!, shownStreams[0]), disabled: i === 0 },
+        { label: 'Move to top', action: () => moveWorkstreamToEdge(g.wsId!, 'top'), disabled: i <= 0 },
         { label: 'Move up', action: () => stepWorkstream(g.wsId!, -1), disabled: i <= 0 },
         { label: 'Move down', action: () => stepWorkstream(g.wsId!, 1), disabled: i < 0 || i >= shownStreams.length - 1 },
+        { label: 'Move to bottom', action: () => moveWorkstreamToEdge(g.wsId!, 'bottom'), disabled: i < 0 || i >= shownStreams.length - 1 },
       );
     }
     const agentReviews = g.list.filter((t) => t.status === 'review' && (t.reviewer ?? '') === 'agent').length;
@@ -865,6 +881,18 @@
   let listsEl = $state<HTMLElement | null>(null);
   let litTab: HTMLElement | null = null;
   let startX = 0, startY = 0;
+  let scrollRaf: number | null = null;
+  let lastScrollTs = 0;
+  let scrollRemainder = 0;
+
+  function stopAutoScroll() {
+    if (scrollRaf !== null) {
+      cancelAnimationFrame(scrollRaf);
+      scrollRaf = null;
+    }
+    lastScrollTs = 0;
+    scrollRemainder = 0;
+  }
 
   function lightTab(el: HTMLElement | null) {
     if (litTab === el) return;
@@ -883,6 +911,7 @@
     drag = { ...d, x: e.clientX, y: e.clientY, active: false };
     window.addEventListener('pointermove', onDragMove);
     window.addEventListener('pointerup', onDragEnd);
+    window.addEventListener('pointercancel', onDragCancel);
     window.addEventListener('keydown', onDragKey, true);
   }
 
@@ -893,13 +922,9 @@
     }
   }
 
-  function onDragMove(e: PointerEvent) {
-    if (!drag) return;
-    if (!drag.active && Math.hypot(e.clientX - startX, e.clientY - startY) < 4) return;
-    drag.active = true;
-    drag.x = e.clientX;
-    drag.y = e.clientY;
-    const el = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
+  function updateDropTarget(clientX: number, clientY: number) {
+    if (!drag?.active) return;
+    let el = document.elementFromPoint(clientX, clientY) as HTMLElement | null;
     dropTarget = null;
     dropLine = null;
     const tabEl = el?.closest<HTMLElement>('.tab[data-tab-id]') ?? null;
@@ -911,7 +936,21 @@
     }
     lightTab(null);
     if (!el || !panelEl?.contains(el) || !listsEl) return;
-    const base = listsEl.getBoundingClientRect().top - listsEl.scrollTop;
+    const listRect = listsEl.getBoundingClientRect();
+    // When hovering the panel header/footer while auto-scrolling, probe inside `.lists`
+    // (past its top/bottom padding) so the drop line stays live at the viewport edge.
+    if (
+      listRect.height > 8 &&
+      clientX >= listRect.left &&
+      clientX <= listRect.right &&
+      (clientY < listRect.top || clientY > listRect.bottom)
+    ) {
+      const rawProbe = clientY < listRect.top ? listRect.top + 6 : listRect.bottom - 14;
+      const probeY = Math.min(listRect.bottom - 1, Math.max(listRect.top + 1, rawProbe));
+      el = document.elementFromPoint(clientX, probeY) as HTMLElement | null;
+      if (!el || !listsEl.contains(el)) return;
+    }
+    const base = listRect.top - listsEl.scrollTop;
     if (drag.kind === 'task' && el.closest('[data-newws]')) {
       dropTarget = { kind: 'newws' };
       return;
@@ -930,7 +969,7 @@
       }
       if (groupEl.dataset.emptyHeading !== undefined) return;
       const r = groupEl.getBoundingClientRect();
-      const after = e.clientY > r.top + r.height / 2;
+      const after = clientY > r.top + r.height / 2;
       dropTarget = { kind: 'group', group, after };
       dropLine = (after ? r.bottom : r.top) - base;
       return;
@@ -939,7 +978,7 @@
     if (drag.kind === 'stop' && !rowEl) return;
     if (rowEl && groupEl.contains(rowEl)) {
       const r = rowEl.getBoundingClientRect();
-      const after = e.clientY > r.top + r.height / 2;
+      const after = clientY > r.top + r.height / 2;
       dropTarget = { kind: 'row', id: rowEl.dataset.rowId!, after, group };
       dropLine = (after ? r.bottom : r.top) - base;
     } else {
@@ -949,13 +988,83 @@
     }
   }
 
+  function dragScrollVelocity(): number {
+    if (!drag?.active || !listsEl || dropTarget?.kind === 'tab') return 0;
+    return computeDragScrollVelocity({
+      clientX: drag.x,
+      clientY: drag.y,
+      rect: listsEl.getBoundingClientRect(),
+      scrollTop: listsEl.scrollTop,
+      scrollHeight: listsEl.scrollHeight,
+      clientHeight: listsEl.clientHeight,
+    });
+  }
+
+  function stepAutoScroll(ts: number) {
+    scrollRaf = null;
+    if (!drag?.active || !listsEl) {
+      stopAutoScroll();
+      return;
+    }
+    const v = dragScrollVelocity();
+    if (v === 0) {
+      stopAutoScroll();
+      return;
+    }
+    const dt = lastScrollTs ? Math.min(0.05, Math.max(0, (ts - lastScrollTs) / 1000)) : 1 / 60;
+    lastScrollTs = ts;
+    if (scrollRemainder !== 0 && Math.sign(scrollRemainder) !== Math.sign(v)) {
+      scrollRemainder = 0;
+    }
+    scrollRemainder += v * dt;
+    const delta = scrollRemainder > 0 ? Math.floor(scrollRemainder) : Math.ceil(scrollRemainder);
+    if (delta !== 0) {
+      scrollRemainder -= delta;
+      const prev = listsEl.scrollTop;
+      listsEl.scrollTop = prev + delta;
+      if (listsEl.scrollTop === prev) {
+        stopAutoScroll();
+        return;
+      }
+      updateDropTarget(drag.x, drag.y);
+    }
+    scrollRaf = requestAnimationFrame(stepAutoScroll);
+  }
+
+  function syncAutoScroll() {
+    if (dragScrollVelocity() === 0) {
+      stopAutoScroll();
+      return;
+    }
+    if (scrollRaf === null) {
+      lastScrollTs = 0;
+      scrollRaf = requestAnimationFrame(stepAutoScroll);
+    }
+  }
+
+  function onDragMove(e: PointerEvent) {
+    if (!drag) return;
+    if (!drag.active && Math.hypot(e.clientX - startX, e.clientY - startY) < 4) return;
+    drag.active = true;
+    drag.x = e.clientX;
+    drag.y = e.clientY;
+    updateDropTarget(e.clientX, e.clientY);
+    syncAutoScroll();
+  }
+
   function onDragEnd() {
     endDrag(true);
   }
 
+  function onDragCancel() {
+    endDrag(false);
+  }
+
   function endDrag(commit: boolean) {
+    stopAutoScroll();
     window.removeEventListener('pointermove', onDragMove);
     window.removeEventListener('pointerup', onDragEnd);
+    window.removeEventListener('pointercancel', onDragCancel);
     window.removeEventListener('keydown', onDragKey, true);
     lightTab(null);
     const d = drag;
@@ -1004,9 +1113,11 @@
   }
 
   $effect(() => () => {
-    // Unmounted mid-drag (the panel closed): drop the window listeners and the tab outline.
+    // Unmounted mid-drag (the panel closed): drop the window listeners, auto-scroll, and tab outline.
+    stopAutoScroll();
     window.removeEventListener('pointermove', onDragMove);
     window.removeEventListener('pointerup', onDragEnd);
+    window.removeEventListener('pointercancel', onDragCancel);
     window.removeEventListener('keydown', onDragKey, true);
     if (litTab) litTab.style.outline = '';
   });
@@ -1077,7 +1188,7 @@
     </IconButton>
   </div>
 
-  <div class="lists" bind:this={listsEl}>
+  <div class="lists" bind:this={listsEl} onscroll={() => { if (drag?.active) updateDropTarget(drag.x, drag.y); }}>
     <!-- Each opens its card in the corner of this tab's terminal (WaitingCorner): the card
          itself was too cramped to answer in here. -->
     {#each approvals as a (a.followUp.id)}
