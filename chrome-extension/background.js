@@ -325,6 +325,46 @@ async function connect(host) {
 // a different page after navigation, so ask the second caller to check the page again.
 const busySharedTabs = new Set();
 
+/** uploadId → {tabId, at, parts: [[base64 piece…] per file], bytes}. maiTerm sends a file's
+ *  pieces, then `upload`, which takes them. One left behind (maiTerm gave up between the two) is
+ *  dropped after UPLOAD_KEEP_MS, and the whole stash is capped so a stuck one can't grow. */
+const uploads = new Map();
+const UPLOAD_KEEP_MS = 120000;
+const UPLOAD_STASH_MAX = 96 * 1024 * 1024;
+
+function stashUploadChunk(tabId, { uploadId, file, data }) {
+  const now = Date.now();
+  for (const [id, u] of uploads) if (now - u.at > UPLOAD_KEEP_MS) uploads.delete(id);
+  if (typeof uploadId !== 'string' || !Number.isInteger(file) || file < 0 || file > 100 || typeof data !== 'string') return 'A malformed upload piece.';
+  const held = [...uploads.values()].reduce((n, u) => n + u.bytes, 0);
+  if (held + data.length > UPLOAD_STASH_MAX) return 'Too much upload data is waiting in the browser: try again in a couple of minutes.';
+  const u = uploads.get(uploadId) ?? { tabId, at: now, parts: [], bytes: 0 };
+  if (u.tabId !== tabId) return 'That upload belongs to another tab.';
+  (u.parts[file] ??= []).push(data);
+  u.bytes += data.length;
+  u.at = now;
+  if (!uploads.has(uploadId)) {
+    uploads.set(uploadId, u);
+    // maiTerm gave up between the pieces and `upload` (a timeout, maiTerm quit): let it go.
+    const drop = () => {
+      const left = uploads.get(uploadId);
+      if (!left) return;
+      if (Date.now() - left.at >= UPLOAD_KEEP_MS) uploads.delete(uploadId);
+      else setTimeout(drop, UPLOAD_KEEP_MS - (Date.now() - left.at));
+    };
+    setTimeout(drop, UPLOAD_KEEP_MS);
+  }
+  return null;
+}
+
+function takeUpload(tabId, uploadId) {
+  const u = uploads.get(uploadId);
+  uploads.delete(uploadId);
+  if (!u || u.tabId !== tabId) return null;
+  // A file with no pieces is an empty one.
+  return Array.from(u.parts, (p) => p ?? []);
+}
+
 async function onFrame(host, raw) {
   const c = conns.get(host);
   let msg;
@@ -343,7 +383,8 @@ async function onFrame(host, raw) {
   }
   const reply = (body) => c.ws?.readyState === WebSocket.OPEN && c.ws.send(JSON.stringify({ id: msg.id, ...body }));
   if (msg.method === 'command') {
-    const { chromeTabId, action, args } = msg.params ?? {};
+    const { chromeTabId, action } = msg.params ?? {};
+    let { args } = msg.params ?? {};
     // maiTerm only relays for a link, but the link must be OURS and still to this instance.
     // Wait for `linksQueue` so an in-flight `link()` finishes writing storage before we check.
     const link = (await readLinksQueued()).find((l) => l.host === host && l.chromeTabId === chromeTabId);
@@ -373,6 +414,17 @@ async function onFrame(host, raw) {
         }
         return reply({ error: String(e?.message ?? e) });
       }
+    }
+    // A file on its way to `upload`, in pieces (one WebSocket frame each), kept here until it is
+    // used. Needs no debugger.
+    if (action === 'uploadChunk') {
+      const err = stashUploadChunk(chromeTabId, args ?? {});
+      return reply(err ? { error: err } : { result: { ok: true } });
+    }
+    if (action === 'upload') {
+      const parts = takeUpload(chromeTabId, args?.uploadId);
+      if (!parts) return reply({ error: 'The files for that upload never arrived in the browser: ask again.' });
+      args = { ...args, parts };
     }
     const shared = link.targetId != null;
     if (shared && busySharedTabs.has(chromeTabId)) {
@@ -589,7 +641,7 @@ async function link(host, target, chromeTab, openerChromeTabId) {
 /** Actions that can make a page open a tab. Reading (console, network, snapshot, screenshot)
  *  can't, so it never counts: an agent polling the console must not sweep up the tabs the human
  *  opens from that page. */
-const OPENING_ACTIONS = new Set(['click', 'type', 'press', 'navigate', 'eval']);
+const OPENING_ACTIONS = new Set(['click', 'type', 'press', 'navigate', 'eval', 'upload']);
 /** chromeTabId → the opening actions running on it now ({at: start time}). An action counts for
  *  OPENING_WINDOW_MS from its START, running or done: Chrome lets a page open a tab only within
  *  5 s of a user action (transient activation), and actions now run on while the page settles (up

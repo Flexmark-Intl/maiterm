@@ -206,6 +206,7 @@ function onNetwork(tabId, method, p) {
 chrome.debugger.onEvent.addListener((source, method, params) => {
   const tabId = source.tabId;
   if (tabId == null) return;
+  if (method === 'Page.fileChooserOpened') choosers.get(tabId)?.(params);
   onActivity(tabId, method, params);
   if (method.startsWith('Network.')) {
     onNetwork(tabId, method, params);
@@ -699,6 +700,218 @@ function strip(r) {
   return rest;
 }
 
+// ── upload ──────────────────────────────────────────────────────────────────
+// docs/browser-link.md §4.1. maiTerm read the files and decided they may go (or the human approved
+// them); here they become real File objects in the page. Chrome's own set-files-by-path
+// (DOM.setFileInputFiles) answers "Not allowed" to an extension without "Allow access to file
+// URLs", which a store install doesn't have (verified), and it would read the disk at upload time
+// rather than the copy that was approved.
+
+/** tabId → called with the file picker maiTerm is waiting for (Page.fileChooserOpened). */
+const choosers = new Map();
+/** A page may open a file picker only while the click's user activation lasts, which Chrome
+ *  ends 5 s after it. Interception stays on for that long, so a page that opens its picker late
+ *  (after a lazy import or a request) is still caught, and once it is off no page can open one
+ *  from that click on the human's screen. */
+const CHOOSER_WAIT_MS = 5500;
+/** tabId → the upload running on it. Uploads on one tab run one after another: two at once would
+ *  share the one chooser waiter and the interception switch, so one's cleanup could let the
+ *  other's picker through to the human's screen. */
+const uploading = new Map();
+/** The bytes and the File objects are made in a world of our own, where the page's scripts can't
+ *  see the bytes on their way in or replace DataTransfer and File; the DOM and its events are shared. */
+const UPLOAD_WORLD = 'maiterm-upload';
+
+/** Run `act` with the page's file picker intercepted: the picker it opens is reported, never
+ *  shown. Off again straight after, so the human's own upload button opens their picker. */
+async function catchChooser(tabId, act) {
+  let found;
+  const opened = new Promise((r) => (found = r));
+  choosers.set(tabId, found);
+  await send(tabId, 'Page.setInterceptFileChooserDialog', { enabled: true });
+  try {
+    await act();
+    return await Promise.race([opened, sleep(CHOOSER_WAIT_MS).then(() => null)]);
+  } finally {
+    choosers.delete(tabId);
+    await send(tabId, 'Page.setInterceptFileChooserDialog', { enabled: false }).catch(() => {});
+  }
+}
+
+function attr(node, name) {
+  const a = node.attributes ?? [];
+  for (let i = 0; i + 1 < a.length; i += 2) if (a[i].toLowerCase() === name) return a[i + 1];
+  return null;
+}
+
+const isFileInput = (node) => node.nodeName === 'INPUT' && String(attr(node, 'type') ?? '').toLowerCase() === 'file';
+
+/** How a file field reads in a list the agent picks from. */
+function fieldLabel(node) {
+  const bits = ['id', 'name', 'aria-label', 'accept'].map((k) => (attr(node, k) ? `${k}=${attr(node, k)}` : null)).filter(Boolean);
+  if (attr(node, 'multiple') != null) bits.push('multiple');
+  return `e${node.backendNodeId}${bits.length ? ` (${bits.join(', ')})` : ''}`;
+}
+
+/** The page's file fields, hidden ones included (most are). Not inside iframes or shadow roots. */
+async function fileInputs(tabId) {
+  const { root } = await send(tabId, 'DOM.getDocument', { depth: 0 });
+  const { nodeIds } = await send(tabId, 'DOM.querySelectorAll', { nodeId: root.nodeId, selector: 'input[type=file]' });
+  return Promise.all(nodeIds.map(async (nodeId) => (await send(tabId, 'DOM.describeNode', { nodeId })).node));
+}
+
+/** The element as an object in our own world, in the frame it belongs to when that is known. */
+async function uploadObject(tabId, backendNodeId, frameId) {
+  try {
+    const fid = frameId ?? (await send(tabId, 'Page.getFrameTree')).frameTree.frame.id;
+    const { executionContextId } = await send(tabId, 'Page.createIsolatedWorld', { frameId: fid, worldName: UPLOAD_WORLD });
+    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId, executionContextId });
+    return object.objectId;
+  } catch {
+    // An element in a child frame, resolved against the top frame's world: its own frame's.
+    return objectIdFor(tabId, backendNodeId);
+  }
+}
+
+/** One piece of a file, kept on the element in our world until the files are made. */
+const PUT_PART = `function (i, b64) {
+  const s = atob(b64);
+  const u = new Uint8Array(s.length);
+  for (let k = 0; k < s.length; k++) u[k] = s.charCodeAt(k);
+  ((this.__maitermUpload ??= [])[i] ??= []).push(u);
+}`;
+const MAKE_FILES = `const parts = this.__maitermUpload ?? [];
+  delete this.__maitermUpload;
+  const dt = new DataTransfer();
+  files.forEach((f, i) => dt.items.add(new File(parts[i] ?? [], f.name, { type: f.type || 'application/octet-stream', lastModified: Date.now() })));`;
+/** Into a file field, as the picker would: its files set, then input and change. */
+const FILL = `function (files) {
+  ${MAKE_FILES}
+  if (dt.files.length > 1 && !this.multiple) return { error: 'That file field takes one file; ' + dt.files.length + ' were sent.' };
+  this.files = dt.files;
+  this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  this.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+  return { count: this.files.length };
+}`;
+/** Onto a drop zone, as a drag from the desktop would: dragenter, dragover, drop at its centre. */
+const DROP = `function (files) {
+  ${MAKE_FILES}
+  const r = this.getBoundingClientRect();
+  const at = { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
+  const ev = (type) => new DragEvent(type, { bubbles: true, cancelable: true, composed: true, dataTransfer: dt, ...at });
+  this.dispatchEvent(ev('dragenter'));
+  const over = ev('dragover');
+  this.dispatchEvent(over);
+  const drop = ev('drop');
+  this.dispatchEvent(drop);
+  return { count: dt.files.length, accepted: drop.defaultPrevented || over.defaultPrevented };
+}`;
+
+function upload(tabId, args) {
+  const prev = uploading.get(tabId) ?? Promise.resolve();
+  const mine = prev.catch(() => {}).then(() => uploadNow(tabId, args));
+  const tail = mine.catch(() => {});
+  uploading.set(tabId, tail);
+  tail.then(() => {
+    if (uploading.get(tabId) === tail) uploading.delete(tabId);
+  });
+  return mine;
+}
+
+/** The files may go only to the site the agent (or the human's approval) meant: a navigation can
+ *  land while they are on their way from maiTerm, or the click that opens the picker can move the
+ *  page. `site` is the page's host[:port] as maiTerm read it ("" for none); an older maiTerm sends none. */
+async function onSite(tabId, site) {
+  if (site == null) return;
+  const { url } = await tabInfo(tabId);
+  let host = '';
+  try {
+    host = new URL(url).host;
+  } catch {}
+  if (host !== site) throw new Error(`The tab is on ${host || url} now, not ${site}, so nothing was uploaded.`);
+}
+
+async function uploadNow(tabId, args) {
+  await onSite(tabId, args.site);
+  const files = Array.isArray(args.files) ? args.files : [];
+  const parts = Array.isArray(args.parts) ? args.parts : [];
+  if (!files.length || parts.length !== files.length) throw new Error('maiTerm sent no file to upload: ask again.');
+  let target;
+  let frameId;
+  let how;
+  let multiple;
+  if (args.ref != null && String(args.ref) !== '') {
+    target = refToNodeId(args.ref);
+    if (args.drop) {
+      how = 'drop';
+    } else {
+      const { node } = await send(tabId, 'DOM.describeNode', { backendNodeId: target }).catch((e) => {
+        throw staleRef(e);
+      });
+      if (isFileInput(node)) {
+        how = 'field';
+        multiple = attr(node, 'multiple') != null;
+      } else {
+        const chooser = await catchChooser(tabId, () => click(tabId, { ref: args.ref }));
+        if (!chooser) {
+          throw new Error(
+            'Clicking that opened no file picker, so nothing was uploaded. If it is a drop zone, call browserUpload again with drop: true; ' +
+              'if the page has a file field, pass its ref, or no ref when it has only one.',
+          );
+        }
+        if (chooser.backendNodeId == null) {
+          throw new Error("That opened a file picker that isn't a file field (the page's own file-system picker), which maiTerm can't fill. Nothing was uploaded; look for a file field or a drop zone instead.");
+        }
+        target = chooser.backendNodeId;
+        frameId = chooser.frameId;
+        how = 'picker';
+        multiple = chooser.mode === 'selectMultiple';
+      }
+    }
+  } else {
+    const inputs = await fileInputs(tabId);
+    if (!inputs.length) {
+      throw new Error(
+        'This page has no file field outside iframes and shadow roots. Pass ref: the upload button or link (it is clicked, and the ' +
+          'file picker it opens is filled), or a drop zone with drop: true.',
+      );
+    }
+    if (inputs.length > 1) {
+      throw new Error(`This page has ${inputs.length} file fields: pass ref to say which. ${inputs.map(fieldLabel).join('; ')}.`);
+    }
+    target = inputs[0].backendNodeId;
+    how = 'field';
+    multiple = attr(inputs[0], 'multiple') != null;
+  }
+  if (how !== 'drop' && files.length > 1 && !multiple) {
+    throw new Error(`That ${how === 'picker' ? 'file picker' : 'file field'} takes one file; ${files.length} were sent. Upload them one at a time.`);
+  }
+  await onSite(tabId, args.site);
+  const objectId = await uploadObject(tabId, target, frameId).catch((e) => {
+    throw staleRef(e);
+  });
+  for (let i = 0; i < parts.length; i++) {
+    for (const b64 of parts[i]) {
+      await send(tabId, 'Runtime.callFunctionOn', { objectId, functionDeclaration: PUT_PART, arguments: [{ value: i }, { value: b64 }] });
+    }
+  }
+  const meta = files.map((f) => ({ name: String(f.name ?? 'file'), type: String(f.type ?? '') }));
+  const r = await send(tabId, 'Runtime.callFunctionOn', {
+    objectId,
+    functionDeclaration: how === 'drop' ? DROP : FILL,
+    arguments: [{ value: meta }],
+    returnByValue: true,
+  });
+  if (r.exceptionDetails) throw new Error(`The page refused the files: ${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text}`);
+  const v = r.result?.value ?? {};
+  if (v.error) throw new Error(v.error);
+  const out = { uploaded: meta.map((f) => f.name), how };
+  if (how === 'drop' && !v.accepted) {
+    out.note = "The page didn't take the drop (nothing on it handled the files): check the page. Its upload button or file field may work instead.";
+  }
+  return out;
+}
+
 /** Run one action on a linked tab. Pages Chrome won't let an extension debug fail clearly. */
 /** `onStart`: called once the debugger is attached, just before the action itself, which is when
  *  Chrome's 5 s window for a page to open a tab begins (background.js counts joins from it). */
@@ -771,6 +984,8 @@ async function perform(tabId, action, args, onStart = () => {}) {
       return consoleRead(tabId, args);
     case 'network':
       return network(tabId, args);
+    case 'upload':
+      return settled(tabId, () => upload(tabId, args));
     default:
       throw new Error(`Unknown action ${action}`);
   }
