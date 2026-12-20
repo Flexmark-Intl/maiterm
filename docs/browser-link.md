@@ -96,8 +96,12 @@ is versioned on its own (`chrome-extension/manifest.json`, tags `ext-v*`).
    pages?" tabs come back by the human's click. A link
    that comes back after `hello` went out reaches maiTerm by reconnecting (`hello` again); `link`
    would hand it a new handle and tell the agent "your human linked a tab". maiTerm ends every
-   command on a closed socket, so that reconnect waits while a command or upload is running on the
-   socket, for at most 35 s (maiTerm has given up on a command by 30 s). The groups of waiting
+   command on a closed socket, so that reconnect waits while a frame on that socket started under
+   35 s ago is still running, or an upload's pieces arrived in that time (maiTerm gives up on a
+   command after 30 s, so an older one is no longer waited for; each counts from its own start).
+   `openTabIds` is written only inside `mutateLinks`, so the 30 s alarm at browser start can't record
+   the new ids before the startup check reads the old ones. Turning the extension off and on also
+   empties session storage; if none of the recorded tabs is open by then it reads as a restart. The groups of waiting
    links are spared by the orphan sweep, since their title is the tie-break.
    An update from 0.4.1 or older can't carry links over: they were in session storage, which the
    update empties. A maiTerm tab RELOAD carries its link to the new

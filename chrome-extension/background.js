@@ -176,9 +176,9 @@ const tabUrl = (t) => t.url || t.pendingUrl || '';
 /** Only a page's own address identifies it; a new tab or a blank page could be anything. */
 const matchable = (url) => /^(https?|file):/i.test(url ?? '');
 
-/** Is session storage empty? Chrome empties it when the browser starts and when the extension is
- *  updated or reloaded, and never during a session. */
-/** Tab ids open lately, kept to tell a browser restart from the extension's own restart. */
+/** Tab ids open lately, kept to tell a browser restart from the extension's own restart. Written
+ *  only inside `mutateLinks`: an alarm at browser start writing the NEW ids before the startup
+ *  check read the old ones would make a restart look like an update, and lose every link. */
 const OPEN_IDS_KEEP = 50;
 async function noteOpenTabs(tabs) {
   tabs ??= await chrome.tabs.query({}).catch(() => null);
@@ -196,6 +196,8 @@ async function browserRestarted(tabs) {
   return !openTabIds.some((id) => open.has(id));
 }
 
+/** Is session storage empty? Chrome empties it when the browser starts and when the extension is
+ *  updated, reloaded or turned off and on, and never during a session. */
 async function freshSession() {
   const { alive } = await chrome.storage.session.get('alive');
   if (alive) return false;
@@ -292,23 +294,32 @@ function reannounce(matched) {
     const ws = conns.get(host)?.ws;
     // No socket yet: the connection on its way reads the links after this write.
     if (!ws) continue;
-    ws.reannounceBy ??= Date.now() + REANNOUNCE_WAIT_MS;
-    setTimeout(() => maybeReannounce(host), REANNOUNCE_WAIT_MS + 100);
+    ws.reannounce = true;
     maybeReannounce(host);
   }
 }
-/** maiTerm gives up on a command after 30 s, so past this a reconnect cuts off nothing it waits
- *  for (an eval of a promise that never settles would otherwise hold it back for good). */
+/** maiTerm gives up on a command after 30 s, so a frame running longer than this is one it no
+ *  longer waits for (an eval of a promise that never settles would otherwise hold a reconnect back
+ *  for good). Each frame counts from its OWN start, so one arriving during the wait is never cut. */
 const REANNOUNCE_WAIT_MS = 35000;
 
 /** Held for the socket it was asked on: a socket that closed and came back meanwhile announced
- *  everything in its own `hello`. */
+ *  everything in its own `hello`. Waits while a frame maiTerm may still be waiting on is running,
+ *  or an upload's pieces are still arriving, and looks again every few seconds. */
 function maybeReannounce(host) {
   const c = conns.get(host);
   const ws = c.ws;
-  if (!ws?.reannounceBy) return;
-  if (Date.now() < ws.reannounceBy && (ws.inflight > 0 || uploads.size > 0)) return;
-  ws.reannounceBy = undefined;
+  if (!ws?.reannounce) return;
+  const now = Date.now();
+  const busy = [...(ws.frames ?? [])].some((f) => now - f.at < REANNOUNCE_WAIT_MS)
+    || [...uploads.values()].some((u) => now - u.at < REANNOUNCE_WAIT_MS);
+  if (busy) {
+    clearTimeout(ws.reannounceTimer);
+    ws.reannounceTimer = setTimeout(() => maybeReannounce(host), 5000);
+    return;
+  }
+  ws.reannounce = false;
+  clearTimeout(ws.reannounceTimer);
   dropSocket(host, ws);
   connect(host).catch(() => {});
 }
@@ -501,10 +512,13 @@ async function connect(host) {
     }
   };
   ws.onmessage = (ev) => {
-    // Counted, so a reconnect for a restored link never cuts off a command maiTerm is waiting on.
-    ws.inflight = (ws.inflight ?? 0) + 1;
+    // Each running frame's start, so a reconnect for a restored link never cuts off a command
+    // maiTerm is waiting on.
+    // Its own token: two frames can start in the same millisecond.
+    const frame = { at: Date.now() };
+    (ws.frames ??= new Set()).add(frame);
     onFrame(host, ev.data, ws).finally(() => {
-      ws.inflight--;
+      ws.frames.delete(frame);
       maybeReannounce(host);
     });
   };
@@ -729,7 +743,10 @@ chrome.alarms.onAlarm.addListener((a) => {
     retryPending().catch(() => {});
     // A reconnect held back by an upload whose files never came is let go here.
     for (const h of HOSTS) maybeReannounce(h);
-    noteOpenTabs().catch(() => {});
+    mutateLinks(async () => {
+      await noteOpenTabs();
+      return null;
+    }).catch(() => {});
     ensureConnected();
   }
 });
