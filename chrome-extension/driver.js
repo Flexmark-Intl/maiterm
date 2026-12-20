@@ -823,6 +823,9 @@ function upload(tabId, args) {
  *  page. `site` is the page's host[:port] as maiTerm read it ("" for none); an older maiTerm sends none. */
 async function onSite(tabId, site) {
   if (site == null) return;
+  // A page with no host (a local file, data:, blob:) names no site, and any two of them would
+  // compare equal: files go only to a page on a site.
+  if (site === '') throw new Error('Files are uploaded only to a page on a website, not a local file, data: or blob: page. Nothing was uploaded.');
   const { url } = await tabInfo(tabId);
   let host = '';
   try {

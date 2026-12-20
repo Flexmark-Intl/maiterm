@@ -305,6 +305,9 @@ so **maiTerm reads every file and decides; the extension reads no disk**.
   extension without "Allow access to file URLs" (a store install's default), which is why the
   bytes go through the page; 50 MB took 1.6 s from the worker into the page. The chooser event
   fires only with focus emulation on (it is, from attach).
+- **Only to a page on a site:** the extension checks the page's host (`page_host`, the same string
+  `new URL(url).host` gives) just before it fills anything, and a page with no host (a local
+  file, `data:`, `blob:`) is refused: any two of those would compare equal.
 - Limits: 20 files, 50 MB together. An older extension answers "Unknown action" and the agent is
   told to have it updated.
 
