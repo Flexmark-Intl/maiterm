@@ -172,7 +172,11 @@ fn expected_mcp_entry(port: u16, auth: &str) -> serde_json::Value {
         "url": format!("http://127.0.0.1:{}/mcp", port),
         "headers": {
             "x-claude-code-ide-authorization": auth,
-            "x-maiterm-tab": "${MAITERM_TAB_ID}"
+            "x-maiterm-tab": "${MAITERM_TAB_ID}",
+            // Which maiTerm runs the tab. Both flavors' entries sit side by side in this file,
+            // so every agent connects to the other one too; that one offers it no tools
+            // (`server::from_other_instance`). Same gate the hooks use (`$MAITERM_PORT`).
+            "x-maiterm-port": "${MAITERM_PORT}"
         }
     })
 }

@@ -721,6 +721,61 @@ fn declared_tab_id(headers: &HeaderMap) -> Option<String> {
     Some(v.to_string())
 }
 
+/// Header naming the maiTerm that runs the caller's tab: its `$MAITERM_PORT`, expanded by the
+/// agent runtime like `TAB_ID_HEADER` (`lockfile::expected_mcp_entry`).
+const INSTANCE_PORT_HEADER: &str = "x-maiterm-port";
+
+/// The request comes from a tab another maiTerm runs. Dev and prod both register an entry in the
+/// one `~/.claude.json`, so every agent connects to both; each served its full tool list and told
+/// the agent to use only itself, and agents in prod tabs called `maiterm-dev` (failing: unknown
+/// tab) before switching. True only on positive evidence: the header names a port, and it is not
+/// the one this request reached us on. An absent or unexpanded header (an ssh host's entry, a
+/// shell with no `$MAITERM_PORT`) is never foreign. The caller also requires the tab to be
+/// unknown here, so a live shell whose port went stale keeps its tools.
+fn from_other_instance(headers: &HeaderMap) -> bool {
+    let Some(declared) = headers.get(INSTANCE_PORT_HEADER).and_then(|v| v.to_str().ok()).map(str::trim) else {
+        return false;
+    };
+    if declared.is_empty() || !declared.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let reached = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|h| h.rsplit_once(':'))
+        .map(|(_, port)| port.trim());
+    reached.is_some_and(|port| port != declared)
+}
+
+/// What this server answers an agent another maiTerm runs: no tools, and instructions naming the
+/// right server. `None` for anything else (pings, notifications), which goes through as usual.
+fn other_instance_reply(body: &str) -> Option<Option<String>> {
+    let req: JsonRpcRequest = serde_json::from_str(body).ok()?;
+    let this_server = crate::state::agent_runtime::mcp_server_name(crate::state::AgentRuntime::Claude);
+    let other_server = if cfg!(debug_assertions) { "maiterm" } else { "maiterm-dev" };
+    let id = req.id.clone().unwrap_or(Value::Null);
+    let result = match req.method.as_str() {
+        "initialize" => {
+            let proto = req.params.as_ref().and_then(|p| p.get("protocolVersion")).and_then(|v| v.as_str());
+            let mut r = initialize_response(proto, crate::state::AgentRuntime::Claude);
+            r["instructions"] = Value::String(format!(
+                "This maiTerm instance ('{this_server}') does not run your tab, so it offers you no tools. \
+                 Use the '{other_server}' MCP server for every maiterm tool."
+            ));
+            r
+        }
+        "tools/list" => serde_json::json!({ "tools": [] }),
+        "tools/call" => serde_json::json!({
+            "content": [{ "type": "text", "text": format!(
+                "Your tab belongs to the other maiTerm. Use the '{other_server}' MCP server's tools, not '{this_server}'."
+            ) }],
+            "isError": true
+        }),
+        _ => return None,
+    };
+    Some(Some(serde_json::to_string(&JsonRpcResponse::success(id, result)).unwrap()))
+}
+
 /// Result of the synchronous server preparation step. Holds the bound TCP
 /// listener (std form — converted to tokio inside `serve_server`) along with
 /// the port and auth token that were already written into `~/.claude.json`.
@@ -3451,8 +3506,15 @@ async fn streamable_http_handler(
         .unwrap_or(false);
     let (connection_id, assigned_sid) = derive_streamable_connection_id(incoming_sid, is_initialize);
 
-    // Process the JSON-RPC message and get the response
-    let response_json = process_message(&body, &srv.app_handle, &srv.state, &srv.connection_tabs, &srv.connection_runtimes, &connection_id, declared_tab_id(&headers).as_deref()).await;
+    // Process the JSON-RPC message and get the response. A tab the OTHER maiTerm runs gets an
+    // empty tool list from this one (`from_other_instance`), so its agent never sees two sets.
+    let declared = declared_tab_id(&headers);
+    let other = from_other_instance(&headers)
+        && declared.as_deref().is_none_or(|t| find_window_for_tab(&srv.state, t).is_none());
+    let response_json = match other.then(|| other_instance_reply(&body)).flatten() {
+        Some(reply) => reply,
+        None => process_message(&body, &srv.app_handle, &srv.state, &srv.connection_tabs, &srv.connection_runtimes, &connection_id, declared.as_deref()).await,
+    };
 
     match response_json {
         Some(json) => {
@@ -8679,6 +8741,35 @@ mod tests {
         assert_eq!((header_only.tab_id.as_str(), header_only.stated), ("tab-a", true));
 
         assert!(r(None, None).is_none(), "nothing to go on -> no binding");
+    }
+
+    // Dev and prod each list themselves in the one ~/.claude.json, so every agent connects to
+    // both. Only a port that is named AND differs from the one the request reached marks the
+    // tab as the other maiTerm's; anything less keeps the full tool list.
+    #[test]
+    fn only_a_named_different_port_marks_the_other_instance() {
+        use super::{from_other_instance, other_instance_reply, HeaderMap, Value, INSTANCE_PORT_HEADER};
+        let h =|host: &str, port: Option<&str>| {
+            let mut m = HeaderMap::new();
+            m.insert(axum::http::header::HOST, host.parse().unwrap());
+            if let Some(p) = port {
+                m.insert(INSTANCE_PORT_HEADER, p.parse().unwrap());
+            }
+            m
+        };
+        assert!(from_other_instance(&h("127.0.0.1:53137", Some("46596"))), "another maiTerm's tab");
+        assert!(!from_other_instance(&h("127.0.0.1:46596", Some("46596"))), "our own tab");
+        assert!(!from_other_instance(&h("127.0.0.1:46596", None)), "no header (an ssh host's entry)");
+        assert!(!from_other_instance(&h("127.0.0.1:46596", Some("${MAITERM_PORT}"))), "unexpanded: no evidence");
+        assert!(!from_other_instance(&h("127.0.0.1:46596", Some(""))), "empty: no evidence");
+        assert!(!from_other_instance(&h("localhost", Some("46596"))), "no port to compare: no evidence");
+
+        let reply = |method: &str| other_instance_reply(&format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}"}}"#));
+        let tools: Value = serde_json::from_str(&reply("tools/list").unwrap().unwrap()).unwrap();
+        assert_eq!(tools["result"]["tools"], serde_json::json!([]));
+        let call: Value = serde_json::from_str(&reply("tools/call").unwrap().unwrap()).unwrap();
+        assert_eq!(call["result"]["isError"], true);
+        assert!(reply("ping").is_none(), "anything else is answered as usual");
     }
 
     // The header carries an env-expanded tab id. A runtime that doesn't expand `${...}`,
