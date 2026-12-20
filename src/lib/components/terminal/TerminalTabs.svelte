@@ -37,7 +37,7 @@
   import { observeResizeNextFrame } from '$lib/utils/frameResize';
   import { collectTabsToPromote, type PromotionState } from '$lib/utils/tabPromotion';
   import { isServiceTab, isStripHidden } from '$lib/workspace/hiddenTabs';
-  import { getMeshReadiness, meshReadinessTooltip, type MeshReadinessIssue } from '$lib/stores/meshReadiness';
+  import { getMeshReadiness, meshReadinessTooltip, MESH_UNREADY_GRACE_MS } from '$lib/stores/meshReadiness';
 
   interface Props {
     workspaceId: string;
@@ -109,43 +109,34 @@
     return () => clearInterval(t);
   });
 
-  // Mesh readiness failure indicator per tab (docs/mesh-workspace.md §6): only ticks when a
-  // mesh workspace has a freshly spawned unregistered agent tab inside its startup grace window.
+  // Mesh readiness grace-window expiry (docs/mesh-workspace.md §6). Deliberately does NOT
+  // read `claudeStateStore` here so per-tab `SessionTable` isolation stays intact — each tab
+  // computes its own readiness inside the `{#each}` using its already-read `claudeState`.
+  // Here we only track the earliest absolute grace deadline across freshly spawned agent tabs
+  // so one timer fires when it expires (zero polling once settled, zero churn on tool hooks).
   const isMeshWorkspace = $derived(
     !!workspacesStore.workspaces.find((w) => w.id === workspaceId)?.bridge_all,
   );
   let meshReadinessNow = $state(Date.now());
-  const meshReadiness = $derived.by(() => {
-    const issues = new Map<string, MeshReadinessIssue>();
-    let nextRetryMs: number | null = null;
-    if (!isMeshWorkspace) return { issues, nextRetryMs };
-    const now = Math.max(meshReadinessNow, Date.now());
+  const meshGraceDeadline = $derived.by(() => {
+    if (!isMeshWorkspace) return null;
+    let earliest: number | null = null;
     for (const tab of pane.tabs) {
+      if ((tab.tab_type ?? 'terminal') !== 'terminal' || isServiceTab(tab) || tab.hive_role || tab.suspended_at || !tab.runtime) continue;
       const inst = terminalsStore.get(tab.id);
-      const res = getMeshReadiness({
-        isMeshWorkspace: true,
-        isTerminal: (tab.tab_type ?? 'terminal') === 'terminal',
-        isService: isServiceTab(tab),
-        isHive: !!tab.hive_role,
-        isSuspended: !!tab.suspended_at || !inst,
-        hasLivePty: !!inst,
-        hasRuntime: !!tab.runtime,
-        hasLiveAgent: !!claudeStateStore.getState(tab.id),
-        hasCustomName: tab.custom_name === true,
-        ptyRegisteredAt: inst?.registeredAt ?? null,
-        now,
-      });
-      if (res.issue) issues.set(tab.id, res.issue);
-      if (res.retryInMs !== null && (nextRetryMs === null || res.retryInMs < nextRetryMs)) {
-        nextRetryMs = res.retryInMs;
+      if (!inst || inst.registeredAt <= 0) continue;
+      const deadline = inst.registeredAt + MESH_UNREADY_GRACE_MS;
+      if (deadline > meshReadinessNow && (earliest === null || deadline < earliest)) {
+        earliest = deadline;
       }
     }
-    return { issues, nextRetryMs };
+    return earliest;
   });
   $effect(() => {
-    const delay = meshReadiness.nextRetryMs;
-    if (delay === null) return;
-    const t = setTimeout(() => { meshReadinessNow = Date.now(); }, Math.max(50, delay + 50));
+    const deadline = meshGraceDeadline;
+    if (deadline === null) return;
+    const delay = Math.max(50, deadline - Date.now() + 50);
+    const t = setTimeout(() => { meshReadinessNow = Date.now(); }, delay);
     return () => clearTimeout(t);
   });
 
@@ -1422,8 +1413,21 @@
         {#if accountError}
           <Tooltip text={`Account not applied${accountError.accountLabel ? ` (${accountError.accountLabel})` : ''}: ${accountError.reason}`}><span class="account-error-indicator" aria-label="Agent account not applied"><Icon name="warning" size={12} /></span></Tooltip>
         {/if}
-        {#if !isEditor}
-          {@const meshIssue = meshReadiness.issues.get(tab.id)}
+        {#if isMeshWorkspace && !isEditor}
+          {@const meshInst = terminalsStore.get(tab.id)}
+          {@const meshIssue = getMeshReadiness({
+            isMeshWorkspace: true,
+            isTerminal: (tab.tab_type ?? 'terminal') === 'terminal',
+            isService: isServiceTab(tab),
+            isHive: !!tab.hive_role,
+            isSuspended: !!tab.suspended_at || !meshInst,
+            hasLivePty: !!meshInst,
+            hasRuntime: !!tab.runtime,
+            hasLiveAgent: !!claudeState,
+            hasCustomName: tab.custom_name === true,
+            ptyRegisteredAt: meshInst?.registeredAt ?? null,
+            now: Math.max(meshReadinessNow, Date.now()),
+          }).issue}
           {#if meshIssue}
             <Tooltip text={meshReadinessTooltip(meshIssue)}><span class="mesh-unready-indicator" aria-label="Not ready for mesh"><Icon name="mesh-off" size={12} /></span></Tooltip>
           {/if}

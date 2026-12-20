@@ -77,8 +77,7 @@ function createTerminalsStore() {
   const dirtyTabs = new Set<string>();
   // Last raw PTY output per tab (ms epoch), stamped on every chunk — including TUI
   // spinner/redraw frames that activityStore deliberately filters out. Non-reactive:
-  // consumers poll it (e.g. mesh setup waits for output quiescence before injecting
-  // a command, so a paste can't land mid-compaction or mid-dialog-transition).
+  // consumers poll it to wait for output quiescence before injecting a command.
   const lastOutputAt = new Map<string, number>();
   // Last HUMAN keyboard input per tab (ms epoch), stamped from the xterm onData path
   // only — programmatic injections (mesh, composer, Overlord) write to the PTY directly

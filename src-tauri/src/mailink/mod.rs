@@ -565,7 +565,7 @@ async fn heartbeat(State(s): State<ApiState>) -> Json<Value> {
 /// stopped answering the only question it exists to answer. That is not hypothetical: `windowLabel`,
 /// `rules` and `agentTabIds` were added under an unchanged "0.5" and a phone that assumed them
 /// present crashed its Overlord screen against a desktop that predated them.
-const PROTOCOL_VERSION: &str = "0.38";
+const PROTOCOL_VERSION: &str = "0.39";
 
 /// GET /mailink/v1/chats — the maiLink-native tabs as chats, with live agent state.
 async fn chats_list(
@@ -1611,8 +1611,8 @@ fn hive_wake_refusal(data: &crate::state::AppData, tab_id: &str) -> Option<&'sta
 }
 
 /// Bring a tab to where typing a message into it is safe, or say why it can't be. `Ok` carries
-/// the wake remedy used (`None` for an already-registered tab); `Err` is the `unreachable`
-/// reply. Shared by the phone's `POST /message` and the desktop Loom's composer.
+/// the wake remedy used (`None` for an already-registered or already-running tab); `Err` is the
+/// `unreachable` reply. Shared by the phone's `POST /message` and the desktop Loom's composer.
 ///
 /// Auto-wake: an unregistered tab isn't merely untracked — if its agent EXITED, the PTY is a
 /// bash prompt and injecting the message would run it as a shell command. So bring the tab back
@@ -1624,7 +1624,7 @@ async fn ready_to_type(
     tab_id: &str,
 ) -> Result<Option<&'static str>, Value> {
     let woke = match wake_tab(app, handle, tab_id).await {
-        Wake::AlreadyRegistered => None,
+        Wake::AlreadyRegistered | Wake::AlreadyRunning => None,
         Wake::Woke(action) => Some(action),
         Wake::Unreachable(reason) => {
             return Err(json!({ "status": "unreachable", "reason": reason, "detail": wake_detail(reason) }))
@@ -1765,18 +1765,24 @@ const WAKE_POLL_MS: u64 = 400;
 enum Wake {
     /// A tracked session already exists — nothing was done, nothing needed doing.
     AlreadyRegistered,
+    /// An agent process (or live ssh hop) is already running in the PTY, just unregistered.
+    /// Nothing is typed (`/maiterm init` is retired) — delivery proceeds immediately and `/wake`
+    /// reports that the agent is already up without stalling for `WAKE_BUDGET_MS`.
+    AlreadyRunning,
     /// The tab is now reachable. Carries the remedy that was applied, for the wire.
     Woke(&'static str),
     /// The tab could not be made safe to type into. Carries the wire `reason`.
     Unreachable(&'static str),
 }
 
-/// Human-readable companion to an `unreachable` reason. The phone renders these verbatim, so
-/// they must read as a state the user can act on — never as an instruction to go to the desktop.
+/// Human-readable companion to an `unreachable` (or `already-running`) reason. The phone renders
+/// these verbatim, so they must read as a state the user can act on — never as an instruction to
+/// go to the desktop.
 fn wake_detail(reason: &str) -> &'static str {
     match reason {
         "no-pty" => "This tab has no live terminal — resume its workspace first.",
         "no-agent" => "This tab's agent has exited and it has no resume command to restart it.",
+        "already-running" => "An agent is already running in this tab.",
         "trust_dialog" => "The agent is asking whether to trust this folder. Answer that first.",
         "hive_done" => "This Hive is done. Send a message to wake it.",
         "hive" => "A Hive agent starts through its Hive: its queen restarts a worker, and a queen comes back when its Hive is resumed.",
@@ -1786,17 +1792,21 @@ fn wake_detail(reason: &str) -> &'static str {
 
 /// Which remedy an unregistered tab needs (unit-tested; `wake_tab` wires the real probes).
 ///
-/// A live agent ALWAYS takes `init`, even when the tab also has a resume command — replaying
-/// ssh+resume into a running agent injects junk and nests ssh, and no amount of "it also has a
-/// resume stored" makes that the right move. Only a tab whose agent is gone gets `resume`, and
-/// never a Hive agent's (`hive`: its `hive_wake_refusal`).
-fn wake_remedy(agent_up: bool, has_resume: bool, hive: Option<&'static str>) -> Result<&'static str, &'static str> {
+/// A live agent NEVER takes a resume replay — replaying ssh+resume into a running agent injects
+/// junk and nests ssh, and `/maiterm init` is retired (agents register automatically), so
+/// `Ok(None)` leaves a running agent untouched. Only a tab whose agent is gone gets
+/// `Ok(Some("resume"))`, and never a Hive agent's (`hive`: its `hive_wake_refusal`).
+fn wake_remedy(
+    agent_up: bool,
+    has_resume: bool,
+    hive: Option<&'static str>,
+) -> Result<Option<&'static str>, &'static str> {
     if agent_up {
-        Ok("init")
+        Ok(None)
     } else if let Some(reason) = hive {
         Err(reason)
     } else if has_resume {
-        Ok("resume")
+        Ok(Some("resume"))
     } else {
         Err("no-agent")
     }
@@ -1804,11 +1814,9 @@ fn wake_remedy(agent_up: bool, has_resume: bool, hive: Option<&'static str>) -> 
 
 /// Bring an unregistered tab back to a state where a remote message can land in its agent.
 ///
-/// The remedy depends on whether the agent PROCESS is still alive, and getting it wrong is
-/// destructive both ways — an ssh+resume replay typed into a running agent injects junk and
-/// nests ssh, `/maiterm init` typed at a bare shell just runs as a command — so the choice is
-/// made here, from a process-tree probe, and the frontend only executes it (`mailink-wake-tab`
-/// → `wakeTab`, which owns the PTY and the dialog-safe delivery).
+/// The remedy depends on whether the agent PROCESS is still alive — an ssh+resume replay typed
+/// into a running agent injects junk and nests ssh — so the choice is made here, from a
+/// process-tree probe, and the frontend only executes `resume` (`mailink-wake-tab` → `wakeTab`).
 ///
 /// Four rules, in order:
 ///  1. A registered tab is never touched. It may be mid-turn, and typing into a running turn is
@@ -1816,12 +1824,12 @@ fn wake_remedy(agent_up: bool, has_resume: bool, hive: Option<&'static str>) -> 
 ///     the phone already renders.
 ///  2. No live PTY ⇒ unreachable. A suspended workspace has to be resumed first; there is no
 ///     terminal to type into. A Hive tab says `hive` / `hive_done` instead (rule 3's reasons).
-///  3. Agent gone with no auto-resume ⇒ unreachable. There is nothing to restart, and typing
-///     into the shell is the bug we're here to prevent. A Hive agent's too (`hive` / `hive_done`):
-///     a generic resume would drop its sandbox and add-dirs.
-///  4. Past the budget, fall back to the process probe. Registration is the goal, but delivery
-///     only needs a live agent — and for a runtime that never registers, that's the only signal
-///     there is. A live agent is safe to type into whether or not it registered.
+///  3. Agent alive (or live ssh hop) ⇒ `AlreadyRunning` immediately: never replay resume and
+///     never type obsolete `/maiterm init`. Agent gone with no auto-resume ⇒ unreachable. A Hive
+///     agent's too (`hive` / `hive_done`): a generic resume would drop its sandbox and add-dirs.
+///  4. Past the resume budget, fall back to the process probe. Registration is the goal, but
+///     delivery only needs a live agent — and for a runtime that never registers, that's the only
+///     signal there is. A live agent is safe to type into whether or not it registered.
 async fn wake_tab(app: &Arc<AppState>, handle: Option<&tauri::AppHandle>, tab_id: &str) -> Wake {
     if tab_registered(app, tab_id) {
         return Wake::AlreadyRegistered;
@@ -1832,9 +1840,9 @@ async fn wake_tab(app: &Arc<AppState>, handle: Option<&tauri::AppHandle>, tab_id
     let Some(pty) = pty_for_tab(app, tab_id) else {
         return Wake::Unreachable(hive.unwrap_or("no-pty"));
     };
-    // Claude's trust dialog is the one pre-session screen where any wake is destructive: both
-    // remedies end in an Enter, which confirms "No, exit", and the next resume stops at the same
-    // dialog. It is answered as its own prompt card (`trust`).
+    // Claude's trust dialog is the one pre-session screen where any wake is destructive: a resume
+    // ends in an Enter, which confirms "No, exit", and the next resume stops at the same dialog.
+    // It is answered as its own prompt card (`trust`).
     if trust_dialog_open(app, tab_id) {
         return Wake::Unreachable("trust_dialog");
     }
@@ -1843,15 +1851,14 @@ async fn wake_tab(app: &Arc<AppState>, handle: Option<&tauri::AppHandle>, tab_id
         tab_has_resume(app, tab_id),
         hive,
     ) {
-        Ok(action) => action,
+        Ok(Some(action)) => action,
+        Ok(None) => return Wake::AlreadyRunning,
         Err(reason) => return Wake::Unreachable(reason),
     };
     let Some(h) = handle else {
         return Wake::Unreachable("no-pty");
     };
     // tab ids are app-unique — the owning window acts, every other window finds no instance.
-    // budgetMs travels with the event so the frontend's settle-wait can't outlive our wait and
-    // paste `/maiterm init` on top of the message we deliver once the budget is spent.
     let _ = h.emit(
         "mailink-wake-tab",
         json!({ "tabId": tab_id, "action": action, "budgetMs": WAKE_BUDGET_MS }),
@@ -1880,7 +1887,7 @@ async fn wake_tab(app: &Arc<AppState>, handle: Option<&tauri::AppHandle>, tab_id
     Wake::Unreachable("wake-timeout")
 }
 
-/// POST /chats/{tabId}/wake — the per-tab Initialize the phone offers on `registered:false`.
+/// POST /chats/{tabId}/wake — the per-tab wake the phone offers on `registered:false`.
 /// Same machinery and same rules as the auto-wake on send, exposed on its own because
 /// `mesh-init` is workspace-scoped AND mesh-only: a lone unregistered tab had no affordance.
 /// Always 200 (`404` only if the tab isn't maiLink-available); `woke` is null when nothing was
@@ -1897,6 +1904,9 @@ async fn post_wake(
     Ok(Json(match wake_tab(&s.app, s.app_handle.as_ref(), &tab_id).await {
         Wake::AlreadyRegistered => {
             json!({ "ok": true, "woke": null, "reason": "already-registered" })
+        }
+        Wake::AlreadyRunning => {
+            json!({ "ok": true, "woke": null, "reason": "already-running", "detail": wake_detail("already-running") })
         }
         Wake::Woke(action) => json!({ "ok": true, "woke": action }),
         Wake::Unreachable(reason) => {
@@ -3239,11 +3249,11 @@ async fn post_resume_workspace(
 /// (the phone's one-tap "Initialize all", typically after a maiTerm restart). Tab-scoped like
 /// resume-workspace: the phone addresses by tabId, the server resolves tab → workspace.
 ///
-/// The triage is frontend-owned — per member: a running agent that lost its registration gets
-/// `/maiterm init` typed into its PTY (dialog-safe delivery), an exited agent gets its
-/// auto-resume replayed, live members are untouched — so this emits `mailink-mesh-init` and the
-/// owning window's `agentMeshStore.initializeMesh()` does the work headlessly. Progress is
-/// observable on the phone as members re-register: chat_state flips dormant → active/idle.
+/// The triage is frontend-owned — per member: an exited agent gets its auto-resume replayed,
+/// while live or still-running/ssh members are left untouched (agents register automatically) —
+/// so this emits `mailink-mesh-init` and the owning window's `agentMeshStore.initializeMesh()`
+/// does the work headlessly. Progress is observable on the phone as members re-register:
+/// chat_state flips dormant → active/idle.
 ///
 /// Returns `{ ok, initiated }`: `initiated=false` (200, with `reason`) when the workspace isn't
 /// a mesh (`"not-mesh"`) or is suspended (`"workspace-suspended"` — resume it first; mesh-init
@@ -3953,7 +3963,7 @@ async fn ws_event_loop(mut socket: WebSocket, s: ApiState, device: String) {
                         roster_changed = true;
                     }
                     suspended.insert(tab.clone(), ws_susp);
-                    // Same for the mesh flag (toggled from the desktop's mesh setup modal).
+                    // Same for the mesh flag (toggled from the desktop's mesh cockpit / workspace menu).
                     let ws_mesh = c["mesh"].as_bool().unwrap_or(false);
                     if prev.is_some() && mesh.get(&tab) != Some(&ws_mesh) {
                         roster_changed = true;
@@ -9543,17 +9553,16 @@ mod tests {
 
     #[test]
     fn wake_never_replays_a_resume_into_a_running_agent() {
-        // Agent alive → re-register it. Never a resume replay, even with one stored: that would
-        // type an ssh+resume line into the running agent's composer and nest ssh.
-        assert_eq!(wake_remedy(true, true, None), Ok("init"));
-        assert_eq!(wake_remedy(true, false, None), Ok("init"));
-        // Agent gone → restart it. `/maiterm init` here would just be run by the shell.
-        assert_eq!(wake_remedy(false, true, None), Ok("resume"));
+        // Agent alive → leave untouched (no resume replay and no obsolete `/maiterm init`).
+        assert_eq!(wake_remedy(true, true, None), Ok(None));
+        assert_eq!(wake_remedy(true, false, None), Ok(None));
+        // Agent gone → restart it.
+        assert_eq!(wake_remedy(false, true, None), Ok(Some("resume")));
         // Agent gone with nothing to restart → refuse. This is the case that used to type the
         // user's message straight into bash, which then executed it.
         assert_eq!(wake_remedy(false, false, None), Err("no-agent"));
-        // A Hive agent: re-registered while it runs, never resumed generically (v0.25).
-        assert_eq!(wake_remedy(true, false, Some("hive")), Ok("init"));
+        // A Hive agent: left untouched while it runs, never resumed generically (v0.25).
+        assert_eq!(wake_remedy(true, false, Some("hive")), Ok(None));
         assert_eq!(wake_remedy(false, true, Some("hive")), Err("hive"), "even with a resume stored");
         assert_eq!(wake_remedy(false, false, Some("hive_done")), Err("hive_done"));
     }

@@ -4,6 +4,15 @@
 > maiTerm **desktop** side (this repo) and the **maiLink mobile app** (separate codebase,
 > built collaboratively with the maiLink agent). Date: 2026-06-30.
 >
+> **v0.39 changelog** (2026-12-20). **`/maiterm init` wake remedy retired**. Agents register
+> automatically via SessionStart / `x-maiterm-tab`, so the desktop no longer types `/maiterm init`
+> into running unregistered tabs.
+> - **`POST /chats/{tabId}/wake` returns `woke: null, reason: "already-running"`** (with `detail`)
+>   immediately when an agent process or live ssh hop is already up in the tab, instead of waiting
+>   on a retired `init` action. `POST /chats/{tabId}/message` delivers immediately (`woke: null`).
+> - **`POST /chats/{tabId}/mesh-init`** still replays auto-resume for exited mesh members and
+>   leaves running/ssh members untouched.
+>
 > **v0.38 changelog** (2026-12-14). Additive: **paired devices say what they are**. Every phone
 > used to pair as "maiLink (iOS)", so Preferences couldn't tell two apart.
 > - **`POST /pair` takes `device_model` and `os_version`** (optional strings, e.g. `"iPhone17,1"`,
@@ -743,7 +752,7 @@ everything except `/pair`. JSON bodies. All times are unix ms.
 | `GET  /assets/{assetId}` | The bytes | → the file. `Accept-Ranges: bytes`; honours `Range` with `206` + `Content-Range`, `416` for a start past the end. `Content-Type` from the name, `Content-Disposition: attachment` with both `filename=` and `filename*=`. `404` when unknown OR evicted — but the descriptor's `available` already said so, so never discover it here |
 | `GET  /chats/{tabId}?before={msg_id}&limit=N` | One chat + transcript (paging params reserved) | → `ChatDetail` |
 | `GET  /chats/{tabId}/context?lines=N` | Distilled plain-text context | → `{text, truncated}` |
-| `POST /chats/{tabId}/message` | Send a message / proactive command (auto-wakes an unregistered tab first — §5) | `{text, submit?:true}` → `{status:"delivered", msg_id, woke:null\|"init"\|"resume"\|"hive"}` \| `{status:"held", reason:"draft", msg_id, woke, detail}` (v0.19: typed once the human's draft in the agent's box is sent or cleared) \| `{status:"held", reason:"hive_wake", msg_id, woke:"hive", detail}` (v0.25: a Done Hive's coordinator, woken and relaunching; typed once it is up; `403` for the dev token) \| `{status:"unreachable", reason, detail}` (v0.25 reasons `hive`, `hive_done`) |
+| `POST /chats/{tabId}/message` | Send a message / proactive command (auto-wakes an unregistered tab first — §5) | `{text, submit?:true}` → `{status:"delivered", msg_id, woke:null\|"resume"\|"hive"}` \| `{status:"held", reason:"draft", msg_id, woke, detail}` (v0.19: typed once the human's draft in the agent's box is sent or cleared) \| `{status:"held", reason:"hive_wake", msg_id, woke:"hive", detail}` (v0.25: a Done Hive's coordinator, woken and relaunching; typed once it is up; `403` for the dev token) \| `{status:"unreachable", reason, detail}` (v0.25 reasons `hive`, `hive_done`) |
 | `POST /chats/{tabId}/uploads` | Upload one audio or video file for a later message (v0.36) | raw bytes, `Content-Type`, `X-Filename`, `Content-Length` required → `{uploadId, bytes, ext, name}`; refusals in the v0.36 changelog |
 | `DELETE /chats/{tabId}/uploads/{uploadId}` | Release an unsent upload (v0.36) | → `204`, always |
 | `POST /chats/{tabId}/respond` | Answer a pending permission/question | `{choice, prompt_id}` (see §5) → `{ok}` \| `{ok:false, reason:"stale"}`; `403` for the dev token (v0.23) |
@@ -754,7 +763,7 @@ everything except `/pair`. JSON bodies. All times are unix ms.
 | `POST /chats/{tabId}/new` | Start a NEW conversation from this one (light clone: SSH host + cwd, fresh agent session) | `{}` → `{ok:true, tabId}`; `{ok:false, reason:"timeout"}` if the tab didn't appear in time |
 | `POST /chats/{tabId}/rename` | Set the tab title | `{title}` → `{ok, title}` (normalized) |
 | `POST /chats/{tabId}/resume-workspace` | Wake the suspended workspace that owns this tab | `{}` → `{ok, resumed, workspaceId?}` |
-| `POST /chats/{tabId}/wake` | Per-tab Initialize — re-register or restart this tab's agent | `{}` → `{ok:true, woke:"init"\|"resume"}` \| `{ok:true, woke:null, reason, detail?}` (v0.25: `reason` `hive` / `hive_done` for a Hive agent whose agent is gone, never resumed here) |
+| `POST /chats/{tabId}/wake` | Per-tab wake — restart an exited agent if auto-resume is configured | `{}` → `{ok:true, woke:"resume"}` \| `{ok:true, woke:null, reason, detail?}` (v0.25: `reason` `hive` / `hive_done` for a Hive agent whose agent is gone, never resumed here; v0.39: retires `woke:"init"` and returns `reason:"already-running"` when an agent is already up) |
 | `POST /chats/{tabId}/image` | An image the agent showed by its path (`![icon](/Users/…/icon.png)`), fetched for the phone to draw (v0.18). Then `GET /assets/{asset_id}` as for any file. Rules: the path must EQUAL a path the agent wrote in one of its own messages in this chat's transcript (not tool output, not the human's turns) — a Markdown link/image target, a backtick span, or a bare ABSOLUTE word (`/…`, `~/…`, `file:…`); a relative path counts only in a Markdown target or backticks, and nothing with a control character counts; png, jpeg, gif, webp or heic only, checked by extension AND content (no svg); at most 25 MB; `~/` and relative paths resolve against the agent session's folder; a `file:` URL is its path (`file:///p`, `file://localhost/p`, `file:/p`; one naming another host is refused). Each path the agent wrote matches as written OR percent-decoded, so send the decoded src. Which computer the path is on is decided by where the agent's session is, not what the tab's terminal runs now: a remote agent's path is read from the host its transcript was mirrored from, and only while the tab's bridge is to that same host — never from a same-named file on the Mac or on another host. The same image asked for again answers the same `asset_id`. Every refusal is a 200 | `{path}` (exactly as the agent wrote it) → `{ok:true, asset: FileAsset}` (`inline: true`) \| `{ok:false, reason}` (not in the agent's messages, not an image, missing, too big, the remote unreachable), shown verbatim. `404` not designated |
 | `POST /chats/{tabId}/scripts/{id}/approve` | Approve a watch script the human read on its card (v0.15, `ScriptApproval`). It starts running on maiTerm's next pass (≤5 s) — unless follow-ups are off, or the workspace is suspended or Overlord-exempt (or the tab is exempt), when it waits for that to change — and an agent re-arming the same script in the same folder isn't asked again | `{scriptHash}` → `{ok:true, scriptApprovals}` (the chat's waiting scripts now) \| `{ok:false, reason}` when the card is stale: no longer waiting (approved or rejected elsewhere, expired, delivered, cancelled), or `scriptHash` doesn't match the stored follow-up. Show `reason` verbatim and re-read the chat. `404` not designated |
 | `POST /chats/{tabId}/scripts/{id}/reject` | Reject it: the script will not run (again — one that ran under the desktop's unattended waiver can be declined once the waiver is off), and its agent is told — it leaves the waiting list and is delivered to the agent as declined, as the desktop's Don't allow does. Say "The agent will be told" on the receipt | `{scriptHash}` → same as approve |
@@ -1680,22 +1689,22 @@ shortcut; this guarantees it can't corrupt a TUI mid-prompt.
 
   | tab state | remedy | `woke` |
   |---|---|---|
-  | registered | none needed | `null` |
-  | unregistered, agent alive (or a live ssh hop) | types `/maiterm init`, dialog-safe | `"init"` |
+  | registered | none needed | `null` (`reason: "already-registered"`) |
+  | unregistered, agent alive (or a live ssh hop) | none (never replays resume or types `/maiterm init`); `/message` delivers immediately | `null` (`reason: "already-running"`) |
   | unregistered, agent gone, tab has auto-resume | replays the auto-resume | `"resume"` |
 
-  Getting this wrong is destructive in both directions — a resume replay typed into a running
-  agent injects junk and nests ssh — so a live agent always takes `init`, even when a resume
-  command is also stored.
+  Getting this wrong is destructive — a resume replay typed into a running agent injects junk
+  and nests ssh — so a live agent is always left untouched, even when a resume command is also
+  stored.
 
   **A registered tab is never touched**, which is the point: it may be mid-turn, and typing into
   a running turn is the one thing guaranteed to corrupt it.
 
-  **It's synchronous, with a 45 s budget** (`WAKE_BUDGET_MS`). A local `claude --resume` is
-  usually up inside 10 s; an ssh hop plus a remote agent boot can take 20–30 s. Design the UI for
-  a long hold rather than a spinner that reads as hung. When the budget expires the wake keeps
-  going, so a retry a few seconds later normally succeeds immediately — word `wake-timeout` as
-  "still starting up, try again", not as a failure.
+  **It's synchronous, with a 45 s budget** (`WAKE_BUDGET_MS`) when replaying auto-resume. A local
+  `claude --resume` is usually up inside 10 s; an ssh hop plus a remote agent boot can take
+  20–30 s. Design the UI for a long hold rather than a spinner that reads as hung. When the
+  budget expires the wake keeps going, so a retry a few seconds later normally succeeds
+  immediately — word `wake-timeout` as "still starting up, try again", not as a failure.
 
   Failures are `200` with a machine-readable `reason` plus a human `detail` (same shape as
   `unsupported` for images — never a "do it on the desktop" deferral):
@@ -1710,25 +1719,24 @@ shortcut; this guarantees it can't corrupt a TUI mid-prompt.
     Hive is resumed. A generic resume is never offered, even when the tab stores one. Also the
     reason for a wake of a Done Hive maiTerm refused (with its `detail`).
   - `already-registered` — `/wake` only; nothing needed doing.
+  - `already-running` — `/wake` only; an agent process (or live ssh hop) is already running in
+    the tab (nothing was launched or typed).
 
   If registration hasn't landed by the end of the budget but the agent process *is* up, a
   `/message` is delivered anyway (`woke` set) rather than lost — being unregistered was never a
   reason a paste couldn't land, and a runtime that doesn't register has no other signal.
 - **Mesh Initialize-all** (`POST .../mesh-init`): bring the *Mesh Workspace* that owns this tab
   back to ready, typically after a maiTerm restart. Tab-scoped like resume-workspace (server
-  resolves tab→workspace; the `mesh` field on `Chat` says when to offer it). Post-restart, mesh
-  members usually show `state:"dormant"` even though their agent processes were auto-resumed —
-  what they lost is their maiTerm *registration* (hook liveness + the MCP connection→tab binding
-  that routes their outbound mesh sends), restored by `/maiterm init`. The desktop triages each
-  member by a process probe: agent still running → types `/maiterm init` into its PTY
-  (dialog-safe); agent exited → replays the tab's auto-resume; already-live members untouched.
-  The phone does NOT need to distinguish these cases — one tap covers all members, and progress
-  arrives as normal `chat_state` events (`dormant` → `active`/`idle`) as each agent re-registers
-  (allow ~5–30 s per member; resume replays can take longer). Returns `{ ok, initiated }`:
-  `initiated:false` with `reason:"not-mesh"` (workspace isn't a mesh) or
+  resolves tab→workspace; the `mesh` field on `Chat` says when to offer it). The desktop triages
+  each member by a process probe: agent exited → replays the tab's auto-resume; live or still
+  running/ssh members are left untouched (agents register automatically; maiTerm never types
+  `/maiterm init`). The phone does NOT need to distinguish these cases — one tap covers all
+  members, and progress arrives as normal `chat_state` events (`dormant` → `active`/`idle`) as
+  each agent re-registers (allow ~5–30 s per member; resume replays can take longer). Returns
+  `{ ok, initiated }`: `initiated:false` with `reason:"not-mesh"` (workspace isn't a mesh) or
   `reason:"workspace-suspended"` (resume the workspace first — mesh-init needs live PTYs);
-  `initiated:true` with `workspaceId` when the pass was kicked off. Per-member Initialize from
-  the thread view is `POST .../wake` (above) — the same triage, scoped to one tab.
+  `initiated:true` with `workspaceId` when the pass was kicked off. Per-member wake from the
+  thread view is `POST .../wake` (above) — the same triage, scoped to one tab.
 - **Cancel a queued message** (`POST .../queue/cancel`): pull a message back out of the input
   queue before the agent reaches it. **Offer it only when `queued` holds exactly one entry** — the
   endpoint enforces that too, and the reason is mechanical rather than cautious.
@@ -2836,6 +2844,7 @@ layer leaves no way back, so "the Overlord button does nothing and now its neigh
 | `0.36` | adds `POST /chats/{tabId}/uploads` and `DELETE /chats/{tabId}/uploads/{uploadId}` (audio and video, streamed to disk), `uploads` on `POST /message`, `maxUploadBytes` on the heartbeat, and `Message.attachments` on user turns |
 | `0.37` | adds `asset` (a `FileAsset` with `decision: true`) and `startAt` on `MaitermTask.blocker.options[]` / `picks[]`: compare and pick files on a decision card |
 | `0.38` | adds `device_model` and `os_version` on `POST /pair`, and `device_name`/`device_model`/`os_version` on `POST /push-register` (a name the human set on the desktop is kept, §6.3) |
+| `0.39` | retires `woke:"init"` on `POST /chats/{tabId}/wake` and `POST /chats/{tabId}/message`; an unregistered tab whose agent process is already up returns `reason:"already-running"` immediately on `/wake` (and delivers immediately on `/message`) instead of typing `/maiterm init` |
 
 **0.9 is the one lane addition a client cannot treat as optional.** `dropped` is retracted work —
 filed by mistake, superseded, decided against — and it arrives on rows the phone already renders,

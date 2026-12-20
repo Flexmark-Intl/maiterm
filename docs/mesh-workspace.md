@@ -620,8 +620,8 @@ session on the machine, linked or not; maiTerm's mod refuses those sends in its 
 subagents excepted) and points the agent at `sendToBridgedAgent` — src-tauri/src/claude_code/
 CLAUDE.md, "Messages to other Claude sessions".
 
-**What stays per workspace:** the stage view and its filmstrip (`localMembersOf`), the
-readiness re-check / setup modal, maiLink's mesh-init, and the phone's `mesh` flag.
+**What stays per workspace:** the stage view and its filmstrip (`localMembersOf`), per-tab
+mesh readiness indicators, maiLink's mesh-init, and the phone's `mesh` flag.
 
 **Topics.** Each topic is persisted on its **owner's** workspace (`Workspace.mesh_topics`), so
 an unlink splits visibility with nothing to migrate: each side keeps the threads its own agents
