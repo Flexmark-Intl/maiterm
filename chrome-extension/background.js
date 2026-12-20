@@ -156,8 +156,9 @@ async function pruneDeadLinks() {
 
 // ── after a browser restart ─────────────────────────────────────────────────
 
-/** How long a link waits for its tab after a restart. Chrome restores tabs before this worker
- *  starts, so most match at once; the wait covers "Restore pages?" after a crash. */
+/** How long a link waits for the human to link it back after a restart. Chrome restores tabs
+ *  before this worker starts, so most match at once; the rest (two tabs at one address, a crash's
+ *  "Restore pages?") are offered in the popup until then. */
 const PENDING_MS = 10 * 60 * 1000;
 
 /** @returns {Promise<Array<link & {pendingSince: number}>>} links waiting for their restored tab */
@@ -186,12 +187,14 @@ async function freshSession() {
 
 /**
  * Must run inside `mutateLinks`. At a fresh session (`fresh`), a link whose tab id is still open at
- * the same address stays (an extension update keeps tab ids) and the rest wait for their tab. Then
- * each waiting link takes a restored tab at exactly its address when that tab is the only candidate
- * for it and for no other waiting link (tabs at the same address are told apart by the group title
- * the link's tab had: "workspace/agent tab"). Anything else waits for the human (the popup), and
- * gives up after PENDING_MS. Never matches a link that wasn't waiting, so a tab the human closed
- * during a session never comes back.
+ * the same address, and still in a group with its title if it had one, stays (an extension update
+ * keeps tab ids; a browser restart can give the same low id to another tab, which the group tells
+ * apart) and the rest wait. Then, ONLY at that moment, when the open tabs are the ones Chrome
+ * restored, each waiting link takes a tab at exactly its address when that tab is the only
+ * candidate for it and for no other waiting link (tabs at one address are told apart by the group
+ * title the link's tab had: "workspace/agent tab"). After that, only the human links one back (the
+ * popup, `only`): a tab opened or navigated later is not evidence, and the one candidate left when
+ * the human navigates its twin away is not their choice. A waiting link gives up after PENDING_MS.
  * @returns {Promise<{links, changed: boolean, matched: Array, expired: number}>}
  */
 async function adoptRestored(links, { fresh = false, only } = {}) {
@@ -205,26 +208,31 @@ async function adoptRestored(links, { fresh = false, only } = {}) {
   }
   const now = Date.now();
   let changed = false;
+  const titles = new Map((await chrome.tabGroups.query({}).catch(() => [])).map((g) => [g.id, g.title]));
   if (fresh) {
     const byId = new Map(tabs.map((t) => [t.id, t]));
     const kept = [];
     const waiting = [];
     for (const l of links) {
       const t = byId.get(l.chromeTabId);
-      if (t && tabUrl(t) === l.url) kept.push(l);
+      const grouped = l.placement?.groupId != null;
+      if (t && tabUrl(t) === l.url && (!grouped || titles.get(t.groupId) === titleFor(l))) {
+        // A restored group has a new id.
+        kept.push(grouped && t.groupId !== l.placement.groupId ? { ...l, placement: { ...l.placement, groupId: t.groupId, windowId: t.windowId } } : l);
+        if (kept.at(-1) !== l) changed = true;
+      }
       // Its own id: Chrome counts tab ids afresh each launch, so an old id can repeat.
       else waiting.push({ ...l, pendingSince: now, pendingId: crypto.randomUUID() });
     }
     // Still waiting from the session before: they get a new wait in this one.
     pending = [...pending.map((p) => ({ ...p, pendingSince: now })), ...waiting].filter((p) => matchable(p.url));
-    changed = kept.length !== links.length;
+    changed ||= kept.length !== links.length;
     links = kept;
   }
   const before = pending.length;
   pending = pending.filter((p) => now - p.pendingSince < PENDING_MS);
   const expired = before - pending.length;
 
-  const titles = new Map((await chrome.tabGroups.query({}).catch(() => [])).map((g) => [g.id, g.title]));
   const taken = new Set(links.map((l) => l.chromeTabId));
   const matched = [];
   const adopt = async (p, t) => {
@@ -246,7 +254,7 @@ async function adoptRestored(links, { fresh = false, only } = {}) {
     if (!p) throw new Error('That link is no longer waiting for its tab.');
     if (!t || taken.has(t.id)) throw new Error('This tab is already linked.');
     await adopt(p, t);
-  } else {
+  } else if (fresh) {
     for (let again = true; again; ) {
       again = false;
       const candidates = new Map(pending.map((p) => {
@@ -289,7 +297,7 @@ function maybeReannounce(host) {
   connect(host).catch(() => {});
 }
 
-/** Look for waiting links' tabs again (a tab was created or changed address). */
+/** Expire waiting links (the alarm), or link one back onto the tab the human chose (`only`). */
 async function retryPending(opts = {}) {
   let matched = [];
   await mutateLinks(async (links) => {
@@ -882,15 +890,6 @@ chrome.tabs.onUpdated.addListener((tabId, change) => {
 // A tab Chrome CREATES inside a group never reports a change to it.
 chrome.tabs.onCreated.addListener((tab) => {
   if (tab.groupId >= 0) guardGroup(tab.id);
-});
-
-// A tab restored after the worker started (Chrome's "Restore pages?" after a crash, a window
-// reopened from History) may be one a link is waiting for.
-chrome.tabs.onCreated.addListener(async () => {
-  if ((await getPending()).length) retryPending().catch(() => {});
-});
-chrome.tabs.onUpdated.addListener(async (_tabId, change) => {
-  if (('url' in change || 'groupId' in change) && (await getPending()).length) retryPending().catch(() => {});
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {

@@ -78,14 +78,17 @@ is versioned on its own (`chrome-extension/manifest.json`, tags `ext-v*`).
    `chrome.storage.session`, the `alive` marker missing: Chrome empties it at browser start and at
    an extension update or reload, never otherwise) a link whose tab id is still open at the same
    address stays (an update keeps tab ids) and the rest WAIT (`pendingLinks`, apart from `links`,
-   so no prune, `hello` or `tabs.onRemoved` can touch a stale id that a new tab now has). A waiting
-   link takes a restored tab at EXACTLY its address when that tab is its only candidate and no
-   other waiting link's; tabs at one address are told apart by the restored group title
-   ("workspace/agent tab"), and a still-ambiguous one waits for the human (the popup offers "Link
-   this tab back" on a tab at that address, and Forget). Restored tabs exist with their address
-   before the worker starts; `tabs.onCreated`/address changes retry for tabs restored later ("Restore
-   pages?" after a crash). A link gives up 10 minutes after the restart, and matching never runs on
-   a link that wasn't waiting, so a tab the human closed in a session never comes back. A link
+   so no prune, `hello` or `tabs.onRemoved` can touch a stale id that a new tab now has). Kept by id
+   needs the group too when the link had one: a restart gives low ids again, possibly to another
+   tab at the same address. Matching runs ONCE, at that moment, when the open tabs are exactly the
+   ones Chrome restored (they exist with their address before the worker starts): a waiting link
+   takes the tab at EXACTLY its address when it is its only candidate and no other waiting link's;
+   tabs at one address are told apart by the restored group title ("workspace/agent tab"). Anything
+   left waits for the HUMAN (the popup offers "Link this tab back" on a tab at that address, and
+   Forget) and gives up 10 minutes after the restart. Never automatically later: a tab the human
+   opens or navigates to that address is not evidence (review 2026-12-20 found both a typed address
+   and "its twin navigated away, so this one is the only candidate" taking a link), and a crash's
+   "Restore pages?" tabs come back by the human's click. A link
    that comes back after `hello` went out reaches maiTerm by reconnecting (`hello` again); `link`
    would hand it a new handle and tell the agent "your human linked a tab". The groups of waiting
    links are spared by the orphan sweep, since their title is the tie-break.
