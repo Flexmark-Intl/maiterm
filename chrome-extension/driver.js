@@ -940,9 +940,16 @@ async function uploadNow(tabId, args) {
       rounds++;
     } catch (e) {
       const left = meta.slice(done.length).map((f) => f.name);
-      const msg = String(e?.message ?? e);
+      // Some messages already end "so nothing was uploaded" (onSite): said once, and only when true.
+      let msg = String(e?.message ?? e).replace(/,?\s*so nothing was uploaded\.?\s*$/i, '.').replace(/\s*Nothing was uploaded\.?\s*$/, '');
       if (!done.length) throw new Error(`${msg} Nothing was uploaded.`);
-      throw new Error(`${done.join(', ')} went into the page's file picker, then: ${msg} So ${left.join(', ')} ${left.length === 1 ? 'was' : 'were'} not uploaded.`);
+      if (/detached while handling command|debugger is not attached/i.test(msg)) {
+        msg = "Chrome detached maiTerm from the tab (another extension's frame, usually a password manager's popup, appeared).";
+      }
+      const err = new Error(`${done.join(', ')} went into the page's file picker, then: ${msg} So ${left.join(', ')} ${left.length === 1 ? 'was' : 'were'} not uploaded: send only ${left.length === 1 ? 'that one' : 'those'} again.`);
+      // What went in is known, so runAction's "it may or may not have happened" must not replace it.
+      err.partial = true;
+      throw err;
     }
   }
   const out = { uploaded: done, how: 'picker' };
@@ -971,7 +978,7 @@ export async function runAction(tabId, action, args = {}, onStart = () => {}) {
   } catch (e) {
     // Mid-command ("Detached while handling command") or between two commands ("Debugger is not
     // attached to the tab"): the same thing to the agent.
-    if (e?.isPageException || !/detached while handling command|debugger is not attached/i.test(String(e?.message ?? e))) throw e;
+    if (e?.isPageException || e?.partial || !/detached while handling command|debugger is not attached/i.test(String(e?.message ?? e))) throw e;
     // Pushed out mid-command (another extension's frame appeared). A read is safe to repeat; an
     // action may or may not have happened, so the agent is told to look before repeating it.
     attached.delete(tabId);

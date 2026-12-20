@@ -715,7 +715,8 @@ async fn carry_out_inner(state: &Arc<AppState>, tab_id: &str, a: &Value, staged_
         let host_then = a.get("page_host").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| page_host(&link.url));
         let v = deliver(state, tab_id, &link, &out, &at, drop, &host_then).await.map_err(|e| {
             format!(
-                "{} {} still approved for {site}: call browserUpload again with the same paths (fixing what went wrong) and it goes without a new card",
+                // Part of a picker upload may have gone in (the message names it): only the rest is resent.
+                "{} {} still approved for {site}: fix what went wrong and call browserUpload again with only what didn't go into the page. An approved file that hasn't changed needs no new card",
                 e.trim_end(),
                 if out.len() == 1 { "The file is" } else { "The files are" }
             )

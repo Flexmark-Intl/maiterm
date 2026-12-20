@@ -285,7 +285,7 @@ so **maiTerm reads every file and decides; the extension reads no disk**.
 - **Checked before asking:** before a card is filed the extension answers `uploadCheck` (the same
   target rules as `upload`, nothing clicked): no field, several fields and no `ref`, a stale `ref`,
   or several files for a bare one-file field are refused with no card. A button's picker is known
-  only once clicked, so it is checked at upload. An extension without the action (0.4.0) skips it.
+  only once clicked, so it is checked at upload. An extension without the action (0.4.0 and older) skips it.
 - **An approval stands for those files:** at carry-out, once the link and the copies check out and
   before anything reaches the page, each file is recorded (`APPROVED`: agent, site, computer or
   host, real path, SHA-256), so the same file unchanged goes to that site again without a card
