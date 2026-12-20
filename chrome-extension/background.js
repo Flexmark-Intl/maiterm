@@ -178,6 +178,24 @@ const matchable = (url) => /^(https?|file):/i.test(url ?? '');
 
 /** Is session storage empty? Chrome empties it when the browser starts and when the extension is
  *  updated or reloaded, and never during a session. */
+/** Tab ids open lately, kept to tell a browser restart from the extension's own restart. */
+const OPEN_IDS_KEEP = 50;
+async function noteOpenTabs(tabs) {
+  tabs ??= await chrome.tabs.query({}).catch(() => null);
+  if (tabs?.length) await chrome.storage.local.set({ openTabIds: tabs.slice(-OPEN_IDS_KEEP).map((t) => t.id) });
+}
+
+/** At a fresh session: did the browser restart, or only the extension (an update or reload)?
+ *  Chromium never gives a tab id out twice in a profile (measured in Chrome for Testing: the ids
+ *  after a restart carry on past the last session's), so after a restart none of the tab ids open
+ *  before it are open, and after the extension's own restart they still are. Nothing recorded (a
+ *  first start, an update from 0.4.1) reads as a restart: there are no links to keep by id then. */
+async function browserRestarted(tabs) {
+  const { openTabIds = [] } = await chrome.storage.local.get('openTabIds');
+  const open = new Set(tabs.map((t) => t.id));
+  return !openTabIds.some((id) => open.has(id));
+}
+
 async function freshSession() {
   const { alive } = await chrome.storage.session.get('alive');
   if (alive) return false;
@@ -186,15 +204,14 @@ async function freshSession() {
 }
 
 /**
- * Must run inside `mutateLinks`. At a fresh session (`fresh`), a link whose tab id is still open at
- * the same address, and still in a group with its title if it had one, stays (an extension update
- * keeps tab ids; a browser restart can give the same low id to another tab, which the group tells
- * apart) and the rest wait. Then, ONLY at that moment, when the open tabs are the ones Chrome
+ * Must run inside `mutateLinks`. At a fresh session (`fresh`) after a BROWSER restart
+ * (`browserRestarted`), every link waits, and ONLY then, when the open tabs are the ones Chrome
  * restored, each waiting link takes a tab at exactly its address when that tab is the only
  * candidate for it and for no other waiting link (tabs at one address are told apart by the group
- * title the link's tab had: "workspace/agent tab"). After that, only the human links one back (the
- * popup, `only`): a tab opened or navigated later is not evidence, and the one candidate left when
- * the human navigates its twin away is not their choice. A waiting link gives up after PENDING_MS.
+ * title the link's tab had: "workspace/agent tab"). After an extension update or reload the links
+ * stay as they are. Anything left waits for the human (the popup, `only`): a tab opened or
+ * navigated later is not evidence, and the one candidate left when the human navigates its twin
+ * away is not their choice. A waiting link gives up after PENDING_MS.
  * @returns {Promise<{links, changed: boolean, matched: Array, expired: number}>}
  */
 async function adoptRestored(links, { fresh = false, only } = {}) {
@@ -209,26 +226,18 @@ async function adoptRestored(links, { fresh = false, only } = {}) {
   const now = Date.now();
   let changed = false;
   const titles = new Map((await chrome.tabGroups.query({}).catch(() => [])).map((g) => [g.id, g.title]));
-  if (fresh) {
-    const byId = new Map(tabs.map((t) => [t.id, t]));
-    const kept = [];
-    const waiting = [];
-    for (const l of links) {
-      const t = byId.get(l.chromeTabId);
-      const grouped = l.placement?.groupId != null;
-      if (t && tabUrl(t) === l.url && (!grouped || titles.get(t.groupId) === titleFor(l))) {
-        // A restored group has a new id.
-        kept.push(grouped && t.groupId !== l.placement.groupId ? { ...l, placement: { ...l.placement, groupId: t.groupId, windowId: t.windowId } } : l);
-        if (kept.at(-1) !== l) changed = true;
-      }
-      // Its own id: Chrome counts tab ids afresh each launch, so an old id can repeat.
-      else waiting.push({ ...l, pendingSince: now, pendingId: crypto.randomUUID() });
-    }
-    // Still waiting from the session before: they get a new wait in this one.
+  const restart = fresh && (await browserRestarted(tabs));
+  if (restart) {
+    // Every tab has a new id: every link waits, and is matched once below. The ones still waiting
+    // from the session before get a new wait in this one.
+    const waiting = links.map((l) => ({ ...l, pendingSince: now, pendingId: crypto.randomUUID() }));
     pending = [...pending.map((p) => ({ ...p, pendingSince: now })), ...waiting].filter((p) => matchable(p.url));
-    changed ||= kept.length !== links.length;
-    links = kept;
+    changed = links.length > 0;
+    links = [];
   }
+  // An update or reload keeps tab ids: every link stays as it was, its group and place included
+  // (one closed meanwhile goes in the prune), and what was waiting goes on waiting for the human.
+  if (fresh) await noteOpenTabs(tabs);
   const before = pending.length;
   pending = pending.filter((p) => now - p.pendingSince < PENDING_MS);
   const expired = before - pending.length;
@@ -254,7 +263,7 @@ async function adoptRestored(links, { fresh = false, only } = {}) {
     if (!p) throw new Error('That link is no longer waiting for its tab.');
     if (!t || taken.has(t.id)) throw new Error('This tab is already linked.');
     await adopt(p, t);
-  } else if (fresh) {
+  } else if (restart) {
     for (let again = true; again; ) {
       again = false;
       const candidates = new Map(pending.map((p) => {
@@ -280,20 +289,27 @@ async function adoptRestored(links, { fresh = false, only } = {}) {
  *  ends every command on it in maiTerm, so it waits while one runs or an upload is on its way. */
 function reannounce(matched) {
   for (const host of new Set(matched.map((l) => l.host))) {
-    const c = conns.get(host);
+    const ws = conns.get(host)?.ws;
     // No socket yet: the connection on its way reads the links after this write.
-    if (!c?.ws) continue;
-    c.reannounce = true;
+    if (!ws) continue;
+    ws.reannounceBy ??= Date.now() + REANNOUNCE_WAIT_MS;
+    setTimeout(() => maybeReannounce(host), REANNOUNCE_WAIT_MS + 100);
     maybeReannounce(host);
   }
 }
+/** maiTerm gives up on a command after 30 s, so past this a reconnect cuts off nothing it waits
+ *  for (an eval of a promise that never settles would otherwise hold it back for good). */
+const REANNOUNCE_WAIT_MS = 35000;
 
+/** Held for the socket it was asked on: a socket that closed and came back meanwhile announced
+ *  everything in its own `hello`. */
 function maybeReannounce(host) {
   const c = conns.get(host);
-  if (!c.reannounce || c.inflight > 0 || uploads.size > 0) return;
-  c.reannounce = false;
-  if (!c.ws) return;
-  dropSocket(host, c.ws);
+  const ws = c.ws;
+  if (!ws?.reannounceBy) return;
+  if (Date.now() < ws.reannounceBy && (ws.inflight > 0 || uploads.size > 0)) return;
+  ws.reannounceBy = undefined;
+  dropSocket(host, ws);
   connect(host).catch(() => {});
 }
 
@@ -486,9 +502,9 @@ async function connect(host) {
   };
   ws.onmessage = (ev) => {
     // Counted, so a reconnect for a restored link never cuts off a command maiTerm is waiting on.
-    c.inflight = (c.inflight ?? 0) + 1;
+    ws.inflight = (ws.inflight ?? 0) + 1;
     onFrame(host, ev.data, ws).finally(() => {
-      c.inflight--;
+      ws.inflight--;
       maybeReannounce(host);
     });
   };
@@ -713,6 +729,7 @@ chrome.alarms.onAlarm.addListener((a) => {
     retryPending().catch(() => {});
     // A reconnect held back by an upload whose files never came is let go here.
     for (const h of HOSTS) maybeReannounce(h);
+    noteOpenTabs().catch(() => {});
     ensureConnected();
   }
 });

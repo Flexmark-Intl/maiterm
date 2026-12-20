@@ -74,23 +74,30 @@ is versioned on its own (`chrome-extension/manifest.json`, tags `ext-v*`).
    (re)connect; maiTerm accepts a re-announced link only for a maiTerm destination that still
    exists, and `hello` gives it back its handle without telling the agent it is new.
    **A browser restart** gives every tab a new id and fires no `tabs.onRemoved` (measured in
-   Chrome for Testing: `Browser.close` and a kill alike), so at a FRESH session (an empty
+   Chrome for Testing: `Browser.close` and a kill alike). At a FRESH session (an empty
    `chrome.storage.session`, the `alive` marker missing: Chrome empties it at browser start and at
-   an extension update or reload, never otherwise) a link whose tab id is still open at the same
-   address stays (an update keeps tab ids) and the rest WAIT (`pendingLinks`, apart from `links`,
-   so no prune, `hello` or `tabs.onRemoved` can touch a stale id that a new tab now has). Kept by id
-   needs the group too when the link had one: a restart gives low ids again, possibly to another
-   tab at the same address. Matching runs ONCE, at that moment, when the open tabs are exactly the
-   ones Chrome restored (they exist with their address before the worker starts): a waiting link
-   takes the tab at EXACTLY its address when it is its only candidate and no other waiting link's;
-   tabs at one address are told apart by the restored group title ("workspace/agent tab"). Anything
-   left waits for the HUMAN (the popup offers "Link this tab back" on a tab at that address, and
-   Forget) and gives up 10 minutes after the restart. Never automatically later: a tab the human
-   opens or navigates to that address is not evidence (review 2026-12-20 found both a typed address
-   and "its twin navigated away, so this one is the only candidate" taking a link), and a crash's
-   "Restore pages?" tabs come back by the human's click. A link
+   an extension update or reload, never otherwise) the extension tells the two apart by tab ids:
+   Chromium never gives an id out twice in a profile (measured: the ids after a restart carry on
+   past the last session's), so it keeps the ids open lately (`openTabIds`, refreshed every 30 s)
+   and a restart is when none of them is open. After an update or reload every link stays exactly
+   as it was, group and place included, and nothing is matched (review 2026-12-20: judging by
+   address or group title instead dropped a link whose tab the human had dragged out of its group,
+   and matched a waiting link to a typed address mid-session). After a restart every link WAITS
+   (`pendingLinks`, apart from `links`, so no prune, `hello` or `tabs.onRemoved` acts on an old id),
+   and matching runs ONCE, at that moment, when the open tabs are exactly the ones Chrome restored
+   (they exist with their address before the worker starts): a waiting link takes the tab at
+   EXACTLY its address when it is its only candidate and no other waiting link's; tabs at one
+   address are told apart by the restored group title ("workspace/agent tab"), and a matched link
+   only ungroups at its end (`joined`: its old place went with the old ids). Anything left waits
+   for the HUMAN (the popup offers "Link this tab back" on a tab at that address, and Forget) and
+   gives up 10 minutes after the restart. Never automatically later: a tab the human opens or
+   navigates to that address is not evidence (review found both a typed address and "its twin
+   navigated away, so this one is the only candidate" taking a link), and a crash's "Restore
+   pages?" tabs come back by the human's click. A link
    that comes back after `hello` went out reaches maiTerm by reconnecting (`hello` again); `link`
-   would hand it a new handle and tell the agent "your human linked a tab". The groups of waiting
+   would hand it a new handle and tell the agent "your human linked a tab". maiTerm ends every
+   command on a closed socket, so that reconnect waits while a command or upload is running on the
+   socket, for at most 35 s (maiTerm has given up on a command by 30 s). The groups of waiting
    links are spared by the orphan sweep, since their title is the tie-break.
    An update from 0.4.1 or older can't carry links over: they were in session storage, which the
    update empties. A maiTerm tab RELOAD carries its link to the new
