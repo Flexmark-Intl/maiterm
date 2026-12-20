@@ -77,7 +77,8 @@ Console and network logs are kept in memory only while a tab is linked (the last
 messages and 300 requests), and are discarded when the link ends.
 
 In `chrome.storage.local`, the extension keeps a random browser profile id to recognize
-reconnections and the last 100 group titles it assigned. These titles can include agent,
+reconnections, the ids (numbers only) of up to 50 recently open tabs to tell a browser restart
+from an extension update, and the last 100 group titles it assigned. These titles can include agent,
 workspace and window names. It uses them to remove leftover groups after a restart.
 It uses no synced storage.
 
