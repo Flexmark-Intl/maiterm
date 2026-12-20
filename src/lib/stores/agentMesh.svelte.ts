@@ -5,8 +5,6 @@ import { workspacesStore } from '$lib/stores/workspaces.svelte';
 import { terminalsStore } from '$lib/stores/terminals.svelte';
 import { claudeStateStore } from '$lib/stores/agentState.svelte';
 import { getAdapter } from '$lib/agents/adapter';
-import { bracketedPasteSubmit } from '$lib/utils/agentPrompt';
-import { waitQuiet } from '$lib/agents/wake';
 import {
   agentDelivery as deliveryCtl,
   DELIVERY_OWNER_MESH as OWNER,
@@ -88,13 +86,6 @@ function createAgentMeshStore() {
   // whether the stage/filmstrip layout is active (vs normal splits). In-memory UI state.
   interface StageState { active: boolean; left: string | null; right: string | null; }
   const stage = new Map<string, StageState>();
-  // Mesh workspaces we've already offered an auto re-check for this session (so switching
-  // between workspaces doesn't re-prompt). Cleared on destroy.
-  const autoRechecked = new Set<string>();
-  // maybeAutoRecheck's settle window: how long agents get to come back before the readiness
-  // modal opens, and how often it looks in the meantime.
-  const AUTO_RECHECK_SETTLE_MS = 30_000;
-  const AUTO_RECHECK_POLL_MS = 1000;
   // Recipient-keyed FIFO mailbox: the ONE live controller (agentDeliveryLive.ts), shared
   // with the 1:1 bridge — a tab can be on a mesh AND hold a bridge, and one PTY needs one
   // inject guard. This store's slots are held under OWNER.
@@ -278,47 +269,6 @@ function createAgentMeshStore() {
    *  when this one workspace is disabled or unlinked. */
   function localMembersOf(ws: Workspace): MeshMember[] {
     return membersOf(ws).filter((m) => ws.panes.some((p) => p.tabs.some((t) => t.id === m.tabId)));
-  }
-
-  /** Does this mesh workspace have an agent that ISN'T running right now? A tab with a
-   *  persisted runtime (it WAS an agent) but no live agent-state has dropped — e.g. a
-   *  resume that hasn't landed (or failed) after an app restart. Drives the auto re-check. */
-  function hasUnreadyMembers(ws: Workspace): boolean {
-    for (const pane of ws.panes) {
-      for (const tab of pane.tabs) {
-        if ((tab.tab_type ?? 'terminal') !== 'terminal' || isServiceTab(tab) || tab.hive_role) continue; // stack services aren't agents; Hive agents talk to their coordinator
-        if (!tab.runtime) continue; // never an agent → not expected in the mesh
-        // A suspended tab has no agent by design, like a suspended workspace. Counting it kept
-        // this true forever in a mesh holding old suspended agent tabs, so the readiness modal
-        // opened on every restart over a roster that was all READY (the modal hides them).
-        if (tab.suspended_at) continue;
-        if (!claudeStateStore.getState(tab.id)) return true; // was an agent, not running now
-      }
-    }
-    return false;
-  }
-
-  // Dialog-safe `/maiterm init` delivery for the headless initializeMesh pass (sibling of
-  // MeshSetupModal's sendInit, minus its pending-UI supersede bookkeeping): a resumed agent may
-  // be sitting at a startup dialog (e.g. "restore as is / compact first") that would swallow a
-  // straight paste — so send a bare CR to answer it, wait for the PTY to go output-quiet
-  // (compaction/thinking spinners repaint continuously), then deliver the init exactly once.
-  //
-  // Except Claude's workspace-trust dialog, where that CR confirms "No, exit". Each keystroke
-  // waits for the screen to settle and looks first, since a just-started Claude may not have
-  // drawn it yet (wake.ts, same rule).
-  const INIT_QUIET_CAP_MS = 120_000;
-  async function settleAndSendInit(tabId: string, ptyId: string) {
-    const until = Date.now() + INIT_QUIET_CAP_MS;
-    const safe = async () => {
-      await waitQuiet(tabId, until);
-      return !(await commands.trustDialogOpen(tabId));
-    };
-    if (!(await safe())) return;
-    await commands.writeTerminal(ptyId, [0x0d]);
-    if (!(await safe())) return;
-    if (claudeStateStore.getState(tabId)) return; // re-registered on its own while settling
-    await bracketedPasteSubmit(ptyId, '/maiterm init');
   }
 
   /** Keep `topicPool` in sync with the current window's `bridge_all` workspaces. Safe inside a
@@ -777,45 +727,11 @@ function createAgentMeshStore() {
       return !!getWorkspace(wsId)?.bridge_all;
     },
 
-    /** On load / activation of a mesh workspace (e.g. after an app restart), give auto-resume
-     *  time to bring agents back, then — if any agent is still missing — open the readiness
-     *  modal so the human can wake/re-init it. Guarded to fire at most once per workspace per
-     *  session, and only while that workspace is still the active one.
-     *
-     *  Not one look at a fixed delay: a resumed Claude can take well past 5 s to register, and
-     *  a single check then opened the modal on agents that all turned READY a moment later.
-     *  Watch for a settle window instead — any moment the roster is whole ends the check
-     *  quietly; only one still incomplete at the deadline opens the modal. */
-    maybeAutoRecheck(wsId: string) {
-      const ws = getWorkspace(wsId);
-      // A suspended workspace has no agents to be ready — its PTYs are gone by
-      // design. It can still be the active one: suspending the workspace you're
-      // looking at leaves the pointer on it when there's nothing live to move to.
-      // Guard before the latch so a later resume still gets its recheck.
-      if (!ws?.bridge_all || ws.suspended || autoRechecked.has(wsId)) return;
-      autoRechecked.add(wsId);
-      const deadline = Date.now() + AUTO_RECHECK_SETTLE_MS;
-      const id = setInterval(() => {
-        const w = getWorkspace(wsId);
-        if (!w?.bridge_all || w.suspended || workspacesStore.activeWorkspaceId !== wsId // user navigated away
-            || !hasUnreadyMembers(w)) {
-          clearInterval(id);
-          return;
-        }
-        if (Date.now() < deadline) return;
-        clearInterval(id);
-        window.dispatchEvent(new CustomEvent('open-mesh-setup', { detail: wsId }));
-      }, AUTO_RECHECK_POLL_MS);
-    },
-
-    /** Headless mesh readiness pass — maiLink's one-tap "Initialize all" (`mailink-mesh-init`
-     *  event → here), the phone-driven equivalent of MeshSetupModal's triage with no UI. For
-     *  every member that WAS an agent (persisted runtime) but has no live session, the process
-     *  probe decides the remedy — still running (or a live ssh hop) → type `/maiterm init` into
-     *  its PTY; process gone → replay the tab's auto-resume. Live members are untouched; tabs
-     *  without a live PTY are skipped (a suspended workspace must be resumed first — the
-     *  endpoint guards that). Members run concurrently so one slow tab doesn't serialize the
-     *  rest; progress reaches the phone as each agent re-registers (dormant → active/idle). */
+    /** Headless mesh wake pass — maiLink's one-tap "Initialize all" (`mailink-mesh-init`
+     *  event → here). For every member that WAS an agent (persisted runtime) but has no live
+     *  session, replays auto-resume when the agent process is gone. Running or SSH-foreground
+     *  tabs are left untouched (agents register automatically via SessionStart / x-maiterm-tab;
+     *  maiTerm never types `/maiterm init`). Live members and tabs without a live PTY are skipped. */
     initializeMesh(wsId: string) {
       const ws = getWorkspace(wsId);
       if (!ws?.bridge_all || ws.suspended) return;
@@ -833,7 +749,7 @@ function createAgentMeshStore() {
             try {
               const l = await commands.getAgentLiveness(ptyId);
               if (l.agent_running || l.ssh_foreground) {
-                await settleAndSendInit(tabId, ptyId);
+                logInfo(`mesh init (maiLink): ${tabId.slice(0, 8)} is running/ssh but unregistered — leaving untouched (check tab)`);
               } else if (hasResume) {
                 await replayAutoResume(tabId);
               } else {
@@ -1370,7 +1286,6 @@ function createAgentMeshStore() {
       hydratedWorkspaces.clear();
       primed.clear();
       stage.clear();
-      autoRechecked.clear();
       edges.length = 0;
     },
   };

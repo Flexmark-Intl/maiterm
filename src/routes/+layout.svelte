@@ -53,7 +53,6 @@
   import CommsMonitorModal from '$lib/components/CommsMonitorModal.svelte';
   import FollowUpsModal from '$lib/components/followUps/FollowUpsModal.svelte';
   import MeshCockpit from '$lib/components/MeshCockpit.svelte';
-  import MeshSetupModal from '$lib/components/MeshSetupModal.svelte';
   import { detectLanguageFromPath, isImageFile, isPdfFile } from '$lib/utils/languageDetect';
   import { readFile } from '$lib/tauri/commands';
   import type { EditorFileInfo } from '$lib/tauri/types';
@@ -86,7 +85,6 @@
   let commsMonitorTarget = $state<{ workspaceId: string; paneId: string; tabId: string } | null>(null);
   let followUpsTabId = $state<string | null>(null);
   let showMeshCockpit = $state(false);
-  let meshSetupWorkspaceId = $state<string | null>(null);
   let agentBridgeCallerTabId = $state<string | null>(null);
 
   // Cmd+W two-press confirmation: first press arms closeConfirmTabId for 2s,
@@ -1610,10 +1608,6 @@
     };
     window.addEventListener('open-loom', onOpenLoom);
 
-    // Mesh pre-flight setup modal, opened from the cockpit's Enable Mesh button.
-    const onOpenMeshSetup = (e: Event) => { meshSetupWorkspaceId = (e as CustomEvent<string>).detail ?? null; };
-    window.addEventListener('open-mesh-setup', onOpenMeshSetup);
-
     window.addEventListener('keydown', handleKeydown, true);
     window.addEventListener('keydown', handleKeydownAlt, true);
     window.addEventListener('keyup', handleKeyupAlt, true);
@@ -1627,7 +1621,6 @@
       window.removeEventListener('open-comms-monitor', onOpenCommsMonitor);
       window.removeEventListener('open-follow-ups', onOpenFollowUps);
       window.removeEventListener('open-loom', onOpenLoom);
-      window.removeEventListener('open-mesh-setup', onOpenMeshSetup);
       window.removeEventListener('keydown', handleKeydown, true);
       window.removeEventListener('keydown', handleKeydownAlt, true);
       window.removeEventListener('keyup', handleKeyupAlt, true);
@@ -1760,17 +1753,11 @@
     if (tab?.tab_type === 'terminal') terminalsStore.focusTerminal(tab.id);
   }}
 />
-<MeshSetupModal
-  open={meshSetupWorkspaceId !== null}
-  workspaceId={meshSetupWorkspaceId}
-  onclose={() => { meshSetupWorkspaceId = null; }}
-  onEnabled={() => { showMeshCockpit = true; }}
-/>
 {#if claudeSetupStore.open}
   <ClaudeSetupModal />
 {/if}
 <!-- Right-edge pull-tab: appears when the active workspace is a mesh and the cockpit is closed. -->
-{#if workspacesStore.activeWorkspace?.bridge_all && !showMeshCockpit && meshSetupWorkspaceId === null}
+{#if workspacesStore.activeWorkspace?.bridge_all && !showMeshCockpit}
   <button
     class="mesh-lip"
     onclick={() => { showMeshCockpit = true; }}

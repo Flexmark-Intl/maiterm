@@ -37,6 +37,7 @@
   import { observeResizeNextFrame } from '$lib/utils/frameResize';
   import { collectTabsToPromote, type PromotionState } from '$lib/utils/tabPromotion';
   import { isServiceTab, isStripHidden } from '$lib/workspace/hiddenTabs';
+  import { getMeshReadiness, meshReadinessTooltip, type MeshReadinessIssue } from '$lib/stores/meshReadiness';
 
   interface Props {
     workspaceId: string;
@@ -106,6 +107,46 @@
     followUpNow = Date.now();
     const t = setInterval(() => { followUpNow = Date.now(); }, 30_000);
     return () => clearInterval(t);
+  });
+
+  // Mesh readiness failure indicator per tab (docs/mesh-workspace.md §6): only ticks when a
+  // mesh workspace has a freshly spawned unregistered agent tab inside its startup grace window.
+  const isMeshWorkspace = $derived(
+    !!workspacesStore.workspaces.find((w) => w.id === workspaceId)?.bridge_all,
+  );
+  let meshReadinessNow = $state(Date.now());
+  const meshReadiness = $derived.by(() => {
+    const issues = new Map<string, MeshReadinessIssue>();
+    let nextRetryMs: number | null = null;
+    if (!isMeshWorkspace) return { issues, nextRetryMs };
+    const now = Math.max(meshReadinessNow, Date.now());
+    for (const tab of pane.tabs) {
+      const inst = terminalsStore.get(tab.id);
+      const res = getMeshReadiness({
+        isMeshWorkspace: true,
+        isTerminal: (tab.tab_type ?? 'terminal') === 'terminal',
+        isService: isServiceTab(tab),
+        isHive: !!tab.hive_role,
+        isSuspended: !!tab.suspended_at || !inst,
+        hasLivePty: !!inst,
+        hasRuntime: !!tab.runtime,
+        hasLiveAgent: !!claudeStateStore.getState(tab.id),
+        hasCustomName: tab.custom_name === true,
+        ptyRegisteredAt: inst?.registeredAt ?? null,
+        now,
+      });
+      if (res.issue) issues.set(tab.id, res.issue);
+      if (res.retryInMs !== null && (nextRetryMs === null || res.retryInMs < nextRetryMs)) {
+        nextRetryMs = res.retryInMs;
+      }
+    }
+    return { issues, nextRetryMs };
+  });
+  $effect(() => {
+    const delay = meshReadiness.nextRetryMs;
+    if (delay === null) return;
+    const t = setTimeout(() => { meshReadinessNow = Date.now(); }, Math.max(50, delay + 50));
+    return () => clearTimeout(t);
   });
 
   // Track modifier key for "modifier" tab button style.
@@ -1381,6 +1422,12 @@
         {#if accountError}
           <Tooltip text={`Account not applied${accountError.accountLabel ? ` (${accountError.accountLabel})` : ''}: ${accountError.reason}`}><span class="account-error-indicator" aria-label="Agent account not applied"><Icon name="warning" size={12} /></span></Tooltip>
         {/if}
+        {#if !isEditor}
+          {@const meshIssue = meshReadiness.issues.get(tab.id)}
+          {#if meshIssue}
+            <Tooltip text={meshReadinessTooltip(meshIssue)}><span class="mesh-unready-indicator" aria-label="Not ready for mesh"><Icon name="mesh-off" size={12} /></span></Tooltip>
+          {/if}
+        {/if}
         {#if !isEditor && preferencesStore.claudeCodeIde && preferencesStore.claudeCodeIdeSsh}
           {@const bridgeStatus = getBridgeStatus(tab.id)}
           {#if bridgeStatus}
@@ -1781,6 +1828,16 @@
     font-size: 0.8rem;
     /* Warm/amber, not the blue accent — a bridge is a distinct, attention-worthy state. */
     color: var(--yellow);
+    opacity: 0.95;
+  }
+
+  .mesh-unready-indicator {
+    flex-shrink: 0;
+    margin-right: 3px;
+    line-height: 1;
+    display: flex;
+    align-items: center;
+    color: var(--yellow, #e0af68);
     opacity: 0.95;
   }
 

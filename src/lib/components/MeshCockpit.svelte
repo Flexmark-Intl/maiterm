@@ -209,11 +209,10 @@
     return r === 'soft' ? 'soft cap' : r === 'hard' ? 'hard ceiling' : 'time limit';
   }
 
-  function enableMesh() {
+  async function enableMesh() {
     if (!ws) return;
-    // Open the pre-flight setup modal (readiness check + fixes) instead of enabling blindly.
-    window.dispatchEvent(new CustomEvent('open-mesh-setup', { detail: ws.id }));
-    onclose();
+    busy = true;
+    try { await agentMeshStore.setMeshEnabled(ws.id, true); } finally { busy = false; }
   }
   async function disableMesh() {
     if (!ws) return;
@@ -245,13 +244,6 @@
     if (!ws) return;
     agentMeshStore.toggleStageView(ws.id);
     onclose(); // get out of the way so the stage layout is visible
-  }
-  function recheck() {
-    if (!ws) return;
-    // Re-open the readiness modal for this already-enabled mesh (wake/init agents that dropped,
-    // e.g. after an app restart). The modal detects bridge_all and runs in re-check mode.
-    window.dispatchEvent(new CustomEvent('open-mesh-setup', { detail: ws.id }));
-    onclose();
   }
 
   function handleKeydown(e: KeyboardEvent) {
@@ -294,7 +286,6 @@
       {:else}
         <div class="cockpit-actions">
           <button class="mini" onclick={toggleStage}>{stageActive ? 'Exit stage view' : 'Stage view'}</button>
-          <button class="mini ghost" onclick={recheck}>Re-check</button>
           <Tooltip text={candidates.length === 0 ? 'No other workspaces in this window to link with' : 'Choose which workspaces this mesh links with'}>
             <button
               class="mini ghost"

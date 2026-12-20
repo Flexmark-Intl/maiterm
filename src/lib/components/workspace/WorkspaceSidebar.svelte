@@ -704,11 +704,12 @@
         submenu: [
           ws?.bridge_all
             ? { label: 'Disable mesh', action: () => run('disable mesh', agentMeshStore.setMeshEnabled(workspaceId, false)) }
-            : { label: 'Enable mesh…', action: async () => {
-                // The setup modal opens the cockpit on success, and the cockpit shows the ACTIVE
-                // workspace — so switch first, as the mesh glyph does.
+            : { label: 'Enable mesh', action: async () => {
                 if (workspaceId !== workspacesStore.activeWorkspaceId) await handleItemClick(workspaceId);
-                window.dispatchEvent(new CustomEvent('open-mesh-setup', { detail: workspaceId }));
+                await run('enable mesh', agentMeshStore.setMeshEnabled(workspaceId, true));
+                if (workspacesStore.workspaces.find((w) => w.id === workspaceId)?.bridge_all) {
+                  window.dispatchEvent(new CustomEvent('open-mesh-cockpit'));
+                }
               } },
           ...meshLinkItems(workspaceId),
         ],

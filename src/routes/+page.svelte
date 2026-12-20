@@ -66,13 +66,6 @@
   let restoreDone = $state(0);
   let restoreCurrentLabel = $state('');
   let restoreCancelling = $state(false);
-  // >0 while a restore/wake drive is pending or running. Starts at 1 (held for
-  // the launch session restore) so startup work that must see the *settled* tab
-  // set — e.g. the mesh auto-recheck — defers until respawns complete instead of
-  // firing mid-restore against half-spawned members. A workspace resume raises
-  // the gate again while its previously-live tabs are respawning.
-  let restoreGate = $state(1);
-  const restoreInProgress = $derived(restoreGate > 0);
   // Non-reactive guard read inside the async loop (no need to trigger effects).
   let restoreCancelled = false;
   // Only surface the modal for a meaningful restore — a 1-2 tab restore happens
@@ -180,19 +173,6 @@
         }
       }
     });
-  });
-
-  // When a mesh workspace becomes active (incl. on startup after an app restart), offer an
-  // auto re-check if any of its agents dropped — agentMesh waits out auto-resume first.
-  // Hold off while session restore is still respawning tabs: maybeAutoRecheck latches
-  // (runs once per workspace) and its readiness probe would see the not-yet-restored
-  // members as "dropped" and pop the mesh setup modal. Reading restoreInProgress here
-  // makes the effect re-run when restore completes, firing the recheck against the
-  // settled roster.
-  $effect(() => {
-    const id = workspacesStore.activeWorkspaceId;
-    if (restoreInProgress) return;
-    if (id) agentMeshStore.maybeAutoRecheck(id);
   });
 
   // Auto-suspend: periodically check for inactive workspaces
@@ -357,20 +337,13 @@
   }
 
   async function runSessionRestore() {
-    try {
-      const list = buildRestoreList();
-      workspacesStore.pendingWakeTabIds.clear();
-      await queueRestore(list);
-      // Saved folders that are gone — a project moved while maiTerm was closed. Asked after the
-      // restore so the dialog doesn't sit on top of its progress; tabs that spawned meanwhile
-      // held their resume (docs/relocate.md §4).
-      void import('$lib/stores/relocate.svelte').then((m) => m.relocateStore.promptMissing());
-    } finally {
-      // Restore is done (or there was nothing to do, or it was cancelled mid-drain).
-      // Release the gate so deferred startup work — the mesh auto-recheck — runs now
-      // that the tab set has settled.
-      restoreGate -= 1;
-    }
+    const list = buildRestoreList();
+    workspacesStore.pendingWakeTabIds.clear();
+    await queueRestore(list);
+    // Saved folders that are gone — a project moved while maiTerm was closed. Asked after the
+    // restore so the dialog doesn't sit on top of its progress; tabs that spawned meanwhile
+    // held their resume (docs/relocate.md §4).
+    void import('$lib/stores/relocate.svelte').then((m) => m.relocateStore.promptMissing());
   }
 
   // Stop the restore. Dismiss the modal immediately for a snappy feel; the loop
@@ -468,9 +441,7 @@
     window.addEventListener('activate-tab', handleActivateTab);
 
     // Workspace resume: bring back the tabs that were live when it was suspended,
-    // serially like session restore. The gate is raised synchronously — the store
-    // dispatches this before setActiveWorkspace — so the mesh auto-recheck effect
-    // fired by the imminent workspace switch waits for the settled roster.
+    // serially like session restore.
     function handleWorkspaceResumeTabs(e: Event) {
       const items = (e as CustomEvent<RestoreItem[]>).detail;
       if (!items?.length) return;
@@ -479,8 +450,7 @@
           terminalsStore.markPreserveOrderOnWake(item.tabId);
         }
       }
-      restoreGate += 1;
-      queueRestore(items).finally(() => { restoreGate -= 1; });
+      void queueRestore(items);
     }
     window.addEventListener('workspace-resume-tabs', handleWorkspaceResumeTabs);
 

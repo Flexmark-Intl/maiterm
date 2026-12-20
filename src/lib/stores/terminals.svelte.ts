@@ -30,6 +30,8 @@ interface TerminalInstance {
   workspaceId: string;
   paneId: string;
   tabId: string;
+  /** ms epoch when this PTY was spawned (0 when reattached after reload or cross-window move). */
+  registeredAt: number;
   osc: OscState;
 }
 
@@ -211,10 +213,16 @@ function createTerminalsStore() {
       workspaceId: string,
       paneId: string
     ) {
+      const wasExisting = reattachPtyIds.has(ptyId) || movedInPtyIds.has(ptyId);
+      const prev = instances.get(tabId);
+      const registeredAt = prev?.ptyId === ptyId
+        ? prev.registeredAt
+        : wasExisting ? 0 : Date.now();
       instances = new Map(instances);
       instances.set(tabId, {
         terminal, ptyId,
         workspaceId, paneId, tabId,
+        registeredAt,
         osc: { title: null, cwd: null, cwdHost: null, promptCwd: null },
       });
       // This PTY is now live in the frontend — consume any reattach eligibility

@@ -1,5 +1,5 @@
 <script lang="ts">
-  type IconName = 'trash' | 'notes' | 'eye' | 'eye-off' | 'pencil' | 'list' | 'lanes' | 'archive' | 'word-wrap' | 'settings' | 'help' | 'bug' | 'lightbulb' | 'pause' | 'bolt' | 'resume' | 'pdf' | 'image' | 'file' | 'diff' | 'restore' | 'close' | 'duplicate' | 'check' | 'cross' | 'warning' | 'circle' | 'circle-outline' | 'plus' | 'arrow-right' | 'search' | 'pin' | 'clock' | 'bell-off' | 'browser' | 'folder' | 'folder-open' | 'chevron' | 'new-file' | 'new-folder' | 'collapse-all' | 'refresh' | 'more' | 'terminal' | 'mesh' | 'mesh-linked' | 'hive';
+  type IconName = 'trash' | 'notes' | 'eye' | 'eye-off' | 'pencil' | 'list' | 'lanes' | 'archive' | 'word-wrap' | 'settings' | 'help' | 'bug' | 'lightbulb' | 'pause' | 'bolt' | 'resume' | 'pdf' | 'image' | 'file' | 'diff' | 'restore' | 'close' | 'duplicate' | 'check' | 'cross' | 'warning' | 'circle' | 'circle-outline' | 'plus' | 'arrow-right' | 'search' | 'pin' | 'clock' | 'bell-off' | 'browser' | 'folder' | 'folder-open' | 'chevron' | 'new-file' | 'new-folder' | 'collapse-all' | 'refresh' | 'more' | 'terminal' | 'mesh' | 'mesh-off' | 'mesh-linked' | 'hive';
 
   interface Props {
     name: IconName;
@@ -24,6 +24,9 @@
 {:else if name === 'mesh'}
   <!-- Three agents, each joined to the others: a mesh workspace. -->
   <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h8l-4 7Z"/><circle cx="4" cy="5" r="1.7" fill="currentColor"/><circle cx="12" cy="5" r="1.7" fill="currentColor"/><circle cx="8" cy="12" r="1.7" fill="currentColor"/></svg>
+{:else if name === 'mesh-off'}
+  <!-- Same mesh, struck through like eye-off / bell-off: tab is not ready to join the mesh. -->
+  <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h8l-4 7Z"/><circle cx="4" cy="5" r="1.7" fill="currentColor"/><circle cx="12" cy="5" r="1.7" fill="currentColor"/><circle cx="8" cy="12" r="1.7" fill="currentColor"/><line x1="2" y1="14" x2="14" y2="2"/></svg>
 {:else if name === 'mesh-linked'}
   <!-- The mesh, joined to a fourth (hollow) node: a mesh linked with another. -->
   <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 5H9l-3.25 6.5Z"/><path d="M9 5l3.5 3.6"/><circle cx="2.5" cy="5" r="1.5" fill="currentColor"/><circle cx="9" cy="5" r="1.5" fill="currentColor"/><circle cx="5.75" cy="11.5" r="1.5" fill="currentColor"/><circle cx="13.5" cy="9.8" r="1.6"/></svg>

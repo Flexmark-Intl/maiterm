@@ -184,15 +184,13 @@ suggests the most recent active topic as the likely default in tool descriptions
   suspended/not-started ones as a count pointing at `listBridgedPeers` (2026-10-09: a 54-tab
   workspace introduced 32 names, most of them parked; they stay routable) —, how topics work (set/propagate/complete,
   tag every message), and the agent's own status-note id (see §8).
-- **Pre-flight setup modal (hardening).** Enabling mesh opens a readiness modal
-  (`MeshSetupModal.svelte`) that inventories every terminal tab into Ready / Not-registered /
-  Suspended / Unnamed and offers per-tab fixes: **Send `/maiterm init`** to a named-but-
-  unregistered tab (the agent-running-but-never-init'd case), **Wake** a suspended tab (+ "Wake
-  all", with a per-tab waiter that times out at 30s and reports no-shows), and **inline rename**
-  an unnamed agent (an unnamed tab can't be addressed, so it would silently not join).
-  Non-blocking warnings: fewer than 2 ready agents, duplicate role names (peers fall back to
-  the handle), a suspended tab with no auto-resume (wakes as a bare shell), and a generic-name
-  nudge. Enable commits only the ready set.
+- **Per-tab mesh readiness indicator.** Agents register automatically via SessionStart and
+  `x-maiterm-tab` (the old `MeshSetupModal` and `/maiterm init` flow were removed). In a mesh
+  workspace, any live agent tab that still isn't ready to join — either an unregistered agent
+  tab past its 25s startup grace window, or a live agent tab without a custom name — shows an
+  amber `mesh-off` icon with an explanatory tooltip directly on its tab in `TerminalTabs.svelte`,
+  so the human can visit the tab to resolve whatever is blocking it, close it, or ignore it.
+  Plain non-agent shell tabs, suspended tabs, service tabs, and Hive tabs are never flagged.
 
 ---
 
