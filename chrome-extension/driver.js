@@ -877,7 +877,9 @@ async function uploadCheck(tabId, args) {
 }
 
 /** Make the files in the page and hand them to the element: FILL for a field, DROP for a drop zone. */
-async function putFiles(tabId, target, frameId, fn, parts, meta) {
+/** `progress.filling` is set once the call that hands the files over is sent, and `progress.answered`
+ *  once the page answers it: sent but unanswered (a detach, a timeout) means the page may have them. */
+async function putFiles(tabId, target, frameId, fn, parts, meta, progress = {}) {
   const objectId = await uploadObject(tabId, target, frameId).catch((e) => {
     throw staleRef(e);
   });
@@ -886,7 +888,9 @@ async function putFiles(tabId, target, frameId, fn, parts, meta) {
       await send(tabId, 'Runtime.callFunctionOn', { objectId, functionDeclaration: PUT_PART, arguments: [{ value: i }, { value: b64 }] });
     }
   }
+  progress.filling = true;
   const r = await send(tabId, 'Runtime.callFunctionOn', { objectId, functionDeclaration: fn, arguments: [{ value: meta }], returnByValue: true });
+  progress.answered = true;
   if (r.exceptionDetails) throw new Error(`The page refused the files: ${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text}`);
   const v = r.result?.value ?? {};
   if (v.error) throw new Error(v.error);
@@ -927,27 +931,38 @@ async function uploadNow(tabId, args) {
   }
   // A button: its picker is opened, filled, and opened again for the rest when it takes one file
   // at a time, as a person would pick them (Meta's Attach adds each to the files it lists).
+  // Each file is in one of three states, and the agent is told which: in the page (the fill was
+  // answered), unknown (the fill was sent and never answered: the page may have it), or not sent.
   const done = [];
   let rounds = 0;
   while (done.length < files.length) {
+    const from = done.length;
+    let take = 1;
+    const progress = {};
     try {
       const chooser = await openPicker(tabId, args.ref);
-      const take = chooser.mode === 'selectMultiple' ? files.length - done.length : 1;
-      const from = done.length;
+      take = chooser.mode === 'selectMultiple' ? files.length - from : 1;
       await onSite(tabId, args.site);
-      await putFiles(tabId, chooser.backendNodeId, chooser.frameId, FILL, parts.slice(from, from + take), meta.slice(from, from + take));
+      await putFiles(tabId, chooser.backendNodeId, chooser.frameId, FILL, parts.slice(from, from + take), meta.slice(from, from + take), progress);
       done.push(...meta.slice(from, from + take).map((f) => f.name));
       rounds++;
     } catch (e) {
-      const left = meta.slice(done.length).map((f) => f.name);
+      const unknown = progress.filling && !progress.answered ? meta.slice(from, from + take).map((f) => f.name) : [];
+      const left = meta.slice(from + unknown.length).map((f) => f.name);
+      const list = (names) => names.join(', ');
+      const be = (names) => (names.length === 1 ? 'was' : 'were');
       // Some messages already end "so nothing was uploaded" (onSite): said once, and only when true.
       let msg = String(e?.message ?? e).replace(/,?\s*so nothing was uploaded\.?\s*$/i, '.').replace(/\s*Nothing was uploaded\.?\s*$/, '');
-      if (!done.length) throw new Error(`${msg} Nothing was uploaded.`);
       if (/detached while handling command|debugger is not attached/i.test(msg)) {
         msg = "Chrome detached maiTerm from the tab (another extension's frame, usually a password manager's popup, appeared).";
       }
-      const err = new Error(`${done.join(', ')} went into the page's file picker, then: ${msg} So ${left.join(', ')} ${left.length === 1 ? 'was' : 'were'} not uploaded: send only ${left.length === 1 ? 'that one' : 'those'} again.`);
-      // What went in is known, so runAction's "it may or may not have happened" must not replace it.
+      if (!done.length && !unknown.length) throw new Error(`${msg} Nothing was uploaded.`);
+      const said = [done.length ? `${list(done)} went into the page's file picker, then: ${msg}` : msg];
+      if (unknown.length) said.push(`${list(unknown)} ${be(unknown)} being put in when that happened, so the page may have ${unknown.length === 1 ? 'it' : 'them'}: check the page before sending ${unknown.length === 1 ? 'it' : 'them'} again.`);
+      if (left.length) said.push(`${list(left)} ${be(left)} not uploaded: send only ${left.length === 1 ? 'that one' : 'those'} again.`);
+      const err = new Error(said.join(' '));
+      // Each file's state is known or named as unknown, so runAction's blanket "it may or may not
+      // have happened" must not replace this.
       err.partial = true;
       throw err;
     }
