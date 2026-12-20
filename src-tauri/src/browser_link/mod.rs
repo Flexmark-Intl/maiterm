@@ -15,6 +15,7 @@ pub mod install;
 pub mod native_host;
 mod scope;
 mod tools;
+pub mod upload;
 mod ws;
 
 pub use tools::{handle_tool, is_browser_tool};

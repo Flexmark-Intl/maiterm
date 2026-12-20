@@ -38,7 +38,7 @@ const HIVE_APPROVED_TTL_MS: u64 = 30 * 60 * 1000;
 
 /// What a request asks for. A string on the wire (never a serde enum: an unknown variant in
 /// stored state wipes it on a downgrade), checked against this list when filed.
-pub const KINDS: [&str; 20] = [
+pub const KINDS: [&str; 21] = [
     "mesh_enable",
     "mesh_disable",
     "mesh_link",
@@ -81,6 +81,11 @@ pub const KINDS: [&str; 20] = [
     // (claude_code/server.rs); the filing window's approval calls `comms_carry_out_request`,
     // which posts the stored message and the attachment copies made at filing.
     crate::claude_code::server::COMMS_POST_KIND,
+    // Files an agent puts into a web page through a linked Chrome tab from outside its own
+    // folders, and a folder it may upload from (docs/browser-link.md §4.1). Filed by
+    // `browser_link::upload`; the filing window's approval calls `browser_upload_carry_out`,
+    // which uploads the copies made at filing.
+    crate::browser_link::upload::KIND,
 ];
 
 /// `proposeHive`'s request (docs/hive.md §3.7).

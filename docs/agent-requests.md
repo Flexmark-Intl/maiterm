@@ -27,6 +27,7 @@ and "for organization and read operations it doesn't require the prompt".
 | `startCommsThread` (a new Mattermost thread in any channel the bot can post in; `bind` links the tab to it so replies come back; kind `comms_post`) | never: a request. Chat monitoring no longer allows it: monitoring only says who may summon a tab (2026-11-09) |
 | `postCommsReply` | at once in a thread the tab is bound to and allowed to post in: one a person summoned it into, or one whose first post the human approved. A request (`comms_post`) for the first post in a thread the agent bound itself (`bindCommsThread`), whose approval allows the rest, and for `thread` naming a thread the tab isn't bound to (a one-off post) |
 | `bindCommsThread` | yes: binding is reading and listening; posting there is gated as above (`CommsBinding.outbound_needs_approval`) |
+| `browserUpload` (files into a linked Chrome tab's page, docs/browser-link.md §4.1; kind `browser_upload`) | at once for files in the agent's project or scratch folder or a folder already granted for that site; otherwise a request listing every file, which may also grant a folder for that site until maiTerm quits. Copies made at filing are what the approval uploads (`browser_upload_carry_out`) |
 | `getRequestStatus` | yes: read-only, the caller's own requests only |
 
 **The line is "who can message whom".** The mesh is the one place the human decides which agents

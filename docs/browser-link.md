@@ -213,6 +213,7 @@ from (`tab`, or a `Tab: bN` line on the snapshot and screenshot).
 | `browserEval` | `eval` | JS expression in the page, `returnByValue` |
 | `browserConsole` | `console` | console messages, uncaught exceptions (`source` = file:line:col) and the browser's own `Log` entries (CSP, failed loads) since attach, last 200; `errors_only` |
 | `browserNetwork` | `network` | requests since attach (last 300 kept, 100 shown; static assets hidden unless failed); `failed_only`, `filter`; `request_id` returns that response's body (20 000 chars) |
+| `browserUpload` | `uploadChunk`… then `upload` | files into the page (§4.1): `paths`, `ref` (file field, upload button, or drop zone with `drop`), `allow_folder`, `reason`; `tab` required with several linked |
 
 **The two purposes are diagnosis and driving**, in that order of how often they matter: an agent
 debugging a web app reads the human's real page (its console errors, its failing API calls, the
@@ -257,6 +258,55 @@ ref from an older snapshot still works if the node still exists, and fails clean
 
 The tools are listed only while `Preferences.browser_link_enabled` is on (not in
 `preference_meta`: an agent doesn't switch it on for itself).
+
+### 4.1 Uploading files (`browserUpload`, 2026-12-19, extension 0.4.0)
+
+An agent puts files into a web page as its human would pick them (`browser_link/upload.rs`,
+driver.js `upload`). A file sent there leaves the machine through the human's signed-in browser,
+so **maiTerm reads every file and decides; the extension reads no disk**.
+
+- **Refused, always:** anything that looks like a secret (`secret_shaped`): a folder like `.ssh`,
+  `.aws`, `.gnupg`, `Keychains`, `~/.config/gcloud`; a name like `.env`/`.env.*` (not
+  `.example`/`.sample`/`.template`/`.dist`), `.netrc`, `.npmrc`, `.git-credentials`, `id_rsa`/
+  `id_ed25519` (the `.pub` is fine); a kind like `.pem`, `.key`, `.p12`, `.kdbx`. Judged on the
+  path the agent gave AND the one it resolves to, so a symlink in the project naming a key is a
+  key.
+- **Free (Darryl's rule, 2026-12-19: "project folder free, else ask"):** every file resolves into
+  the agent's project (each of its sessions' folder at the git checkout's top level; a project
+  that is the home folder or wider frees nothing), its own Claude scratch folder
+  (`/tmp/claude-<uid>/…/<its session id>/scratchpad`), or a folder granted to it for this site.
+- **Asked, everything else:** one `browser_upload` request (docs/agent-requests.md) whose card lists
+  every file with its size and real path, where on the page it goes, and the site. One call is
+  one card however many files (Darryl: "multiple files at once"); a mixed batch waits whole.
+  `allow_folder` asks for a whole folder too (Darryl: "files in x folder"): approving grants it
+  to that agent, for that site, on that computer or host, until maiTerm quits (in memory,
+  `GRANTS`), subfolders included, secrets still refused. The root and the home folder or above are
+  too wide to grant.
+- **What is approved is what goes:** an asked upload is copied at filing into
+  `<app data>/browser-upload/<id>/` (0700) with a SHA-256 each; the approval uploads the copy only
+  if it still matches and only if the link is the same Chrome tab and still on the site the card
+  named. Copies are deleted on carry-out, and any no open request points at on the next filing.
+- **ssh tabs:** files are resolved and read on the host over the bridge's ControlMaster socket
+  (`realpath`/`readlink -f`, then `head -c`). Every upload from one is asked (its project is a
+  folder there), unless its folder was granted.
+- **Into the page:** maiTerm sends each file in 768 KiB pieces (`uploadChunk`, one WebSocket
+  frame each, held in the worker ≤2 min and ≤96 MB), then `upload`. The driver makes File objects
+  in its own isolated world (the page's scripts can't see the bytes or swap `DataTransfer`) and:
+  a file field gets `files` set plus `input` and `change`; any other `ref` is clicked with
+  `Page.setInterceptFileChooserDialog` on, and the picker it opens is filled, never shown (a
+  field the page creates and never attaches works too); `drop: true` dispatches
+  `dragenter`/`dragover`/`drop` at its centre and says when nothing handled it. With no `ref`
+  the page's one file field is used, and several are listed by ref. Interception is on only for
+  that click and the 5 s its user activation lasts (a page can open a picker no later), so the
+  human's own upload buttons keep opening their picker; uploads on one tab run one at a time,
+  since they share that switch. A picker with no `<input>` behind it (`showOpenFilePicker`) is
+  refused in words.
+- **Measured in Chrome for Testing:** `DOM.setFileInputFiles` answers "Not allowed" to an
+  extension without "Allow access to file URLs" (a store install's default), which is why the
+  bytes go through the page; 50 MB took 1.6 s from the worker into the page. The chooser event
+  fires only with focus emulation on (it is, from attach).
+- Limits: 20 files, 50 MB together. An older extension answers "Unknown action" and the agent is
+  told to have it updated.
 
 ## 5. Installing
 

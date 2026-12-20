@@ -2030,6 +2030,12 @@ export async function commsCarryOutRequest(id: string): Promise<string> {
   return invoke('comms_carry_out_request', { id });
 }
 
+/** Upload an APPROVED `browser_upload` request's files from the copies Rust made when it was
+ *  filed, after checking the tab is still on the site the card named; resolves to what happened. */
+export async function browserUploadCarryOut(id: string): Promise<string> {
+  return invoke('browser_upload_carry_out', { id });
+}
+
 export async function moveTabToWindow(
   sourceWorkspaceId: string,
   sourcePaneId: string,

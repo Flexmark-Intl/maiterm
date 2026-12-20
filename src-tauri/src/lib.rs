@@ -1199,6 +1199,7 @@ pub fn run() {
             agent_requests::decide_agent_request,
             agent_requests::settle_agent_request,
             claude_code::server::comms_carry_out_request,
+            browser_link::upload::browser_upload_carry_out,
             commands::browser_link::browser_link_status,
             commands::browser_link::browser_link_links,
             commands::browser_link::browser_link_reveal,

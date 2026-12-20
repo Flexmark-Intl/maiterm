@@ -1380,7 +1380,7 @@ pub fn tool_list_response(gates: ToolGates) -> Value {
         },
         {
             "name": "getRequestStatus",
-            "description": "What became of a request you filed (setMesh, linkMeshes, unlinkMesh, createTab, bridgeWith, disconnectBridge, restartMaiterm, reloadTab, reloadWindow, addMcpServer, or a moveTab/moveWorkspace that needed approval): pending, approved (being carried out), done, failed, denied or expired, with the outcome.",
+            "description": "What became of a request you filed (setMesh, linkMeshes, unlinkMesh, createTab, bridgeWith, disconnectBridge, restartMaiterm, reloadTab, reloadWindow, addMcpServer, browserUpload, or a moveTab/moveWorkspace that needed approval): pending, approved (being carried out), done, failed, denied or expired, with the outcome.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1658,6 +1658,22 @@ fn browser_tools() -> Vec<Value> {
                     "gone": { "type": "boolean", "description": "Wait for the text to disappear instead (default false)" },
                     "url": { "type": "string", "description": "Wait until the URL contains this" },
                     "timeout": { "type": "number", "description": "Seconds, 0.5 to 18 (default 10)" }
+                }
+            }
+        },
+        {
+            "name": "browserUpload",
+            "description": format!("Upload files from this computer (or your ssh host) into your linked Chrome tab's page, as if your human picked them: into its file field, through the file picker an upload button opens (pass the button's ref: it is clicked and the picker is filled, never shown), or onto a drop zone (its ref with drop: true). With no ref the page's only file field is used. Files in your project folder or your own scratch folder go at once. Anything else waits for your human to approve a card listing every file and the site (put several files in one call: one card), and is uploaded when they approve; you are told the outcome. To work from another folder without asking each time, ask for it once with allow_folder: approving lets you upload any file in it to this site until maiTerm quits. Files that look like secrets (keys, .env files, credential files, anything in ~/.ssh) are always refused. At most {} files and {} MB together. With several linked tabs, name one with tab. {SETTLES} {LINKED}", crate::browser_link::upload::MAX_FILES, crate::browser_link::upload::MAX_TOTAL_BYTES / (1024 * 1024)),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tabId": tab_id,
+                    "tab": tab,
+                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Absolute paths of the files to upload, in order (on the ssh host for an ssh tab)" },
+                    "ref": { "type": "string", "description": "From browserSnapshot: the file field, the upload button or link that opens the file picker, or (with drop) the drop zone. Default: the page's only file field" },
+                    "drop": { "type": "boolean", "description": "Drop the files onto ref (a drag-and-drop zone) instead of clicking it (default false)" },
+                    "allow_folder": { "type": "string", "description": "Also ask your human to let you upload any file in this folder (and its subfolders) to this site without asking again, until maiTerm quits. May be sent with no paths" },
+                    "reason": { "type": "string", "description": "Why, in a sentence: shown on your human's approval card as your words" }
                 }
             }
         }

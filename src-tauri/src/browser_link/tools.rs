@@ -25,6 +25,7 @@ fn action_for(tool: &str) -> Option<&'static str> {
         "browserConsole" => "console",
         "browserNetwork" => "network",
         "browserWaitFor" => "wait",
+        "browserUpload" => "upload",
         _ => return None,
     })
 }
@@ -91,13 +92,14 @@ fn choice(l: &Link) -> String {
     format!("{}{} now on {}", l.handle, purpose_part(l), site_of(&l.url))
 }
 
-/// browserNavigate with several linked tabs and none named: refused. The current tab is only the
-/// last one the agent named, and loading a page there is how a tab kept for one job (a signed-in
-/// admin) ends up showing another's.
-fn navigate_needs_a_tab(mine: &[Link]) -> Option<String> {
+/// browserNavigate (and browserUpload) with several linked tabs and none named: refused. The
+/// current tab is only the last one the agent named, and loading a page there is how a tab kept
+/// for one job (a signed-in admin) ends up showing another's; a file sent to the wrong site is
+/// worse.
+fn navigate_needs_a_tab(mine: &[Link], verb: &str) -> Option<String> {
     (mine.len() > 1).then(|| {
         format!(
-            "You have {} linked tabs, each for its own job: say which one should load this with tab. Yours: {}.",
+            "You have {} linked tabs, each for its own job: say which one should {verb} with tab. Yours: {}.",
             mine.len(),
             mine.iter().map(choice).collect::<Vec<_>>().join("; ")
         )
@@ -199,7 +201,12 @@ pub async fn handle_tool(tool: &str, arguments: &Value, state: &Arc<AppState>, a
         }
     }
     if tool == "browserNavigate" && handle.is_none() {
-        if let Some(e) = navigate_needs_a_tab(&links_of(tab_id)) {
+        if let Some(e) = navigate_needs_a_tab(&links_of(tab_id), "load this") {
+            return with_news(error(e), news);
+        }
+    }
+    if tool == "browserUpload" && handle.is_none() && ref_tab.is_none() {
+        if let Some(e) = navigate_needs_a_tab(&links_of(tab_id), "get the files") {
             return with_news(error(e), news);
         }
     }
@@ -208,6 +215,10 @@ pub async fn handle_tool(tool: &str, arguments: &Value, state: &Arc<AppState>, a
         Some(Err(e)) => return with_news(error(e), news),
         Some(Ok(l)) => l,
     };
+    if tool == "browserUpload" {
+        let at = raw_ref.map(|_| Value::String(bare_ref.to_string())).unwrap_or(Value::Null);
+        return with_news(super::upload::run(state, app, tab_id, &link, arguments, at).await, news);
+    }
     let mut args = arguments.clone();
     if let Some(o) = args.as_object_mut() {
         o.remove("tabId");
@@ -297,8 +308,8 @@ mod tests {
     fn navigate_names_a_tab_when_several_are_linked() {
         let admin = tab("b1", "https://admin.example.com/users", "staging admin");
         let shop = tab("b2", "https://shop.example.com/", "");
-        assert!(navigate_needs_a_tab(std::slice::from_ref(&admin)).is_none());
-        let e = navigate_needs_a_tab(&[admin, shop]).unwrap();
+        assert!(navigate_needs_a_tab(std::slice::from_ref(&admin), "load this").is_none());
+        let e = navigate_needs_a_tab(&[admin, shop], "load this").unwrap();
         assert!(e.contains("b1 (for \u{201C}staging admin\u{201D}) now on admin.example.com"), "{e}");
         assert!(e.contains("b2 now on shop.example.com"), "{e}");
     }

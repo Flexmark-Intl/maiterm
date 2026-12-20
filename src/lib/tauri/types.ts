@@ -2155,7 +2155,10 @@ export interface AgentRequest {
     // An ordinary agent's offer of a Hive or a Done Hive's new goal (`proposeHive`, §3.7):
     // filed and carried out by its window (lib/hive/proposalRequest.ts).
     | 'hive_propose'
-    | 'comms_post';
+    | 'comms_post'
+    // Files into a web page through a linked Chrome tab (docs/browser-link.md §4.1): Rust uploads
+    // the copies it made at filing (`browser_upload_carry_out`).
+    | 'browser_upload';
   /** Exactly what runs on approval, built by maiTerm. */
   args: Record<string, unknown>;
   /** What the card says will happen, written by maiTerm. */
