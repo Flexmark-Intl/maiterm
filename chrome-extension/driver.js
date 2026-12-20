@@ -834,62 +834,50 @@ async function onSite(tabId, site) {
   if (host !== site) throw new Error(`The tab is on ${host || url} now, not ${site}, so nothing was uploaded.`);
 }
 
-async function uploadNow(tabId, args) {
-  await onSite(tabId, args.site);
-  const files = Array.isArray(args.files) ? args.files : [];
-  const parts = Array.isArray(args.parts) ? args.parts : [];
-  if (!files.length || parts.length !== files.length) throw new Error('maiTerm sent no file to upload: ask again.');
-  let target;
-  let frameId;
-  let how;
-  let multiple;
+/** What the files would go into, found without clicking anything: a drop zone, a file field (the
+ *  agent's ref, or the page's only one), or a button whose picker is known only once it is clicked. */
+async function uploadTarget(tabId, args) {
   if (args.ref != null && String(args.ref) !== '') {
-    target = refToNodeId(args.ref);
-    if (args.drop) {
-      how = 'drop';
-    } else {
-      const { node } = await send(tabId, 'DOM.describeNode', { backendNodeId: target }).catch((e) => {
-        throw staleRef(e);
-      });
-      if (isFileInput(node)) {
-        how = 'field';
-        multiple = attr(node, 'multiple') != null;
-      } else {
-        const chooser = await catchChooser(tabId, () => click(tabId, { ref: args.ref }));
-        if (!chooser) {
-          throw new Error(
-            'Clicking that opened no file picker, so nothing was uploaded. If it is a drop zone, call browserUpload again with drop: true; ' +
-              'if the page has a file field, pass its ref, or no ref when it has only one.',
-          );
-        }
-        if (chooser.backendNodeId == null) {
-          throw new Error("That opened a file picker that isn't a file field (the page's own file-system picker), which maiTerm can't fill. Nothing was uploaded; look for a file field or a drop zone instead.");
-        }
-        target = chooser.backendNodeId;
-        frameId = chooser.frameId;
-        how = 'picker';
-        multiple = chooser.mode === 'selectMultiple';
-      }
-    }
-  } else {
-    const inputs = await fileInputs(tabId);
-    if (!inputs.length) {
-      throw new Error(
-        'This page has no file field outside iframes and shadow roots. Pass ref: the upload button or link (it is clicked, and the ' +
-          'file picker it opens is filled), or a drop zone with drop: true.',
-      );
-    }
-    if (inputs.length > 1) {
-      throw new Error(`This page has ${inputs.length} file fields: pass ref to say which. ${inputs.map(fieldLabel).join('; ')}.`);
-    }
-    target = inputs[0].backendNodeId;
-    how = 'field';
-    multiple = attr(inputs[0], 'multiple') != null;
+    const target = refToNodeId(args.ref);
+    const { node } = await send(tabId, 'DOM.describeNode', { backendNodeId: target }).catch((e) => {
+      throw staleRef(e);
+    });
+    if (args.drop) return { how: 'drop', target };
+    if (isFileInput(node)) return { how: 'field', target, multiple: attr(node, 'multiple') != null };
+    return { how: 'picker', target };
   }
-  if (how !== 'drop' && files.length > 1 && !multiple) {
-    throw new Error(`That ${how === 'picker' ? 'file picker' : 'file field'} takes one file; ${files.length} were sent. Upload them one at a time.`);
+  const inputs = await fileInputs(tabId);
+  if (!inputs.length) {
+    throw new Error(
+      'This page has no file field outside iframes and shadow roots. Pass ref: the upload button or link (it is clicked, and the ' +
+        'file picker it opens is filled), or a drop zone with drop: true.',
+    );
   }
+  if (inputs.length > 1) {
+    throw new Error(`This page has ${inputs.length} file fields: pass ref to say which. ${inputs.map(fieldLabel).join('; ')}.`);
+  }
+  return { how: 'field', target: inputs[0].backendNodeId, multiple: attr(inputs[0], 'multiple') != null };
+}
+
+/** A bare one-file field is not clicked, so files can't go in one after another: setting it again
+ *  replaces the last, and a page that reads it only on submit would silently get one. */
+const oneFileField = (n) =>
+  new Error(
+    `That file field takes one file; ${n} were sent. Pass the page's upload button or link as ref instead (its picker is then ` +
+      'opened once for each file, as a person would), or upload the files in separate calls.',
+  );
+
+/** maiTerm asks this before it shows the human a card, so an upload that is going to fail is
+ *  refused before anyone approves it. Nothing is clicked: a button's picker is checked when used. */
+async function uploadCheck(tabId, args) {
   await onSite(tabId, args.site);
+  const t = await uploadTarget(tabId, args);
+  if (t.how === 'field' && Number(args.count) > 1 && !t.multiple) throw oneFileField(Number(args.count));
+  return { ok: true, how: t.how };
+}
+
+/** Make the files in the page and hand them to the element: FILL for a field, DROP for a drop zone. */
+async function putFiles(tabId, target, frameId, fn, parts, meta) {
   const objectId = await uploadObject(tabId, target, frameId).catch((e) => {
     throw staleRef(e);
   });
@@ -898,19 +886,68 @@ async function uploadNow(tabId, args) {
       await send(tabId, 'Runtime.callFunctionOn', { objectId, functionDeclaration: PUT_PART, arguments: [{ value: i }, { value: b64 }] });
     }
   }
-  const meta = files.map((f) => ({ name: String(f.name ?? 'file'), type: String(f.type ?? '') }));
-  const r = await send(tabId, 'Runtime.callFunctionOn', {
-    objectId,
-    functionDeclaration: how === 'drop' ? DROP : FILL,
-    arguments: [{ value: meta }],
-    returnByValue: true,
-  });
+  const r = await send(tabId, 'Runtime.callFunctionOn', { objectId, functionDeclaration: fn, arguments: [{ value: meta }], returnByValue: true });
   if (r.exceptionDetails) throw new Error(`The page refused the files: ${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text}`);
   const v = r.result?.value ?? {};
   if (v.error) throw new Error(v.error);
-  const out = { uploaded: meta.map((f) => f.name), how };
-  if (how === 'drop' && !v.accepted) {
-    out.note = "The page didn't take the drop (nothing on it handled the files): check the page. Its upload button or file field may work instead.";
+  return v;
+}
+
+/** Click the agent's button and catch the picker it opens. */
+async function openPicker(tabId, ref) {
+  const chooser = await catchChooser(tabId, () => click(tabId, { ref }));
+  if (!chooser) {
+    throw new Error(
+      'Clicking that opened no file picker. If it is a drop zone, call browserUpload again with drop: true; ' +
+        'if the page has a file field, pass its ref, or no ref when it has only one.',
+    );
+  }
+  if (chooser.backendNodeId == null) {
+    throw new Error("That opened a file picker that isn't a file field (the page's own file-system picker), which maiTerm can't fill. Look for a file field or a drop zone instead.");
+  }
+  return chooser;
+}
+
+async function uploadNow(tabId, args) {
+  await onSite(tabId, args.site);
+  const files = Array.isArray(args.files) ? args.files : [];
+  const parts = Array.isArray(args.parts) ? args.parts : [];
+  if (!files.length || parts.length !== files.length) throw new Error('maiTerm sent no file to upload: ask again.');
+  const meta = files.map((f) => ({ name: String(f.name ?? 'file'), type: String(f.type ?? '') }));
+  const t = await uploadTarget(tabId, args);
+  if (t.how === 'field' && files.length > 1 && !t.multiple) throw oneFileField(files.length);
+  if (t.how !== 'picker') {
+    await onSite(tabId, args.site);
+    const v = await putFiles(tabId, t.target, undefined, t.how === 'drop' ? DROP : FILL, parts, meta);
+    const out = { uploaded: meta.map((f) => f.name), how: t.how };
+    if (t.how === 'drop' && !v.accepted) {
+      out.note = "The page didn't take the drop (nothing on it handled the files): check the page. Its upload button or file field may work instead.";
+    }
+    return out;
+  }
+  // A button: its picker is opened, filled, and opened again for the rest when it takes one file
+  // at a time, as a person would pick them (Meta's Attach adds each to the files it lists).
+  const done = [];
+  let rounds = 0;
+  while (done.length < files.length) {
+    try {
+      const chooser = await openPicker(tabId, args.ref);
+      const take = chooser.mode === 'selectMultiple' ? files.length - done.length : 1;
+      const from = done.length;
+      await onSite(tabId, args.site);
+      await putFiles(tabId, chooser.backendNodeId, chooser.frameId, FILL, parts.slice(from, from + take), meta.slice(from, from + take));
+      done.push(...meta.slice(from, from + take).map((f) => f.name));
+      rounds++;
+    } catch (e) {
+      const left = meta.slice(done.length).map((f) => f.name);
+      const msg = String(e?.message ?? e);
+      if (!done.length) throw new Error(`${msg} Nothing was uploaded.`);
+      throw new Error(`${done.join(', ')} went into the page's file picker, then: ${msg} So ${left.join(', ')} ${left.length === 1 ? 'was' : 'were'} not uploaded.`);
+    }
+  }
+  const out = { uploaded: done, how: 'picker' };
+  if (rounds > 1) {
+    out.note = `That file picker takes one file at a time, so it was opened ${rounds} times, once for each file. Check the page lists all ${done.length}: a page that keeps only the last file picked shows one.`;
   }
   return out;
 }
@@ -947,7 +984,7 @@ export async function runAction(tabId, action, args = {}, onStart = () => {}) {
 }
 
 /** Actions that change nothing, so repeating one after a detach is harmless. */
-const READS = new Set(['snapshot', 'screenshot', 'console', 'network', 'wait']);
+const READS = new Set(['snapshot', 'screenshot', 'console', 'network', 'wait', 'uploadCheck']);
 
 /** An action that can change the page, then the wait for it to settle (navigated, settled,
  *  waited_ms), then where the tab is now. This is what spares the agent sleeping between steps. */
@@ -989,6 +1026,8 @@ async function perform(tabId, action, args, onStart = () => {}) {
       return network(tabId, args);
     case 'upload':
       return settled(tabId, () => upload(tabId, args));
+    case 'uploadCheck':
+      return uploadCheck(tabId, args);
     default:
       throw new Error(`Unknown action ${action}`);
   }
