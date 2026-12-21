@@ -548,8 +548,9 @@ function singleChar(ch) {
   return PUNCT_KEYS.get(ch) ?? { code: '', keyCode: 0, text: ch };
 }
 
-/** Text no longer than this, on one line, is typed key by key (`type`). */
-const KEYSTROKE_LIMIT = 500;
+/** Text no longer than this, on one line, is typed key by key (`type`): each key is two round
+ *  trips, and the whole command has maiTerm's 30 s to answer. */
+const KEYSTROKE_LIMIT = 200;
 
 /** Type text one key at a time, as a person does: a keydown, keypress and keyup per character.
  *  Some fields keep their own copy of the text from those keys and ignore what arrives without
@@ -602,6 +603,16 @@ const DEEPEST_FOCUS = `function () {
   }
 }`;
 
+/** The focused element takes typed text: a text-like input, a textarea, or rich-text editing. Not a
+ *  button, checkbox, row or the page body, where a key press does something else. */
+const IS_TEXT_FIELD = `function () {
+  if (this.isContentEditable) return true;
+  if (this.tagName === 'TEXTAREA') return !this.disabled && !this.readOnly;
+  if (this.tagName !== 'INPUT') return false;
+  const t = (this.type || 'text').toLowerCase();
+  return ['text', 'search', 'email', 'url', 'tel', 'password', 'number'].includes(t) && !this.disabled && !this.readOnly;
+}`;
+
 /** Select an editable's whole contents, so typing replaces them (works with React-style inputs). */
 const SELECT_ALL = `function () {
   if (typeof this.select === 'function' && ('value' in this)) { this.select(); return true; }
@@ -643,8 +654,17 @@ async function type(tabId, args) {
     throw staleRef(e);
   }
   let notCleared = false;
-  if (args.clear !== false && objectId) {
-    const deepest = (await send(tabId, 'Runtime.callFunctionOn', { objectId, functionDeclaration: DEEPEST_FOCUS })).result.objectId ?? objectId;
+  // Only keys sent to a text field the page can see are safe: on a button Space clicks it, and on a
+  // page with single-key shortcuts each character would run one. Anywhere else the text is inserted
+  // whole, which does nothing outside an editable.
+  let textField = false;
+  const deepest = objectId
+    ? (await send(tabId, 'Runtime.callFunctionOn', { objectId, functionDeclaration: DEEPEST_FOCUS })).result.objectId ?? objectId
+    : undefined;
+  if (deepest) {
+    textField = (await send(tabId, 'Runtime.callFunctionOn', { objectId: deepest, functionDeclaration: IS_TEXT_FIELD, returnByValue: true })).result.value === true;
+  }
+  if (args.clear !== false && deepest) {
     const { result } = await send(tabId, 'Runtime.callFunctionOn', { objectId: deepest, functionDeclaration: SELECT_ALL, returnByValue: true });
     let selected = result.value === true;
     // Out of the page's reach: select all with the keyboard, which goes to whatever has focus.
@@ -656,9 +676,10 @@ async function type(tabId, args) {
     if (!selected) notCleared = true;
     else if (!text) await press(tabId, 'Delete');
   }
-  // Short, one-line text goes in key by key. A line break or tab would be Enter or Tab (a submit, a
-  // focus move), and a long text would take a round trip per character: those are inserted whole.
-  if (text && [...text].length <= KEYSTROKE_LIMIT && !/[\u0000-\u001f\u007f]/.test(text)) await typeKeys(tabId, text);
+  // Short, one-line text goes into a text field key by key. A line break or tab would be Enter or
+  // Tab (a submit, a focus move), and a long text would take a round trip per character: those
+  // are inserted whole.
+  if (text && textField && [...text].length <= KEYSTROKE_LIMIT && !/[\u0000-\u001f\u007f]/.test(text)) await typeKeys(tabId, text);
   else if (text) await send(tabId, 'Input.insertText', { text });
   if (args.submit) await press(tabId, 'Enter');
   return {
