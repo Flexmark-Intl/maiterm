@@ -523,13 +523,44 @@ const IS_MAC = /Mac/i.test(navigator.userAgentData?.platform ?? navigator.platfo
 // all, undo…) never runs unless it is named.
 const EDIT_COMMANDS = { a: 'selectAll', z: 'undo', x: 'cut', c: 'copy', v: 'paste' };
 
-/** A letter or digit has its own key code. Punctuation's character code is ANOTHER key's code
- *  ("." is 46, Delete; "(" is 40, ArrowDown), which Chrome runs instead of typing it, so it is sent
- *  as key code 0 and only its text is typed. */
+// The US-layout key behind each punctuation character, unshifted then shifted, with its Windows key
+// code: a page that splits on a comma or a semicolon looks for key code 188 or 186.
+const PUNCT = [
+  ['Comma', 188, ',', '<'], ['Period', 190, '.', '>'], ['Slash', 191, '/', '?'], ['Semicolon', 186, ';', ':'],
+  ['Quote', 222, "'", '"'], ['BracketLeft', 219, '[', '{'], ['BracketRight', 221, ']', '}'],
+  ['Backslash', 220, '\\', '|'], ['Minus', 189, '-', '_'], ['Equal', 187, '=', '+'], ['Backquote', 192, '`', '~'],
+];
+const PUNCT_KEYS = new Map();
+for (const [code, keyCode, plain, shifted] of PUNCT) {
+  PUNCT_KEYS.set(plain, { code, keyCode, text: plain });
+  PUNCT_KEYS.set(shifted, { code, keyCode, text: shifted, shift: true });
+}
+for (const [i, ch] of [...')!@#$%^&*('].entries()) PUNCT_KEYS.set(ch, { code: `Digit${i}`, keyCode: 48 + i, text: ch, shift: true });
+
+/** The key that types one character. A letter or digit has its own key code, punctuation the US
+ *  key it sits on. Never its character code: that is ANOTHER key's code ("." is 46, Delete; "(" is
+ *  40, ArrowDown), which Chrome runs instead of typing it. Anything else (an accented letter, an
+ *  emoji) is sent as key code 0 and only its text is typed. */
 function singleChar(ch) {
-  if (/[a-z]/i.test(ch)) return { code: `Key${ch.toUpperCase()}`, keyCode: ch.toUpperCase().charCodeAt(0), text: ch };
-  if (/[0-9]/.test(ch)) return { code: `Digit${ch}`, keyCode: ch.charCodeAt(0), text: ch };
-  return { code: '', keyCode: 0, text: ch };
+  if (/^[a-z]$/i.test(ch)) return { code: `Key${ch.toUpperCase()}`, keyCode: ch.toUpperCase().charCodeAt(0), text: ch, shift: ch !== ch.toLowerCase() };
+  if (/^[0-9]$/.test(ch)) return { code: `Digit${ch}`, keyCode: ch.charCodeAt(0), text: ch };
+  if (ch === ' ') return KEYS.Space;
+  return PUNCT_KEYS.get(ch) ?? { code: '', keyCode: 0, text: ch };
+}
+
+/** Text no longer than this, on one line, is typed key by key (`type`). */
+const KEYSTROKE_LIMIT = 500;
+
+/** Type text one key at a time, as a person does: a keydown, keypress and keyup per character.
+ *  Some fields keep their own copy of the text from those keys and ignore what arrives without
+ *  them, so a chip field (an address that becomes a row on Enter) stayed empty under insertText. */
+async function typeKeys(tabId, text) {
+  for (const ch of text) {
+    const k = singleChar(ch);
+    const base = { key: k.key ?? ch, code: k.code, windowsVirtualKeyCode: k.keyCode, nativeVirtualKeyCode: k.keyCode, modifiers: k.shift ? 8 : 0 };
+    await send(tabId, 'Input.dispatchKeyEvent', { type: 'keyDown', ...base, text: k.text, unmodifiedText: k.text });
+    await send(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...base });
+  }
 }
 
 /** One key, or a combination like Shift+Tab or Mod+A. Goes to whatever has focus, in any frame. */
@@ -625,7 +656,10 @@ async function type(tabId, args) {
     if (!selected) notCleared = true;
     else if (!text) await press(tabId, 'Delete');
   }
-  if (text) await send(tabId, 'Input.insertText', { text });
+  // Short, one-line text goes in key by key. A line break or tab would be Enter or Tab (a submit, a
+  // focus move), and a long text would take a round trip per character: those are inserted whole.
+  if (text && [...text].length <= KEYSTROKE_LIMIT && !/[\u0000-\u001f\u007f]/.test(text)) await typeKeys(tabId, text);
+  else if (text) await send(tabId, 'Input.insertText', { text });
   if (args.submit) await press(tabId, 'Enter');
   return {
     typed: true,

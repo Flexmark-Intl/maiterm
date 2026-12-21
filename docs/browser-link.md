@@ -256,7 +256,7 @@ from (`tab`, or a `Tab: bN` line on the snapshot and screenshot).
 | `browserNavigate` | `navigate` | `url`, or `back`/`forward`/`reload`; waits for load (≤15 s), then settles (below). `tab` required with several linked; a same-site `warning` (§1.3) |
 | `browserSnapshot` | `snapshot` | accessibility tree as indented text; interactive/named nodes carry `[ref=eN]` |
 | `browserClick` | `click` | `ref`; real mouse events at the element's centre, `this.click()` fallback |
-| `browserType` | `type` | `ref` (optional: else the focused element), `text`, `clear` (default true), `submit` |
+| `browserType` | `type` | `ref` (optional: else the focused element), `text`, `clear` (default true), `submit`. One-line text up to 500 characters is typed key by key (keydown/keypress/keyup per character, punctuation on its US key code), since some fields (Play Console's chip email field) keep their own copy of the text from keys and ignore `insertText`; longer or multi-line text is inserted whole (0.9.0) |
 | `browserPressKey` | `press` | `key` (Enter, Tab, Escape, arrows, … or one character), optionally with modifiers: `Shift+Tab`, `Mod+A` (Cmd on a Mac, Ctrl elsewhere; Mod+A/Z/X/C/V and Mod+Shift+Z run the editing command) |
 | `browserWaitFor` | `wait` | `text` (appears, or `gone`), `url` (contains), or both; a MutationObserver in the page, re-armed across navigations; `timeout` 0.5–18 s (default 10); `met: false` with a note at the timeout |
 | `browserScreenshot` | `screenshot` | returned as MCP image content (works for ssh agents too) |
