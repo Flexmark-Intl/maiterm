@@ -613,6 +613,13 @@ const IS_TEXT_FIELD = `function () {
   return ['text', 'search', 'email', 'url', 'tel', 'password', 'number'].includes(t) && !this.disabled && !this.readOnly;
 }`;
 
+/** What has focus in this element's own document or shadow tree: the element itself when it has
+ *  it, else whatever it handed focus to. */
+const FOCUS_NOW = `function () {
+  const root = this.getRootNode();
+  return (root && root.activeElement) || this.ownerDocument.activeElement;
+}`;
+
 /** Select an editable's whole contents, so typing replaces them (works with React-style inputs). */
 const SELECT_ALL = `function () {
   if (typeof this.select === 'function' && ('value' in this)) { this.select(); return true; }
@@ -662,7 +669,11 @@ async function type(tabId, args) {
     ? (await send(tabId, 'Runtime.callFunctionOn', { objectId, functionDeclaration: DEEPEST_FOCUS })).result.objectId ?? objectId
     : undefined;
   if (deepest) {
-    textField = (await send(tabId, 'Runtime.callFunctionOn', { objectId: deepest, functionDeclaration: IS_TEXT_FIELD, returnByValue: true })).result.value === true;
+    // Asked of where focus really is, which a ref'd wrapper may have handed on to an input inside
+    // it (or which may have stayed on the body): the keys go there, not to the ref.
+    const focused = (await send(tabId, 'Runtime.callFunctionOn', { objectId: deepest, functionDeclaration: FOCUS_NOW })).result.objectId;
+    const at = focused ? (await send(tabId, 'Runtime.callFunctionOn', { objectId: focused, functionDeclaration: DEEPEST_FOCUS })).result.objectId ?? focused : undefined;
+    if (at) textField = (await send(tabId, 'Runtime.callFunctionOn', { objectId: at, functionDeclaration: IS_TEXT_FIELD, returnByValue: true })).result.value === true;
   }
   if (args.clear !== false && deepest) {
     const { result } = await send(tabId, 'Runtime.callFunctionOn', { objectId: deepest, functionDeclaration: SELECT_ALL, returnByValue: true });
