@@ -8,13 +8,15 @@
 //! re-announces its links whenever it (re)connects.
 //!
 //! The extension does every DevTools Protocol call itself; Rust only relays an action to the
-//! linked tab and waits for the answer. Links are made only by the human's click in the
-//! extension's popup — no MCP tool creates one, and every tool acts on the CALLER's link.
+//! linked tab and waits for the answer. Links are made only by the human: a click in the
+//! extension's popup, or their approval of an agent's request (`find`, §4.2) — no MCP tool
+//! creates one by itself, and every tool acts on the CALLER's link.
 
 pub mod install;
 pub mod native_host;
 mod scope;
 mod tools;
+pub mod find;
 pub mod upload;
 mod ws;
 
@@ -125,6 +127,28 @@ struct Conn {
     /// Stable per-browser-profile identifier sent in `hello` so a reconnecting profile
     /// replaces any stale half-open socket from the same profile instead of duplicating links.
     client_id: Option<String>,
+    /// What its popup's switches allow agents to ask for (§4.2), from `hello` and every `settings`
+    /// frame. None from an extension before 0.7.0, which can't be asked to find or link tabs.
+    tab_requests: Option<TabRequests>,
+}
+
+/// The extension popup's switches for agents' tab requests (docs/browser-link.md §4.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct TabRequests {
+    /// Agents may search the open tabs and ask to link some of them.
+    pub(crate) find: bool,
+    /// Agents may ask for a new tab, opened at an address and linked to them.
+    pub(crate) new_tab: bool,
+}
+
+impl TabRequests {
+    fn from_value(v: &Value) -> Option<Self> {
+        let o = v.as_object()?;
+        Some(Self {
+            find: o.get("find").and_then(Value::as_bool).unwrap_or(false),
+            new_tab: o.get("newTab").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
 }
 
 /// Does this extension version hold several tabs per agent (0.2.0 and later)? An older one is
@@ -883,6 +907,36 @@ async fn command(state: &Arc<AppState>, caller: &str, link: &Link, action: &str,
     }
 }
 
+/// Ask one connected extension something that isn't about a link (`find`, §4.2). `Err` is a
+/// sentence for the agent.
+async fn conn_request(conn_id: &str, method: &str, params: Value, timeout: std::time::Duration) -> Result<Value, String> {
+    let (id, orx) = {
+        let mut reg = REG.lock();
+        let Some(conn) = reg.conns.get(conn_id) else {
+            return Err("That browser disconnected from maiTerm.".into());
+        };
+        let tx = conn.tx.clone();
+        reg.next_id += 1;
+        let id = reg.next_id;
+        let (otx, orx) = oneshot::channel();
+        reg.pending.insert(id, (conn_id.to_string(), otx));
+        let frame = serde_json::json!({ "id": id, "method": method, "params": params });
+        if tx.send(frame.to_string()).is_err() {
+            reg.pending.remove(&id);
+            return Err("That browser disconnected from maiTerm.".into());
+        }
+        (id, orx)
+    };
+    match tokio::time::timeout(timeout, orx).await {
+        Ok(Ok(r)) => r.map_err(|e| e.message),
+        Ok(Err(_)) => Err("The browser disconnected before answering.".into()),
+        Err(_) => {
+            REG.lock().pending.remove(&id);
+            Err(format!("The browser did not answer within {} s.", timeout.as_secs()))
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct ConnView {
     pub browser: String,
@@ -1563,8 +1617,8 @@ mod tests {
         let (tx2, mut rx2) = mpsc::unbounded_channel();
         {
             let mut reg = REG.lock();
-            reg.conns.insert("c1".into(), Conn { tx: tx1, browser: "Chrome".into(), version: "0.2.5".into(), client_id: None });
-            reg.conns.insert("c2".into(), Conn { tx: tx2, browser: "Brave".into(), version: "0.2.5".into(), client_id: None });
+            reg.conns.insert("c1".into(), Conn { tx: tx1, browser: "Chrome".into(), version: "0.2.5".into(), client_id: None, tab_requests: None });
+            reg.conns.insert("c2".into(), Conn { tx: tx2, browser: "Brave".into(), version: "0.2.5".into(), client_id: None, tab_requests: None });
         }
         let l1 = set_link(link("tab-dead", "c1", 394058103), true).unwrap();
         let l2 = set_link(link("tab-dead", "c2", 394058103), true).unwrap();
@@ -1622,8 +1676,8 @@ mod tests {
         let (otx2, mut orx2) = oneshot::channel();
         {
             let mut reg = REG.lock();
-            reg.conns.insert("old-a".into(), Conn { tx: tx1, browser: "Chrome".into(), version: "0.2.5".into(), client_id: Some("profile-a".into()) });
-            reg.conns.insert("live-b".into(), Conn { tx: tx2, browser: "Brave".into(), version: "0.2.5".into(), client_id: Some("profile-b".into()) });
+            reg.conns.insert("old-a".into(), Conn { tx: tx1, browser: "Chrome".into(), version: "0.2.5".into(), client_id: Some("profile-a".into()), tab_requests: None });
+            reg.conns.insert("live-b".into(), Conn { tx: tx2, browser: "Brave".into(), version: "0.2.5".into(), client_id: Some("profile-b".into()), tab_requests: None });
             reg.pending.insert(1, ("old-a".into(), otx1));
             reg.pending.insert(2, ("live-b".into(), otx2));
         }

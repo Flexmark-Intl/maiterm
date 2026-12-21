@@ -31,7 +31,7 @@ fn action_for(tool: &str) -> Option<&'static str> {
 }
 
 pub fn is_browser_tool(tool: &str) -> bool {
-    tool == "browserStatus" || action_for(tool).is_some()
+    matches!(tool, "browserStatus" | "browserFindTabs" | "browserRequestTabs") || action_for(tool).is_some()
 }
 
 /// What an agent without a usable link is told: the step only its human can take.
@@ -43,8 +43,9 @@ fn not_linked(state: &Arc<AppState>, tab_id: &str) -> String {
             .into();
     }
     format!(
-        "Your tab isn't linked to a Chrome tab. Ask your human to open the page in Chrome, click \
-         the maiTerm extension's icon, and choose \u{201C}{name}\u{201D}. Only they can link one."
+        "Your tab isn't linked to a Chrome tab. Find the page among your human's open tabs with \
+         browserFindTabs and ask for it with browserRequestTabs (they approve it on a card), or ask \
+         them to open it in Chrome, click the maiTerm extension's icon, and choose \u{201C}{name}\u{201D}."
     )
 }
 
@@ -160,6 +161,13 @@ pub async fn handle_tool(tool: &str, arguments: &Value, state: &Arc<AppState>, a
     let news = take_news(tab_id);
     let handle = arguments.get("tab").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
 
+    // Finding and asking need no link: they are how an agent gets one (§4.2).
+    if tool == "browserFindTabs" {
+        return with_news(super::find::find(state, tab_id, arguments).await, news);
+    }
+    if tool == "browserRequestTabs" {
+        return with_news(super::find::request(state, app, tab_id, arguments).await, news);
+    }
     if tool == "browserStatus" {
         let links = links_of(tab_id);
         if links.is_empty() {

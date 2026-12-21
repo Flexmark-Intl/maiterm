@@ -3837,7 +3837,7 @@ fn recover_affinity(
 /// channel outside maiTerm. Called on the wrong tab these don't merely return wrong data — they
 /// put this agent's words into a stranger's terminal, or someone else's support thread, under that
 /// tab's identity, with no way to retract.
-const PEER_ADDRESSING_TOOLS: [&str; 98] = [
+const PEER_ADDRESSING_TOOLS: [&str; 100] = [
     // Moves the CALLER's review mark (docs/overlord.md §9.5): on a guessed tab, the next review
     // there would skip commits nobody reviewed.
     "getReviewBrief",
@@ -3941,6 +3941,8 @@ const PEER_ADDRESSING_TOOLS: [&str; 98] = [
     "browserNetwork",
     "browserWaitFor",
     "browserUpload",
+    "browserFindTabs",
+    "browserRequestTabs",
     // Hive tools (docs/hive.md §7.2) are authorized by the CALLER's `hive_role`: on a guessed
     // identity they would spawn, land or report as another Hive's agent.
     "hiveSpawnWorker",
@@ -3983,7 +3985,7 @@ const PEER_ADDRESSING_TOOLS: [&str; 98] = [
 /// The agent-request tools (agent_requests.rs) are here for the same reason from the other side:
 /// a request is shown to the human as "the agent in <tab> asks…", so the tab named must be the
 /// caller, and a request's status is only its own tab's to read.
-const OWN_TAB_ONLY_TOOLS: [&str; 78] = [
+const OWN_TAB_ONLY_TOOLS: [&str; 80] = [
     // The review mark is the caller's own record of what it has had reviewed.
     "getReviewBrief",
     // The attachment goes where the CALLER can open it (its ssh host's /tmp, or here): a named
@@ -4029,6 +4031,8 @@ const OWN_TAB_ONLY_TOOLS: [&str; 78] = [
     "browserNetwork",
     "browserWaitFor",
     "browserUpload",
+    "browserFindTabs",
+    "browserRequestTabs",
     // A Hive tool acts as the caller's role in the caller's Hive (docs/hive.md §7.2): a named
     // tab must be the caller, never a coordinator a worker names.
     "hiveSpawnWorker",

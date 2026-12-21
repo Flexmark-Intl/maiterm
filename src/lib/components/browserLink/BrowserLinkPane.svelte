@@ -104,9 +104,9 @@
   <p class="hint">
     Link a Chrome tab to one agent or share it with a maiTerm workspace or window.
     Current and future agents in that workspace or window can diagnose it (console errors, network requests and their responses) and drive it (read the
-    page, click, type, navigate), signed in as you, even while you look at another tab. Only you can
-    link a tab, from the extension’s icon in the browser, and an agent can use only the tabs linked
-    to it. While a linked tab is in use, Chrome shows its “debugging this browser” bar in every
+    page, click, type, navigate), signed in as you, even while you look at another tab. Only you link
+    a tab: from the extension’s icon in the browser, or by approving an agent’s request for tabs it
+    found among your open ones. An agent can use only the tabs linked to it. While a linked tab is in use, Chrome shows its “debugging this browser” bar in every
     tab of every window: it is Chrome’s, browser-wide, and doesn’t mean the other tabs are linked.
     Closing it pauses every linked tab until you press Resume in the extension; Disconnect all there
     unlinks them all.

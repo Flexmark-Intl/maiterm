@@ -907,6 +907,9 @@ async function execute(r: AgentRequest): Promise<string> {
       // Rust uploads the copies it made at filing, if they still match and the tab is still on
       // the card's site.
       return commands.browserUploadCarryOut(r.id);
+    case 'browser_link':
+      // The extension links the tabs Rust stored at filing, after its own checks.
+      return commands.browserLinkCarryOut(r.id);
     case 'hive_land':
     case 'hive_undo':
     case 'hive_settings':

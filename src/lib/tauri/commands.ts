@@ -2036,6 +2036,13 @@ export async function browserUploadCarryOut(id: string): Promise<string> {
   return invoke('browser_upload_carry_out', { id });
 }
 
+/** Link the tabs an APPROVED `browser_link` request names (and open its new tab), through the
+ *  extension, which checks each is still open, on the card's site and linked to no one; resolves
+ *  to what happened. */
+export async function browserLinkCarryOut(id: string): Promise<string> {
+  return invoke('browser_link_carry_out', { id });
+}
+
 export async function moveTabToWindow(
   sourceWorkspaceId: string,
   sourcePaneId: string,

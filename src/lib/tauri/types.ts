@@ -2158,7 +2158,10 @@ export interface AgentRequest {
     | 'comms_post'
     // Files into a web page through a linked Chrome tab (docs/browser-link.md §4.1): Rust uploads
     // the copies it made at filing (`browser_upload_carry_out`).
-    | 'browser_upload';
+    | 'browser_upload'
+    // Tabs an agent found among its human's open Chrome tabs, or a new tab, to link to it
+    // (docs/browser-link.md §4.2): the extension links them (`browser_link_carry_out`).
+    | 'browser_link';
   /** Exactly what runs on approval, built by maiTerm. */
   args: Record<string, unknown>;
   /** What the card says will happen, written by maiTerm. */

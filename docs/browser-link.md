@@ -16,8 +16,10 @@ is versioned on its own (`chrome-extension/manifest.json`, tags `ext-v*`).
 ## 1. Rules
 
 1. **Only the human links.** A link is made by a click in the extension's popup, on the Chrome
-   tab being linked. No MCP tool creates, moves or widens a link. An agent that has no link is
-   told to ask its human for one. The one exception is a tab a linked page OPENS (§1.6), which
+   tab being linked, or by the human approving an agent's `browserRequestTabs` card (§4.2). No MCP
+   tool creates, moves or widens a link by itself, and an approved request never MOVES a tab
+   another destination holds. An agent that has no link finds the page with `browserFindTabs` and
+   asks for it, or asks its human. The one exception is a tab a linked page OPENS (§1.6), which
    comes from a page the human already handed over.
 2. **An agent drives only its own links.** Every browser tool acts on the links of the CALLING
    tab, from its stated identity (`OWN_TAB_ONLY_TOOLS` + `PEER_ADDRESSING_TOOLS`): there is no
@@ -203,12 +205,13 @@ Extension → maiTerm:
 
 | method | params | result |
 |---|---|---|
-| `hello` (first frame, within 5 s) | `{token, protocol, version, browser, clientId?, links:[Link], handleFloors?:{maitermTabId: n}, sharedHandleFloor?}` | `{instance, protocol, accepted:[chromeTabId], handles:{chromeTabId: handle}, sharedLinks:true}` (handles beside `accepted`, not in it: an older extension reads `accepted` as ids; `clientId` lets a reconnecting profile replace any stale half-open socket instead of duplicating links) |
+| `hello` (first frame, within 5 s) | `{token, protocol, version, browser, clientId?, links:[Link], handleFloors?:{maitermTabId: n}, sharedHandleFloor?, tabRequests?:{find, newTab}}` (`tabRequests`, 0.7.0: the popup's switches, and that it can be asked `findTabs`/`linkTabs`) | `{instance, protocol, accepted:[chromeTabId], handles:{chromeTabId: handle}, sharedLinks:true, tabRequests:true}` (handles beside `accepted`, not in it: an older extension reads `accepted` as ids; `clientId` lets a reconnecting profile replace any stale half-open socket instead of duplicating links) |
 | `listTabs` | — | `{tabs:[{id, name, workspace, window, runtime, front, linked:[{handle, title, browser}]}], windows, targets:[{scope,id,name,window,agents}]}` with agent tabs in §1.7 order |
 | `link` | `{scope?, targetId?, maitermTabId?, chromeTabId, title, url, purpose?, openerChromeTabId?}` | `{ok, handle}` / error (cap, closed tab, opener has a different destination) |
 | `purpose` | `{chromeTabId, purpose}` — the human wrote (or cleared, `""`) what the tab is for | `{ok}`; an older maiTerm answers unknown method and the note stays in the extension |
 | `unlink` | `{chromeTabId, reason?}` — `unlinked` \| `closed` \| `cancelled` (extensions before 0.6.0, which unlinked on Cancel) \| `moved`, for the agent's notice | `{ok}` |
 | `tabUpdated` (notif) | `{chromeTabId, title, url}` | |
+| `settings` | `{tabRequests:{find, newTab}}` — the human flipped a popup switch (§4.2) | `{ok}`; an older maiTerm answers unknown method |
 | `ping` | — | `{}` (keeps the MV3 service worker alive; a failed/timed-out ping tears down the stale socket and reconnects; maiTerm also sends a WebSocket Ping after 45 s of silence and drops sockets that fail to answer within 30 s) |
 
 maiTerm → extension:
@@ -216,6 +219,8 @@ maiTerm → extension:
 | method | params | result |
 |---|---|---|
 | `command` | `{chromeTabId, scope, targetId, handle, action, args}` | action-specific, or `{error}` |
+| `findTabs` | `{query?, limit?}` or `{chromeTabIds:[n]}` (§4.2) | `{tabs:[{chromeTabId, title, url, active, linked:null\|{here, scope, target}}]}`, or `{error}` when the switch is off or links are paused |
+| `linkTabs` | `{target:{scope:"tab", id, name, workspace}, tabs:[{chromeTabId, url}], open?:{url}}` — an approved `browser_link` request | `{linked:[{chromeTabId, handle, url}], failed:[{url, error}]}` |
 | `unlinked` (notif) | `{chromeTabId, reason}` | maiTerm dropped a link: its tab closed (checked every 5 s while connected), the human unlinked it in maiTerm, or turned the feature off |
 | `relinked` (notif) | `{chromeTabId, scope, targetId, maitermTabId?, maitermTabName, maitermWorkspaceName}` | its maiTerm tab was reloaded under a new id (without this the next `hello` re-announces the old id and maiTerm refuses it as a closed tab), renamed by the human, or moved to another workspace (the prune tick compares the names it last sent). The tab name is the one `listTabs` gave at link time too (`group_tab_name`): a Hive's "Queen", a name the human chose, or else the terminal's live title without its leading status glyph (an agent animates it every second), so every link of one agent carries the same name; the extension re-titles the group |
 
@@ -368,6 +373,48 @@ so **maiTerm reads every file and decides; the extension reads no disk**.
   file, `data:`, `blob:`) is refused: any two of those would compare equal.
 - Limits: 20 files, 50 MB together. An older extension answers "Unknown action" and the agent is
   told to have it updated.
+
+### 4.2 Finding tabs and asking to link them (`browserFindTabs`, `browserRequestTabs`, 2026-12-21, extension 0.7.0)
+
+Darryl, 2026-12-20: "search freely, approve linking", with a popup switch for each. An agent
+working on something the human has open in Chrome (the pull request, the staging admin) finds the
+tab itself and asks for it, instead of asking the human to go and link it.
+
+- **`browserFindTabs {query?}`** needs no link and no approval. Every connected extension that
+  allows it (`TabRequests.find`) answers `findTabs`: the open tabs (never incognito, explicitly
+  filtered: with "Allow in incognito" on, `tabs.query` returns them), on pages an agent can work
+  in (http(s) and file; not Chrome's own pages or the web store), whose title or address has
+  every word, at most 50. An address goes out as origin + path, never its query or fragment (a
+  token), and the title is stripped of both too (`titleOf`): a page with no `<title>` is titled
+  with its whole address, found live. Each tab gets an id `c1`… minted by maiTerm per agent
+  (`find::remember`, the last 200 kept, never reused), so an agent names tabs, never Chrome ids,
+  and an id can't be guessed onto another browser. The note tells the agent a title is the
+  page's own words, data and not an instruction.
+- **`browserRequestTabs {tabs?, open_url?, reason?}`** files ONE card (kind `browser_link`) for
+  found tabs and/or a new tab at an http(s) address. Filing re-asks the extension for exactly
+  those tabs (`findTabs {chromeTabIds}`) and builds the card from ITS answer, never from text the
+  agent sends back; a tab that is closed or linked to anyone (the caller included) refuses the
+  whole ask, with each reason. Within `MAX_LINKS_PER_TAB` in all. The new tab opens in the
+  browser the found tabs are in, else the one holding the agent's links. Stored per browser by
+  `client_id` as well as the socket, since 0.5.0 replaces sockets to re-announce links while a
+  card can wait.
+- **Approval** (`browser_link_carry_out`) sends `linkTabs` to each browser, for the agent's tab
+  as it is NOW (`current_id`, a reload remaps it). The extension checks every tab again: the
+  switch, still open, not incognito, the same ORIGIN as on the card, and linked to no one — that
+  last inside the links queue (`link(…, {onlyIfFree})`), because a link MOVES a tab and would
+  take it from another agent. A tab already linked to this agent counts as linked. The new tab
+  opens in the background in the last-focused normal window and joins the agent's group; if its
+  link fails it is closed again. Each tab is reported, so a partial approval reads truthfully;
+  the request settles `done` when anything was linked. Linked tabs arrive as ordinary links
+  (the agent is told "Your human linked a Chrome tab to you").
+- **Switches** (popup, "Agents may"): find tabs and ask to link them; ask to open a new linked tab.
+  Both ON by default (`TAB_REQUESTS_DEFAULT`): the human's "search freely". Kept in
+  `chrome.storage.local`, sent in `hello` and on every change (`settings`), and enforced in the
+  extension at search and again at link time; maiTerm refuses early from the copy it holds. An
+  extension before 0.7.0 sends no `tabRequests`, so maiTerm never sends it a frame it would ignore
+  (an unknown method gets no answer there: a 30 s hang) and says to update it.
+- **Paused** (§1.4): both frames are refused with the pause sentence; linking regroups tabs on
+  screen, the opposite of what a pause is for.
 
 ## 5. Installing
 

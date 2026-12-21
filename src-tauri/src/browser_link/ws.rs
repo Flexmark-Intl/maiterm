@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use super::{
     drop_others_for_one_tab_extension, emit_changed, front_tab, holds_several, prune, remove_link_by_chrome, reserve_handles,
-    set_link_for_conn, tab_exists, tab_used, tell, token, CommandError, Conn, Link, ALLOWED_EXTENSION_IDS, PROTOCOL, REG,
+    set_link_for_conn, tab_exists, tab_used, tell, token, CommandError, Conn, Link, TabRequests, ALLOWED_EXTENSION_IDS, PROTOCOL, REG,
 };
 use crate::state::AppState;
 use super::scope::{offered, shared_targets, Scope};
@@ -111,7 +111,7 @@ async fn run(socket: WebSocket, state: Arc<AppState>, app: AppHandle) {
         }
         reg.conns.insert(
             conn_id.clone(),
-            Conn { tx, browser: browser.clone(), version: version.clone(), client_id },
+            Conn { tx, browser: browser.clone(), version: version.clone(), client_id, tab_requests: p.get("tabRequests").and_then(TabRequests::from_value) },
         );
     }
     log::info!("[browser-link] {browser} extension {version} connected");
@@ -159,6 +159,8 @@ async fn run(socket: WebSocket, state: Arc<AppState>, app: AppHandle) {
         "accepted": accepted,
         "handles": handles,
         "sharedLinks": true,
+        // It may send `settings` when its switches change, and be asked to find and link tabs.
+        "tabRequests": true,
     });
     if write.send(WsMessage::Text(reply(&hid, Ok(welcome)).into())).await.is_err() {
         drop_conn(&conn_id, &app);
@@ -385,6 +387,15 @@ fn handle(v: &Value, conn_id: &str, browser: &str, version: &str, state: &Arc<Ap
                 emit_changed(app);
             }
             Ok(Value::Null)
+        }
+        // The popup's switches changed (§4.2).
+        "settings" => {
+            if let Some(t) = params.get("tabRequests").and_then(TabRequests::from_value) {
+                if let Some(c) = REG.lock().conns.get_mut(conn_id) {
+                    c.tab_requests = Some(t);
+                }
+            }
+            Ok(serde_json::json!({ "ok": true }))
         }
         other => Err(format!("unknown method {other}")),
     };

@@ -153,6 +153,8 @@ pub const ESCAPE_MCP_TOOLS: &[&str] = &[
     "browserPressKey",
     "browserEval",
     "browserUpload",
+    "browserFindTabs",
+    "browserRequestTabs",
     "setPreference",
     "setAutoResume",
     "setTriggerVariable",

@@ -1380,7 +1380,7 @@ pub fn tool_list_response(gates: ToolGates) -> Value {
         },
         {
             "name": "getRequestStatus",
-            "description": "What became of a request you filed (setMesh, linkMeshes, unlinkMesh, createTab, bridgeWith, disconnectBridge, restartMaiterm, reloadTab, reloadWindow, addMcpServer, browserUpload, or a moveTab/moveWorkspace that needed approval): pending, approved (being carried out), done, failed, denied or expired, with the outcome.",
+            "description": "What became of a request you filed (setMesh, linkMeshes, unlinkMesh, createTab, bridgeWith, disconnectBridge, restartMaiterm, reloadTab, reloadWindow, addMcpServer, browserUpload, browserRequestTabs, or a moveTab/moveWorkspace that needed approval): pending, approved (being carried out), done, failed, denied or expired, with the outcome.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1514,14 +1514,14 @@ fn file_tree_tools() -> Vec<Value> {
 /// The browser-link tools (docs/browser-link.md §4): diagnose and drive the ONE Chrome tab the
 /// human linked to the caller's tab, in the human's own browser and logins.
 fn browser_tools() -> Vec<Value> {
-    const LINKED: &str = "Acts on a Chrome tab your human linked to your maiTerm tab, workspace or window (in their own browser, signed in as them): the one you name with tab, else your current one (the last you named, or your first link). With several and none current (after a restart, or when it closed), name one. Call browserStatus first if you don't know what you have. Only your human can link a tab.";
+    const LINKED: &str = "Acts on a Chrome tab your human linked to your maiTerm tab, workspace or window (in their own browser, signed in as them): the one you name with tab, else your current one (the last you named, or your first link). With several and none current (after a restart, or when it closed), name one. Call browserStatus first if you don't know what you have. Only your human links a tab: from the extension, or by approving your browserRequestTabs.";
     const SETTLES: &str = "It then waits for the page to settle (a page load it started finishes and the page's requests go quiet, up to 5 s) and says whether it navigated and settled, so don't sleep after it; browserWaitFor waits for something specific.";
     let tab_id = serde_json::json!({ "type": "string", "description": "Your own tab (auto-injected)" });
     let tab = serde_json::json!({ "type": "string", "description": "Which of your linked Chrome tabs, by handle from browserStatus (private b1, shared s1…); it becomes your current one. Default: your current one" });
     serde_json::json!([
         {
             "name": "browserStatus",
-            "description": "The Chrome tabs your human linked to your maiTerm tab, workspace or window: their own browser, signed in as them. When they mention their browser, a tab or the page, these tools are how you reach it, not another browser tool or skill (that would open a different browser without their session). Each with its scope, handle (private b1, shared s1…), title and URL, and which is current (the one tools use when you don't pass tab; only naming a tab changes it). A tab a linked page opens (a sign-in popup, say) joins you as a new handle, and tool results tell you when one does. Other agents can act in shared tabs. Check the page before acting. You can diagnose and drive a linked tab: read its console errors (browserConsole) and requests (browserNetwork), read the page (browserSnapshot), and act in it (browserClick, browserType, browserPressKey, browserNavigate) — for example to reproduce a bug in the human's own session, check a fix in the real app, or walk a flow. When it isn't linked, the answer says what to ask your human: only they can link one, from the maiTerm Chrome extension.",
+            "description": "The Chrome tabs your human linked to your maiTerm tab, workspace or window: their own browser, signed in as them. When they mention their browser, a tab or the page, these tools are how you reach it, not another browser tool or skill (that would open a different browser without their session). Each with its scope, handle (private b1, shared s1…), title and URL, and which is current (the one tools use when you don't pass tab; only naming a tab changes it). A tab a linked page opens (a sign-in popup, say) joins you as a new handle, and tool results tell you when one does. Other agents can act in shared tabs. Check the page before acting. You can diagnose and drive a linked tab: read its console errors (browserConsole) and requests (browserNetwork), read the page (browserSnapshot), and act in it (browserClick, browserType, browserPressKey, browserNavigate) — for example to reproduce a bug in the human's own session, check a fix in the real app, or walk a flow. When it isn't linked, find the page with browserFindTabs and ask for it with browserRequestTabs, or ask your human to link it from the maiTerm Chrome extension.",
             "inputSchema": { "type": "object", "properties": { "tabId": tab_id } }
         },
         {
@@ -1658,6 +1658,30 @@ fn browser_tools() -> Vec<Value> {
                     "gone": { "type": "boolean", "description": "Wait for the text to disappear instead (default false)" },
                     "url": { "type": "string", "description": "Wait until the URL contains this" },
                     "timeout": { "type": "number", "description": "Seconds, 0.5 to 18 (default 10)" }
+                }
+            }
+        },
+        {
+            "name": "browserFindTabs",
+            "description": "Search your human's open tabs in their own browser (never incognito) by words in the title or address, to find a page you need to work in: the staging admin, the pull request, the dashboard they mentioned. Returns up to 50 tabs, each with an id (c1…), its title, its address without query or fragment, and whether it is already linked. Finding a tab doesn't link it: ask with browserRequestTabs. Leave query empty to list every open tab. Your human can turn this off in the maiTerm extension's popup.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tabId": tab_id,
+                    "query": { "type": "string", "description": "Words that must all be in the tab's title or address (case-insensitive). Empty: every open tab" }
+                }
+            }
+        },
+        {
+            "name": "browserRequestTabs",
+            "description": format!("Ask your human to link tabs to you: some you found with browserFindTabs (by id), and/or a new tab opened at an address (open_url). One card lists them all, in maiTerm and in maiLink; only your human's approval links them, and you are told the outcome in this tab. Once linked they show in browserStatus with handles, and the browser tools work in them. A tab linked to another agent can't be asked for. At most {} linked tabs in all. Use open_url when no open tab has the page (your human can turn new tabs off in the extension's popup); prefer an open tab where they are already signed in.", crate::browser_link::MAX_LINKS_PER_TAB),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tabId": tab_id,
+                    "tabs": { "type": "array", "items": { "type": "string" }, "description": "Ids from browserFindTabs (c1…)" },
+                    "open_url": { "type": "string", "description": "A full http(s) address to open in a new tab linked to you" },
+                    "reason": { "type": "string", "description": "Why, in a sentence: shown on your human's approval card as your words" }
                 }
             }
         },
