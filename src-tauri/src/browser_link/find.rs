@@ -32,12 +32,12 @@ const LINK_TIMEOUT: Duration = Duration::from_secs(45);
 const TITLE_MAX: usize = 120;
 
 #[derive(Clone)]
-struct Found {
+pub(super) struct Found {
     id: String,
-    conn_id: String,
-    client_id: Option<String>,
-    browser: String,
-    chrome_tab_id: i64,
+    pub(super) conn_id: String,
+    pub(super) client_id: Option<String>,
+    pub(super) browser: String,
+    pub(super) chrome_tab_id: i64,
 }
 
 #[derive(Default)]
@@ -48,11 +48,11 @@ struct Finds {
 
 static FOUND: LazyLock<Mutex<HashMap<String, Finds>>> = LazyLock::new(Default::default);
 
-fn error(msg: impl Into<String>) -> Value {
+pub(super) fn error(msg: impl Into<String>) -> Value {
     json!({ "error": msg.into() })
 }
 
-fn short(s: &str) -> String {
+pub(super) fn short(s: &str) -> String {
     let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).collect();
     if one.chars().count() > TITLE_MAX {
         format!("{}…", one.chars().take(TITLE_MAX - 1).collect::<String>())
@@ -88,7 +88,7 @@ fn askable(want_new_tab: bool) -> Result<Vec<(String, Option<String>, String)>, 
 }
 
 /// What a found tab is to the caller: free, already its own, or someone else's.
-fn link_note(conn_id: &str, tab: &Value, caller: &str, state: &Arc<AppState>) -> Option<String> {
+pub(super) fn link_note(conn_id: &str, tab: &Value, caller: &str, state: &Arc<AppState>) -> Option<String> {
     let linked = tab.get("linked").filter(|v| !v.is_null())?;
     if linked.get("here").and_then(Value::as_bool) != Some(true) {
         return Some("linked to an agent in another maiTerm".into());
@@ -175,10 +175,15 @@ fn remember(caller: &str, conn_id: &str, client_id: Option<&str>, browser: &str,
     id
 }
 
+/// The tab this agent found under that id.
+pub(super) fn found(caller: &str, id: &str) -> Option<Found> {
+    FOUND.lock().get(caller)?.found.iter().find(|f| f.id == id).cloned()
+}
+
 /// The connection a stored request or found tab means now: the same socket, or the same browser
 /// profile reconnected (0.5.0 reconnects to re-announce links, so a socket can be replaced while a
 /// card waits).
-fn conn_now(conn_id: &str, client_id: Option<&str>) -> Option<String> {
+pub(super) fn conn_now(conn_id: &str, client_id: Option<&str>) -> Option<String> {
     let reg = REG.lock();
     if reg.conns.contains_key(conn_id) {
         return Some(conn_id.to_string());
@@ -189,7 +194,7 @@ fn conn_now(conn_id: &str, client_id: Option<&str>) -> Option<String> {
 
 /// "example.com/path" for the card: what the extension sent (already without query or fragment),
 /// minus the scheme.
-fn shown(url: &str) -> String {
+pub(super) fn shown(url: &str) -> String {
     short(url.split_once("://").map_or(url, |(_, r)| r))
 }
 

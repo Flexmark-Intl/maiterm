@@ -65,6 +65,7 @@
           : r.kind === 'comms_post' ? 'Post this to Mattermost?'
           : r.kind === 'browser_upload' ? ((r.args.files as unknown[] | undefined)?.length ? 'Upload these files?' : 'Allow uploads from this folder?')
           : r.kind === 'browser_link' ? (r.args.open && !(r.args.tabs as unknown[] | undefined)?.length ? 'Open and link this tab?' : 'Link these tabs?')
+          : r.kind === 'browser_close' ? ((r.args.tabs as unknown[] | undefined)?.length === 1 ? 'Close this tab?' : 'Close these tabs?')
           : r.kind.startsWith('bridge') ? 'Allow this bridge change?'
             : r.kind.startsWith('mesh') ? 'Allow this mesh change?' : 'Allow this move?',
   );

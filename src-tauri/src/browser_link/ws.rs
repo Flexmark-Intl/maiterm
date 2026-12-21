@@ -111,7 +111,7 @@ async fn run(socket: WebSocket, state: Arc<AppState>, app: AppHandle) {
         }
         reg.conns.insert(
             conn_id.clone(),
-            Conn { tx, browser: browser.clone(), version: version.clone(), client_id, tab_requests: p.get("tabRequests").and_then(TabRequests::from_value) },
+            Conn { tx, browser: browser.clone(), version: version.clone(), client_id, tab_requests: p.get("tabRequests").and_then(TabRequests::from_value), closes_tabs: p.get("closeTabs").and_then(Value::as_bool) == Some(true) },
         );
     }
     log::info!("[browser-link] {browser} extension {version} connected");
@@ -268,6 +268,7 @@ fn parse_link(v: &Value, conn_id: &str, browser: &str) -> Option<Link> {
         chrome_tab_id: v.get("chromeTabId")?.as_i64()?,
         handle: v.get("handle").and_then(|t| t.as_str()).unwrap_or("").to_string(),
         opened_by: v.get("openedBy").and_then(|t| t.as_str()).map(str::to_string),
+        agent_opened: scope == Scope::Tab && v.get("agentOpened").and_then(|t| t.as_bool()) == Some(true),
         conn_id: conn_id.to_string(),
         browser: browser.to_string(),
         title: v.get("title").and_then(|t| t.as_str()).unwrap_or("").to_string(),
@@ -352,6 +353,8 @@ fn handle(v: &Value, conn_id: &str, browser: &str, version: &str, state: &Arc<Ap
             let chrome = params.get("chromeTabId").and_then(|v| v.as_i64()).unwrap_or(-1);
             let why = match params.get("reason").and_then(|v| v.as_str()) {
                 Some("closed") => "was closed",
+                // The agent asked (§4.4) and the answer to that says so: not news.
+                Some("agent_closed") => "",
                 Some("cancelled") => "was unlinked: your human cancelled Chrome's debugging bar",
                 Some("moved") => "was linked to an agent in another maiTerm",
                 _ => "was unlinked by your human",

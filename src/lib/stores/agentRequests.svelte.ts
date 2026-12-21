@@ -910,6 +910,9 @@ async function execute(r: AgentRequest): Promise<string> {
     case 'browser_link':
       // The extension links the tabs Rust stored at filing, after its own checks.
       return commands.browserLinkCarryOut(r.id);
+    case 'browser_close':
+      // The extension closes the tabs Rust stored at filing, after its own checks.
+      return commands.browserCloseCarryOut(r.id);
     case 'hive_land':
     case 'hive_undo':
     case 'hive_settings':

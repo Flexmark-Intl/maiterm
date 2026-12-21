@@ -46,6 +46,10 @@ Incognito tabs are never searched. Nothing is linked until you approve the agent
 maiTerm. The switch "Find my tabs and ask to link them" in the extension's popup turns searching
 off, and "Ask to open a new linked tab" stops agents asking for a new tab.
 
+An agent can close a tab it opened itself. Any other tab closes only when you approve it in
+maiTerm; a tab you hadn't linked is then checked for unsaved changes as it closes, and stays open
+if it has any.
+
 ## What it reads from a linked tab
 
 An authorized agent can request any of the following.

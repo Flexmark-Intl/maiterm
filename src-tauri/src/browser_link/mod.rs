@@ -16,6 +16,7 @@ pub mod install;
 pub mod native_host;
 mod scope;
 mod tools;
+pub mod close;
 pub mod find;
 pub mod upload;
 mod ws;
@@ -130,6 +131,8 @@ struct Conn {
     /// What its popup's switches allow agents to ask for (§4.2), from `hello` and every `settings`
     /// frame. None from an extension before 0.7.0, which can't be asked to find or link tabs.
     tab_requests: Option<TabRequests>,
+    /// It can be asked to close tabs (§4.4): 0.10.0 and later. An older one never answers.
+    closes_tabs: bool,
 }
 
 /// The extension popup's switches for agents' tab requests (docs/browser-link.md §4.2).
@@ -171,6 +174,9 @@ pub struct Link {
     pub handle: String,
     /// The handle of the linked tab that opened this one (a sign-in popup), when it joined that way.
     pub opened_by: Option<String>,
+    /// The agent opened it itself (§4.4), as the extension recorded: it may close it without
+    /// asking. Only for telling the agent; the extension decides when it closes.
+    pub agent_opened: bool,
     #[serde(skip)]
     conn_id: String,
     pub browser: String,
@@ -752,14 +758,16 @@ fn prompt_context_text(mine: &[Link]) -> String {
 }
 
 /// The extension dropped a link (the human unlinked it, closed the tab, cancelled the debugging
-/// bar). `why` finishes "b2 (title) …" for the agent.
+/// bar). `why` finishes "b2 (title) …" for the agent; empty when there is nothing to tell it.
 fn remove_link_by_chrome(conn_id: &str, chrome_tab_id: i64, why: &str) -> bool {
     let mut reg = REG.lock();
     let Some(i) = reg.links.iter().position(|l| l.conn_id == conn_id && l.chrome_tab_id == chrome_tab_id) else {
         return false;
     };
     let gone = reg.links.remove(i);
-    reg.tell_private(&gone, format!("{} {why}.", gone.describe()));
+    if !why.is_empty() {
+        reg.tell_private(&gone, format!("{} {why}.", gone.describe()));
+    }
     reg.forget_current(&gone);
     true
 }
@@ -1226,6 +1234,7 @@ mod tests {
             chrome_tab_id: chrome,
             handle: String::new(),
             opened_by: None,
+            agent_opened: false,
             conn_id: conn.into(),
             browser: "Chrome".into(),
             title: String::new(),
@@ -1619,8 +1628,8 @@ mod tests {
         let (tx2, mut rx2) = mpsc::unbounded_channel();
         {
             let mut reg = REG.lock();
-            reg.conns.insert("c1".into(), Conn { tx: tx1, browser: "Chrome".into(), version: "0.2.5".into(), client_id: None, tab_requests: None });
-            reg.conns.insert("c2".into(), Conn { tx: tx2, browser: "Brave".into(), version: "0.2.5".into(), client_id: None, tab_requests: None });
+            reg.conns.insert("c1".into(), Conn { tx: tx1, browser: "Chrome".into(), version: "0.2.5".into(), client_id: None, tab_requests: None, closes_tabs: false });
+            reg.conns.insert("c2".into(), Conn { tx: tx2, browser: "Brave".into(), version: "0.2.5".into(), client_id: None, tab_requests: None, closes_tabs: false });
         }
         let l1 = set_link(link("tab-dead", "c1", 394058103), true).unwrap();
         let l2 = set_link(link("tab-dead", "c2", 394058103), true).unwrap();
@@ -1678,8 +1687,8 @@ mod tests {
         let (otx2, mut orx2) = oneshot::channel();
         {
             let mut reg = REG.lock();
-            reg.conns.insert("old-a".into(), Conn { tx: tx1, browser: "Chrome".into(), version: "0.2.5".into(), client_id: Some("profile-a".into()), tab_requests: None });
-            reg.conns.insert("live-b".into(), Conn { tx: tx2, browser: "Brave".into(), version: "0.2.5".into(), client_id: Some("profile-b".into()), tab_requests: None });
+            reg.conns.insert("old-a".into(), Conn { tx: tx1, browser: "Chrome".into(), version: "0.2.5".into(), client_id: Some("profile-a".into()), tab_requests: None, closes_tabs: false });
+            reg.conns.insert("live-b".into(), Conn { tx: tx2, browser: "Brave".into(), version: "0.2.5".into(), client_id: Some("profile-b".into()), tab_requests: None, closes_tabs: false });
             reg.pending.insert(1, ("old-a".into(), otx1));
             reg.pending.insert(2, ("live-b".into(), otx2));
         }

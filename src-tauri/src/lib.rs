@@ -1201,6 +1201,7 @@ pub fn run() {
             claude_code::server::comms_carry_out_request,
             browser_link::upload::browser_upload_carry_out,
             browser_link::find::browser_link_carry_out,
+            browser_link::close::browser_close_carry_out,
             commands::browser_link::browser_link_status,
             commands::browser_link::browser_link_links,
             commands::browser_link::browser_link_reveal,

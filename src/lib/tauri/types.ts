@@ -2161,7 +2161,9 @@ export interface AgentRequest {
     | 'browser_upload'
     // Tabs an agent found among its human's open Chrome tabs, or a new tab, to link to it
     // (docs/browser-link.md §4.2): the extension links them (`browser_link_carry_out`).
-    | 'browser_link';
+    | 'browser_link'
+    // Chrome tabs to close that the agent didn't open itself (docs/browser-link.md §4.4).
+    | 'browser_close';
   /** Exactly what runs on approval, built by maiTerm. */
   args: Record<string, unknown>;
   /** What the card says will happen, written by maiTerm. */

@@ -2043,6 +2043,12 @@ export async function browserLinkCarryOut(id: string): Promise<string> {
   return invoke('browser_link_carry_out', { id });
 }
 
+/** Close the tabs an APPROVED `browser_close` request names, through the extension, which checks
+ *  each still shows the page the card named; resolves to what happened. */
+export async function browserCloseCarryOut(id: string): Promise<string> {
+  return invoke('browser_close_carry_out', { id });
+}
+
 export async function moveTabToWindow(
   sourceWorkspaceId: string,
   sourcePaneId: string,

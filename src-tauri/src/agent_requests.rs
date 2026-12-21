@@ -38,7 +38,7 @@ const HIVE_APPROVED_TTL_MS: u64 = 30 * 60 * 1000;
 
 /// What a request asks for. A string on the wire (never a serde enum: an unknown variant in
 /// stored state wipes it on a downgrade), checked against this list when filed.
-pub const KINDS: [&str; 22] = [
+pub const KINDS: [&str; 23] = [
     "mesh_enable",
     "mesh_disable",
     "mesh_link",
@@ -90,6 +90,9 @@ pub const KINDS: [&str; 22] = [
     // to it (docs/browser-link.md §4.2). Filed by `browser_link::find`; the filing window's
     // approval calls `browser_link_carry_out`, which has the extension link them.
     "browser_link",
+    // Chrome tabs to close that the agent didn't open itself (docs/browser-link.md §4.4). Filed by
+    // `browser_link::close`; the filing window's approval calls `browser_close_carry_out`.
+    crate::browser_link::close::KIND,
 ];
 
 /// `proposeHive`'s request (docs/hive.md §3.7).

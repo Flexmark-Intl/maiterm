@@ -1380,7 +1380,7 @@ pub fn tool_list_response(gates: ToolGates) -> Value {
         },
         {
             "name": "getRequestStatus",
-            "description": "What became of a request you filed (setMesh, linkMeshes, unlinkMesh, createTab, bridgeWith, disconnectBridge, restartMaiterm, reloadTab, reloadWindow, addMcpServer, browserUpload, browserRequestTabs, or a moveTab/moveWorkspace that needed approval): pending, approved (being carried out), done, failed, denied or expired, with the outcome.",
+            "description": "What became of a request you filed (setMesh, linkMeshes, unlinkMesh, createTab, bridgeWith, disconnectBridge, restartMaiterm, reloadTab, reloadWindow, addMcpServer, browserUpload, browserRequestTabs, browserCloseTabs, or a moveTab/moveWorkspace that needed approval): pending, approved (being carried out), done, failed, denied or expired, with the outcome.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1532,7 +1532,8 @@ fn browser_tools() -> Vec<Value> {
                 "properties": {
                     "tabId": tab_id,
                     "tab": tab,
-                    "url": { "type": "string", "description": "The URL to open, or one of: back, forward, reload" }
+                    "url": { "type": "string", "description": "The URL to open, or one of: back, forward, reload" },
+                    "discard_changes": { "type": "boolean", "description": "A page with unsaved changes is not left (default false). True leaves it and loses them: only for what you typed yourself and no longer need, never for your human's own work" }
                 },
                 "required": ["url"]
             }
@@ -1683,6 +1684,19 @@ fn browser_tools() -> Vec<Value> {
                     "open_url": { "type": "string", "description": "A full http(s) address to open in a new tab linked to you" },
                     "reason": { "type": "string", "description": "Why, in a sentence: shown on your human's approval card as your words" }
                 }
+            }
+        },
+        {
+            "name": "browserCloseTabs",
+            "description": "Close tabs in your human's browser. A tab you opened yourself (an approved open_url, or a page your own click opened; browserStatus marks it opened_by_you) closes at once: do this when your work in it is done and nothing in it is left for your human to see. Leave it open when it shows a result they should look at. Any other tab, one your human linked or one you only found with browserFindTabs, closes only when they approve a card; one call puts them all on one card, and you are told the outcome in this tab. A tab linked to another agent can't be closed. One with unsaved changes needs the card too, even if you opened it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tabId": tab_id,
+                    "tabs": { "type": "array", "items": { "type": "string" }, "description": "Handles from browserStatus (b1…, s1…) and/or ids from browserFindTabs (c1…)" },
+                    "reason": { "type": "string", "description": "Why, in a sentence: shown on your human's approval card as your words" }
+                },
+                "required": ["tabs"]
             }
         },
         {

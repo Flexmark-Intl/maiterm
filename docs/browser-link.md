@@ -221,6 +221,7 @@ maiTerm → extension:
 | `command` | `{chromeTabId, scope, targetId, handle, action, args}` | action-specific, or `{error}` |
 | `findTabs` | `{query?, limit?}` or `{chromeTabIds:[n]}` (§4.2) | `{tabs:[{chromeTabId, title, url, active, linked:null\|{here, scope, target}}]}`, or `{error}` when the switch is off or links are paused |
 | `linkTabs` | `{target:{scope:"tab", id, name, workspace}, tabs:[{chromeTabId, url}], open?:{url}}` — an approved `browser_link` request | `{linked:[{chromeTabId, handle, url}], failed:[{url, error}]}` |
+| `closeTabs` | `{target:{id}, tabs:[{chromeTabId, handle?, own?, page?, dirty?}], check?}` (§4.4) | `{tabs:[{chromeTabId, title, url, page, own, dirty?, closed?, error?}]}`; `check` only describes them |
 | `unlinked` (notif) | `{chromeTabId, reason}` | maiTerm dropped a link: its tab closed (checked every 5 s while connected), the human unlinked it in maiTerm, or turned the feature off |
 | `relinked` (notif) | `{chromeTabId, scope, targetId, maitermTabId?, maitermTabName, maitermWorkspaceName}` | its maiTerm tab was reloaded under a new id (without this the next `hello` re-announces the old id and maiTerm refuses it as a closed tab), renamed by the human, or moved to another workspace (the prune tick compares the names it last sent). The tab name is the one `listTabs` gave at link time too (`group_tab_name`): a Hive's "Queen", a name the human chose, or else the terminal's live title without its leading status glyph (an agent animates it every second), so every link of one agent carries the same name; the extension re-titles the group |
 
@@ -253,10 +254,11 @@ from (`tab`, or a `Tab: bN` line on the snapshot and screenshot).
 | MCP tool | action | notes |
 |---|---|---|
 | `browserStatus` | — (Rust only) | every accessible tab: scope, handle, title, url, `opened_by`, `purpose`, which is `current`; or how to get linked |
-| `browserNavigate` | `navigate` | `url`, or `back`/`forward`/`reload`; waits for load (≤15 s), then settles (below). `tab` required with several linked; a same-site `warning` (§1.3) |
+| `browserNavigate` | `navigate` | `url`, or `back`/`forward`/`reload`; `discard_changes` (§4.4); waits for load (≤15 s), then settles (below). `tab` required with several linked; a same-site `warning` (§1.3) |
 | `browserSnapshot` | `snapshot` | accessibility tree as indented text; interactive/named nodes carry `[ref=eN]` |
 | `browserClick` | `click` | `ref`; real mouse events at the element's centre, `this.click()` fallback |
 | `browserType` | `type` | `ref` (optional: else the focused element), `text`, `clear` (default true), `submit`. One-line text up to 200 characters, into a text field the page can see (a text-like input, a textarea, rich-text editing), is typed key by key (keydown/keypress/keyup per character, punctuation on its US key code), since some fields (Play Console's chip email field) keep their own copy of the text from keys and ignore `insertText`. Anything else is inserted whole: longer or multi-line text, and focus on a button, row or the page body, where keys would click it or run the page's shortcuts (0.9.0, narrowed in 0.9.1; 0.9.2 asks where focus actually landed, so a ref to a wrapper that hands focus to its input still types key by key) |
+| `browserCloseTabs` | — (`closeTabs`, §3) | `tabs` (handles and/or found ids), `reason`; own tabs at once, the rest on a card (§4.4) |
 | `browserPressKey` | `press` | `key` (Enter, Tab, Escape, arrows, … or one character), optionally with modifiers: `Shift+Tab`, `Mod+A` (Cmd on a Mac, Ctrl elsewhere; Mod+A/Z/X/C/V and Mod+Shift+Z run the editing command) |
 | `browserWaitFor` | `wait` | `text` (appears, or `gone`), `url` (contains), or both; a MutationObserver in the page, re-armed across navigations; `timeout` 0.5–18 s (default 10); `met: false` with a note at the timeout |
 | `browserScreenshot` | `screenshot` | returned as MCP image content (works for ssh agents too) |
@@ -438,6 +440,43 @@ the extension (`focus` in `chrome.storage.local`; maiTerm never needs them):
   human sees it happen, for `FOCUS_ACTIONS` (click, type, press, navigate, upload). Reads don't
   count, nor does `eval`, which agents mostly use to read. A paused browser refuses the command
   first, so nothing is raised.
+
+### 4.4 Closing tabs (`browserCloseTabs`, 2026-12-21, extension 0.10.0)
+
+Darryl, 2026-12-21: an agent closes a tab it opened itself once the work is done and nothing in it
+is left for the human to see; any other tab needs a card, and one card can cover several.
+
+- **`browserCloseTabs {tabs, reason?}`** takes linked handles (`b2`, `s1`) and found ids (`c5`)
+  together, at most 30. Any name that can't be closed (unknown, already closed, linked to another
+  agent) refuses the whole call before anything happens. The agent's own tabs close at once; the
+  rest go on ONE card (kind `browser_close`, `browser_link/close.rs`), filed before the own ones
+  close, so a card that can't be filed leaves nothing half done.
+- **Whose a tab is, the extension decides**, from `agentOpened` on the stored link: set when an
+  approved `open_url` opened it, or when a page opened it within 5 s of the agent's own action
+  (§1.6's `recent`). A popup the human or the page caused joins without it. It is gone when the
+  human links the tab themselves (a new link) or picks a tab for a waiting one after a restart. A
+  shared tab is never one agent's own. `browserStatus` shows it as `opened_by_you`; maiTerm's
+  copy is only for telling the agent.
+- **The card** is built from what the extension says at filing (`closeTabs {check: true}`): address
+  without query or fragment, title, who shares it, and whether unsaved changes are lost. On
+  approval the extension checks again: the same page, query included (`page`, a SHA-256 of the
+  address, so approving `/order` can't close another order), and linked to no other agent.
+- **Unsaved changes are never lost without the card saying so**, and an agent's own tab holding
+  some needs the card too. `hasUnsaved` runs the page's `beforeunload` handlers without leaving
+  (same-site frames included; an untouched page, which Chrome wouldn't ask about, isn't asked). A
+  tab nobody linked is checked only after approval, since looking attaches the debugger: dirty, it
+  stays open and the answer says why.
+- **Chrome's "Leave site?" is never left up.** It freezes the browser until someone answers, and any
+  close, reload or navigation of a dirty page raises it. While an agent's action runs
+  (`answering`, driver.js), it is answered over the debugger as it opens: stay, unless the loss was
+  agreed. Measured by counting Chrome's windows: 30–45 ms on screen at worst, and only for what
+  can't be asked beforehand (another site's frame, a click). One the human raises is theirs.
+  Blocking the page's handler from inside the page does NOT stop the dialog (tried).
+  `browserNavigate` asks first too and refuses; `discard_changes: true` leaves anyway, for what the
+  agent typed itself.
+- **The browser's only tab**: a blank one opens first, since closing the last quits Chrome on
+  Windows and Linux. Refused while paused. An extension before 0.10.0 sends no `closeTabs` in
+  `hello`, so it is told to update instead of being sent a frame it would never answer.
 
 ## 5. Installing
 

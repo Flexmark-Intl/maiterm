@@ -31,7 +31,7 @@ fn action_for(tool: &str) -> Option<&'static str> {
 }
 
 pub fn is_browser_tool(tool: &str) -> bool {
-    matches!(tool, "browserStatus" | "browserFindTabs" | "browserRequestTabs") || action_for(tool).is_some()
+    matches!(tool, "browserStatus" | "browserFindTabs" | "browserRequestTabs" | "browserCloseTabs") || action_for(tool).is_some()
 }
 
 /// What an agent without a usable link is told: the step only its human can take.
@@ -168,6 +168,9 @@ pub async fn handle_tool(tool: &str, arguments: &Value, state: &Arc<AppState>, a
     if tool == "browserRequestTabs" {
         return with_news(super::find::request(state, app, tab_id, arguments).await, news);
     }
+    if tool == "browserCloseTabs" {
+        return with_news(super::close::request(state, app, tab_id, arguments).await, news);
+    }
     if tool == "browserStatus" {
         let links = links_of(tab_id);
         if links.is_empty() {
@@ -185,6 +188,7 @@ pub async fn handle_tool(tool: &str, arguments: &Value, state: &Arc<AppState>, a
                     "browser": l.browser,
                     "scope": l.scope,
                     "opened_by": l.opened_by,
+                    "opened_by_you": l.agent_opened,
                     "purpose": (!l.purpose.is_empty()).then_some(&l.purpose),
                     "current": current.as_deref() == Some(l.handle.as_str()),
                 })
@@ -193,7 +197,7 @@ pub async fn handle_tool(tool: &str, arguments: &Value, state: &Arc<AppState>, a
         let v = serde_json::json!({
             "linked": true,
             "tabs": tabs,
-            "note": "A browser tool acts on the tab you name with tab, which then becomes current, or else on the current one; browserNavigate needs tab whenever you have several. A tab's purpose is what your human said it is for: load a page in the tab whose purpose fits. A tab your human links later, or one a page opens, doesn't become current until you name it. Refs from browserSnapshot carry their tab (b1:e42), so a click or type with one goes to that tab.",
+            "note": "A browser tool acts on the tab you name with tab, which then becomes current, or else on the current one; browserNavigate needs tab whenever you have several. A tab's purpose is what your human said it is for: load a page in the tab whose purpose fits. A tab your human links later, or one a page opens, doesn't become current until you name it. Refs from browserSnapshot carry their tab (b1:e42), so a click or type with one goes to that tab. When you are done with a tab you opened (opened_by_you) and nothing in it is left for your human to see, close it with browserCloseTabs.",
         });
         return with_news(v, news);
     }
@@ -302,6 +306,7 @@ mod tests {
             chrome_tab_id: 1,
             handle: handle.into(),
             opened_by: None,
+            agent_opened: false,
             conn_id: "c".into(),
             browser: "Chrome".into(),
             title: String::new(),

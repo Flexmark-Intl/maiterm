@@ -3,7 +3,7 @@
 // maiTerm relays from an agent on its linked tabs. Each Chrome tab has one target. Private
 // handles are local to one agent (b1…), shared handles are unique within maiTerm (s1…).
 
-import { runAction, detach, forget, release, setPaused, PAUSED } from './driver.js';
+import { runAction, hasUnsaved, closeTab, detach, forget, release, setPaused, PAUSED } from './driver.js';
 import { mark, unmark, retitle, releaseIfOurs, sweepOrphans, titleFor } from './marker.js';
 
 const PROTOCOL = 1;
@@ -24,7 +24,7 @@ const conns = new Map(HOSTS.map((h) => [h, { status: 'disconnected', pending: ne
 // under the restored tab's id with the same handle (`adoptRestored`). An extension update keeps the
 // tab ids, so those links stay as they are.
 
-/** @returns {Promise<Array<{host, scope?, targetId?, maitermTabId?, maitermTabName, maitermWorkspaceName?, chromeTabId, handle, openedBy, title, url, purpose?, placement?}>>} */
+/** @returns {Promise<Array<{host, scope?, targetId?, maitermTabId?, maitermTabName, maitermWorkspaceName?, chromeTabId, handle, openedBy, agentOpened?, title, url, purpose?, placement?}>>} */
 async function getLinks() {
   const { links } = await chrome.storage.local.get('links');
   return links ?? [];
@@ -341,7 +341,7 @@ async function linkTabs(host, { target, tabs = [], open } = {}) {
           : (await chrome.windows.create({ url: open.url, focused: false, incognito: false })).tabs[0];
         try {
           if (t.incognito) throw new Error('it would have opened in an incognito window');
-          const entry = await link(host, target, { id: t.id, title: t.title ?? '', url: open.url }, undefined, { onlyIfFree: true });
+          const entry = await link(host, target, { id: t.id, title: t.title ?? '', url: open.url }, undefined, { onlyIfFree: true, agentOpened: true });
           linked.push({ chromeTabId: t.id, handle: entry?.handle ?? '', url: addressOf(open.url) });
         } catch (e) {
           // Opened only for the agent: not left behind unlinked.
@@ -354,6 +354,94 @@ async function linkTabs(host, { target, tabs = [], open } = {}) {
     }
   }
   return { linked, failed };
+}
+
+// ── agents closing tabs (§4.4) ──────────────────────────────────────────────
+// An agent closes a tab it opened itself; any other only on the human's approval in maiTerm
+// (Darryl, 2026-12-21). Whose a tab is, is decided HERE, from the link's `agentOpened`: set when an
+// approved request opened the tab or the agent's own action did, and gone once the human links the
+// tab anywhere themselves. Never for a shared link: which of its agents opened a page isn't known.
+
+const ownTab = (l, target) => l?.agentOpened === true && (l.scope ?? 'tab') === 'tab' && l.maitermTabId === target?.id;
+
+/** `addressOf`, and Chrome's own pages by name. For a card: no query, no fragment. */
+function shownAddress(url) {
+  return /^(https?|file):/i.test(url) ? addressOf(url) : url.split(/[?#]/)[0];
+}
+
+/** Which page a tab shows, query included, as a digest: a card names it without its query, and
+ *  approving "/order" must not close another order. Nothing a reader could take a token from. */
+async function pageKey(url) {
+  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(url.split('#')[0]));
+  return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** Tabs being closed for an agent: it is told by the answer, not again as news. */
+const closingForAgent = new Set();
+
+/** Close one tab for an agent. Resolves to null, or why it is still open. */
+async function closeForAgent(id, discard) {
+  // The browser's only tab: closing it would quit Chrome on Windows and Linux.
+  if ((await chrome.tabs.query({})).length === 1) await chrome.tabs.create({ active: false });
+  closingForAgent.add(id);
+  let gone;
+  const removed = new Promise((resolve) => {
+    gone = (tabId) => tabId === id && resolve();
+    chrome.tabs.onRemoved.addListener(gone);
+  });
+  try {
+    const r = await closeTab(id, { discard, removed });
+    if (r === 'closed' || !(await isTabOpen(id))) return null;
+    return r === 'unsaved' ? 'it has unsaved changes, so it was left open' : 'it did not close';
+  } catch (e) {
+    if (!(await isTabOpen(id))) return null;
+    return `it was left open, since maiTerm couldn’t check it for unsaved changes (${String(e?.message ?? e)})`;
+  } finally {
+    chrome.tabs.onRemoved.removeListener(gone);
+    // The listener that unlinks it has read this by now (they run in the order they were added).
+    closingForAgent.delete(id);
+    // Attached only to check a tab nobody linked: let go, or Chrome's debugging bar stays on it.
+    if (!(await readLinksQueued()).some((l) => l.chromeTabId === id)) await detach(id);
+  }
+}
+
+/** `check`: what each tab is, for the card and to tell an agent's own from the rest. Otherwise
+ *  close them: `own` only while it is still the agent's own, the rest (approved on a card) only
+ *  while it shows the page the card named and no other agent holds it. Unsaved changes are never
+ *  lost without the card having said so (`dirty`): even an agent's own tab then needs the human. */
+async function closeTabs(host, { target, tabs = [], check = false } = {}) {
+  const allow = await getTabRequests();
+  const prepare = async (want) => {
+    const t = await chrome.tabs.get(want.chromeTabId).catch(() => null);
+    if (!t) return { error: 'the tab is already closed' };
+    const l = (await readLinksQueued()).find((x) => x.chromeTabId === t.id);
+    // Not the agent's: same answer as a search gives, so an incognito tab doesn't exist.
+    if (!l && t.incognito) return { error: 'the tab is already closed' };
+    if (!l && !allow.find) return { error: 'your human turned off agents asking for their tabs, in the extension' };
+    const mine = l && l.host === host && (l.targetId != null ? l.handle === want.handle : l.maitermTabId === target?.id);
+    if (l && !mine) return { error: 'the tab is linked to another agent' };
+    const url = tabUrl(t);
+    const seen = { title: titleOf(t.title, url), url: shownAddress(url), page: await pageKey(url), own: ownTab(l, target) };
+    if (check) {
+      // Only a linked tab: looking attaches the debugger, which nobody agreed to on the others.
+      if (l) seen.dirty = await hasUnsaved(t.id).catch(() => false);
+      if (seen.dirty) seen.own = false;
+      return seen;
+    }
+    if (want.own ? !seen.own : seen.page !== want.page) {
+      return { error: want.own ? 'your human linked the tab themselves meanwhile, so closing it needs their approval' : 'the tab shows another page now' };
+    }
+    return seen;
+  };
+  const one = async (want) => {
+    const r = await prepare(want);
+    if (check || r.error) return { chromeTabId: want.chromeTabId, ...r };
+    const error = await closeForAgent(want.chromeTabId, !want.own && want.dirty === true);
+    return { chromeTabId: want.chromeTabId, ...r, closed: !error, ...(error ? { error } : {}) };
+  };
+  // Together: one page that doesn't answer must not hold up the rest.
+  const out = await Promise.all(tabs.map((want) => one(want).catch((e) => ({ chromeTabId: want.chromeTabId, error: String(e?.message ?? e) }))));
+  return { tabs: out };
 }
 
 function browserName() {
@@ -531,7 +619,9 @@ async function adoptRestored(links, { fresh = false, only } = {}) {
     const t = tabs.find((x) => x.id === only.chromeTabId);
     if (!p) throw new Error('That link is no longer waiting for its tab.');
     if (!t || taken.has(t.id)) throw new Error('This tab is already linked.');
-    await adopt(p, t);
+    // Their choice of tab, so theirs to close.
+    await adopt({ ...p, agentOpened: undefined }, t);
+    pending = pending.filter((q) => q !== p);
   } else if (restart) {
     for (let again = true; again; ) {
       again = false;
@@ -772,12 +862,14 @@ async function connect(host) {
             version: VERSION,
             browser: browserName(),
             clientId,
-            links: links.map(({ scope, targetId, maitermTabId, chromeTabId, handle, openedBy, title, url, purpose }) =>
-              ({ scope, targetId, maitermTabId, chromeTabId, handle, openedBy, title, url, purpose })),
+            links: links.map(({ scope, targetId, maitermTabId, chromeTabId, handle, openedBy, agentOpened, title, url, purpose }) =>
+              ({ scope, targetId, maitermTabId, chromeTabId, handle, openedBy, agentOpened, title, url, purpose })),
             sharedHandleFloor,
             handleFloors,
             // The popup's switches (§4.2): also says this extension can be asked to find tabs.
             tabRequests,
+            // It can be asked to close tabs (§4.4).
+            closeTabs: true,
           },
         }),
       );
@@ -957,7 +1049,7 @@ async function onFrame(host, raw, ws) {
         if (!dead) agentActed.set(chromeTabId, Math.max(agentActed.get(chromeTabId) ?? 0, started.at));
       }
     }
-  } else if (msg.method === 'findTabs' || msg.method === 'linkTabs') {
+  } else if (msg.method === 'findTabs' || msg.method === 'linkTabs' || msg.method === 'closeTabs') {
     // maiTerm asking on an agent's behalf (§4.2): never while paused, and only as the switches allow.
     if (await isPaused()) return reply({ error: PAUSED });
     try {
@@ -967,6 +1059,7 @@ async function onFrame(host, raw, ws) {
         }
         return reply({ result: await findTabs(host, msg.params ?? {}) });
       }
+      if (msg.method === 'closeTabs') return reply({ result: await closeTabs(host, msg.params ?? {}) });
       return reply({ result: await linkTabs(host, msg.params ?? {}) });
     } catch (e) {
       return reply({ error: String(e?.message ?? e) });
@@ -1063,7 +1156,8 @@ mutateLinks(async (links) => {
 
 // ── linking (only from the popup: the human's click) ────────────────────────
 
-/** Unlink a Chrome tab. `reason` tells its agent why: unlinked | closed | cancelled | moved. */
+/** Unlink a Chrome tab. `reason` tells its agent why: unlinked | closed | agent_closed (it asked, and
+ *  is told by the answer) | cancelled | moved. */
 async function unlinkChromeTab(chromeTabId, reason = 'unlinked') {
   let pendingUnlinks = [];
   await mutateLinks(async (links) => {
@@ -1101,8 +1195,10 @@ const PURPOSE_MAX = 200;
 
 /** A shared link never sends a maitermTabId. An older app must reject it on reconnect. Resolves
  *  to the link made (null when an opener's tab was already linked). */
-async function link(host, target, chromeTab, openerChromeTabId, { onlyIfFree = false, fromPopup = false } = {}) {
+async function link(host, target, chromeTab, openerChromeTabId, { onlyIfFree = false, fromPopup = false, agentOpened = false } = {}) {
   const scope = target.scope ?? 'tab';
+  // A shared tab has no one agent that may close it by itself (§4.4).
+  const own = agentOpened && scope === 'tab';
   const address = scope === 'tab' ? { scope, maitermTabId: target.id } : { scope, targetId: target.id };
   let made = null;
   // Inside the queue, so a frame from maiTerm about this tab (queued behind the reply) applies
@@ -1122,6 +1218,7 @@ async function link(host, target, chromeTab, openerChromeTabId, { onlyIfFree = f
       url: chromeTab.url ?? '',
       purpose,
       ...(openerChromeTabId != null ? { openerChromeTabId } : {}),
+      ...(own ? { agentOpened: true } : {}),
     });
     // This maiTerm already moved the tab on its side; another maiTerm holding it is told.
     // Relinked or moved to another agent: a wait still running for the old link ends.
@@ -1140,6 +1237,7 @@ async function link(host, target, chromeTab, openerChromeTabId, { onlyIfFree = f
       chromeTabId: chromeTab.id,
       handle: r?.handle ?? '',
       openedBy: opener?.handle,
+      ...(own ? { agentOpened: true } : {}),
       title: chromeTab.title ?? '',
       url: chromeTab.url ?? '',
       purpose,
@@ -1203,7 +1301,8 @@ chrome.webNavigation.onCreatedNavigationTarget.addListener(async ({ sourceTabId,
     name: opener.maitermTabName,
     workspace: opener.maitermWorkspaceName,
   };
-  await link(opener.host, target, tab, sourceTabId).catch(() => {});
+  // A popup the agent didn't cause (the human clicked, the page did) joins, but isn't its to close.
+  await link(opener.host, target, tab, sourceTabId, { agentOpened: recent }).catch(() => {});
 });
 
 // A tab that ends up in one of our groups without being linked to it (Chrome groups a tab opened
@@ -1235,7 +1334,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   forget(tabId);
   agentActed.delete(tabId);
   agentActing.delete(tabId);
-  unlinkChromeTab(tabId, 'closed');
+  unlinkChromeTab(tabId, closingForAgent.has(tabId) ? 'agent_closed' : 'closed');
 });
 
 // Chrome swaps a tab's id on prerender/instant navigation without firing `tabs.onRemoved`; drop
