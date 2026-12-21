@@ -85,7 +85,8 @@ const KEY_FEATURES = [
     id: 'browser',
     // v3.11.0. Backed by features/chrome-extension.md, checked against src-tauri/src/browser_link/
     // and chrome-extension/. "Your" browser is literal: the extension drives the human's own
-    // Chrome profile through chrome.debugger — not a new headless one. Only the human links.
+    // Chrome profile through chrome.debugger — not a new headless one. Only the human links
+    // (from the popup, or by approving a browserRequestTabs card, v3.27.0).
     title: 'Your browser, linked',
     blurb: 'Agents debug the tabs you hand them',
   },
@@ -589,10 +590,13 @@ const EVERYTHING = [
       the page.
 
       Every claim here is backed by features/chrome-extension.md and checked against
-      src-tauri/src/browser_link/ (tools.rs: the eleven browser* tools; OWN_TAB_ONLY_TOOLS) and
+      src-tauri/src/browser_link/ (tools.rs: the fourteen browser* tools; OWN_TAB_ONLY_TOOLS) and
       chrome-extension/ (driver.js: chrome.debugger, focus emulation at attach, so a background
       tab takes clicks and keys):
-      - Only the human links, from the extension popup; each agent reaches only its own link.
+      - Only the human links: from the extension popup, or by approving an agent's
+        browserRequestTabs card (find.rs; browserFindTabs searches, never incognito, links nothing).
+      - browserUpload (upload.rs): project/scratch files go at once, anything else is a card.
+      - Closing Chrome's debugging bar PAUSES (Resume in the popup); it doesn't end links (v3.27.0).
       - Tools are listed only while Preferences -> Chrome extension is on.
       - On the Chrome Web Store (id mdaccealpnngffgibmnijfgakddfgjpa); Load unpacked is the fallback.
       - Chromium browsers only (install.rs: Chrome, Chromium, Brave, Edge, Vivaldi, Arc). */}
@@ -609,9 +613,10 @@ const EVERYTHING = [
         Link tabs in <strong>your own</strong> Chrome to an agent instead, from the maiTerm
         extension's icon. The agent reads the console and the failing requests, with the body
         the server sent back, reads the page, and clicks, types, navigates and takes screenshots
-        in it — signed in as you, and in the background while you work in another tab. Or share
-        one tab with every agent in a workspace or a whole window, so they all work the same
-        signed-in page.
+        in it, and attaches files to it — signed in as you, and in the background while you work
+        in another tab. Already have the page open? The agent can find it among your tabs and ask
+        for it on one card. Or share one tab with every agent in a workspace or a whole window,
+        so they all work the same signed-in page.
       </p>
 
       <div class="ln-cards">
@@ -626,10 +631,10 @@ const EVERYTHING = [
         <div class="ln-card">
           <h3>Only the tabs you link</h3>
           <p>
-            No agent can link a tab, pick one or see your others. Each agent works only the tabs
-            linked or shared with it, and the popups they open for it, such as a sign-in window.
-            Chrome groups them under the agent's or workspace's name and shows its debugging bar. Unlink, close the
-            tab or cancel the bar, and it ends.
+            An agent can search your open tabs and ask, but nothing is linked until you approve
+            it, and a file from outside its project waits for your approval too. Each agent works
+            only the tabs linked or shared with it, and the popups they open for it. Close Chrome's
+            debugging bar and every agent pauses until you resume.
           </p>
         </div>
         <div class="ln-card">

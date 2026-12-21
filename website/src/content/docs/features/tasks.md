@@ -136,7 +136,7 @@ Every task the agent would start, in turn, carries its number. A task it would p
 
 ### Arranging it
 
-- **Drag a task** by its handle to reorder it, drop it into another workstream, or drop it on **Drop here to start a new workstream** at the foot of the list. The order is written once, when you let go; `Escape` cancels a drag.
+- **Drag a task** by its handle to reorder it, drop it into another workstream, or drop it on **Drop here to start a new workstream** at the foot of the list. The panel scrolls while you hold a dragged task near its top or bottom edge. The order is written once, when you let go; `Escape` cancels a drag.
 - **Drag a workstream** by the handle on its heading to change when it runs, or use **Move to top**, **Move up**, **Move down**, and **Move to bottom** from its menu. Workstream order belongs to the workspace, so moving one here moves it for every tab.
 - **Select several**: Shift-click selects a range, `Cmd`-click adds or removes one. A bar then offers **Group into new workstream** and **Send to tab**, dragging one selected row carries them all, and the row menu acts on the whole selection (**Start now**, **Stop after this** and **Delete…** take one task at a time).
 - **From the keyboard**, `Opt+↑` / `Opt+↓` moves the focused task one place within its workstream.

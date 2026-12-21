@@ -68,20 +68,18 @@ Promoting and demoting agents this way never reflows or respawns a terminal — 
 
 ## Enabling a mesh + readiness
 
-Right-click a workspace in the sidebar and choose **Enable mesh…** to turn it into a mesh; on a mesh workspace the same item reads **Disable mesh**. Enabling a mesh opens a **pre-flight readiness modal** that inventories every tab in the workspace and tells you exactly where each one stands:
+Right-click a workspace in the sidebar and choose **Enable mesh** to turn it into a mesh; on a mesh workspace the same item reads **Disable mesh**. There's no setup step: agents connect to maiTerm on their own as they start (see [acting as the right tab](/features/agents/#acting-as-the-right-tab)), including after a restart, so every named agent tab joins as soon as its agent is up.
 
-- **Ready** — registered and good to go.
-- **Not registered** — an agent is running there but isn't bound to maiTerm, so nothing routes to it. Offers to **Send `/maiterm init`** as the repair. Registration is otherwise automatic (see [acting as the right tab](/features/agents/#acting-as-the-right-tab)), so this row means something went wrong rather than that a step was skipped.
-- **Suspended** — offers **Wake** for that tab, or **Wake all** to bring back everything at once.
-- **Unnamed** — offers an inline rename, since a mesh agent needs a role name to be addressable.
+A tab that isn't ready to join says so itself. In a mesh workspace, an agent tab that can't be reached shows an amber icon on the tab, with the reason on hover:
 
-Registering an agent isn't a blind paste. A tab coming out of a resume is often sitting on a startup dialog — Claude Code's "restore as is / compact first" prompt, say — where a typed command would answer *the dialog* instead of registering. maiTerm answers any such dialog first, waits for the terminal to actually go quiet (so a long compaction finishes before anything is sent), and then delivers the registration command exactly once. The response window starts when the command is genuinely delivered, so a slow-starting agent no longer reads as a failure; a row that really does time out keeps a **Retry** button rather than dead-ending.
+- **Needs a name** — the agent is running, but a mesh agent needs a role name to be addressable. Double-click the tab to name it.
+- **Not registered** — the tab had an agent, but none has connected to maiTerm, even after giving it time to start. Open the tab to see what's holding it up, or close it.
 
-After a restart, the mesh **auto-rechecks** readiness and offers to wake or re-init any agents that dropped, so your mesh comes back the way you left it. Each agent can also carry an optional **purpose** note — a one-line scope steer that tells it what its role in the mesh is — and those purposes persist across restarts.
+Plain shells, suspended tabs, [stack services](/features/stack/) and [Hive](/features/hive/) tabs are never flagged: they aren't meant to be in the mesh. Each agent can also carry an optional **purpose** note — a one-line scope steer that tells it what its role in the mesh is — and those purposes persist across restarts.
 
 A mesh can be handed to a teammate with [Workspace Share](/features/workspace-share/#mesh-workspaces): the workspace arrives as a mesh, every tab keeps its role name and purpose, and their agents join each other as they start. The conversations yours had stay with you.
 
-You can also ready a whole mesh **from your phone**: mesh workspaces are badged in the [maiLink](/features/mailink/) inbox with a one-tap **Initialize all** that triages each member the same way — register the running-but-unregistered, resume the exited, leave the live ones alone.
+You can also bring a whole mesh back **from your phone**: mesh workspaces are badged in the [maiLink](/features/mailink/) inbox with a one-tap **Initialize all**, which resumes every member whose agent has exited and leaves the running ones alone.
 
 ## Linking meshes across workspaces
 
@@ -91,7 +89,7 @@ Links are between **pairs** of workspaces, and they don't chain. Link A with B a
 
 A linked workspace's agents can reach their own workspace and the workspaces linked to it directly, and loop control covers their conversations across the link. Tab names repeat across projects — two workspaces can each have a "Backend" — so on a linked mesh every agent is named **Workspace/Tab**: in the roster an agent reads, in its opener, on every message and as a topic's owner, so the name an agent sees is one it can address. (A mesh inside one workspace keeps plain tab names.) A bare tab name still works while only one reachable workspace has a tab by it; when two do, the send is refused with both full names. A full name whose workspace part no longer matches — that workspace was renamed, or was unlinked — is refused with the current names rather than delivered to whichever tab of that name is left. Link changes stay silent for agents already in the mesh — their peer list updates live via `listBridgedPeers` — and the cockpit shows this workspace and the ones linked to it, grouped by workspace.
 
-To change or remove links, use **Link mesh with ›** in the sidebar menu and click **Apply**, or open **Links (N)** / **Link…** in the cockpit (or click the `×` on linked workspace chips there) and confirm with **Apply**. Just below **Link mesh with ›** there is also a quick **Unlink from ‹workspace›** item, or **Unlink all (N)** when there are several, which removes every link this workspace has. Only the links you remove come apart: each side stays a mesh of its own, every other workspace's links are left alone, and each side keeps the topics its own agents started. Unlinking is silent for agents too — sends to an unlinked workspace are simply refused. The stage view, the readiness check and the phone's **Initialize all** stay per workspace.
+To change or remove links, use **Link mesh with ›** in the sidebar menu and click **Apply**, or open **Links (N)** / **Link…** in the cockpit (or click the `×` on linked workspace chips there) and confirm with **Apply**. Just below **Link mesh with ›** there is also a quick **Unlink from ‹workspace›** item, or **Unlink all (N)** when there are several, which removes every link this workspace has. Only the links you remove come apart: each side stays a mesh of its own, every other workspace's links are left alone, and each side keeps the topics its own agents started. Unlinking is silent for agents too — sends to an unlinked workspace are simply refused. The stage view, the readiness icons and the phone's **Initialize all** stay per workspace.
 
 Meshes you linked in an earlier version keep working as before: every pair in an old linked group becomes a link of its own.
 
