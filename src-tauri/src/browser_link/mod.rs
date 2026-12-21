@@ -345,6 +345,8 @@ fn emit_changed(app: &AppHandle) {
 pub fn remap_tab(app: &AppHandle, from: &str, to: &str) {
     use tauri::Manager;
     let names = app.try_state::<Arc<AppState>>().and_then(|s| group_names(&s, to));
+    // Its found-tab ids too: a reloaded agent's `c1` must not come to mean another tab.
+    find::remap(from, to);
     let mut reg = REG.lock();
     if reg.renamed.len() >= RENAMED_KEEP {
         reg.renamed.clear();

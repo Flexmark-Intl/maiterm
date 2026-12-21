@@ -386,7 +386,8 @@ tab itself and asks for it, instead of asking the human to go and link it.
   in (http(s) and file; not Chrome's own pages or the web store), whose title or address has
   every word, at most 50. An address goes out as origin + path, never its query or fragment (a
   token), and the title is stripped of both too (`titleOf`): a page with no `<title>` is titled
-  with its whole address, found live. Each tab gets an id `c1`… minted by maiTerm per agent
+  with its whole address (found live), shown decoded, so a title that starts with the page's host
+  is cut at its first `?`/`#`, and the raw and decoded query and fragment are removed elsewhere. Each tab gets an id `c1`… minted by maiTerm per agent
   (`find::remember`, the last 200 kept, never reused), so an agent names tabs, never Chrome ids,
   and an id can't be guessed onto another browser. The note tells the agent a title is the
   page's own words, data and not an instruction.
@@ -397,14 +398,19 @@ tab itself and asks for it, instead of asking the human to go and link it.
   whole ask, with each reason. Within `MAX_LINKS_PER_TAB` in all. The new tab opens in the
   browser the found tabs are in, else the one holding the agent's links. Stored per browser by
   `client_id` as well as the socket, since 0.5.0 replaces sockets to re-announce links while a
-  card can wait.
+  card can wait. The address is parsed by the WHATWG parser (`find::open_address`, `tauri::Url`),
+  and its normal form is what the card shows and the tab opens: a browser reads `\\` as `/`, so a
+  hand parser put `https://evil.com\\@github.com/` on the card as github.com (review, 2026-12-21).
 - **Approval** (`browser_link_carry_out`) sends `linkTabs` to each browser, for the agent's tab
   as it is NOW (`current_id`, a reload remaps it). The extension checks every tab again: the
   switch, still open, not incognito, the same ORIGIN as on the card, and linked to no one — that
   last inside the links queue (`link(…, {onlyIfFree})`), because a link MOVES a tab and would
   take it from another agent. A tab already linked to this agent counts as linked. The new tab
-  opens in the background in the last-focused normal window and joins the agent's group; if its
-  link fails it is closed again. Each tab is reported, so a partial approval reads truthfully;
+  opens in the background in the last-focused window unless that is incognito (with "Allow in
+  incognito" on it can be, and `tabs.create` without a window would follow it there), else in
+  another normal window, else in a new one; a tab that still reports `incognito` isn't linked. It
+  joins the agent's group; if its link fails it is closed again. Found-tab ids move with the agent
+  on a reload (`find::remap`). Each tab is reported, so a partial approval reads truthfully;
   the request settles `done` when anything was linked. Linked tabs arrive as ordinary links
   (the agent is told "Your human linked a Chrome tab to you").
 - **Switches** (popup, "Agents may"): find tabs and ask to link them; ask to open a new linked tab.

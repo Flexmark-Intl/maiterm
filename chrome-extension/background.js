@@ -192,7 +192,18 @@ function titleOf(title, url) {
   let out = String(title ?? '');
   try {
     const u = new URL(url);
-    for (const part of [u.search, u.hash, u.search.slice(1), u.hash.slice(1)]) {
+    // Chrome titles an untitled page with its address made readable (scheme dropped, escapes
+    // decoded), so an exact match isn't enough: a title that IS the address is cut at its query.
+    const bare = out.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+    if (u.host && bare.toLowerCase().startsWith(u.host.toLowerCase())) out = bare.split(/[?#]/)[0];
+    const decode = (s) => {
+      try {
+        return decodeURIComponent(s);
+      } catch {
+        return s;
+      }
+    };
+    for (const part of [u.search, u.hash, u.search.slice(1), u.hash.slice(1)].flatMap((p) => [p, decode(p)])) {
       if (part.length > 1) out = out.split(part).join('');
     }
   } catch {
@@ -275,10 +286,16 @@ async function linkTabs(host, { target, tabs = [], open } = {}) {
       failed.push({ url: open.url, error: 'only an http(s) address opens' });
     } else {
       try {
-        // In the window the human last used, behind what they are looking at.
-        const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
-        const t = await chrome.tabs.create({ url: open.url, active: false, ...(win && !win.incognito ? { windowId: win.id } : {}) });
+        // Behind what the human is looking at, in the window they last used, and never in an
+        // incognito one (with "Allow in incognito" on, the last-focused window may be): a normal
+        // window else, or a new one.
+        const last = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
+        const win = last && !last.incognito ? last : (await chrome.windows.getAll({ windowTypes: ['normal'] })).find((w) => !w.incognito);
+        const t = win
+          ? await chrome.tabs.create({ url: open.url, active: false, windowId: win.id })
+          : (await chrome.windows.create({ url: open.url, focused: false, incognito: false })).tabs[0];
         try {
+          if (t.incognito) throw new Error('it would have opened in an incognito window');
           const entry = await link(host, target, { id: t.id, title: t.title ?? '', url: open.url }, undefined, { onlyIfFree: true });
           linked.push({ chromeTabId: t.id, handle: entry?.handle ?? '', url: addressOf(open.url) });
         } catch (e) {
@@ -657,6 +674,12 @@ async function connect(host) {
         // REPLACES the agent's tab, so nothing may join (a sign-in popup would take the human's).
         c.several = 'handles' in r;
         c.sharedLinks = r.sharedLinks === true;
+        // A switch flipped while `hello` was in flight was skipped (not connected yet): send it now.
+        getTabRequests().then((now) => {
+          if (c.ws === ws && (now.find !== tabRequests.find || now.newTab !== tabRequests.newTab)) {
+            request(host, 'settings', { tabRequests: now }, 2000).catch(() => {});
+          }
+        }, () => {});
         // Links maiTerm didn't take back (their tab closed meanwhile) are gone; the rest carry
         // the handle maiTerm kept or gave them.
         const accepted = new Set(r.accepted ?? []);

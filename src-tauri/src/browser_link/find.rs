@@ -153,6 +153,14 @@ pub async fn find(state: &Arc<AppState>, caller: &str, arguments: &Value) -> Val
     v
 }
 
+/// The asking tab was reloaded under a new id: its found tabs (and the counter) go with it.
+pub(super) fn remap(from: &str, to: &str) {
+    let mut all = FOUND.lock();
+    if let Some(f) = all.remove(from) {
+        all.insert(to.to_string(), f);
+    }
+}
+
 fn remember(caller: &str, conn_id: &str, client_id: Option<&str>, browser: &str, chrome_tab_id: i64) -> String {
     let mut all = FOUND.lock();
     let f = all.entry(caller.to_string()).or_default();
@@ -185,6 +193,23 @@ fn shown(url: &str) -> String {
     short(url.split_once("://").map_or(url, |(_, r)| r))
 }
 
+/// The address a new tab opens at, as the browser itself parses it (WHATWG, like Chrome): `\\` is a
+/// path separator there, so a hand parser would read `https://evil.com\\@github.com/` as github.com
+/// on the card while Chrome opens evil.com. What is stored, shown and opened is this normal form.
+fn open_address(raw: &str) -> Result<(String, String), String> {
+    let bad = || "open_url must be a full http:// or https:// address.".to_string();
+    let u = tauri::Url::parse(raw).map_err(|_| bad())?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return Err(bad());
+    }
+    let host = u.host_str().filter(|h| !h.is_empty()).ok_or_else(bad)?;
+    let site = match u.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_string(),
+    };
+    Ok((u.as_str().to_string(), site))
+}
+
 /// `browserRequestTabs`: file one card asking the human to link these found tabs, and/or open a
 /// new tab at `open_url`, to the caller.
 pub async fn request(state: &Arc<AppState>, app: &AppHandle, caller: &str, arguments: &Value) -> Value {
@@ -199,7 +224,13 @@ pub async fn request(state: &Arc<AppState>, app: &AppHandle, caller: &str, argum
             ids_unique.push(i);
         }
     }
-    let open_url = arguments.get("open_url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let open_url = match arguments.get("open_url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(u) => match open_address(u) {
+            Ok(n) => Some(n),
+            Err(e) => return error(e),
+        },
+    };
     let reason = arguments.get("reason").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     if ids_unique.is_empty() && open_url.is_none() {
         return error("Name the tabs to link with tabs (ids from browserFindTabs), or ask for a new tab with open_url.");
@@ -211,12 +242,6 @@ pub async fn request(state: &Arc<AppState>, app: &AppHandle, caller: &str, argum
             "An agent can hold at most {MAX_LINKS_PER_TAB} linked tabs and you hold {have}: ask for {} or fewer.",
             MAX_LINKS_PER_TAB.saturating_sub(have)
         ));
-    }
-    if let Some(u) = &open_url {
-        let lower = u.to_ascii_lowercase();
-        if !(lower.starts_with("https://") || lower.starts_with("http://")) || site_of(u) == "a page" {
-            return error("open_url must be a full http:// or https:// address.");
-        }
     }
 
     // The found tabs, as the extension sees them NOW.
@@ -290,7 +315,7 @@ pub async fn request(state: &Arc<AppState>, app: &AppHandle, caller: &str, argum
     // The new tab: in the browser the other tabs are in, else the one holding the agent's links.
     let open = match &open_url {
         None => None,
-        Some(u) => {
+        Some((u, open_site)) => {
             let on = match askable(true) {
                 Ok(c) => c,
                 Err(e) => return error(e),
@@ -299,7 +324,7 @@ pub async fn request(state: &Arc<AppState>, app: &AppHandle, caller: &str, argum
             let prefer = by_conn.first().map(|(c, _)| c.clone()).or(mine_conn);
             let pick = prefer.and_then(|p| on.iter().find(|(c, _, _)| *c == p).cloned()).or_else(|| on.first().cloned());
             let Some((conn_id, client_id, browser)) = pick else { return error("No browser can open a tab for you.") };
-            Some(json!({ "conn_id": conn_id, "client_id": client_id, "browser": browser, "url": u }))
+            Some(json!({ "conn_id": conn_id, "client_id": client_id, "browser": browser, "url": u, "site": open_site }))
         }
     };
 
@@ -308,10 +333,10 @@ pub async fn request(state: &Arc<AppState>, app: &AppHandle, caller: &str, argum
     };
     let site = |t: &Value| site_of(t.get("url").and_then(Value::as_str).unwrap_or(""));
     let summary = match (tabs.len(), &open) {
-        (0, Some(o)) => format!("Open {} in a new {} tab linked to this agent", site(o), o["browser"].as_str().unwrap_or("Chrome")),
+        (0, Some(o)) => format!("Open {} in a new {} tab linked to this agent", o["site"].as_str().unwrap_or(""), o["browser"].as_str().unwrap_or("Chrome")),
         (1, None) => format!("Link the {} tab on {} to this agent", tabs[0]["browser"].as_str().unwrap_or("Chrome"), site(&tabs[0])),
         (n, None) => format!("Link {n} browser tabs to this agent"),
-        (n, Some(o)) => format!("Link {n} browser tab{} and open {} in a new one for this agent", if n == 1 { "" } else { "s" }, site(o)),
+        (n, Some(o)) => format!("Link {n} browser tab{} and open {} in a new one for this agent", if n == 1 { "" } else { "s" }, o["site"].as_str().unwrap_or("")),
     };
     let mut effects = Vec::new();
     for t in &tabs {
@@ -391,7 +416,8 @@ pub async fn carry_out(state: &Arc<AppState>, id: &str) -> Result<String, String
         let v = match conn_request(&conn_id, "linkTabs", params, LINK_TIMEOUT).await {
             Ok(v) => v,
             Err(e) => {
-                said.push(format!("nothing in {browser}: {e}"));
+                // The extension links tab by tab and answers at the end: some may be linked already.
+                said.push(format!("{browser} gave no answer ({e}), so some tabs may or may not have been linked: browserStatus shows which"));
                 continue;
             }
         };
@@ -452,6 +478,24 @@ mod tests {
         assert_eq!(f.found.len(), FOUND_KEEP);
         // The oldest are forgotten, not renamed: a stale id finds nothing.
         assert!(f.found.iter().all(|x| x.id != a));
+        drop(all);
+        // A reload carries them: the next id continues, never restarting at c1.
+        remap("agent-x", "agent-x2");
+        assert_ne!(remember("agent-x2", "conn", None, "Chrome", 9999), "c1");
+        assert!(FOUND.lock().get("agent-x").is_none());
+    }
+
+    #[test]
+    fn a_new_tabs_site_is_where_the_browser_goes() {
+        // The browser reads `\\` as `/`: the card must say evil.com, and open that same address.
+        let (url, site) = open_address("https://evil.com\\@github.com/").unwrap();
+        assert_eq!(site, "evil.com");
+        assert!(url.starts_with("https://evil.com/"));
+        assert_eq!(open_address("https://a.example.com:8443/x?y=1").unwrap().1, "a.example.com:8443");
+        assert_eq!(open_address("https://u:p@github.com@evil.com/").unwrap().1, "evil.com");
+        for bad in ["javascript:alert(1)", "file:///etc/passwd", "example.com", "https://", "data:text/html,x"] {
+            assert!(open_address(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
