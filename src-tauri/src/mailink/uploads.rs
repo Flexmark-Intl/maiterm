@@ -197,18 +197,24 @@ fn free_space(dir: &Path) -> Option<u64> {
     (ok != 0).then_some(avail)
 }
 
-/// Delete what no message named in time. An upload with a copy running (a message waiting on it)
-/// is left alone; its clock restarts when the copy ends.
+/// Delete what no message named in time.
 fn sweep() {
-    let gone: Vec<Upload> = {
-        let mut map = UPLOADS.lock();
-        let stale: Vec<String> = map.iter().filter(|(_, u)| u.life.copying.load(Ordering::SeqCst) == 0 && u.at.elapsed() > UNSENT_TTL).map(|(id, _)| id.clone()).collect();
-        stale.into_iter().filter_map(|id| map.remove(&id)).collect()
-    };
+    let gone = take_expired(&mut UPLOADS.lock(), Instant::now());
     for u in gone {
         log::info!("[maiLink] unsent upload {} deleted after an hour", u.path.display());
         discard(u);
     }
+}
+
+/// Take out what no message named within [`UNSENT_TTL`] of `now`. An upload with a copy running
+/// (a message waiting on it) is left alone; its clock restarts when the copy ends.
+fn take_expired(map: &mut HashMap<String, Upload>, now: Instant) -> Vec<Upload> {
+    let stale: Vec<String> = map
+        .iter()
+        .filter(|(_, u)| u.life.copying.load(Ordering::SeqCst) == 0 && now.saturating_duration_since(u.at) > UNSENT_TTL)
+        .map(|(id, _)| id.clone())
+        .collect();
+    stale.into_iter().filter_map(|id| map.remove(&id)).collect()
 }
 
 /// Delete an unsent upload: the file here, and any copy of it on an ssh host (a running copy
@@ -591,32 +597,29 @@ mod tests {
         UPLOADS.lock().remove(&u2);
     }
 
+    /// On its own map and clock: any other test's `check` sweeps the shared one, and could take
+    /// the entry and still be deleting its file while this one looks.
     #[test]
     fn an_unsent_upload_is_deleted_after_an_hour() {
         let dir = std::env::temp_dir().join(format!("mailink-uploads-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (old, new) = (dir.join("old.mp3"), dir.join("new.mp3"));
-        std::fs::write(&old, b"x").unwrap();
-        std::fs::write(&new, b"x").unwrap();
-        let (a, b) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());
-        let Some(long_ago) = Instant::now().checked_sub(UNSENT_TTL + Duration::from_secs(1)) else { return };
-        {
-            let mut map = UPLOADS.lock();
-            map.insert(a.clone(), upload("t", old.clone(), long_ago));
-            map.insert(b.clone(), upload("t", new.clone(), Instant::now()));
+        let (old, new, copying) = (dir.join("old.mp3"), dir.join("new.mp3"), dir.join("copying.mp3"));
+        for f in [&old, &new, &copying] {
+            std::fs::write(f, b"x").unwrap();
         }
-        let copying = dir.join("copying.mp3");
-        std::fs::write(&copying, b"x").unwrap();
-        let c = uuid::Uuid::new_v4().to_string();
-        let busy = upload("t", copying.clone(), long_ago);
+        let uploaded = Instant::now();
+        let now = uploaded + UNSENT_TTL + Duration::from_secs(1);
+        let busy = upload("t", copying.clone(), uploaded);
         busy.life.copying.store(1, Ordering::SeqCst);
-        UPLOADS.lock().insert(c.clone(), busy);
-        sweep();
-        assert!(!old.exists() && !UPLOADS.lock().contains_key(&a));
-        assert!(new.exists() && UPLOADS.lock().contains_key(&b));
-        assert!(copying.exists() && UPLOADS.lock().contains_key(&c), "a message is waiting on its copy");
-        UPLOADS.lock().remove(&b);
-        UPLOADS.lock().remove(&c);
+        let mut map = HashMap::from([
+            ("old".to_string(), upload("t", old.clone(), uploaded)),
+            ("new".to_string(), upload("t", new.clone(), now)),
+            ("copying".to_string(), busy),
+        ]);
+        take_expired(&mut map, now).into_iter().for_each(discard);
+        assert!(!old.exists() && !map.contains_key("old"));
+        assert!(new.exists() && map.contains_key("new"));
+        assert!(copying.exists() && map.contains_key("copying"), "a message is waiting on its copy");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
