@@ -1,5 +1,38 @@
 # Changelog
 
+## v3.27.0
+
+Agents can find the page you already have open in Chrome and ask to use it, and can attach files to a page for you. Browser links now survive a Chrome restart, closing Chrome's debugging bar pauses agents instead of cutting them off, and SSH agents stay connected to maiLink after maiTerm restarts.
+
+### Browser link
+
+- **Agents can find your open tabs.** An agent can search the tabs you have open in Chrome (never incognito windows) and ask to link the ones it needs, or a new tab at a site, on one card. Nothing is linked until you approve it. Two switches in the extension's popup turn searching or asking off.
+- **Agents can attach files to a page**, through its file field, upload button or drop zone. Files in the agent's project go straight in. Anything else is shown to you first on one card listing each file, its size and the site, and you can allow a whole folder for that site. After a failure the agent is told which files went in, so nothing is attached twice.
+- **Links survive a browser restart and an extension update.** After Chrome restarts, each link finds the tab Chrome restored at the same address. Any it can't match are offered back in the popup.
+- **Closing Chrome's debugging bar pauses agents** until you press Resume in the popup, instead of dropping every link. **Disconnect all** still ends every link.
+- **Bring a linked tab to the front.** Popup switches can bring a tab forward when you link it, or whenever an agent clicks, types or navigates in it.
+- Requires the maiTerm Chrome extension 0.8.0.
+
+### Agents
+
+- **SSH agents reconnect to maiLink after a restart.** An agent on an SSH host that resumed while maiTerm was still rebuilding its connection could show as dormant in maiLink with none of its new turns. It now reconnects on its own the next time it does something.
+- **Claude on an SSH host can read the files and screenshots you send**, even when that host's Claude settings block reading outside the project.
+- **Agents use only the maiTerm that runs their tab.** With a development copy of maiTerm also open, agents no longer try the other one first and fail.
+- **Deshittify can turn off claude.ai's MCP connectors** in Claude Code.
+
+### Mesh
+
+- **A tab not ready for its mesh shows an amber icon** on the tab itself: an agent that hasn't connected yet, or one without a name. This replaces the old mesh setup window, since agents now connect on their own.
+
+### Tasks
+
+- **Move a workstream to the top or bottom** of the tasks panel, and the panel scrolls while you drag a task near its edge.
+
+### Fixes
+
+- **Holding Cmd+W no longer closes a tab.** Key repeat isn't taken as the second press.
+- **The compare view sits in a frame** with tiles shaped like the pictures. Clicking a choice selects it, and you send your answer, with a note, from the view's own bar.
+
 ## v3.26.0
 
 maiLink can send audio and video to your agents and let you choose between files an agent offers (now on the desktop too), Codex works better with the Overlord and over SSH, saved sign-ins move to a safer part of the macOS Keychain, and maiTerm is now signed by Flexmark International.
