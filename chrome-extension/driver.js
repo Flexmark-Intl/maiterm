@@ -115,10 +115,16 @@ export async function ensureAttached(tabId) {
 // A page with unsaved changes makes Chrome ask before it is closed, reloaded or left, in a dialog
 // that freezes the browser until someone answers. Nothing an agent does may leave that up: while
 // one of its actions runs, the dialog is answered the moment it opens (measured: on screen for
-// 35 ms at most), and the page stays unless the loss was agreed to. One the HUMAN caused, closing or
-// reloading a linked tab themselves, is theirs to answer.
+// 45 ms at most), and the page stays unless the loss was agreed to. So is one that opens within
+// LEAVE_GRACE_MS of the action ending (a page that saves, then redirects). Chrome doesn't say who
+// raised a dialog, so one the HUMAN raises in that time is answered "stay" too, and they close the tab
+// again; at any other time it is theirs to answer.
+const LEAVE_GRACE_MS = 5000;
+/** maiTerm gives up on an action after 30 s. One still running then (an eval of a promise that never
+ *  settles) must not go on answering the human's own dialogs. */
+const LEAVE_MAX_MS = 30000;
 
-/** tabId → the agent actions running there: {discard, asked}. */
+/** tabId → the agent actions running there, or just ended: {discard, kept, asked}. */
 const leaving = new Map();
 
 /** Run `act` with any "Leave site?" on the tab answered: stay, or go when `discard`. `act` gets
@@ -128,13 +134,20 @@ async function answering(tabId, act, { discard = false } = {}) {
   const one = { discard, kept: false, asked: new Promise((resolve) => (tell = resolve)) };
   one.tell = tell;
   leaving.set(tabId, [...(leaving.get(tabId) ?? []), one]);
+  const end = () => {
+    const left = (leaving.get(tabId) ?? []).filter((x) => x !== one);
+    if (left.length) leaving.set(tabId, left);
+    else leaving.delete(tabId);
+  };
+  const cap = setTimeout(end, LEAVE_MAX_MS);
   try {
     const result = await act(one.asked);
     return { result, kept: one.kept };
   } finally {
-    const left = (leaving.get(tabId) ?? []).filter((x) => x !== one);
-    if (left.length) leaving.set(tabId, left);
-    else leaving.delete(tabId);
+    // What was agreed to was this action's leaving, nothing after it.
+    one.discard = false;
+    clearTimeout(cap);
+    setTimeout(end, LEAVE_GRACE_MS);
   }
 }
 
@@ -171,29 +184,42 @@ const WOULD_ASK = `(() => {
   return ask(window);
 })()`;
 const PROBE_MS = 3000;
+/** Attaching waits up to 4 s for another extension's frame to go, and for good on a hung page. */
+const ATTACH_MS = 7000;
 
-/** Does the tab hold unsaved changes? Throws when it can't be told. */
-export async function hasUnsaved(tabId) {
-  const t = await chrome.tabs.get(tabId);
-  // Put to sleep by Chrome, or one of Chrome's own pages: nothing there to ask or to lose.
-  if (t.discarded || !DEBUGGABLE(t.url)) return false;
-  released.delete(tabId);
-  await ensureAttached(tabId);
+async function within(ms, promise) {
   let timer;
-  const late = new Promise((_, reject) => (timer = setTimeout(reject, PROBE_MS, new Error('the page is not responding'))));
+  const late = new Promise((_, reject) => (timer = setTimeout(reject, ms, new Error('the page is not responding'))));
   try {
-    const r = await Promise.race([send(tabId, 'Runtime.evaluate', { expression: WOULD_ASK, returnByValue: true }), late]);
-    return r.result?.value === true;
+    return await Promise.race([promise, late]);
   } finally {
     clearTimeout(timer);
   }
 }
 
+/** Put to sleep by Chrome, or one of Chrome's own pages: nothing there to ask or to lose. */
+const nothingToLose = (t) => t.discarded || !DEBUGGABLE(t.url);
+
+function attachSoon(tabId) {
+  released.delete(tabId);
+  return within(ATTACH_MS, ensureAttached(tabId));
+}
+
+/** Does the tab hold unsaved changes? Throws when it can't be told. */
+export async function hasUnsaved(tabId) {
+  if (nothingToLose(await chrome.tabs.get(tabId))) return false;
+  await attachSoon(tabId);
+  const r = await within(PROBE_MS, send(tabId, 'Runtime.evaluate', { expression: WOULD_ASK, returnByValue: true }));
+  return r.result?.value === true;
+}
+
 /** Close the tab, never leaving Chrome's dialog up. `discard`: the human agreed to lose its unsaved
  *  changes. Resolves to `closed`, `unsaved` (it stays), or `open` (it didn't go). */
 export async function closeTab(tabId, { discard = false, removed }) {
-  // Attached even when discarding: only the debugger can answer the dialog.
-  if ((await hasUnsaved(tabId)) && !discard) return 'unsaved';
+  if (discard) {
+    // Nothing to ask, but only the debugger can answer the dialog.
+    if (!nothingToLose(await chrome.tabs.get(tabId))) await attachSoon(tabId);
+  } else if (await hasUnsaved(tabId)) return 'unsaved';
   const { result } = await answering(tabId, async (asked) => {
     // `remove` stays pending while the dialog is open.
     chrome.tabs.remove(tabId).catch(() => {});
@@ -799,9 +825,15 @@ async function type(tabId, args) {
 
 // ── the rest ────────────────────────────────────────────────────────────────
 
+/** Does loading `target` only move within the page at `from`? */
+function onlyFragment(from, target) {
+  return target.includes('#') && target.split('#')[0] === String(from ?? '').split('#')[0];
+}
+
 const UNSAVED =
   'The page has unsaved changes, so it was not left and nothing was loaded. Save them in the page first. ' +
-  'Only if they are just what you typed yourself and no longer needed, call this again with discard_changes: true.';
+  'In a tab you opened yourself (opened_by_you in browserStatus), if they are only what you typed and no longer needed, call this again with discard_changes: true. ' +
+  'In any other tab, ask your human: the changes may be theirs.';
 
 async function navigate(tabId, args) {
   const target = String(args.url ?? '').trim();
@@ -819,7 +851,10 @@ async function navigate(tabId, args) {
   const discard = args.discard_changes === true;
   // Asked first, so the dialog doesn't even flash; `answering` is for what the page doesn't say. A
   // page that can't be asked is still navigated: a reload is how a stuck one is got going again.
-  if (!discard && (await hasUnsaved(tabId).catch(() => false))) throw new Error(UNSAVED);
+  // Not for a move that may stay in the page (back and forward in a one-page app, a new #fragment):
+  // Chrome doesn't ask then, so neither does this.
+  const inPage = target === 'back' || target === 'forward' || onlyFragment((await chrome.tabs.get(tabId)).url, target);
+  if (!discard && !inPage && (await hasUnsaved(tabId).catch(() => false))) throw new Error(UNSAVED);
   const { result } = await answering(tabId, (asked) => {
     const loaded = go().then(() => waitForLoad(tabId));
     loaded.catch(() => {}); // reported below, unless the page stayed first

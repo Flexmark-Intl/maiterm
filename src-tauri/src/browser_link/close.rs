@@ -22,7 +22,7 @@ pub const KIND: &str = "browser_close";
 
 /// Most tabs one call names: a card the human can still read.
 const MAX_TABS: usize = 30;
-/// The extension takes up to 11 s for a tab that is hard to attach to, check or close, all together.
+/// The extension takes up to 14 s for a tab that is hard to attach to, check or close, all together.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// One named tab: a linked one by its handle, or a found one by its id.

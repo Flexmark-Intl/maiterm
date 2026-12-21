@@ -1533,7 +1533,7 @@ fn browser_tools() -> Vec<Value> {
                     "tabId": tab_id,
                     "tab": tab,
                     "url": { "type": "string", "description": "The URL to open, or one of: back, forward, reload" },
-                    "discard_changes": { "type": "boolean", "description": "A page with unsaved changes is not left (default false). True leaves it and loses them: only for what you typed yourself and no longer need, never for your human's own work" }
+                    "discard_changes": { "type": "boolean", "description": "A page with unsaved changes is not left (default false). True leaves it and loses them: only in a tab you opened yourself (opened_by_you), for what you typed and no longer need" }
                 },
                 "required": ["url"]
             }

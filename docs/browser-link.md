@@ -452,15 +452,20 @@ is left for the human to see; any other tab needs a card, and one card can cover
   rest go on ONE card (kind `browser_close`, `browser_link/close.rs`), filed before the own ones
   close, so a card that can't be filed leaves nothing half done.
 - **Whose a tab is, the extension decides**, from `agentOpened` on the stored link: set when an
-  approved `open_url` opened it, or when a page opened it within 5 s of the agent's own action
-  (§1.6's `recent`). A popup the human or the page caused joins without it. It is gone when the
-  human links the tab themselves (a new link) or picks a tab for a waiting one after a restart. A
+  approved `open_url` opened it, or when a page opened it within 2 s of the agent's
+  own click or key press (`agentPressed`). Narrower than the rule for joining (§1.6: 5 s, any
+  action), since Chrome doesn't say who opened a tab and this one lets it be closed unasked: a tab
+  outside it joins, and needs the card. It is gone when the
+  human links the tab themselves (a new link) or picks a tab for a waiting one after a restart, or types an address in it
+  (`webNavigation.onCommitted`: they are using it now). `browserStatus` may still say
+  `opened_by_you` then; the extension's answer is what counts. A
   shared tab is never one agent's own. `browserStatus` shows it as `opened_by_you`; maiTerm's
   copy is only for telling the agent.
 - **The card** is built from what the extension says at filing (`closeTabs {check: true}`): address
   without query or fragment, title, who shares it, and whether unsaved changes are lost. On
-  approval the extension checks again: the same page, query included (`page`, a SHA-256 of the
-  address, so approving `/order` can't close another order), and linked to no other agent.
+  approval the extension checks again: the same page, query and fragment included (`page`, a
+  SHA-256 of the address, so approving `/order` can't close another order, nor `#/orders/1` another
+  route), and linked to no other agent.
 - **Unsaved changes are never lost without the card saying so**, and an agent's own tab holding
   some needs the card too. `hasUnsaved` runs the page's `beforeunload` handlers without leaving
   (same-site frames included; an untouched page, which Chrome wouldn't ask about, isn't asked). A
@@ -468,13 +473,15 @@ is left for the human to see; any other tab needs a card, and one card can cover
   stays open and the answer says why.
 - **Chrome's "Leave site?" is never left up.** It freezes the browser until someone answers, and any
   close, reload or navigation of a dirty page raises it. While an agent's action runs
-  (`answering`, driver.js), it is answered over the debugger as it opens: stay, unless the loss was
-  agreed. Measured by counting Chrome's windows: 30–45 ms on screen at worst, and only for what
-  can't be asked beforehand (another site's frame, a click). One the human raises is theirs.
+  and for 5 s after (`answering`, driver.js; never past 30 s of one action, for an eval that never
+  settles), it is answered over the debugger as it opens: stay, unless the loss was agreed. Measured by counting Chrome's windows: 30–45 ms on screen at worst, and only for what
+  can't be asked beforehand (another site's frame, a click). Chrome doesn't say who
+  raised one, so the human's own within that time is answered "stay" too; otherwise it is theirs.
   Blocking the page's handler from inside the page does NOT stop the dialog (tried).
-  `browserNavigate` asks first too and refuses; `discard_changes: true` leaves anyway, for what the
-  agent typed itself.
-- **The browser's only tab**: a blank one opens first, since closing the last quits Chrome on
+  `browserNavigate` asks first too and refuses, except where Chrome wouldn't ask (back and forward, a
+  new fragment). `discard_changes: true` leaves anyway, only in a tab the agent opened itself: in
+  the human's, the changes may be theirs.
+- **Every tab the browser has**, in one call: a blank one opens first, since closing the last quits Chrome on
   Windows and Linux. Refused while paused. An extension before 0.10.0 sends no `closeTabs` in
   `hello`, so it is told to update instead of being sent a frame it would never answer.
 

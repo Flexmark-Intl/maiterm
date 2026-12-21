@@ -369,10 +369,11 @@ function shownAddress(url) {
   return /^(https?|file):/i.test(url) ? addressOf(url) : url.split(/[?#]/)[0];
 }
 
-/** Which page a tab shows, query included, as a digest: a card names it without its query, and
- *  approving "/order" must not close another order. Nothing a reader could take a token from. */
+/** Which page a tab shows, query and fragment included (a one-page app keeps its page there), as a
+ *  digest: a card names it without either, and approving "/order" must not close another order.
+ *  Nothing a reader could take a token from. */
 async function pageKey(url) {
-  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(url.split('#')[0]));
+  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(url));
   return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
@@ -381,8 +382,6 @@ const closingForAgent = new Set();
 
 /** Close one tab for an agent. Resolves to null, or why it is still open. */
 async function closeForAgent(id, discard) {
-  // The browser's only tab: closing it would quit Chrome on Windows and Linux.
-  if ((await chrome.tabs.query({})).length === 1) await chrome.tabs.create({ active: false });
   closingForAgent.add(id);
   let gone;
   const removed = new Promise((resolve) => {
@@ -439,8 +438,12 @@ async function closeTabs(host, { target, tabs = [], check = false } = {}) {
     const error = await closeForAgent(want.chromeTabId, !want.own && want.dirty === true);
     return { chromeTabId: want.chromeTabId, ...r, closed: !error, ...(error ? { error } : {}) };
   };
+  // Every tab the browser has: closing them would quit Chrome on Windows and Linux.
+  const going = new Set(tabs.map((t) => t.chromeTabId));
+  const spare = !check && !(await chrome.tabs.query({})).some((t) => !going.has(t.id)) ? await chrome.tabs.create({ active: false }) : null;
   // Together: one page that doesn't answer must not hold up the rest.
   const out = await Promise.all(tabs.map((want) => one(want).catch((e) => ({ chromeTabId: want.chromeTabId, error: String(e?.message ?? e) }))));
+  if (spare && out.some((t) => !t.closed)) await chrome.tabs.remove(spare.id).catch(() => {});
   return { tabs: out };
 }
 
@@ -1007,6 +1010,8 @@ async function onFrame(host, raw, ws) {
       if (!parts) return reply({ error: 'The files for that upload never arrived in the browser: ask again.' });
       args = { ...args, parts };
     }
+    // Only a tab the agent opened itself: in the human's, the unsaved changes may be theirs.
+    if (args?.discard_changes && !ownTab(link, { id: link.maitermTabId })) args = { ...args, discard_changes: false };
     const shared = link.targetId != null;
     if (shared && busySharedTabs.has(chromeTabId)) {
       return reply({ error: 'This shared tab is busy. Check the page again before retrying.' });
@@ -1022,7 +1027,12 @@ async function onFrame(host, raw, ws) {
       // mark is cleared in its finally whatever happens here.
       if (FOCUS_ACTIONS.has(action) && (await getFocus()).onActivity) await bringToFront(chromeTabId);
       // Counted from when the action really starts: attaching can take seconds (another extension's frame).
-      reply({ result: await runAction(chromeTabId, action, args ?? {}, () => (started.at = Date.now())) });
+      reply({
+        result: await runAction(chromeTabId, action, args ?? {}, () => {
+          started.at = Date.now();
+          if (PRESSING_ACTIONS.has(action)) agentPressed.set(chromeTabId, started.at);
+        }),
+      });
     } catch (e) {
       if (isDeadTabError(e)) {
         if (!(await isTabOpen(chromeTabId))) {
@@ -1277,6 +1287,12 @@ const ACTING_MAX_MS = OPENING_WINDOW_MS;
 /** chromeTabId → when the last opening action on it STARTED, kept once it has finished. */
 const agentActed = new Map();
 const AGENT_OPENED_MS = OPENING_WINDOW_MS;
+/** chromeTabId → when the agent last clicked or pressed a key there. A tab JOINS on the wider rule
+ *  above, where a mistake is cheap. It becomes the agent's to close without asking (§4.4) only right
+ *  after one of these: the human can open a tab from the same page too, and Chrome doesn't say who did. */
+const agentPressed = new Map();
+const PRESSING_ACTIONS = new Set(['click', 'press']);
+const AGENT_OWNS_MS = 2000;
 
 // The tab that really opened it. `tabs.onCreated`'s openerTabId can't be used: when a BACKGROUND
 // tab opens one (the usual case, an agent working in a tab the human isn't looking at), Chrome
@@ -1286,6 +1302,7 @@ chrome.webNavigation.onCreatedNavigationTarget.addListener(async ({ sourceTabId,
   if (!opener) return;
   const now = Date.now();
   const acting = (agentActing.get(sourceTabId) ?? []).some((a) => now - a.at < ACTING_MAX_MS);
+  const own = now - (agentPressed.get(sourceTabId) ?? 0) < AGENT_OWNS_MS;
   const recent = acting || now - (agentActed.get(sourceTabId) ?? 0) < AGENT_OPENED_MS;
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!tab) return;
@@ -1301,8 +1318,8 @@ chrome.webNavigation.onCreatedNavigationTarget.addListener(async ({ sourceTabId,
     name: opener.maitermTabName,
     workspace: opener.maitermWorkspaceName,
   };
-  // A popup the agent didn't cause (the human clicked, the page did) joins, but isn't its to close.
-  await link(opener.host, target, tab, sourceTabId, { agentOpened: recent }).catch(() => {});
+  // One the agent's click didn't clearly cause joins, but isn't its to close.
+  await link(opener.host, target, tab, sourceTabId, { agentOpened: own }).catch(() => {});
 });
 
 // A tab that ends up in one of our groups without being linked to it (Chrome groups a tab opened
@@ -1334,6 +1351,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   forget(tabId);
   agentActed.delete(tabId);
   agentActing.delete(tabId);
+  agentPressed.delete(tabId);
   unlinkChromeTab(tabId, closingForAgent.has(tabId) ? 'agent_closed' : 'closed');
 });
 
@@ -1343,7 +1361,20 @@ chrome.tabs.onReplaced.addListener((_addedTabId, removedTabId) => {
   forget(removedTabId);
   agentActed.delete(removedTabId);
   agentActing.delete(removedTabId);
+  agentPressed.delete(removedTabId);
   unlinkChromeTab(removedTabId, 'closed');
+});
+
+/** What only the human does to a tab: an address typed, a search, a bookmark. */
+const HUMAN_LOADS = new Set(['typed', 'generated', 'keyword', 'keyword_generated', 'auto_bookmark']);
+// They are using the agent's tab for something of their own: closing it needs their approval now.
+chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, transitionType, transitionQualifiers }) => {
+  if (frameId !== 0 || !(HUMAN_LOADS.has(transitionType) || transitionQualifiers?.includes('from_address_bar'))) return;
+  mutateLinks((links) => {
+    const mine = links.filter((l) => l.chromeTabId === tabId && l.agentOpened);
+    for (const l of mine) delete l.agentOpened;
+    return mine.length ? links : null;
+  }).catch(() => {});
 });
 
 // Reconcile when a browser window closes in case any tab's `onRemoved` raced a worker wakeup.
