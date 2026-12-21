@@ -457,7 +457,7 @@ is left for the human to see; any other tab needs a card, and one card can cover
   action), since Chrome doesn't say who opened a tab and this one lets it be closed unasked: a tab
   outside it joins, and needs the card. It is gone when the
   human links the tab themselves (a new link) or picks a tab for a waiting one after a restart, or types an address in it
-  (`webNavigation.onCommitted`: they are using it now). `browserStatus` may still say
+  (`webNavigation.onCommitted`, `onReferenceFragmentUpdated`: they are using it now). `browserStatus` may still say
   `opened_by_you` then; the extension's answer is what counts. A
   shared tab is never one agent's own. `browserStatus` shows it as `opened_by_you`; maiTerm's
   copy is only for telling the agent.
@@ -475,11 +475,13 @@ is left for the human to see; any other tab needs a card, and one card can cover
   close, reload or navigation of a dirty page raises it. While an agent's action runs
   and for 5 s after (`answering`, driver.js; never past 30 s of one action, for an eval that never
   settles), it is answered over the debugger as it opens: stay, unless the loss was agreed. Measured by counting Chrome's windows: 30–45 ms on screen at worst, and only for what
-  can't be asked beforehand (another site's frame, a click). Chrome doesn't say who
+  can't be asked beforehand (another site's frame, a click, back and
+  forward). Chrome doesn't say who
   raised one, so the human's own within that time is answered "stay" too; otherwise it is theirs.
   Blocking the page's handler from inside the page does NOT stop the dialog (tried).
-  `browserNavigate` asks first too and refuses, except where Chrome wouldn't ask (back and forward, a
-  new fragment). `discard_changes: true` leaves anyway, only in a tab the agent opened itself: in
+  `browserNavigate` asks first too and refuses, except for a new fragment, where Chrome
+  wouldn't ask, and back and forward, which may stay in a one-page app: those go ahead, and a dialog
+  they raise is answered. `discard_changes: true` leaves anyway, only in a tab the agent opened itself: in
   the human's, the changes may be theirs.
 - **Every tab the browser has**, in one call: a blank one opens first, since closing the last quits Chrome on
   Windows and Linux. Refused while paused. An extension before 0.10.0 sends no `closeTabs` in

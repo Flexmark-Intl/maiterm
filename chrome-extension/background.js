@@ -1011,7 +1011,7 @@ async function onFrame(host, raw, ws) {
       args = { ...args, parts };
     }
     // Only a tab the agent opened itself: in the human's, the unsaved changes may be theirs.
-    if (args?.discard_changes && !ownTab(link, { id: link.maitermTabId })) args = { ...args, discard_changes: false };
+    if (args?.discard_changes && !ownTab(link, { id: link.maitermTabId })) return reply({ error: 'discard_changes works only in a tab you opened yourself and your human hasn’t used since, and this isn’t one: nothing was loaded. If the page has unsaved changes, ask your human what to do with them.' });
     const shared = link.targetId != null;
     if (shared && busySharedTabs.has(chromeTabId)) {
       return reply({ error: 'This shared tab is busy. Check the page again before retrying.' });
@@ -1368,14 +1368,17 @@ chrome.tabs.onReplaced.addListener((_addedTabId, removedTabId) => {
 /** What only the human does to a tab: an address typed, a search, a bookmark. */
 const HUMAN_LOADS = new Set(['typed', 'generated', 'keyword', 'keyword_generated', 'auto_bookmark']);
 // They are using the agent's tab for something of their own: closing it needs their approval now.
-chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, transitionType, transitionQualifiers }) => {
+function humanLoaded({ tabId, frameId, transitionType, transitionQualifiers }) {
   if (frameId !== 0 || !(HUMAN_LOADS.has(transitionType) || transitionQualifiers?.includes('from_address_bar'))) return;
   mutateLinks((links) => {
     const mine = links.filter((l) => l.chromeTabId === tabId && l.agentOpened);
     for (const l of mine) delete l.agentOpened;
     return mine.length ? links : null;
   }).catch(() => {});
-});
+}
+chrome.webNavigation.onCommitted.addListener(humanLoaded);
+// A typed address that only changes the #fragment: a one-page app's other page.
+chrome.webNavigation.onReferenceFragmentUpdated.addListener(humanLoaded);
 
 // Reconcile when a browser window closes in case any tab's `onRemoved` raced a worker wakeup.
 chrome.windows.onRemoved.addListener(() => {

@@ -851,8 +851,8 @@ async function navigate(tabId, args) {
   const discard = args.discard_changes === true;
   // Asked first, so the dialog doesn't even flash; `answering` is for what the page doesn't say. A
   // page that can't be asked is still navigated: a reload is how a stuck one is got going again.
-  // Not for a move that may stay in the page (back and forward in a one-page app, a new #fragment):
-  // Chrome doesn't ask then, so neither does this.
+  // Not for a move that may stay in the page, where Chrome doesn't ask: a new #fragment, or back and
+  // forward in a one-page app (when those do leave, `answering` has the dialog).
   const inPage = target === 'back' || target === 'forward' || onlyFragment((await chrome.tabs.get(tabId)).url, target);
   if (!discard && !inPage && (await hasUnsaved(tabId).catch(() => false))) throw new Error(UNSAVED);
   const { result } = await answering(tabId, (asked) => {
