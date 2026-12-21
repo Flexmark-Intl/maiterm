@@ -115,7 +115,11 @@ function dirtyEditor(tabs: Tab[]): Tab | undefined {
 }
 
 /** Resolves null once moved, or why it didn't. */
-export async function moveWorkspaceToWindow(workspaceId: string, targetLabel: string, quiet = false): Promise<string | null> {
+export function moveWorkspaceToWindow(workspaceId: string, targetLabel: string, quiet = false): Promise<string | null> {
+  return restoreQueue.whileHeld(() => moveWorkspace(workspaceId, targetLabel, quiet));
+}
+
+async function moveWorkspace(workspaceId: string, targetLabel: string, quiet: boolean): Promise<string | null> {
   const ws = workspacesStore.workspaces.find((w) => w.id === workspaceId);
   if (!ws) return 'Workspace not found in this window.';
   if (ws.overlord) return 'The Overlord workspace stays in its window.';
@@ -123,7 +127,6 @@ export async function moveWorkspaceToWindow(workspaceId: string, targetLabel: st
   const dirty = dirtyEditor(tabs);
   if (dirty) return refuse(`“${dirty.name}” has unsaved changes. Save it first.`, quiet);
 
-  await restoreQueue.startingSettled(tabs.map((t) => t.id));
   let syncedTasks: commands.WorkspaceTasksSync[] = [];
   try {
     syncedTasks = await commands.moveWorkspaceToWindow(workspaceId, targetLabel);
@@ -153,13 +156,24 @@ export async function moveWorkspaceToWindow(workspaceId: string, targetLabel: st
 /** Move a tab to a workspace of any window, this one included (then it is the ordinary
  *  same-window move). It is followed to where it landed only if it was the tab being
  *  viewed; moving a background tab leaves the human where they are. */
-export async function moveTabToWindow(
+export function moveTabToWindow(
   sourceWsId: string,
   sourcePaneId: string,
   tabId: string,
   targetLabel: string,
   targetWsId: string,
   quiet = false,
+): Promise<string | null> {
+  return restoreQueue.whileHeld(() => moveTab(sourceWsId, sourcePaneId, tabId, targetLabel, targetWsId, quiet));
+}
+
+async function moveTab(
+  sourceWsId: string,
+  sourcePaneId: string,
+  tabId: string,
+  targetLabel: string,
+  targetWsId: string,
+  quiet: boolean,
 ): Promise<string | null> {
   const sourcePane = workspacesStore.workspaces.find((w) => w.id === sourceWsId)?.panes.find((p) => p.id === sourcePaneId);
   const tab = sourcePane?.tabs.find((t) => t.id === tabId);
@@ -187,7 +201,6 @@ export async function moveTabToWindow(
 
   // Pre-validate the destination workspace in the other window BEFORE mutating any local store
   // so predictable refusals (e.g. moving into a Hive or a deleted workspace) never touch state.
-  await restoreQueue.startingSettled([tabId]);
   const targets = await commands.listMoveTargets();
   const destWin = targets.find((w) => w.label === targetLabel);
   const destWs = destWin?.workspaces.find((ws) => ws.id === targetWsId);
