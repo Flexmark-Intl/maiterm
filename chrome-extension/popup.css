@@ -256,7 +256,8 @@ button.primary {
   padding-top: 10px;
 }
 
-#linked h2 {
+#linked h2,
+#switches h2 {
   color: var(--dim);
   font-size: 11px;
   font-weight: 600;
@@ -323,4 +324,33 @@ button.danger {
 
 button.danger:hover {
   border-color: var(--err);
+}
+
+#switches:not([hidden]) {
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+}
+
+.switch {
+  align-items: flex-start;
+  cursor: pointer;
+  display: flex;
+  gap: 8px;
+}
+
+.switch input {
+  margin: 2px 0 0;
+}
+
+.switch > span {
+  display: flex;
+  flex-direction: column;
+}
+
+.switch .hint {
+  margin: 0;
 }

@@ -49,7 +49,7 @@ DRIVE
 Typical uses: an agent fixing a bug reproduces it in your real, signed-in app and reads the failing request; an agent checks its change in the browser instead of asking you to; an agent walks a flow you would otherwise click through by hand.
 
 YOU STAY IN CONTROL
-- Only you link a tab, from this extension's icon. An agent cannot pick or reach any other tab.
+- Only you link a tab: from this extension's icon, or by approving an agent's request in maiTerm. Agents may search the titles and addresses of your open tabs to ask for one (never incognito tabs); a switch in the popup turns that off.
 - Each agent can use only the tabs linked to it. Popups a linked page opens for an agent inherit the same access.
 - Chrome shows its "started debugging this browser" bar while a linked tab is in use. Chrome shows it in every tab, but only the tabs you linked are attached. Close it to pause every agent until you press Resume (your links are kept), use Disconnect all to end every link, or close a tab or click Unlink to end that one.
 - It works in the background: you can keep using other tabs while an agent works in its own.
@@ -96,7 +96,7 @@ Used once per connection to ask the maiTerm desktop app, through its registered 
 `tabs`
 
 ```
-The popup needs the current tab's id, title and address to link it, and the extension shows a badge on linked tabs and tells the app when a linked tab navigates or closes. Titles and addresses are only ever sent to the user's own maiTerm app on 127.0.0.1, and only for linked tabs.
+The popup needs the current tab's id, title and address to link it, and the extension shows a badge on linked tabs and tells the app when a linked tab navigates or closes. Titles and addresses are only ever sent to the user's own maiTerm app on 127.0.0.1: for linked tabs, and, while the popup's switch allows it, the titles and addresses (without query or fragment) of open tabs matching an agent's search, so the agent can ask the user to link one. Incognito tabs are never included.
 ```
 
 `tabGroups`

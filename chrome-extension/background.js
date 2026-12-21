@@ -147,6 +147,153 @@ async function disconnectAll() {
   await resume();
 }
 
+// ── agents finding tabs and asking to link them (§4.2) ──────────────────────
+// Agents search the open tabs freely and ask to link some on a card in maiTerm; only the human's
+// approval links them (Darryl, 2026-12-20). Each is a popup switch, on unless turned off.
+
+const TAB_REQUESTS_DEFAULT = { find: true, newTab: true };
+
+async function getTabRequests() {
+  const { tabRequests } = await chrome.storage.local.get('tabRequests');
+  return { ...TAB_REQUESTS_DEFAULT, ...(tabRequests ?? {}) };
+}
+
+/** The human flipped a switch: kept, and every connected maiTerm told (an older one ignores it). */
+async function setTabRequests(next) {
+  const now = { ...(await getTabRequests()), ...next };
+  const clean = { find: now.find === true, newTab: now.newTab === true };
+  await chrome.storage.local.set({ tabRequests: clean });
+  await Promise.all(
+    HOSTS.filter((h) => conns.get(h).status === 'connected').map((h) => request(h, 'settings', { tabRequests: clean }, 2000).catch(() => {})),
+  );
+  return clean;
+}
+
+const FIND_MAX = 50;
+
+/** Pages an agent can't work in: what the driver refuses (Chrome's own pages, the web store). */
+function workable(url) {
+  return /^(https?|file):/i.test(url ?? '') && !/chromewebstore\.google\.com|chrome\.google\.com\/webstore/.test(url);
+}
+
+/** Origin and path only: a query or fragment can carry a token. */
+function addressOf(url) {
+  try {
+    const u = new URL(url);
+    return u.protocol === 'file:' ? `file://${u.pathname}` : `${u.origin}${u.pathname}`;
+  } catch {
+    return '';
+  }
+}
+
+/** A title without the address's query or fragment: a page with no <title> is titled with its
+ *  whole address, which would carry the token `addressOf` leaves out. */
+function titleOf(title, url) {
+  let out = String(title ?? '');
+  try {
+    const u = new URL(url);
+    for (const part of [u.search, u.hash, u.search.slice(1), u.hash.slice(1)]) {
+      if (part.length > 1) out = out.split(part).join('');
+    }
+  } catch {
+    // no address to strip
+  }
+  return out;
+}
+
+/** Open tabs, never incognito, with every word of `query` in the title or address; or exactly
+ *  the tabs `chromeTabIds` names (maiTerm re-reading the ones an agent asks for). */
+async function findTabs(host, { query = '', chromeTabIds, limit = FIND_MAX } = {}) {
+  const links = await readLinksQueued();
+  const words = String(query).toLowerCase().split(/\s+/).filter(Boolean);
+  const out = [];
+  for (const t of await chrome.tabs.query({})) {
+    if (t.incognito) continue;
+    const url = t.url || t.pendingUrl || '';
+    if (!workable(url)) continue;
+    const title = titleOf(t.title, url);
+    if (Array.isArray(chromeTabIds) ? !chromeTabIds.includes(t.id) : !words.every((w) => `${title} ${addressOf(url)}`.toLowerCase().includes(w))) continue;
+    const l = links.find((x) => x.chromeTabId === t.id);
+    out.push({
+      chromeTabId: t.id,
+      title,
+      url: addressOf(url),
+      active: t.active,
+      linked: l ? { here: l.host === host, scope: l.scope ?? 'tab', target: l.maitermTabId ?? l.targetId } : null,
+    });
+    if (out.length >= Math.min(Number(limit) || FIND_MAX, FIND_MAX)) break;
+  }
+  return { tabs: out };
+}
+
+/** The human approved an agent's request: link these tabs (and open the new one) to it. Each is
+ *  checked again: the switch, still open and not incognito, still on the card's site, and linked
+ *  to no one (a link MOVES a tab, which would take it from another agent). */
+async function linkTabs(host, { target, tabs = [], open } = {}) {
+  const allow = await getTabRequests();
+  const linked = [];
+  const failed = [];
+  if (tabs.length && !allow.find) {
+    for (const t of tabs) failed.push({ url: t.url, error: 'your human turned off agents asking for their tabs, in the extension' });
+  }
+  for (const want of allow.find ? tabs : []) {
+    const t = await chrome.tabs.get(want.chromeTabId).catch(() => null);
+    const url = t ? t.url || t.pendingUrl || '' : '';
+    let error = null;
+    if (!t || t.incognito) error = 'the tab is closed';
+    else if (!workable(url)) error = 'the tab is on a page maiTerm can’t work in';
+    else {
+      try {
+        if (new URL(url).origin !== new URL(want.url).origin) error = 'the tab is on another site now';
+      } catch {
+        error = 'the tab is on another site now';
+      }
+    }
+    if (!error) {
+      const l = (await readLinksQueued()).find((x) => x.chromeTabId === t.id);
+      if (l && (l.host !== host || (l.maitermTabId ?? l.targetId) !== target?.id)) error = 'the tab was linked to someone else meanwhile';
+      else if (l) {
+        linked.push({ chromeTabId: t.id, handle: l.handle, url: addressOf(url) });
+        continue;
+      }
+    }
+    if (error) {
+      failed.push({ url: want.url, error });
+      continue;
+    }
+    try {
+      const entry = await link(host, target, t, undefined, { onlyIfFree: true });
+      linked.push({ chromeTabId: t.id, handle: entry?.handle ?? '', url: addressOf(url) });
+    } catch (e) {
+      failed.push({ url: want.url, error: String(e?.message ?? e) });
+    }
+  }
+  if (open?.url) {
+    if (!allow.newTab) {
+      failed.push({ url: open.url, error: 'your human turned off agents asking for a new tab, in the extension' });
+    } else if (!/^https?:\/\//i.test(open.url)) {
+      failed.push({ url: open.url, error: 'only an http(s) address opens' });
+    } else {
+      try {
+        // In the window the human last used, behind what they are looking at.
+        const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
+        const t = await chrome.tabs.create({ url: open.url, active: false, ...(win && !win.incognito ? { windowId: win.id } : {}) });
+        try {
+          const entry = await link(host, target, { id: t.id, title: t.title ?? '', url: open.url }, undefined, { onlyIfFree: true });
+          linked.push({ chromeTabId: t.id, handle: entry?.handle ?? '', url: addressOf(open.url) });
+        } catch (e) {
+          // Opened only for the agent: not left behind unlinked.
+          await chrome.tabs.remove(t.id).catch(() => {});
+          throw e;
+        }
+      } catch (e) {
+        failed.push({ url: open.url, error: String(e?.message ?? e) });
+      }
+    }
+  }
+  return { linked, failed };
+}
+
 function browserName() {
   if (navigator.brave) return 'Brave';
   const brands = navigator.userAgentData?.brands?.map((b) => b.brand) ?? [];
@@ -493,6 +640,7 @@ async function connect(host) {
     const sent = new Set(links.map((l) => l.chromeTabId));
     const handleFloors = await handleFloorsFor(host);
     const sharedHandleFloor = handleFloors['@shared'];
+    const tabRequests = await getTabRequests();
     delete handleFloors['@shared'];
     const clientId = await getClientId().catch(() => undefined);
     if (c.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
@@ -560,6 +708,8 @@ async function connect(host) {
               ({ scope, targetId, maitermTabId, chromeTabId, handle, openedBy, title, url, purpose })),
             sharedHandleFloor,
             handleFloors,
+            // The popup's switches (§4.2): also says this extension can be asked to find tabs.
+            tabRequests,
           },
         }),
       );
@@ -736,6 +886,20 @@ async function onFrame(host, raw, ws) {
         if (!dead) agentActed.set(chromeTabId, Math.max(agentActed.get(chromeTabId) ?? 0, started.at));
       }
     }
+  } else if (msg.method === 'findTabs' || msg.method === 'linkTabs') {
+    // maiTerm asking on an agent's behalf (§4.2): never while paused, and only as the switches allow.
+    if (await isPaused()) return reply({ error: PAUSED });
+    try {
+      if (msg.method === 'findTabs') {
+        if (!(await getTabRequests()).find) {
+          return reply({ error: 'Your human has turned off agents finding their tabs, in the maiTerm extension’s popup.' });
+        }
+        return reply({ result: await findTabs(host, msg.params ?? {}) });
+      }
+      return reply({ result: await linkTabs(host, msg.params ?? {}) });
+    } catch (e) {
+      return reply({ error: String(e?.message ?? e) });
+    }
   } else if (msg.method === 'unlinked') {
     const { chromeTabId } = msg.params ?? {};
     await mutateLinks(async (links) => {
@@ -864,16 +1028,20 @@ async function setPurpose(chromeTabId, text) {
 }
 const PURPOSE_MAX = 200;
 
-/** A shared link never sends a maitermTabId. An older app must reject it on reconnect. */
-async function link(host, target, chromeTab, openerChromeTabId) {
+/** A shared link never sends a maitermTabId. An older app must reject it on reconnect. Resolves
+ *  to the link made (null when an opener's tab was already linked). */
+async function link(host, target, chromeTab, openerChromeTabId, { onlyIfFree = false } = {}) {
   const scope = target.scope ?? 'tab';
   const address = scope === 'tab' ? { scope, maitermTabId: target.id } : { scope, targetId: target.id };
+  let made = null;
   // Inside the queue, so a frame from maiTerm about this tab (queued behind the reply) applies
   // after the new link is written, not over it.
   await mutateLinks(async (all) => {
     if (scope !== 'tab' && !conns.get(host)?.sharedLinks) throw new Error('Update maiTerm to share tabs.');
     const previous = all.filter((l) => l.chromeTabId === chromeTab.id);
     if (openerChromeTabId != null && previous.length) return null;
+    // An agent's approved request: a tab linked to anyone meanwhile is theirs, never moved.
+    if (onlyIfFree && previous.length) throw new Error('the tab was linked to someone else meanwhile');
     // What the human said the tab is for describes the tab, so it stays with it through a move.
     const purpose = previous.find((l) => l.purpose)?.purpose ?? '';
     const r = await request(host, 'link', {
@@ -910,8 +1078,10 @@ async function link(host, target, chromeTab, openerChromeTabId) {
     // back there.
     const carried = previous.find((l) => l.placement)?.placement;
     entry.placement = await mark(entry, rest, carried);
+    made = entry;
     return [...rest, entry];
   });
+  return made;
 }
 
 // ── tabs a linked page opens ────────────────────────────────────────────────
@@ -1077,6 +1247,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           links,
           pending: (await getPending()).map((p) => ({ ...p, key: pendingKey(p) })),
           paused: await isPaused(),
+          tabRequests: await getTabRequests(),
         };
       }
       case 'listTabs': {
@@ -1106,6 +1277,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         // A link waiting since a restart, onto the tab the human says is its own.
         await retryPending({ only: { key: msg.key, chromeTabId: msg.chromeTabId } });
         return { ok: true };
+      case 'setTabRequests':
+        return { tabRequests: await setTabRequests(msg.tabRequests ?? {}) };
       case 'resume':
         await resume();
         return { ok: true };

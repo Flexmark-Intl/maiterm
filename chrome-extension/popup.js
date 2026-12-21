@@ -83,6 +83,7 @@ async function render() {
   drawLinked(state.links);
   drawWaiting(state.pending ?? []);
   drawPaused(state.paused);
+  drawSwitches(state.tabRequests, known.length > 0);
   drawAll(state.links.length + (state.pending ?? []).length);
   if (!known.length) {
     $('current').replaceChildren(
@@ -270,6 +271,29 @@ function drawAll(count) {
     },
   }, 'Disconnect all');
   $('all').replaceChildren(button, el('p', { class: 'hint' }, 'Unlinks every tab, for every agent, and forgets links waiting since a restart.'));
+}
+
+/** Quick switches, flipped often: what agents may ask for (docs/browser-link.md §4.2). */
+function drawSwitches(tabRequests, shown) {
+  $('switches').hidden = !shown || !tabRequests;
+  if ($('switches').hidden) return;
+  const row = (key, label, hint) => {
+    const input = el('input', { type: 'checkbox' });
+    input.checked = tabRequests[key] === true;
+    input.addEventListener('change', async () => {
+      const r = await ask({ type: 'setTabRequests', tabRequests: { [key]: input.checked } });
+      if (r?.error) {
+        input.checked = !input.checked;
+        showError(r.error);
+      }
+    });
+    return el('label', { class: 'switch' }, input, el('span', {}, el('span', { class: 'name' }, label), el('span', { class: 'hint' }, hint)));
+  };
+  $('switches').replaceChildren(
+    el('h2', {}, 'Agents may'),
+    row('find', 'Find my tabs and ask to link them', 'Searches the titles and addresses of your open tabs. You approve each link in maiTerm.'),
+    row('newTab', 'Ask to open a new linked tab', 'You approve it in maiTerm before it opens.'),
+  );
 }
 
 async function resume() {
