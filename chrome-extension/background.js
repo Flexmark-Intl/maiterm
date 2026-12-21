@@ -169,6 +169,43 @@ async function setTabRequests(next) {
   return clean;
 }
 
+// ── bringing a linked tab to the front (§4.3) ───────────────────────────────
+// Two popup switches the human flips per session (Darryl, 2026-12-20): when a link is made (by
+// them, a page an agent drives, or an approved request), and whenever an agent acts in a linked
+// tab. The second takes focus from whatever they are doing, so it starts off. Kept here only:
+// maiTerm never needs them.
+
+const FOCUS_DEFAULT = { onLink: true, onActivity: false };
+/** What counts as activity: an agent changing the page. Reads (snapshot, console, network,
+ *  screenshot, wait) don't, and neither does eval, which agents mostly use to read. */
+const FOCUS_ACTIONS = new Set(['click', 'type', 'press', 'navigate', 'upload']);
+
+async function getFocus() {
+  const { focus } = await chrome.storage.local.get('focus');
+  return { ...FOCUS_DEFAULT, ...(focus ?? {}) };
+}
+
+async function setFocus(next) {
+  const now = { ...(await getFocus()), ...next };
+  const clean = { onLink: now.onLink === true, onActivity: now.onActivity === true };
+  await chrome.storage.local.set({ focus: clean });
+  return clean;
+}
+
+/** Select the tab and raise its window. Best effort: a tab closing meanwhile is not an error. */
+async function bringToFront(chromeTabId) {
+  try {
+    // Already in front (the human linked it from the popup on this tab): touching the window
+    // could close the popup before they write what the tab is for.
+    const now = await chrome.tabs.get(chromeTabId);
+    if (now.active && (await chrome.windows.get(now.windowId)).focused) return;
+    const t = await chrome.tabs.update(chromeTabId, { active: true });
+    await chrome.windows.update(t.windowId, { focused: true });
+  } catch {
+    // gone, or its window can't be raised
+  }
+}
+
 const FIND_MAX = 50;
 
 /** Pages an agent can't work in: what the driver refuses (Chrome's own pages, the web store). */
@@ -883,6 +920,8 @@ async function onFrame(host, raw, ws) {
       return reply({ error: 'This shared tab is busy. Check the page again before retrying.' });
     }
     if (shared) busySharedTabs.add(chromeTabId);
+    // Before the action, so the human sees it happen.
+    if (FOCUS_ACTIONS.has(action) && (await getFocus()).onActivity) await bringToFront(chromeTabId);
     const acts = OPENING_ACTIONS.has(action);
     // Its own token: two actions can start in the same millisecond, and one ending must not end both.
     const started = { at: Date.now() };
@@ -1112,6 +1151,7 @@ async function link(host, target, chromeTab, openerChromeTabId, { onlyIfFree = f
     made = entry;
     return [...rest, entry];
   });
+  if (made && (await getFocus()).onLink) await bringToFront(made.chromeTabId);
   return made;
 }
 
@@ -1279,6 +1319,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           pending: (await getPending()).map((p) => ({ ...p, key: pendingKey(p) })),
           paused: await isPaused(),
           tabRequests: await getTabRequests(),
+          focus: await getFocus(),
         };
       }
       case 'listTabs': {
@@ -1308,6 +1349,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         // A link waiting since a restart, onto the tab the human says is its own.
         await retryPending({ only: { key: msg.key, chromeTabId: msg.chromeTabId } });
         return { ok: true };
+      case 'setFocus':
+        return { focus: await setFocus(msg.focus ?? {}) };
       case 'setTabRequests':
         return { tabRequests: await setTabRequests(msg.tabRequests ?? {}) };
       case 'resume':

@@ -422,6 +422,22 @@ tab itself and asks for it, instead of asking the human to go and link it.
 - **Paused** (§1.4): both frames are refused with the pause sentence; linking regroups tabs on
   screen, the opposite of what a pause is for.
 
+### 4.3 Bringing a linked tab to the front (2026-12-21, extension 0.8.0)
+
+Two more popup switches (Darryl, 2026-12-20: flipped per session, so one click each), kept only in
+the extension (`focus` in `chrome.storage.local`; maiTerm never needs them):
+
+- **When a tab is linked** (on by default): `link()` selects the tab and raises its window once
+  the link is stored — a link the human made, a tab a linked page opened (§1.6), or an approved
+  request (§4.2). Never a link that comes back after a restart or a reconnect (those don't go
+  through `link()`). A tab already selected in the focused window is left alone: raising it
+  again could close the popup the human just linked it from, before they write its purpose.
+- **Whenever an agent clicks, types or navigates in it** (off by default: it takes the human away
+  from what they are doing every time): `onFrame` raises the tab BEFORE the action runs, so the
+  human sees it happen, for `FOCUS_ACTIONS` (click, type, press, navigate, upload). Reads don't
+  count, nor does `eval`, which agents mostly use to read. A paused browser refuses the command
+  first, so nothing is raised.
+
 ## 5. Installing
 
 Preferences → Chrome extension: the toggle writes the host manifests. The install card leads with

@@ -83,7 +83,7 @@ async function render() {
   drawLinked(state.links);
   drawWaiting(state.pending ?? []);
   drawPaused(state.paused);
-  drawSwitches(state.tabRequests, known.length > 0);
+  drawSwitches(state.tabRequests, state.focus, known.length > 0);
   drawAll(state.links.length + (state.pending ?? []).length);
   if (!known.length) {
     $('current').replaceChildren(
@@ -274,14 +274,14 @@ function drawAll(count) {
 }
 
 /** Quick switches, flipped often: what agents may ask for (docs/browser-link.md §4.2). */
-function drawSwitches(tabRequests, shown) {
+function drawSwitches(tabRequests, focus, shown) {
   $('switches').hidden = !shown || !tabRequests;
   if ($('switches').hidden) return;
-  const row = (key, label, hint) => {
+  const row = (key, label, hint, group = 'tabRequests', values = tabRequests) => {
     const input = el('input', { type: 'checkbox' });
-    input.checked = tabRequests[key] === true;
+    input.checked = values[key] === true;
     input.addEventListener('change', async () => {
-      const r = await ask({ type: 'setTabRequests', tabRequests: { [key]: input.checked } });
+      const r = await ask(group === 'focus' ? { type: 'setFocus', focus: { [key]: input.checked } } : { type: 'setTabRequests', tabRequests: { [key]: input.checked } });
       if (r?.error) {
         input.checked = !input.checked;
         showError(r.error);
@@ -293,6 +293,13 @@ function drawSwitches(tabRequests, shown) {
     el('h2', {}, 'Agents may'),
     row('find', 'Find my tabs and ask to link them', 'Searches the titles and addresses of your open tabs. You approve each link in maiTerm.'),
     row('newTab', 'Ask to open a new linked tab', 'You approve it in maiTerm before it opens.'),
+    ...(focus
+      ? [
+          el('h2', {}, 'Bring the tab to the front'),
+          row('onLink', 'When a tab is linked', 'By you, or when you approve an agent’s request.', 'focus', focus),
+          row('onActivity', 'Whenever an agent clicks, types or navigates in it', 'Takes you away from what you’re doing each time.', 'focus', focus),
+        ]
+      : []),
   );
 }
 
