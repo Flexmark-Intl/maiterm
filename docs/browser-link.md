@@ -65,8 +65,20 @@ is versioned on its own (`chrome-extension/manifest.json`, tags `ext-v*`).
    browser-wide, no extension can scope or hide it; only Chrome's `--silent-debugger-extension-api`
    flag does). So every surface that mentions it says it is browser-wide and that only linked
    tabs are attached, or a human reads it as "it took all my tabs". Cancelling that bar detaches
-   every session and so UNLINKS every linked tab (the human saying stop — re-attaching silently
-   would overrule them). Closing a Chrome tab unlinks it. The extension stays attached for the
+   every session (`canceled_by_user`, once per attached tab) and PAUSES every link (Darryl,
+   2026-12-20: he closes it for a live Zoom training and wants his links back after): the links,
+   handles and console/network record are kept, nothing attaches again until the human presses
+   **Resume** in the popup (re-attaching silently would overrule them, and brings the bar
+   straight back), and every agent command but the human's `reveal` is refused with the
+   extension's own sentence (`PAUSED` in driver.js) — checked once in `onFrame` (covering
+   `uploadChunk` and a `chrome://` navigate, which need no debugger) and again in
+   `ensureAttached`, so an action already running can't re-attach (an attach that lands after the
+   pause is detached at once). The pause is one flag for the whole browser in
+   `chrome.storage.local` (`paused`), so it holds through a restart; the badge turns amber while
+   it holds. Rust is not told: an agent learns on its next command. **Disconnect all** in the
+   popup is the other answer ("close all connections, drop them, without resume"): every link
+   ends as an unlink, links waiting since a restart are forgotten, and the pause is cleared.
+   Closing a Chrome tab unlinks it. The extension stays attached for the
    life of a link, by decision (2026-10-22): idle-detach would hide the bar but lose the console
    and network record of a bug the human reproduces themselves.
 5. **Links are in memory in maiTerm; the extension keeps them.** Nothing is persisted on a `Tab`.
@@ -127,7 +139,7 @@ is versioned on its own (`chrome-extension/manifest.json`, tags `ext-v*`).
    2026-11-27; the tab name alone when the workspace is unknown; an unrenamed tab's name is its
    live title without the leading status glyph, and the title follows renames, title changes and
    moves between workspaces through `relinked`), in a colour fixed
-   per agent. Every way a link ends (unlink in the popup or maiTerm, Cancel on the bar, the
+   per agent. Every way a link ends (unlink or Disconnect all in the popup, unlink in maiTerm, the
    feature off, the agent tab closed, a reconnect maiTerm doesn't accept) ungroups it and PUTS IT
    BACK after the tab it followed (else at its old index) — the human asked for exactly that.
    Moving a link between agents carries the original placement. Never touched: a tab already in
@@ -195,7 +207,7 @@ Extension → maiTerm:
 | `listTabs` | — | `{tabs:[{id, name, workspace, window, runtime, front, linked:[{handle, title, browser}]}], windows, targets:[{scope,id,name,window,agents}]}` with agent tabs in §1.7 order |
 | `link` | `{scope?, targetId?, maitermTabId?, chromeTabId, title, url, purpose?, openerChromeTabId?}` | `{ok, handle}` / error (cap, closed tab, opener has a different destination) |
 | `purpose` | `{chromeTabId, purpose}` — the human wrote (or cleared, `""`) what the tab is for | `{ok}`; an older maiTerm answers unknown method and the note stays in the extension |
-| `unlink` | `{chromeTabId, reason?}` — `unlinked` \| `closed` \| `cancelled` \| `moved`, for the agent's notice | `{ok}` |
+| `unlink` | `{chromeTabId, reason?}` — `unlinked` \| `closed` \| `cancelled` (extensions before 0.6.0, which unlinked on Cancel) \| `moved`, for the agent's notice | `{ok}` |
 | `tabUpdated` (notif) | `{chromeTabId, title, url}` | |
 | `ping` | — | `{}` (keeps the MV3 service worker alive; a failed/timed-out ping tears down the stale socket and reconnects; maiTerm also sends a WebSocket Ping after 45 s of silence and drops sockets that fail to answer within 30 s) |
 

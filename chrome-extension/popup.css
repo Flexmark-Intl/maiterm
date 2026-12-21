@@ -298,3 +298,29 @@ button.primary {
 .purpose .saved:empty {
   display: none;
 }
+
+.card.paused {
+  border-color: var(--warn);
+}
+
+.card.paused .label {
+  color: var(--warn);
+}
+
+#all:not([hidden]) {
+  border-top: 1px solid var(--border);
+  margin-top: 10px;
+  padding-top: 10px;
+}
+
+#all .hint {
+  margin: 6px 0 0;
+}
+
+button.danger {
+  color: var(--err);
+}
+
+button.danger:hover {
+  border-color: var(--err);
+}

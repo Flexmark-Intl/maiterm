@@ -3,7 +3,7 @@
 // maiTerm relays from an agent on its linked tabs. Each Chrome tab has one target. Private
 // handles are local to one agent (b1…), shared handles are unique within maiTerm (s1…).
 
-import { runAction, detach, forget, release } from './driver.js';
+import { runAction, detach, forget, release, setPaused, PAUSED } from './driver.js';
 import { mark, unmark, retitle, releaseIfOurs, sweepOrphans, titleFor } from './marker.js';
 
 const PROTOCOL = 1;
@@ -86,7 +86,65 @@ async function paintBadges(links) {
     const link = links.find((l) => l.chromeTabId === t.id);
     chrome.action.setBadgeText({ tabId: t.id, text: link ? link.handle || 'ON' : '' }).catch(() => {});
   }
-  chrome.action.setBadgeBackgroundColor({ color: '#78716c' }).catch(() => {});
+  // Amber while paused: the handles stay, and so do the links.
+  chrome.action.setBadgeBackgroundColor({ color: paused ? '#b45309' : '#78716c' }).catch(() => {});
+}
+
+// ── paused (the human closed Chrome's debugging bar, §1.4) ──────────────────
+// Closing the bar is the human saying "not now" (a screen share, a training), and Chrome detaches
+// every session. The links are kept; nothing attaches again (an attach brings the bar straight back)
+// until they press Resume in the popup. Kept in storage.local, so it holds through a restart.
+
+/** null until read from storage; a pause or resume before that wins over what storage said. */
+let paused = null;
+const pausedLoaded = chrome.storage.local.get('paused').then(
+  ({ paused: p }) => {
+    if (paused === null) setPausedState(!!p);
+  },
+  () => {
+    if (paused === null) setPausedState(false);
+  },
+);
+
+function setPausedState(v) {
+  paused = v;
+  setPaused(v);
+}
+
+async function isPaused() {
+  await pausedLoaded;
+  return paused;
+}
+
+function pause() {
+  if (paused === true) return;
+  setPausedState(true);
+  chrome.storage.local.set({ paused: { since: Date.now() } }).catch(() => {});
+  getLinks().then(paintBadges, () => {});
+}
+
+async function resume() {
+  setPausedState(false);
+  await chrome.storage.local.remove('paused');
+  await paintBadges(await getLinks());
+}
+
+/** The human's "drop them all": every link ends (its agent is told it was unlinked), links waiting
+ *  since a restart are forgotten, and nothing is left paused. */
+async function disconnectAll() {
+  const ids = [...new Set((await readLinksQueued()).map((l) => l.chromeTabId))];
+  for (const id of ids) {
+    forget(id);
+    agentActed.delete(id);
+    agentActing.delete(id);
+  }
+  await Promise.all(ids.map((id) => unlinkChromeTab(id, 'unlinked')));
+  await mutateLinks(async (links) => {
+    await chrome.storage.local.set({ pendingLinks: [] });
+    await sweepOrphans(links, []);
+    return null;
+  });
+  await resume();
 }
 
 function browserName() {
@@ -606,6 +664,9 @@ async function onFrame(host, raw, ws) {
       return reply({ error: 'This link changed. Check browserStatus again.' });
     }
     // The human, from maiTerm: show me that tab. Not an agent action, and needs no debugger.
+    // Everything else waits for the human's Resume: uploadChunk and a chrome:// navigate need no
+    // debugger either, but are the agent working in their browser all the same.
+    if (action !== 'reveal' && (await isPaused())) return reply({ error: PAUSED });
     if (action === 'reveal') {
       try {
         const t = await chrome.tabs.update(chromeTabId, { active: true });
@@ -964,12 +1025,13 @@ chrome.tabs.onUpdated.addListener(async (tabId, change, tab) => {
   });
 });
 
-// The human cancelled Chrome's "is debugging this browser" bar: that is them saying stop (§1.4).
+// The human closed Chrome's "is debugging this browser" bar: agents pause until they press Resume,
+// and the links and the record so far are kept (§1.4). Chrome sends this for every attached tab.
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (source.tabId == null) return;
   if (reason === 'canceled_by_user') {
-    forget(source.tabId);
-    unlinkChromeTab(source.tabId, 'cancelled');
+    pause();
+    forget(source.tabId, { keepLogs: true });
   } else {
     // Still linked (another extension's frame pushed us out, or the page's process was swapped):
     // the next action re-attaches, and the record so far is kept.
@@ -1010,7 +1072,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           return { host: h, status: c.status, instance: c.instance, error: c.error };
         });
         const links = await readLinksQueued();
-        return { instances, links, pending: (await getPending()).map((p) => ({ ...p, key: pendingKey(p) })) };
+        return {
+          instances,
+          links,
+          pending: (await getPending()).map((p) => ({ ...p, key: pendingKey(p) })),
+          paused: await isPaused(),
+        };
       }
       case 'listTabs': {
         const out = [];
@@ -1038,6 +1105,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       case 'linkBack':
         // A link waiting since a restart, onto the tab the human says is its own.
         await retryPending({ only: { key: msg.key, chromeTabId: msg.chromeTabId } });
+        return { ok: true };
+      case 'resume':
+        await resume();
+        return { ok: true };
+      case 'disconnectAll':
+        await disconnectAll();
         return { ok: true };
       case 'forgetPending':
         await mutateLinks(async (links) => {

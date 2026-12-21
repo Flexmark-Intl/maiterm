@@ -82,6 +82,8 @@ async function render() {
   $('instances').replaceChildren(...known.map(instanceLine));
   drawLinked(state.links);
   drawWaiting(state.pending ?? []);
+  drawPaused(state.paused);
+  drawAll(state.links.length + (state.pending ?? []).length);
   if (!known.length) {
     $('current').replaceChildren(
       el('p', { class: 'hint' }, 'maiTerm isn’t set up for this browser yet. In maiTerm, open Preferences → Chrome extension and turn it on, then open this again.'),
@@ -103,7 +105,7 @@ async function render() {
           ? el('span', { class: 'meta' }, [`Handle ${link.handle}`, link.openedBy ? `opened by ${link.openedBy}` : null].filter(Boolean).join(' · '))
           : null,
         purposeField(link),
-        el('span', { class: 'hint' }, `${accessText(link.scope)} Chrome’s debugging bar appears in every tab. Only linked tabs are attached. Cancelling the bar unlinks them all.`),
+        el('span', { class: 'hint' }, `${accessText(link.scope)} Chrome’s debugging bar appears in every tab. Only linked tabs are attached. Closing the bar pauses agents until you press Resume here: your links are kept.`),
         el('button', { class: 'primary', onclick: unlink }, link.targetId ? 'Unlink for everyone' : 'Unlink'),
       ),
     );
@@ -224,6 +226,56 @@ function drawWaiting(pending) {
       ),
     ),
   );
+}
+
+/** The human closed Chrome's debugging bar: agents wait for this Resume. */
+function drawPaused(paused) {
+  $('paused').hidden = !paused;
+  if (!paused) return;
+  $('paused').replaceChildren(
+    el(
+      'div',
+      { class: 'card paused' },
+      el('span', { class: 'label' }, 'Paused'),
+      el('span', { class: 'name' }, 'Agents can’t use your linked tabs'),
+      el('span', { class: 'hint' }, 'You closed Chrome’s debugging bar, so maiTerm let go of your tabs. Your links are kept. After Resume, the bar comes back the next time an agent works in a tab.'),
+      el('button', { class: 'primary', onclick: resume }, 'Resume'),
+    ),
+  );
+}
+
+/** Drop every link at once, with no Resume: a second click confirms. */
+function drawAll(count) {
+  $('all').hidden = !count;
+  if (!count) return;
+  let armed = false;
+  let timer;
+  const button = el('button', {
+    class: 'danger',
+    onclick: async () => {
+      if (!armed) {
+        armed = true;
+        button.textContent = 'Click again to unlink every tab';
+        timer = setTimeout(() => {
+          armed = false;
+          button.textContent = 'Disconnect all';
+        }, 4000);
+        return;
+      }
+      clearTimeout(timer);
+      dropPurposeBox();
+      const r = await ask({ type: 'disconnectAll' });
+      if (r?.error) return showError(r.error);
+      await render();
+    },
+  }, 'Disconnect all');
+  $('all').replaceChildren(button, el('p', { class: 'hint' }, 'Unlinks every tab, for every agent, and forgets links waiting since a restart.'));
+}
+
+async function resume() {
+  const r = await ask({ type: 'resume' });
+  if (r?.error) return showError(r.error);
+  await render();
 }
 
 async function linkBack(p) {

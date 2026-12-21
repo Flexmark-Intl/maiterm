@@ -40,7 +40,24 @@ const BLOCKED =
   "It is almost always a password manager's autofill popup (1Password, Bitwarden…), shown while a sign-in or secret field has focus. " +
   'Ask your human to dismiss it (Escape, or a click elsewhere on the page), then try again. A reload needs maiTerm in the page too, so it is no way round this.';
 
+/** The human closed Chrome's debugging bar: nothing attaches until they press Resume, since an
+ *  attach brings the bar straight back (background.js sets this, §1.4). */
+let paused = false;
+export function setPaused(v) {
+  paused = v;
+}
+export const PAUSED =
+  "Your human paused maiTerm in Chrome: they closed Chrome's debugging bar (often to share their screen). " +
+  'The link is kept, but nothing can be done in their tabs until they press Resume in the maiTerm extension. ' +
+  "Don't retry until they say they have resumed.";
+function pausedError(text = PAUSED) {
+  const e = new Error(text);
+  e.paused = true;
+  return e;
+}
+
 export async function ensureAttached(tabId) {
+  if (paused) throw pausedError();
   if (attached.has(tabId)) return;
   for (const start = Date.now(); ; ) {
     try {
@@ -61,6 +78,11 @@ export async function ensureAttached(tabId) {
   if (released.has(tabId)) {
     await chrome.debugger.detach({ tabId }).catch(() => {});
     throw new Error('That Chrome tab is no longer linked.');
+  }
+  // Paused while the attach was in flight: let go, so the bar the human closed goes away again.
+  if (paused) {
+    await chrome.debugger.detach({ tabId }).catch(() => {});
+    throw pausedError();
   }
   attached.add(tabId);
   // Whatever was in flight before this session will never report its end to it.
@@ -314,6 +336,7 @@ async function waitFor(tabId, args) {
     if (released.has(tabId)) {
       return { met: false, waited_ms: Date.now() - start, note: 'The tab was unlinked while waiting.' };
     }
+    if (paused) throw pausedError();
     const info = await tabInfo(tabId);
     const urlOk = url == null || info.url.includes(url);
     let textOk = text == null;
@@ -335,7 +358,7 @@ async function waitFor(tabId, args) {
         });
         textOk = result.value === true;
       } catch (e) {
-        if (released.has(tabId)) continue; // unlinked during the attach: the check above answers
+        if (released.has(tabId) || paused) continue; // unlinked or paused meanwhile: the checks above answer
         // The page navigated mid-wait (look again in the new one), or Chrome detached maiTerm.
         if (/not attached|detached/i.test(String(e?.message ?? e))) attached.delete(tabId);
         await sleep(e?.message === BLOCKED ? 400 : 100);
@@ -997,6 +1020,12 @@ export async function runAction(tabId, action, args = {}, onStart = () => {}) {
     // Pushed out mid-command (another extension's frame appeared). A read is safe to repeat; an
     // action may or may not have happened, so the agent is told to look before repeating it.
     attached.delete(tabId);
+    // The human closed the bar mid-command. Chrome sends the detach event before failing the
+    // commands it cut off, so `paused` is already set here.
+    if (paused) {
+      if (READS.has(action)) throw pausedError();
+      throw pausedError(`${PAUSED} Their pause came during that ${action}: it may or may not have happened, so take a snapshot once they resume, before repeating it.`);
+    }
     if (READS.has(action)) return perform(tabId, action, args, onStart);
     throw new Error(
       `Chrome detached maiTerm from the tab during that ${action} (another extension's frame, usually a password manager's popup, appeared). ` +
