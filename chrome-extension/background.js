@@ -203,6 +203,14 @@ function titleOf(title, url) {
         return s;
       }
     };
+    // The host may be shown in Unicode (an international domain) and the query only partly
+    // decoded: wherever the page's path is followed by its `?` or `#`, cut there.
+    if (u.search || u.hash) {
+      for (const path of [u.pathname, decode(u.pathname)]) {
+        const at = [`${path}?`, `${path}#`].map((s) => out.indexOf(s)).filter((i) => i >= 0);
+        if (at.length) out = out.slice(0, Math.min(...at) + path.length);
+      }
+    }
     for (const part of [u.search, u.hash, u.search.slice(1), u.hash.slice(1)].flatMap((p) => [p, decode(p)])) {
       if (part.length > 1) out = out.split(part).join('');
     }
