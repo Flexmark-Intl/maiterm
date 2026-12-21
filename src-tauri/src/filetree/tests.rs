@@ -560,12 +560,14 @@ fn a_deleted_root_says_root_gone() {
 }
 
 /// Close a test's last subscription to its hub and wait until nothing of the hub runs in the
-/// root, before the test deletes it. The git worker runs `git -C root`, and on Windows a folder
-/// that is some process's working directory can't be deleted (OS error 32): so the hub is
-/// reaped (its grace ended by the test, not slept through) and its worker waited out. `hub` is
-/// the test's last handle on it.
+/// root, before the test deletes it. The git worker runs `git -C root`, and so does a search's
+/// index build (`git ls-files`); on Windows a folder that is some process's working directory
+/// can't be deleted (OS error 32): so the hub is reaped (its grace ended by the test, not slept
+/// through) and its git worker and any index build waited out. `hub` is the test's last handle
+/// on it.
 fn close_and_settle(ft: &FileTreeState, sub: u64, hub: Arc<RootHub>) {
     let git = hub.git.clone();
+    let search = hub.search.clone();
     ft.hold_graces();
     ft.close(sub);
     ft.end_graces();
@@ -573,6 +575,7 @@ fn close_and_settle(ft: &FileTreeState, sub: u64, hub: Arc<RootHub>) {
     if let Some(g) = git {
         assert!(g.wait_exited(super::test_support::HANG), "the hub's git worker never stopped: something still holds the hub");
     }
+    assert!(search.wait_built(super::test_support::HANG), "the hub's index build never finished");
 }
 
 fn git_init(dir: &std::path::Path) {

@@ -265,6 +265,9 @@ pub struct SearchState {
     /// Index threads alive, for the test that a rebuild leaves none behind.
     #[cfg(test)]
     pub(crate) threads: std::sync::atomic::AtomicUsize,
+    /// Tests: told each time a build stops running (`wait_built`).
+    #[cfg(test)]
+    built: Condvar,
 }
 
 impl SearchState {
@@ -288,6 +291,8 @@ impl SearchState {
             retry_failed_ms: AtomicU64::new(RETRY_FAILED_AFTER.as_millis() as u64),
             #[cfg(test)]
             threads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            built: Condvar::new(),
         })
     }
 
@@ -372,6 +377,8 @@ impl SearchState {
                 inner.index = Some(ix);
                 inner.building = false;
                 inner.failed = None;
+                #[cfg(test)]
+                self.built.notify_all();
             }
             Err(why) => {
                 // Nothing published: a (dirty) index from before stays, still due a rebuild,
@@ -382,6 +389,8 @@ impl SearchState {
                 inner.pending.clear();
                 inner.building = false;
                 inner.failed = Some((why, Instant::now()));
+                #[cfg(test)]
+                self.built.notify_all();
             }
         }
         if let Some(h) = self.hub.upgrade() {
@@ -477,6 +486,22 @@ impl SearchState {
     pub fn stop(&self) {
         self.inner.lock().last_query = None;
         self.cv.notify_all();
+    }
+
+    /// Tests: block until no build is running, so no `git ls-files` has its working directory
+    /// in the root and no walk holds a folder of it open. On Windows such a folder can't be
+    /// deleted (OS error 32), and a test's cleanup deletes the root. A parked eviction thread
+    /// holds nothing in the root, so it isn't waited for. False only when `hang` passed first.
+    #[cfg(test)]
+    pub(crate) fn wait_built(&self, hang: Duration) -> bool {
+        let until = Instant::now() + hang;
+        let mut inner = self.inner.lock();
+        while inner.building {
+            if self.built.wait_until(&mut inner, until).timed_out() {
+                return !inner.building;
+            }
+        }
+        true
     }
 
     #[cfg(test)]
