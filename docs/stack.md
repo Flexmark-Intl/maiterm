@@ -199,8 +199,8 @@ settle and proceeds against the pid it recorded.
 
 **Spawn is mount-driven, and the headless primitive already exists.** `spawnTerminal` runs
 in `TerminalPane`'s `onMount`, and session restore does not spawn any other way — it adds
-each tab to the activated sets and awaits the pane's registration (`driveRestore`,
-`+page.svelte`). The same file has an `activate-tab` window event whose stated purpose is to
+each tab to the activated sets and awaits the pane's registration
+(`stores/restoreQueue.svelte.ts`). `+page.svelte` has an `activate-tab` window event whose stated purpose is to
 mount a tab "so its TerminalPane spawns a PTY … without switching what the desktop is
 showing". `startService` on a background workspace is that event followed by the PTY write
 once the pane registers. No navigation, no fallback.

@@ -20,6 +20,7 @@ import * as commands from '$lib/tauri/commands';
 import type { MissingRoot, Service, Tab } from '$lib/tauri/types';
 import { workspacesStore } from '$lib/stores/workspaces.svelte';
 import { terminalsStore } from '$lib/stores/terminals.svelte';
+import { restoreQueue } from '$lib/stores/restoreQueue.svelte';
 import { agentStateStore } from '$lib/stores/agentState.svelte';
 import { setFallback, clearFallback, wantedFolder } from '$lib/stores/relocateFallback';
 import { isServiceTab, isStripHidden } from '$lib/workspace/hiddenTabs';
@@ -107,9 +108,22 @@ function session(id: string) {
   return s;
 }
 
+async function queuedUnder(roots: string[], fold: boolean): Promise<string[]> {
+  const h = await getHome();
+  return workspacesStore.workspaces
+    .flatMap((ws) => ws.panes.flatMap((p) => p.tabs))
+    .filter((t) => !isServiceTab(t) && restoreQueue.isQueued(t.id)
+      && [t.auto_resume_cwd, t.restore_cwd, t.last_cwd].some((cwd) => !!cwd && roots.some((r) => isUnder(cwd, r, h, fold))))
+    .map((t) => t.id);
+}
+
 export async function suspendUnder(roots: string[], sessionId: string, fold: boolean, agentRoots: string[] = []): Promise<{ suspended: string[] } | { error: string }> {
   const s = session(sessionId);
   if (!s.aborted) {
+    // A tab still waiting its turn in a restore would start in the folder mid-move. Held with the
+    // suspended ones, it comes back with them; the one starting right now is waited for.
+    s.suspended.push(...restoreQueue.drop(await queuedUnder([...roots, ...agentRoots], fold)));
+    await restoreQueue.startingSettled();
     for (const t of await liveTabsUnder(roots, fold, agentRoots)) {
       if (s.aborted) break;
       await workspacesStore.suspendTab(t.workspaceId, t.paneId, t.tab.id);
@@ -141,24 +155,18 @@ export function abortSession(sessionId: string): { woken: number } {
 function wakeTabs(ids: string[]) {
   const wake = new Set(ids);
   if (wake.size === 0) return;
-  const items: { workspaceId: string; paneId: string; tabId: string; label: string; preserveOrder: boolean }[] = [];
+  const items: Tab[] = [];
   for (const ws of workspacesStore.workspaces) {
     for (const pane of ws.panes) {
       for (const tab of pane.tabs) {
         if (!wake.has(tab.id)) continue;
-        const item = {
-          workspaceId: ws.id,
-          paneId: pane.id,
-          tabId: tab.id,
-          label: `${ws.name} › ${tab.name || 'Terminal'}`,
-          preserveOrder: !isStripHidden(tab),
-        };
-        if (tab.id === pane.active_tab_id) items.unshift(item);
-        else items.push(item);
+        if (tab.id === pane.active_tab_id) items.unshift(tab);
+        else items.push(tab);
       }
     }
   }
-  if (items.length > 0) window.dispatchEvent(new CustomEvent('workspace-resume-tabs', { detail: items }));
+  const hidden = new Set(items.filter(isStripHidden).map((t) => t.id));
+  restoreQueue.enqueue(items.map((t) => t.id), 'wake', (id) => !hidden.has(id));
 }
 
 interface Patch {

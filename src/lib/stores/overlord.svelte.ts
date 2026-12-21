@@ -21,6 +21,7 @@ import { workspacesStore, tabDisplayName, navigateToTab } from '$lib/stores/work
 import { isStripHidden } from '$lib/workspace/hiddenTabs';
 import { resumePane } from '$lib/stores/resumeGate.svelte';
 import { terminalsStore } from '$lib/stores/terminals.svelte';
+import { restoreQueue } from '$lib/stores/restoreQueue.svelte';
 import { claudeStateStore, resumeCommandFor } from '$lib/stores/agentState.svelte';
 import { preferencesStore } from '$lib/stores/preferences.svelte';
 import { bracketedPasteSubmit, deliverPrompt } from '$lib/utils/agentPrompt';
@@ -633,7 +634,7 @@ function createOverlordStore() {
   const visible = $derived.by(() => {
     void terminalsStore.instanceVersion;
     return overlordVisibility(workspacesStore.workspaces, (id) =>
-      !!terminalsStore.get(id) || terminalsStore.isSpawning(id));
+      !!terminalsStore.get(id) || terminalsStore.isSpawning(id) || restoreQueue.isQueued(id));
   });
   const visibleProposals = $derived(proposals.flatMap((p) => {
     const ws = visible.owner(p.tabId);
@@ -2024,7 +2025,7 @@ function createOverlordStore() {
       `  - Never answer a consequential prompt, and never relay one to your human either: a tab sitting at a prompt is already in front of them — on their board, in the Loom and in maiLink on their phone or tablet — and only an answer given where the tab is waiting does anything. A copy of the question from you is a second prompt for one decision, and yours cannot act on the reply. The same goes for blocked, step_timeout and directive_unacked escalations: act on them when driving, recovering or releasing the tab fixes it; when only your human can, leave it on their board.\n` +
       escalationDoctrine() +
       `  - Your human can also hand you a board task directly ("Send" on a card): it arrives as a task_handoff escalation naming the task and the tab that owns it. Carry it — drive that tab, drive a better one, or do it yourself — and keep its status current with updateTasks so the board follows along. A task_dropped escalation is the reverse: the human deleted a task and the tab carrying it could not be told, so tell it yourself when it is reachable.\n` +
-      `  - Use listWorkspaces to see the tabs; every injection you make is recorded verbatim in the ledger. Each agent tab reports THREE independent facts: \`pty\` ('live' | 'suspended' | 'none' — the terminal underneath), \`state\` (what the agent is doing, meaningful only over a live pty), and \`loaded\` (whether anything can reach it at all). Read all three. An 'idle' agent with loaded:false is healthy and undrivable; a suspended tab is not a dead one.\n` +
+      `  - Use listWorkspaces to see the tabs; every injection you make is recorded verbatim in the ledger. Each agent tab reports THREE independent facts: \`pty\` ('live' | 'starting' | 'suspended' | 'none' — the terminal underneath; 'starting' comes up by itself, leave it), \`state\` (what the agent is doing, meaningful only over a live pty), and \`loaded\` (whether anything can reach it at all). Read all three. An 'idle' agent with loaded:false is healthy and undrivable; a suspended tab is not a dead one.\n` +
       `  - Every state has one action, and you have all of them: 'idle'/'active' → driveTab · 'permission' → getTabPrompt + answerTabPrompt · 'stopped' → recoverTab (relaunches its agent, resuming its own session) · 'unbound' → wait: an agent registers itself when it starts, and if one stays unbound recoverTab relaunches it when the tab is really at a shell (an ssh tab whose remote agent exited reads 'unbound') and says why not otherwise · pty 'suspended' → resumeTab · a tab in a suspended WORKSPACE → resumeWorkspace · a tab in that workspace's archivedTabs[] → restoreArchivedTab. Nothing in this window has to stay stuck.\n` +
       `  - Four things that get confused, and are reported separately: a SUSPENDED TAB (pty:'suspended') sits in the pane tree of an ACTIVE workspace with its terminal killed — suspending every tab but the active one is routine, so most of these are perfectly ordinary; a SUSPENDED WORKSPACE parks all of its tabs at once; ARCHIVED tabs are lifted out of the pane tree entirely; loaded:false only means the pane is not mounted right now, and can be true of a tab whose agent is alive and working. Never describe one as another — say which one you mean.\n` +
       `  - A tab or workspace marked \`overlordExempt: true\` in listWorkspaces is off limits: the human exempted it. The engine runs nothing on it, it has no card, and every tool refuses it with reason 'exempt'. Do not drive, recover, answer, archive, close or resume it, and do not raise it to the human — being left alone is what they asked for.\n` +
@@ -4340,7 +4341,7 @@ function createOverlordStore() {
      * it as `unknown`/not-loaded — which is all it could look like without this — is exactly
      * how it became indistinguishable from a tab in a workspace nobody has opened.
      */
-    tabPtyState(tabId: string): 'live' | 'suspended' | 'none' {
+    tabPtyState(tabId: string): 'live' | 'starting' | 'suspended' | 'none' {
       // `pty_id` is NOT "has a live PTY" — in the frontend mirror it means "has had one".
       // `suspendWorkspace` clears it in Rust and only writes `suspended = true` back to the
       // mirror, and a cancelled session restore leaves it set on purpose. Reading it as live
@@ -4350,6 +4351,7 @@ function createOverlordStore() {
       // instance ⇒ suspended), and a live terminal instance is what "live" has to mean here
       // anyway, since that instance is the thing anything types into.
       if (terminalsStore.get(tabId) || terminalsStore.isSpawning(tabId)) return 'live';
+      if (restoreQueue.isQueued(tabId)) return 'starting';
       const tab = workspacesStore._locateTab(tabId)?.tab;
       return tab?.pty_id || tab?.suspended_at ? 'suspended' : 'none';
     },
@@ -4380,6 +4382,9 @@ function createOverlordStore() {
       }
       if (terminalsStore.get(tabId) || terminalsStore.isSpawning(tabId)) {
         return { ok: false, reason: 'already_live', detail: 'That tab already has a live terminal — nothing to resume.' };
+      }
+      if (restoreQueue.isQueued(tabId)) {
+        return { ok: false, reason: 'starting', detail: 'That tab is waiting its turn in the restore and starts by itself. Nothing to do.' };
       }
       try {
         await navigateToTab(tabId);

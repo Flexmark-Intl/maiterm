@@ -4,6 +4,7 @@
   import { workspacesStore } from '$lib/stores/workspaces.svelte';
   import { activityStore } from '$lib/stores/activity.svelte';
   import { terminalsStore } from '$lib/stores/terminals.svelte';
+  import { restoreQueue } from '$lib/stores/restoreQueue.svelte';
   import type { OscState } from '$lib/stores/terminals.svelte';
   import { modLabel, isModKey } from '$lib/utils/platform';
   import { preferencesStore } from '$lib/stores/preferences.svelte';
@@ -187,7 +188,8 @@
     const suspended: Tab[] = [];
     for (const tab of rest) {
       const isTerminal = tab.tab_type === 'terminal' || !tab.tab_type;
-      if (isTerminal && !terminalsStore.get(tab.id) && !terminalsStore.isSpawning(tab.id)) {
+      // A tab waiting its turn in a restore already sits where it will be once it is up.
+      if (isTerminal && !terminalsStore.get(tab.id) && !terminalsStore.isSpawning(tab.id) && !restoreQueue.isQueued(tab.id)) {
         suspended.push(tab);
       } else {
         active.push(tab);
@@ -229,7 +231,7 @@
     const activeTab = pane.tabs.find(t => t.id === activeTabId);
     if (!activeTab) return;
     const isTerminal = activeTab.tab_type === 'terminal' || !activeTab.tab_type;
-    if (isTerminal && !terminalsStore.get(activeTabId)) {
+    if (isTerminal && !terminalsStore.get(activeTabId) && !restoreQueue.isQueued(activeTabId)) {
       // Current tab is suspended — switch to first active (non-suspended) tab if one exists
       const firstActive = groupedTabs.tabs.find(t => {
         const isTerm = t.tab_type === 'terminal' || !t.tab_type;
@@ -554,7 +556,8 @@
     const tab = pane.tabs.find(t => t.id === tabId);
     const isTerm = !!tab && (tab.tab_type === 'terminal' || !tab.tab_type);
     const isLive = !!(terminalsStore.get(tabId) || terminalsStore.isSpawning(tabId));
-    if (isTerm && !isLive && preferencesStore.groupActiveTabs) {
+    // One waiting its turn in a restore was never suspended, so opening it moves nothing.
+    if (isTerm && !isLive && !restoreQueue.isQueued(tabId) && preferencesStore.groupActiveTabs) {
       pendingPromoteScrollId = tabId;
       promotionState.userResumedIds.add(tabId); // a deliberate unsuspend must promote even on its first live
       // Remember where the user came from so the resumed tab lands right next
@@ -1305,6 +1308,7 @@
     {@const isEditor = tab.tab_type === 'editor'}
     {@const isDiff = tab.tab_type === 'diff'}
     {@const isSuspendedTab = activeGroupCount > 0 && index >= activeGroupCount}
+    {@const isQueued = restoreQueue.isQueued(tab.id)}
     {@const shellState = !isEditor && tab.id !== pane.active_tab_id ? activityStore.getShellState(tab.id) : undefined}
     {@const hasActivity = !isEditor && tab.id !== pane.active_tab_id && activityStore.hasActivity(tab.id)}
     {@const tabState = !isEditor && tab.id !== pane.active_tab_id ? activityStore.getTabState(tab.id) : undefined}
@@ -1315,6 +1319,7 @@
     <div
       class="tab"
       class:tab-suspended={isSuspendedTab}
+      class:tab-queued={isQueued}
       class:active={tab.id === pane.active_tab_id}
       class:unclamped={editingId === tab.id || tab.custom_name || oscTitles.has(tab.id)}
       class:activity={!shellState && !tabState && !claudeState && !programStatus && hasActivity}
@@ -1383,6 +1388,8 @@
           {:else}
             <Tooltip text={isEditorDirty(tab.id) ? 'Unsaved changes' : 'Editor'}><span class="editor-icon" class:editor-dirty={isEditorDirty(tab.id)}><Icon name="file" size={12} /></span></Tooltip>
           {/if}
+        {:else if isQueued}
+          <Tooltip text="Waiting to start. Click to start it now"><span class="indicator queued-indicator"><Icon name="clock" size={11} /></span></Tooltip>
         {:else if sshDropped}
           <Tooltip text={`SSH disconnected${sshDisconnectStore.getInfo(tab.id)?.host ? ' from ' + sshDisconnectStore.getInfo(tab.id)?.host : ''} — click to reconnect`}><button class="indicator ssh-disconnected" onclick={(e) => handleReconnect(tab.id, e)} aria-label="Reconnect SSH"><Icon name="restore" size={11} /></button></Tooltip>
         {:else if tabState === 'alert'}
@@ -1659,6 +1666,14 @@
     background: var(--bg-light);
     margin: 0 4px;
     opacity: 0.6;
+  }
+
+  .tab.tab-queued:not(.active) {
+    opacity: 0.7;
+  }
+
+  .queued-indicator {
+    color: var(--fg-dim);
   }
 
   .tab.tab-suspended {

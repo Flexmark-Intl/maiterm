@@ -122,7 +122,7 @@ describe('collectTabsToPromote', () => {
     })).toEqual([{ id: 'p2', anchor: null }]);
   });
 
-  it('preserves order if the user clicks a queued Move project tab before driveRestore reaches it', () => {
+  it('preserves order if the user clicks a queued Move project tab before the restore queue reaches it', () => {
     const tabs = [makeTab('p1'), makeTab('o1')];
     const state = makeState();
     const restored = new Set<string>();

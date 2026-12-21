@@ -871,8 +871,16 @@ pub fn set_active_workspace(window: tauri::Window, state: State<'_, Arc<AppState
     Ok(())
 }
 
+/// `owed_tab_ids`: tabs still waiting their turn in the window's restore queue. One that was being
+/// woken already lost its pty_id at the last suspend, so only the window knows it is owed back.
 #[tauri::command]
-pub fn suspend_workspace(window: tauri::Window, state: State<'_, Arc<AppState>>, workspace_id: String) -> Result<(), String> {
+pub fn suspend_workspace(
+    window: tauri::Window,
+    state: State<'_, Arc<AppState>>,
+    workspace_id: String,
+    owed_tab_ids: Option<Vec<String>>,
+) -> Result<(), String> {
+    let owed = owed_tab_ids.unwrap_or_default();
     let label = window.label().to_string();
     let mut app_data = state.app_data.write();
     let win = app_data.window_mut(&label).ok_or("Window not found")?;
@@ -889,6 +897,8 @@ pub fn suspend_workspace(window: tauri::Window, state: State<'_, Arc<AppState>>,
             if matches!(tab.tab_type, TabType::Terminal) && tab.pty_id.is_some() {
                 tab.pty_id = None;
                 tab.suspended_at = Some(iso_now());
+                tab.wake_on_resume = true;
+            } else if matches!(tab.tab_type, TabType::Terminal) && owed.contains(&tab.id) {
                 tab.wake_on_resume = true;
             }
         }
@@ -921,12 +931,12 @@ pub fn resume_workspace(
     ws.suspended = false;
     crate::hive::queue::unpark_workspace(&workspace_id);
     // Hand back the tabs that were live when this workspace was suspended so the
-    // frontend can respawn them (consumed — the flags clear here).
+    // frontend can respawn them. The flag stays until the tab has a PTY (`set_tab_pty_id`): they
+    // come back one at a time, and quitting before a tab's turn must not lose it.
     let mut wake_tab_ids = Vec::new();
     for pane in ws.panes.iter_mut() {
         for tab in pane.tabs.iter_mut() {
             if tab.wake_on_resume {
-                tab.wake_on_resume = false;
                 wake_tab_ids.push(tab.id.clone());
             }
         }

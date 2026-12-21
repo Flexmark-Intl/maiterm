@@ -44,6 +44,7 @@
   import { toastStore } from '$lib/stores/toasts.svelte';
   import { navHistoryStore } from '$lib/stores/navHistory.svelte';
   import { pendingResumePanes } from '$lib/stores/resumeGate.svelte';
+  import { restoreQueue } from '$lib/stores/restoreQueue.svelte';
   import { isModKey, isMac, modSymbol } from '$lib/utils/platform';
   import { open as dialogOpen, save as dialogSave } from '@tauri-apps/plugin-dialog';
   import { openFileFromTerminal } from '$lib/utils/openFile';
@@ -1012,7 +1013,7 @@
 
     function isSuspendedTerminal(tab: Tab): boolean {
       const isTerminal = tab.tab_type === 'terminal' || !tab.tab_type;
-      return isTerminal && !terminalsStore.get(tab.id) && !terminalsStore.isSpawning(tab.id);
+      return isTerminal && !terminalsStore.get(tab.id) && !terminalsStore.isSpawning(tab.id) && !restoreQueue.isQueued(tab.id);
     }
 
     /** What the keyboard can reach: the tabs in the strip, in strip order. Stack service

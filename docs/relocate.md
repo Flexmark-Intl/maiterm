@@ -38,8 +38,8 @@ window's half), `src/lib/components/MoveProjectModal.svelte`.
    returned: the rebased state is live in memory, and returning would leave every tab down.
 5. **Patch + wake.** Each window (verb `relocate.apply`) takes the rebased path fields into its
    mirror — the frontend writes some of these back, and a stale copy would restore the old path
-   — and wakes the tabs it suspended through the serial restore driver
-   (`workspace-resume-tabs`, marked `preserveOrder` so active-group promotion leaves every tab in
+   — and wakes the tabs it suspended through the background restore queue
+   (`stores/restoreQueue.svelte.ts`, marked `preserveOrder` so active-group promotion leaves every tab in
    its original strip slot). Each spawns in the new folder and runs its auto-resume command.
    A window that doesn't confirm this step is named in the result: its saved state is right,
    but it should be reloaded.

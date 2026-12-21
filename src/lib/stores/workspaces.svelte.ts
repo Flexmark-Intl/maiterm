@@ -10,6 +10,7 @@ import { activityStore } from '$lib/stores/activity.svelte';
 import { getCompiledPatterns } from '$lib/utils/promptPattern';
 import { error as logError, info as logInfo, warn as logWarn } from '@tauri-apps/plugin-log';
 import { pendingResumePanes } from '$lib/stores/resumeGate.svelte';
+import { restoreQueue } from '$lib/stores/restoreQueue.svelte';
 // Static, not dynamic: archive/restore must patch the task mirror in the same synchronous
 // step the command returns in. tasks.svelte does not import this module, so no cycle.
 import { tasksStore } from '$lib/stores/tasks.svelte';
@@ -732,6 +733,16 @@ function createWorkspacesStore() {
       // Mark as suspending so pty-close handlers don't delete tabs
       suspendingWorkspaceIds.add(workspaceId);
 
+      // Tabs still waiting their turn in a restore: they don't start now, and are owed back at the
+      // next resume.
+      const wsTabIds = ws.panes.flatMap(p => p.tabs.map(t => t.id));
+      const owedTabIds = restoreQueue.drop(wsTabIds);
+      // One whose shell is starting right now: wait for it, or it would come up in the suspended
+      // workspace with nothing left to kill it.
+      const starting = restoreQueue.startingTabId;
+      if (starting) owedTabIds.push(starting); // counts only if it is one of this workspace's
+      await restoreQueue.startingSettled(wsTabIds);
+
       // A Hive's runs are released before step 2 kills their job tabs: each worker hears one
       // release notice on resume, not "its tab went away" per job, and nothing starts meanwhile.
       if (ws.hive) {
@@ -787,7 +798,7 @@ function createWorkspacesStore() {
       }
 
       // 3. Set suspended flag (persisted to backend)
-      await commands.suspendWorkspace(workspaceId);
+      await commands.suspendWorkspace(workspaceId, owedTabIds);
       suspendingWorkspaceIds.delete(workspaceId);
       const wsToSuspend = workspaces.find(w => w.id === workspaceId);
       if (wsToSuspend) wsToSuspend.suspended = true;
@@ -821,35 +832,26 @@ function createWorkspacesStore() {
       if (!ws || !ws.suspended) return;
 
       // Clear suspended flag; Rust hands back the tabs that were live when the
-      // workspace was suspended (consuming their wake_on_resume flags).
+      // workspace was suspended (each keeps its wake_on_resume flag until its shell is up).
       const wakeTabIds = await commands.resumeWorkspace(workspaceId).catch(() => [] as string[]);
       ws.suspended = false;
 
       // Build the wake list — the previously-live tabs, each pane's active tab
       // first so the view the user lands on comes back fastest.
       const wakeSet = new Set(wakeTabIds);
-      const items: { workspaceId: string; paneId: string; tabId: string; label: string; preserveOrder: boolean }[] = [];
+      const items: Tab[] = [];
       for (const pane of ws.panes) {
         for (const tab of pane.tabs) {
-          tab.wake_on_resume = false; // keep local mirror in sync with backend
           if (!wakeSet.has(tab.id)) continue;
-          const item = {
-            workspaceId: ws.id,
-            paneId: pane.id,
-            tabId: tab.id,
-            label: `${ws.name} › ${tab.name || 'Terminal'}`,
-            preserveOrder: !isStripHidden(tab),
-          };
-          if (tab.id === pane.active_tab_id) items.unshift(item);
-          else items.push(item);
+          if (tab.id === pane.active_tab_id) items.unshift(tab);
+          else items.push(tab);
         }
       }
 
-      // Hand the wake list to the serial restore driver in +page *before* the
-      // switch so its restore gate raises ahead of the activation effects.
-      if (items.length > 0) {
-        window.dispatchEvent(new CustomEvent('workspace-resume-tabs', { detail: items }));
-      }
+      // Queued *before* the switch, so the activation effects see these tabs as waiting their
+      // turn rather than suspended.
+      const hidden = new Set(items.filter(isStripHidden).map(t => t.id));
+      restoreQueue.enqueue(items.map(t => t.id), 'wake', id => !hidden.has(id));
 
       // Switch to this workspace — lazy init handles PTY spawning
       await this.setActiveWorkspace(workspaceId);
@@ -871,6 +873,13 @@ function createWorkspacesStore() {
       const activeTabId = ws.panes.find(p => p.id === ws.active_pane_id)?.active_tab_id;
       const tornDown: string[] = [];
 
+      // The tabs still waiting their turn in a restore stay down, and the one whose shell is
+      // starting right now is waited for, so it is suspended with the rest.
+      const waiting = new Set(restoreQueue.drop(
+        ws.panes.flatMap(p => p.tabs).filter(t => t.id !== activeTabId && !isStripHidden(t)).map(t => t.id),
+      ));
+      await restoreQueue.startingSettled();
+
       for (const pane of ws.panes) {
         for (const tab of pane.tabs) {
           if (tab.tab_type !== 'terminal') continue;
@@ -881,7 +890,11 @@ function createWorkspacesStore() {
           if (isStripHidden(tab)) continue;
 
           const instance = terminalsStore.get(tab.id);
-          if (!instance) continue;
+          if (!instance) {
+            // Was waiting its turn in a restore: nothing to save or kill.
+            if (waiting.has(tab.id)) tornDown.push(tab.id);
+            continue;
+          }
 
           // Save scrollback directly in Rust (no WebView round-trip)
           try {
@@ -1260,7 +1273,7 @@ function createWorkspacesStore() {
         const idx = workspaces.findIndex(w => w.id === workspaceId);
         if (idx >= 0) workspaces[idx] = freshWsPane;
       }
-      // Clear after the pane is removed from `workspaces` so an in-flight driveRestore
+      // Clear after the pane is removed from `workspaces` so a restore-queue
       // step cannot re-mark a doomed tab during the getWindowData() round-trip.
       for (const t of doomed) terminalsStore.clearPreserveOrderOnWake(t.id);
     },
@@ -1502,7 +1515,7 @@ function createWorkspacesStore() {
           if (newActiveId && newActiveId !== paneForDelete.active_tab_id) {
             const nextTab = paneForDelete.tabs.find(t => t.id === newActiveId);
             const isNextTerminal = nextTab && (nextTab.tab_type === 'terminal' || !nextTab.tab_type);
-            if (isNextTerminal && !terminalsStore.get(newActiveId)) {
+            if (isNextTerminal && !terminalsStore.get(newActiveId) && !restoreQueue.isQueued(newActiveId)) {
               pendingResumePanes.add(paneForDelete.id);
             }
           }
@@ -1551,6 +1564,8 @@ function createWorkspacesStore() {
       const tab = pane?.tabs.find(t => t.id === tabId);
       if (!tab) return;
 
+      // Opened before its turn in a restore, it still has an entry there that would start it again.
+      restoreQueue.drop([tabId]);
       const instance = terminalsStore.get(tabId);
       if (!instance) return; // Already suspended
 
@@ -2383,6 +2398,8 @@ function createWorkspacesStore() {
      * Move a tab to another workspace (delete source, create in target).
      */
     async moveTabToWorkspace(sourceWsId: string, sourcePaneId: string, sourceTabId: string, targetWsId: string) {
+      // A shell that is just starting can only be carried across once it is up.
+      await restoreQueue.startingSettled([sourceTabId]);
       const sourceWs = workspaces.find(w => w.id === sourceWsId);
       const sourcePane = sourceWs?.panes.find(p => p.id === sourcePaneId);
       const sourceTab = sourcePane?.tabs.find(t => t.id === sourceTabId);
@@ -2575,6 +2592,7 @@ function createWorkspacesStore() {
      */
     async moveTabToPane(workspaceId: string, sourcePaneId: string, tabId: string, targetPaneId: string, insertBeforeTabId?: string | null) {
       if (sourcePaneId === targetPaneId) return;
+      await restoreQueue.startingSettled([tabId]); // as in moveTabToWorkspace
       const ws = workspaces.find(w => w.id === workspaceId);
       const sourcePane = ws?.panes.find(p => p.id === sourcePaneId);
       if (!ws || !sourcePane) return;
@@ -2618,6 +2636,7 @@ function createWorkspacesStore() {
      * on the left/top side.
      */
     async moveTabToSplit(workspaceId: string, sourcePaneId: string, tabId: string, targetPaneId: string, direction: SplitDirection, before = false) {
+      await restoreQueue.startingSettled([tabId]); // as in moveTabToWorkspace
       const ws = workspaces.find(w => w.id === workspaceId);
       const sourcePane = ws?.panes.find(p => p.id === sourcePaneId);
       if (!ws || !sourcePane) return;
@@ -3043,7 +3062,7 @@ function createWorkspacesStore() {
       // A live tab must come back live. In a workspace nobody is looking at, nothing mounts the
       // replacement until it is viewed, so its shell and auto-resume wait for that: an agent
       // reloaded there (an account switch, an agent's reloadTab) sat dead until someone looked.
-      const wasLive = !!terminalsStore.get(tabId);
+      const wasLive = !!terminalsStore.get(tabId) || restoreQueue.isQueued(tabId);
 
       // Deep duplicate: clones scrollback, CWD, SSH, notes, history, auto-resume, variables
       const dupId = await this.duplicateTab(workspaceId, paneId, tabId, { reload: true });

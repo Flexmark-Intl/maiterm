@@ -1891,7 +1891,8 @@ window full of these is normal, not a fleet full of dead sessions.
 Three independent facts per tab, because they answer different questions and any
 one enum covering them would have to lie about the others:
 
-- `pty` — `live | suspended | none`. The terminal underneath.
+- `pty` — `live | starting | suspended | none`. The terminal underneath (`starting`: waiting its
+  turn in the background restore, comes up by itself).
 - `state` — `active | idle | permission | unbound | stopped | unknown`, from the
   same `tabAgentState` the deck uses. Only meaningful over a live PTY.
 - `loaded` — whether a TerminalPane is mounted, i.e. whether anything can reach

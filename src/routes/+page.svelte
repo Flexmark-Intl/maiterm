@@ -18,13 +18,13 @@
   import DiffPane from '$lib/components/editor/DiffPane.svelte';
   import OverlordBoard from '$lib/components/overlord/OverlordBoard.svelte';
   import ChangelogModal from '$lib/components/ChangelogModal.svelte';
-  import SessionRestoreModal from '$lib/components/SessionRestoreModal.svelte';
   import RestoreKeychainMove from '$lib/components/RestoreKeychainMove.svelte';
   import { restoreDecision, waitForRestoreMoves, restoreSshCommand } from '$lib/utils/restoreAccount';
   import { clearMoveNotice } from '$lib/utils/remoteAccountToken';
   import { listen } from '@tauri-apps/api/event';
   import { navHistoryStore } from '$lib/stores/navHistory.svelte';
   import { pendingResumePanes, resumePane } from '$lib/stores/resumeGate.svelte';
+  import { restoreQueue } from '$lib/stores/restoreQueue.svelte';
   import Resizer from '$lib/components/Resizer.svelte';
   import Tooltip from '$lib/components/Tooltip.svelte';
   import IconButton from '$lib/components/ui/IconButton.svelte';
@@ -55,22 +55,6 @@
   let lastActiveWorkspaceId: string | null = null;
   // Skip resume gate on the very first workspace activation (app startup/restore).
   let initialActivationDone = false;
-
-  // Sequential session-restore progress (drives SessionRestoreModal). On launch we
-  // bring every tab that was live at last shutdown back one at a time — mounting
-  // them all in a single reaction pinwheels the main thread (each xterm mount is a
-  // layout + reflow). Restoring serially keeps the window responsive and lets the
-  // user cancel.
-  let restoreActive = $state(false);
-  let restoreTotal = $state(0);
-  let restoreDone = $state(0);
-  let restoreCurrentLabel = $state('');
-  let restoreCancelling = $state(false);
-  // Non-reactive guard read inside the async loop (no need to trigger effects).
-  let restoreCancelled = false;
-  // Only surface the modal for a meaningful restore — a 1-2 tab restore happens
-  // silently (still serial) so normal launches don't flash a dialog.
-  const RESTORE_MODAL_THRESHOLD = 3;
 
   $effect.pre(() => {
     const id = workspacesStore.activeWorkspaceId;
@@ -121,7 +105,9 @@
         // A PTY still alive in Rust with no pane here yet (a tab that just arrived from another
         // window) is not suspended: resuming it would spawn a second shell beside the live one.
         const isSuspended = isTerminal && !!tab?.pty_id && !terminalsStore.get(tabId) && !activatedTabIds.has(tabId)
-          && !terminalsStore.canReattach(tab.pty_id);
+          && !terminalsStore.canReattach(tab.pty_id)
+          // Waiting its turn in the restore: opening it just brings it forward.
+          && !restoreQueue.isQueued(tabId);
 
         if (initialActivationDone && workspaceSwitched && isSuspended && !fullRestore) {
           // Workspace switch landed on a suspended tab — show resume prompt
@@ -195,14 +181,9 @@
     return () => clearInterval(interval);
   });
 
-  interface RestoreItem {
+  interface RestoreCandidate {
     ssh?: string | null;
-    workspaceId: string;
-    paneId: string;
     tabId: string;
-    label: string;
-    /** Programmatic wake of tabs whose strip order must stay put (Move project, workspace resume). */
-    preserveOrder?: boolean;
   }
 
   // The ordered list of terminal tabs to bring back live. After the one-time boot
@@ -213,7 +194,7 @@
   // active tab (the activation effect mounts it regardless). Active workspace
   // first so the view the user is looking at comes back fastest; suspended
   // workspaces stay dormant.
-  function buildRestoreList(inspectSsh = false): RestoreItem[] {
+  function buildRestoreList(inspectSsh = false): RestoreCandidate[] {
     const respawnLive = preferencesStore.restoreSession;
     const wss = workspacesStore.workspaces;
     const activeWsId = workspacesStore.activeWorkspaceId;
@@ -222,7 +203,7 @@
       ? [activeWs, ...wss.filter(w => w.id !== activeWsId)]
       : [...wss];
 
-    const list: RestoreItem[] = [];
+    const list: RestoreCandidate[] = [];
     for (const ws of orderedWs) {
       if (ws.suspended) continue;
       for (const pane of ws.panes) {
@@ -241,13 +222,12 @@
           // the only marker.
           const pendingWake = workspacesStore.pendingWakeTabIds.has(tab.id);
           const isActiveVisible = ws.id === activeWsId && tab.id === pane.active_tab_id;
-          if (!needsReattach && !wasLive && !pendingWake && !isActiveVisible) continue;
+          // The last run quit before this tab's turn to wake came.
+          const stillOwed = respawnLive && !!tab.wake_on_resume;
+          if (!needsReattach && !wasLive && !pendingWake && !stillOwed && !isActiveVisible) continue;
           list.push({
             ssh: inspectSsh && !terminalsStore.canReattach(tab.pty_id) ? restoreSshCommand(tab) : null,
-            workspaceId: ws.id,
-            paneId: pane.id,
             tabId: tab.id,
-            label: `${ws.name} › ${tab.name || 'Terminal'}`,
           });
         }
       }
@@ -255,104 +235,31 @@
     return list;
   }
 
-  // Resolve once the tab's TerminalPane has registered (PTY spawned/reattached),
-  // or after a timeout so one wedged tab can't stall the queue. Event-driven, not
-  // polled — see terminalsStore.waitForRegister for why (occluded-window timer
-  // throttling). The trailing breather lets that mount's layout/reflow finish
-  // before the next one starts.
-  async function waitForTabSettled(tabId: string, timeoutMs = 5000): Promise<void> {
-    await terminalsStore.waitForRegister(tabId, timeoutMs);
-    await new Promise((resolve) => setTimeout(resolve, 120));
-  }
-
-  // Drive a restore list serially, updating the progress modal as it goes.
-  // Auto-resume commands fire inside each TerminalPane mount (we don't await
-  // them — the queue only waits for the PTY to come up), so agents relaunch in
-  // the background while the next tab restores. Shared by the launch session
-  // restore and workspace resume (wake the tabs that were live at suspend).
-  async function driveRestore(list: RestoreItem[]) {
-    if (list.length === 0) return;
-
-    restoreCancelled = false;
-    restoreCancelling = false;
-    restoreDone = 0;
-    restoreTotal = list.length;
-    restoreCurrentLabel = list[0].label;
-    restoreActive = list.length >= RESTORE_MODAL_THRESHOLD;
-
-    let nextIndex = 0;
-    try {
-      for (; nextIndex < list.length; nextIndex++) {
-        if (restoreCancelled) break;
-        const item = list[nextIndex];
-        restoreCurrentLabel = item.label;
-        try {
-          const ws = workspacesStore.workspaces.find(w => w.id === item.workspaceId);
-          const canWake = !!ws && !ws.suspended
-            && ws.panes.some(p => p.id === item.paneId && p.tabs.some(t => t.id === item.tabId));
-          if (!canWake) {
-            if (item.preserveOrder) terminalsStore.clearPreserveOrderOnWake(item.tabId);
-            restoreDone += 1;
-            continue;
-          }
-          if (item.preserveOrder && !terminalsStore.get(item.tabId) && !terminalsStore.isSpawning(item.tabId)) {
-            terminalsStore.markPreserveOrderOnWake(item.tabId);
-          }
-          // A woken tab shouldn't sit behind its pane's resume-on-click gate.
-          pendingResumePanes.delete(item.paneId);
-          activatedWorkspaceIds.add(item.workspaceId);
-          activatedTabIds.add(item.tabId);
-          await waitForTabSettled(item.tabId);
-        } catch {
-          // Never let one bad tab abort the whole restore.
-        }
-        restoreDone += 1;
-      }
-    } finally {
-      // If cancelled mid-drain, un-started tabs remain suspended — drop their
-      // preserve-order markers unless something else already started waking them.
-      for (let i = nextIndex; i < list.length; i++) {
-        const item = list[i];
-        if (
-          item.preserveOrder &&
-          !terminalsStore.get(item.tabId) &&
-          !terminalsStore.isSpawning(item.tabId) &&
-          !activatedTabIds.has(item.tabId)
-        ) {
-          terminalsStore.clearPreserveOrderOnWake(item.tabId);
-        }
-      }
-      restoreActive = false;
-      restoreCancelling = false;
-      restoreCurrentLabel = '';
+  // Mount a tab the restore queue has reached (stores/restoreQueue.svelte.ts). Located by id at
+  // that moment: it may have been moved, closed or suspended while it waited.
+  function mountQueuedTab(tabId: string): boolean {
+    for (const ws of workspacesStore.workspaces) {
+      const pane = ws.panes.find(p => p.tabs.some(t => t.id === tabId));
+      if (!pane) continue;
+      if (ws.suspended) return false;
+      // The gate is about the pane's ACTIVE tab. Clearing it for a sibling would start a tab
+      // the human has just suspended.
+      if (pane.active_tab_id === tabId) pendingResumePanes.delete(pane.id);
+      activatedWorkspaceIds.add(ws.id);
+      activatedTabIds.add(tabId);
+      return true;
     }
+    return false;
   }
 
-  // Serialize drives — a workspace resume can land while the launch restore is
-  // still draining; chaining keeps the mounts one-at-a-time globally.
-  let restoreChain: Promise<void> = Promise.resolve();
-  function queueRestore(list: RestoreItem[]): Promise<void> {
-    restoreChain = restoreChain.then(() => driveRestore(list));
-    return restoreChain;
-  }
-
-  async function runSessionRestore() {
+  function runSessionRestore() {
     const list = buildRestoreList();
     workspacesStore.pendingWakeTabIds.clear();
-    await queueRestore(list);
-    // Saved folders that are gone — a project moved while maiTerm was closed. Asked after the
-    // restore so the dialog doesn't sit on top of its progress; tabs that spawned meanwhile
-    // held their resume (docs/relocate.md §4).
+    restoreQueue.enqueue(list.map(row => row.tabId), 'launch');
+    // Saved folders that are gone — a project moved while maiTerm was closed. Asked now rather
+    // than after the restore, which would interrupt whatever the human has started typing; tabs
+    // that find their folder gone hold their resume (docs/relocate.md §4).
     void import('$lib/stores/relocate.svelte').then((m) => m.relocateStore.promptMissing());
-  }
-
-  // Stop the restore. Dismiss the modal immediately for a snappy feel; the loop
-  // drains its in-flight tab then breaks. Tabs already brought up stay live; the
-  // rest keep their pty_id and fall back to the normal resume-on-click gate.
-  function cancelSessionRestore() {
-    restoreCancelled = true;
-    restoreCancelling = true;
-    restoreActive = false;
   }
 
   onMount(() => {
@@ -385,12 +292,12 @@
 
       // Session restore: respawn the tabs that were live at last shutdown — by
       // then `pty_id` is the authoritative marker (the one-time boot reconcile
-      // cleared the old high-watermark) — one at a time, with a progress modal.
+      // cleared the old high-watermark) — one at a time, in the background.
       // The visible workspace's active tab is already activated by the $effect
       // above; runSessionRestore covers the rest and serializes the mounts so the
       // main thread stays responsive. The existingPtyId prop decides reattach
       // (live PTY, reload) vs respawn (restart) per tab at render time.
-      // Fire-and-forget — nav history + bridge/mesh rehydrate below run now.
+      // Not awaited — nav history + bridge/mesh rehydrate below run now.
       runSessionRestore();
 
       // Stack services that were running when the app quit come back, in every workspace
@@ -440,25 +347,16 @@
     }
     window.addEventListener('activate-tab', handleActivateTab);
 
-    // Workspace resume: bring back the tabs that were live when it was suspended,
-    // serially like session restore.
-    function handleWorkspaceResumeTabs(e: Event) {
-      const items = (e as CustomEvent<RestoreItem[]>).detail;
-      if (!items?.length) return;
-      for (const item of items) {
-        if (item.preserveOrder && !terminalsStore.get(item.tabId) && !terminalsStore.isSpawning(item.tabId)) {
-          terminalsStore.markPreserveOrderOnWake(item.tabId);
-        }
-      }
-      void queueRestore(items);
-    }
-    window.addEventListener('workspace-resume-tabs', handleWorkspaceResumeTabs);
+    const detachRestore = restoreQueue.attach({
+      mount: mountQueuedTab,
+      onScreen: () => new Set(workspacesStore.activeWorkspace?.panes.flatMap(p => p.tabs.map(t => t.id)) ?? []),
+    });
 
     return () => {
       void offMoved?.then(off => off?.());
       window.removeEventListener('deactivate-tabs', handleDeactivateTabs);
       window.removeEventListener('activate-tab', handleActivateTab);
-      window.removeEventListener('workspace-resume-tabs', handleWorkspaceResumeTabs);
+      detachRestore();
     };
   });
 
@@ -812,16 +710,6 @@
 </div>
 
 <ChangelogModal open={showChangelog} onclose={() => showChangelog = false} version={appVersion} />
-
-{#if restoreActive}
-  <SessionRestoreModal
-    total={restoreTotal}
-    done={restoreDone}
-    currentLabel={restoreCurrentLabel}
-    cancelling={restoreCancelling}
-    oncancel={cancelSessionRestore}
-  />
-{/if}
 
 <style>
   .app {

@@ -4,6 +4,8 @@
   import { workspacesStore, navigateToTab } from '$lib/stores/workspaces.svelte';
   import { workspaceIsLive } from '$lib/workspace/liveness';
   import { terminalsStore } from '$lib/stores/terminals.svelte';
+  import { restoreQueue } from '$lib/stores/restoreQueue.svelte';
+  import RestoreProgress from './RestoreProgress.svelte';
   import { activityStore } from '$lib/stores/activity.svelte';
   import { claudeStateStore, type WorkspaceClaudeState } from '$lib/stores/agentState.svelte';
   import { programStatusStore } from '$lib/stores/programStatus.svelte';
@@ -1145,7 +1147,13 @@
           <span class="workspace-name">{workspace.name}</span>
           <!-- Flags sit left of the dots in one right-aligned column, so the dots end at the same
                x on every row without a column reserved for flags most rows don't have. -->
+          {@const queuedCount = visibleTabIds(workspace).filter((id) => restoreQueue.isQueued(id)).length}
           <span class="ws-signals">
+            {#if queuedCount > 0}
+              <Tooltip text={`${queuedCount} ${queuedCount === 1 ? 'tab' : 'tabs'} waiting to start`}>
+                <span class="ws-flag"><Icon name="clock" size={11} /></span>
+              </Tooltip>
+            {/if}
             {#if workspace.overlord_exempt}
               <!-- Always shown while set: an exemption you can't see is one you forget you set,
                    and then wonder why the fleet is missing a workspace (docs/overlord.md §11). -->
@@ -1313,6 +1321,8 @@
       {/if}
     </div>
   {/if}
+
+  <RestoreProgress />
 
   <div class="sidebar-footer">
     <div class="footer-side">

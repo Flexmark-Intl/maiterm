@@ -1149,12 +1149,12 @@ export async function setActiveWorkspace(workspaceId: string): Promise<void> {
   return invoke('set_active_workspace', { workspaceId });
 }
 
-export async function suspendWorkspace(workspaceId: string): Promise<void> {
-  return invoke('suspend_workspace', { workspaceId });
+export async function suspendWorkspace(workspaceId: string, owedTabIds: string[] = []): Promise<void> {
+  return invoke('suspend_workspace', { workspaceId, owedTabIds });
 }
 
 /** Clears the workspace's suspended flag; returns the ids of the tabs that were
- *  live when it was suspended (their wake_on_resume flags are consumed). */
+ *  live when it was suspended (each keeps its wake_on_resume flag until its shell is up). */
 export async function resumeWorkspace(workspaceId: string): Promise<string[]> {
   return invoke('resume_workspace', { workspaceId });
 }

@@ -29,6 +29,8 @@ import type { MoveTargetWindow, Tab, Workspace } from '$lib/tauri/types';
 import type { MenuItem } from '$lib/components/ContextMenu.svelte';
 import { workspacesStore, navigateToTab } from '$lib/stores/workspaces.svelte';
 import { terminalsStore } from '$lib/stores/terminals.svelte';
+import { restoreQueue } from '$lib/stores/restoreQueue.svelte';
+import type { RestoreItem } from '$lib/workspace/restoreQueue';
 import { tasksStore } from '$lib/stores/tasks.svelte';
 import { stackStore, type ServiceRuntime } from '$lib/stores/stack.svelte';
 import { agentBridgeStore } from '$lib/stores/agentBridge.svelte';
@@ -49,6 +51,7 @@ interface MoveInPayload {
   bridges: Record<string, BridgeHandoff>;
   /** A tab's lost-ssh badge lives only in webview memory. */
   disconnects: Record<string, DisconnectInfo>;
+  queued: RestoreItem[];
   stackRows: Array<[string, ServiceRuntime]>;
   /** A moved tab is followed (target window focused, tab shown) only if the human was
    *  looking at it when it moved. */
@@ -58,6 +61,8 @@ interface MoveInPayload {
 interface Released {
   bridges: Record<string, BridgeHandoff>;
   disconnects: Record<string, DisconnectInfo>;
+  /** Tabs that were waiting their turn in this window's restore: the other window takes over. */
+  queued: RestoreItem[];
 }
 
 const isTerminal = (t: Tab) => t.tab_type === 'terminal' || !t.tab_type;
@@ -78,7 +83,7 @@ function refuse(body: string, quiet = false): string {
 /** Everything the source webview must let go of for these tabs, taken BEFORE they leave
  *  its workspace list (their panes unmount on that update). */
 function releaseTabs(tabs: Tab[], movingIds: Set<string>): Released {
-  const out: Released = { bridges: {}, disconnects: {} };
+  const out: Released = { bridges: {}, disconnects: {}, queued: restoreQueue.release(tabs.map((t) => t.id)) };
   for (const tab of tabs) {
     const inst = terminalsStore.get(tab.id);
     if (inst) terminalsStore.preservePty(inst.ptyId);
@@ -118,6 +123,7 @@ export async function moveWorkspaceToWindow(workspaceId: string, targetLabel: st
   const dirty = dirtyEditor(tabs);
   if (dirty) return refuse(`“${dirty.name}” has unsaved changes. Save it first.`, quiet);
 
+  await restoreQueue.startingSettled(tabs.map((t) => t.id));
   let syncedTasks: commands.WorkspaceTasksSync[] = [];
   try {
     syncedTasks = await commands.moveWorkspaceToWindow(workspaceId, targetLabel);
@@ -181,6 +187,7 @@ export async function moveTabToWindow(
 
   // Pre-validate the destination workspace in the other window BEFORE mutating any local store
   // so predictable refusals (e.g. moving into a Hive or a deleted workspace) never touch state.
+  await restoreQueue.startingSettled([tabId]);
   const targets = await commands.listMoveTargets();
   const destWin = targets.find((w) => w.label === targetLabel);
   const destWs = destWin?.workspaces.find((ws) => ws.id === targetWsId);
@@ -283,6 +290,7 @@ async function receiveMove(payload: MoveInPayload) {
     window.dispatchEvent(new CustomEvent('activate-tab', { detail: tab.id }));
     await terminalsStore.waitForRegister(tab.id, 5000);
   }
+  restoreQueue.adopt(payload.queued);
   stackStore.adoptRuntime(payload.stackRows);
 
   agentBridgeStore.rehydrate();

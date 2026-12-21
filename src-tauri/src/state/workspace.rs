@@ -345,7 +345,8 @@ pub struct Tab {
     pub archived_tasks: Vec<Task>,
     /// True when this tab was live at the moment its workspace was suspended.
     /// Resuming the workspace respawns exactly these tabs (mirrors app-restart
-    /// session restore); cleared on resume or when the tab goes live again.
+    /// session restore), and so does the next launch if the app quit before its turn.
+    /// Cleared when the tab goes live again or is suspended by hand.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wake_on_resume: bool,
     /// The stack service this tab runs (docs/stack.md §3–§5), or None for an ordinary
