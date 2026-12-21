@@ -42,6 +42,13 @@ needs them to mark linked tabs, to tell maiTerm which page a link is on, and to 
 page opened a new tab. Those never leave your computer except as
 part of a linked tab's information sent to your local maiTerm.
 
+An agent in maiTerm can also search your open tabs, to ask you to link one: the extension sends
+your local maiTerm, for that agent, the title and address of each open tab that matches its
+search, at most 50, with the address's query and fragment (where tokens live) removed from both.
+Incognito tabs are never searched. Nothing is linked until you approve the agent's request in
+maiTerm. The switch "Find my tabs and ask to link them" in the extension's popup turns searching
+off, and "Ask to open a new linked tab" stops agents asking for a new tab.
+
 ## What it reads from a linked tab
 
 An authorized agent can request any of the following.
@@ -83,7 +90,8 @@ messages and 300 requests), and are discarded when the link ends.
 
 In `chrome.storage.local`, the extension keeps a random browser profile id to recognize
 reconnections, the ids (numbers only) of up to 50 recently open tabs to tell a browser restart
-from an extension update, when you paused the links (until you resume), and the last 100 group titles it assigned. These titles can include agent,
+from an extension update, when you paused the links (until you resume), the two switches above,
+and the last 100 group titles it assigned. These titles can include agent,
 workspace and window names. It uses them to remove leftover groups after a restart.
 It uses no synced storage.
 
