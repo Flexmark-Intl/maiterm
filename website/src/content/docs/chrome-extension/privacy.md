@@ -31,9 +31,11 @@ An agent cannot create a link or change the audience you selected.
 
 The extension uses Chrome's debugger (the DevTools Protocol) on linked tabs only. While it does,
 Chrome shows its "started debugging this browser" bar, in every tab of every window: the bar is
-about the whole browser, and doesn't mean the extension can reach the other tabs. Cancelling that
-bar ends every link. Closing a tab, clicking **Unlink**, or turning the feature off in maiTerm
-ends that tab's link (or all of them, for the last).
+about the whole browser, and doesn't mean the extension can reach the other tabs. Closing that
+bar pauses every link: the extension lets go of the tabs, and agents can do nothing in them until
+you press **Resume** in its popup. Closing a tab, clicking **Unlink**, or turning the feature off
+in maiTerm ends that tab's link (or all of them, for the last), and **Disconnect all** in the
+popup ends every link at once.
 
 It does read the title and address of your open tabs, and which tab opened which, because it
 needs them to mark linked tabs, to tell maiTerm which page a link is on, and to know when a linked
@@ -81,7 +83,7 @@ messages and 300 requests), and are discarded when the link ends.
 
 In `chrome.storage.local`, the extension keeps a random browser profile id to recognize
 reconnections, the ids (numbers only) of up to 50 recently open tabs to tell a browser restart
-from an extension update, and the last 100 group titles it assigned. These titles can include agent,
+from an extension update, when you paused the links (until you resume), and the last 100 group titles it assigned. These titles can include agent,
 workspace and window names. It uses them to remove leftover groups after a restart.
 It uses no synced storage.
 

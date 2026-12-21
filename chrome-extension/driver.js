@@ -24,7 +24,7 @@ const inflight = new Map();
 const lastActivity = new Map();
 /** tabId → when the top frame last navigated (ms). */
 const lastNav = new Map();
-/** Tabs whose link ended (unlinked, or the human cancelled Chrome's debugging bar) since the last
+/** Tabs whose link ended (unlinked, closed, or moved to another agent) since the last
  *  command for them: a wait still running must not attach to them again. */
 const released = new Set();
 

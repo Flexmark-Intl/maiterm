@@ -51,7 +51,7 @@ Typical uses: an agent fixing a bug reproduces it in your real, signed-in app an
 YOU STAY IN CONTROL
 - Only you link a tab, from this extension's icon. An agent cannot pick or reach any other tab.
 - Each agent can use only the tabs linked to it. Popups a linked page opens for an agent inherit the same access.
-- Chrome shows its "started debugging this browser" bar while a linked tab is in use. Chrome shows it in every tab, but only the tabs you linked are attached. Cancel it to end every link, or close a tab or click Unlink to end that one.
+- Chrome shows its "started debugging this browser" bar while a linked tab is in use. Chrome shows it in every tab, but only the tabs you linked are attached. Close it to pause every agent until you press Resume (your links are kept), use Disconnect all to end every link, or close a tab or click Unlink to end that one.
 - It works in the background: you can keep using other tabs while an agent works in its own.
 
 REQUIRES maiTerm
@@ -84,7 +84,7 @@ Lets an AI agent running in the maiTerm desktop app diagnose and operate the bro
 `debugger`
 
 ```
-This is how the agent works in the tabs the user linked (and popup windows those tabs open), and only those. Through the DevTools Protocol it reads the page's accessibility tree, console errors and network requests (including a failing request's response body, which is how a developer finds why an API call broke), takes screenshots, sends clicks and key presses, and puts files the agent uploads into the page's file field (the file's contents come from the maiTerm app, which reads and authorizes it; the extension reads no files itself). Content scripts cannot do this: they cannot read network traffic or uncaught errors from other scripts, and their synthetic events are untrusted, so pages ignore them. The debugger is attached only to a tab the user linked through the extension's popup; Chrome's "is debugging this browser" bar shows while it is attached, and cancelling it unlinks the tab.
+This is how the agent works in the tabs the user linked (and popup windows those tabs open), and only those. Through the DevTools Protocol it reads the page's accessibility tree, console errors and network requests (including a failing request's response body, which is how a developer finds why an API call broke), takes screenshots, sends clicks and key presses, and puts files the agent uploads into the page's file field (the file's contents come from the maiTerm app, which reads and authorizes it; the extension reads no files itself). Content scripts cannot do this: they cannot read network traffic or uncaught errors from other scripts, and their synthetic events are untrusted, so pages ignore them. The debugger is attached only to a tab the user linked through the extension's popup; Chrome's "is debugging this browser" bar shows while it is attached, and closing it pauses the agents: the debugger stays detached until the user presses Resume in the popup.
 ```
 
 `nativeMessaging`

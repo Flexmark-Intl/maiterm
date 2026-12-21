@@ -108,7 +108,8 @@
     link a tab, from the extension’s icon in the browser, and an agent can use only the tabs linked
     to it. While a linked tab is in use, Chrome shows its “debugging this browser” bar in every
     tab of every window: it is Chrome’s, browser-wide, and doesn’t mean the other tabs are linked.
-    Cancelling it unlinks every linked tab.
+    Closing it pauses every linked tab until you press Resume in the extension; Disconnect all there
+    unlinks them all.
   </p>
 
   <div class="row">

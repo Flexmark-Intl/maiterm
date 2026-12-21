@@ -30,7 +30,7 @@ All of it in your real, signed-in session, and in the background: the tab doesn'
 
 - **Only you link a tab**, from the extension's icon in the browser. No agent can link one, pick one, or see your other tabs.
 - **You choose who has access.** A link can belong to one agent, a workspace or a window. A [popup](#several-tabs-and-popups) the page opens for an agent inherits that choice.
-- **Chrome shows that it's happening.** While a linked tab is in use, Chrome shows its "started debugging this browser" bar. Chrome shows it in **every** tab of every window, because it's about the whole browser, but only the tabs you linked are attached; the rest stay out of the agent's reach. **Cancel** on that bar ends every link at once. To end one, close the tab, click **Unlink**, or turn the feature off in maiTerm.
+- **Chrome shows that it's happening.** While a linked tab is in use, Chrome shows its "started debugging this browser" bar. Chrome shows it in **every** tab of every window, because it's about the whole browser, but only the tabs you linked are attached; the rest stay out of the agent's reach. Closing that bar **pauses** every link: agents can do nothing in your tabs until you press **Resume** in the extension's popup, and your links are kept, which is handy before you share your screen. **Disconnect all** in the popup ends every link at once. To end one, close the tab, click **Unlink**, or turn the feature off in maiTerm.
 - **Nothing leaves your computer through the extension.** It talks only to maiTerm on your own machine. What the agent reads from the tab goes to that agent, as everything else it reads does. See the [privacy policy](/chrome-extension/privacy/).
 
 ## Setting it up
