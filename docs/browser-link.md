@@ -428,10 +428,11 @@ Two more popup switches (Darryl, 2026-12-20: flipped per session, so one click e
 the extension (`focus` in `chrome.storage.local`; maiTerm never needs them):
 
 - **When a tab is linked** (on by default): `link()` selects the tab and raises its window once
-  the link is stored — a link the human made, a tab a linked page opened (§1.6), or an approved
-  request (§4.2). Never a link that comes back after a restart or a reconnect (those don't go
-  through `link()`). A tab already selected in the focused window is left alone: raising it
-  again could close the popup the human just linked it from, before they write its purpose.
+  the link is stored — a tab a linked page opened (§1.6), or an approved request (§4.2). Not the
+  popup's own link (`fromPopup`): the human is on that tab, and raising its window could close
+  the popup (its own window on some systems) before they write its purpose. Never a link that
+  comes back after a restart or a reconnect (those don't go through `link()`). A tab already
+  selected in the focused window is left alone.
 - **Whenever an agent clicks, types or navigates in it** (off by default: it takes the human away
   from what they are doing every time): `onFrame` raises the tab BEFORE the action runs, so the
   human sees it happen, for `FOCUS_ACTIONS` (click, type, press, navigate, upload). Reads don't

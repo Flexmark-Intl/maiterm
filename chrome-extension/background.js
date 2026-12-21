@@ -331,8 +331,8 @@ async function linkTabs(host, { target, tabs = [], open } = {}) {
       failed.push({ url: open.url, error: 'only an http(s) address opens' });
     } else {
       try {
-        // Behind what the human is looking at, in the window they last used, and never in an
-        // incognito one (with "Allow in incognito" on, the last-focused window may be): a normal
+        // In the window they last used (behind what they are looking at, unless "bring to front
+        // when a tab is linked" is on), and never in an incognito one (with "Allow in incognito" on, the last-focused window may be): a normal
         // window else, or a new one.
         const last = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
         const win = last && !last.incognito ? last : (await chrome.windows.getAll({ windowTypes: ['normal'] })).find((w) => !w.incognito);
@@ -920,14 +920,15 @@ async function onFrame(host, raw, ws) {
       return reply({ error: 'This shared tab is busy. Check the page again before retrying.' });
     }
     if (shared) busySharedTabs.add(chromeTabId);
-    // Before the action, so the human sees it happen.
-    if (FOCUS_ACTIONS.has(action) && (await getFocus()).onActivity) await bringToFront(chromeTabId);
     const acts = OPENING_ACTIONS.has(action);
     // Its own token: two actions can start in the same millisecond, and one ending must not end both.
     const started = { at: Date.now() };
     let dead = false;
     if (acts) agentActing.set(chromeTabId, [...(agentActing.get(chromeTabId) ?? []), started]);
     try {
+      // Before the action, so the human sees it happen. Inside the try: the shared tab's busy
+      // mark is cleared in its finally whatever happens here.
+      if (FOCUS_ACTIONS.has(action) && (await getFocus()).onActivity) await bringToFront(chromeTabId);
       // Counted from when the action really starts: attaching can take seconds (another extension's frame).
       reply({ result: await runAction(chromeTabId, action, args ?? {}, () => (started.at = Date.now())) });
     } catch (e) {
@@ -1100,7 +1101,7 @@ const PURPOSE_MAX = 200;
 
 /** A shared link never sends a maitermTabId. An older app must reject it on reconnect. Resolves
  *  to the link made (null when an opener's tab was already linked). */
-async function link(host, target, chromeTab, openerChromeTabId, { onlyIfFree = false } = {}) {
+async function link(host, target, chromeTab, openerChromeTabId, { onlyIfFree = false, fromPopup = false } = {}) {
   const scope = target.scope ?? 'tab';
   const address = scope === 'tab' ? { scope, maitermTabId: target.id } : { scope, targetId: target.id };
   let made = null;
@@ -1151,7 +1152,9 @@ async function link(host, target, chromeTab, openerChromeTabId, { onlyIfFree = f
     made = entry;
     return [...rest, entry];
   });
-  if (made && (await getFocus()).onLink) await bringToFront(made.chromeTabId);
+  // Not the popup's own link: the human is on that tab already, and raising its window (the popup
+  // is a window of its own on some systems) could close the popup before they write its purpose.
+  if (made && !fromPopup && (await getFocus()).onLink) await bringToFront(made.chromeTabId);
   return made;
 }
 
@@ -1337,7 +1340,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return { groups: out };
       }
       case 'link':
-        await link(msg.host, msg.target, msg.chromeTab);
+        await link(msg.host, msg.target, msg.chromeTab, undefined, { fromPopup: true });
         return { ok: true };
       case 'unlink':
         await unlinkChromeTab(msg.chromeTabId, msg.reason ?? 'unlinked');

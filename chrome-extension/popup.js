@@ -296,7 +296,7 @@ function drawSwitches(tabRequests, focus, shown) {
     ...(focus
       ? [
           el('h2', {}, 'Bring the tab to the front'),
-          row('onLink', 'When a tab is linked', 'By you, or when you approve an agent’s request.', 'focus', focus),
+          row('onLink', 'When a tab is linked', 'When you approve an agent’s request, or a linked page opens one (a sign-in popup).', 'focus', focus),
           row('onActivity', 'Whenever an agent clicks, types or navigates in it', 'Takes you away from what you’re doing each time.', 'focus', focus),
         ]
       : []),
