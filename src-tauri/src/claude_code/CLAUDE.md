@@ -543,8 +543,9 @@ alone. The log says `[mcp-reconnect]`, with a warning when tools are still missi
 - **`$.mcp.call` is not the way**, though its doc says it dials a server that is down: it does so
   only for one configured without headers (2.1.354), and all of maiTerm's have them.
 - Not covered: an agent without the mod (another runtime, or a Claude started without
-  `CLAUDE_CODE_PLUGIN_DIRS`) and a drop in the ~10 s before the session's first poll is answered
-  (nothing noted yet), whose remedy is the same command typed; and an agent holding a port no tunnel
+  `CLAUDE_CODE_PLUGIN_DIRS`), a drop in the ~10 s before the session's first poll is answered
+  (nothing noted yet), and a mod reloaded between the drop and the repair (another maiTerm build
+  connecting to the host just then), whose remedy is the same command typed; and an agent holding a port no tunnel
   serves any more, which must be restarted.
 
 Verified against nova (2.1.295):

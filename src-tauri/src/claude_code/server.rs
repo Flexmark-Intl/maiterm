@@ -994,7 +994,7 @@ pub async fn serve_server(app_handle: AppHandle, state: Arc<AppState>, setup: Se
         .route("/hooks/inbox", get(mod_inbox_handler))
         // The maiterm-tab mod on an ssh host: the session's transcript grew (mailink/mirror.rs)
         .route("/hooks/appended", get(mod_appended_handler))
-        // The mod reconnected the MCP servers its agent lost in a drop, for the log
+        // The mod tried to reconnect the MCP servers its agent lost in a drop, for the log
         .route("/hooks/mcp-reconnect", get(mod_mcp_reconnect_handler))
         // Every Hive tab's fail-closed PreToolUse gate (docs/hive.md §6.8)
         .route("/hive/gate", hive_gate_route(post(hive_gate_handler)))
@@ -5888,8 +5888,9 @@ async fn mod_ask_handler(
 }
 
 /// Handle GET /hooks/mcp-reconnect?tab_id=<tab>&were=<servers>&still=<servers> — a maiterm-tab
-/// mod's link came back after a drop and it ran `/mcp reconnect all`: the MCP servers its agent had
-/// lost (Claude gives up on a dropped one after ~30 s), and those still missing. Only logged.
+/// mod's link came back after a drop and it asked for `/mcp reconnect all`: the MCP servers its
+/// agent had lost (Claude gives up on a dropped one after ~30 s), and those still missing, all of
+/// them when Claude refused the command or an Esc dropped it (the mod asks again). Only logged.
 async fn mod_mcp_reconnect_handler(
     State(srv): State<ServerState>,
     headers: HeaderMap,
