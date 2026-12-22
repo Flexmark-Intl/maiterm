@@ -994,6 +994,8 @@ pub async fn serve_server(app_handle: AppHandle, state: Arc<AppState>, setup: Se
         .route("/hooks/inbox", get(mod_inbox_handler))
         // The maiterm-tab mod on an ssh host: the session's transcript grew (mailink/mirror.rs)
         .route("/hooks/appended", get(mod_appended_handler))
+        // The mod reconnected the MCP servers its agent lost in a drop, for the log
+        .route("/hooks/mcp-reconnect", get(mod_mcp_reconnect_handler))
         // Every Hive tab's fail-closed PreToolUse gate (docs/hive.md §6.8)
         .route("/hive/gate", hive_gate_route(post(hive_gate_handler)))
         // MCP servers through maiTerm, one entry each (docs/mcp-proxy.md §3)
@@ -5883,6 +5885,27 @@ async fn mod_ask_handler(
         super::mod_asks::Polled::Pending => StatusCode::NO_CONTENT.into_response(),
         super::mod_asks::Polled::Unknown => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+/// Handle GET /hooks/mcp-reconnect?tab_id=<tab>&were=<servers>&still=<servers> — a maiterm-tab
+/// mod's link came back after a drop and it ran `/mcp reconnect all`: the MCP servers its agent had
+/// lost (Claude gives up on a dropped one after ~30 s), and those still missing. Only logged.
+async fn mod_mcp_reconnect_handler(
+    State(srv): State<ServerState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if extract_auth(&headers).as_deref() != Some(srv.expected_auth.as_str()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let (Some(tab_id), Some(were)) = (params.get("tab_id"), params.get("were")) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match params.get("still").filter(|s| !s.is_empty()) {
+        None => log::info!("[mcp-reconnect] tab {tab_id:?}: its agent has its tools back from {were:?}"),
+        Some(still) => log::warn!("[mcp-reconnect] tab {tab_id:?}: its agent lost the tools of {were:?}, and still has none from {still:?}"),
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 /// Handle GET /hooks/appended?tab_id=<tab>&session_id=<sid> — the maiterm-tab mod stored a row in

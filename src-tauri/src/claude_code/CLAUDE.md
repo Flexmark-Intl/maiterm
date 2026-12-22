@@ -522,6 +522,31 @@ and its bytes are the same from every maiTerm of a build.
 - **The first `claude` on a host that has never had the mod may start before the files land**:
   auto-resume types it while the setup runs. It runs on the hooks; every later start loads the mod.
 
+**The mod brings MCP servers back after a drop** (2026-12-21). Claude retries a dropped server 5
+times over ~30 s, each server on its own schedule, then gives up for the session: a tunnel down for
+36 s left 75 agents without maiTerm's tools although it came back on the same port. When the mod's
+inbox poll answers again after a failure, it waits 20 s for Claude's own retries, and if a server
+this session had tools from before the drop has none in `$.tool.list()` it runs `/mcp reconnect all`
+through `$.command.run`, not typed: a draft stays in the box. Connected servers are left
+alone. The log says `[mcp-reconnect]`, with a warning when tools are still missing.
+- **What to bring back is what the session HAD** (noted at each healthy poll), never the list of what
+  maiTerm serves: a server disabled in the project, added after the session started or left out of a
+  Hive worker's config would count as lost on every blip.
+- **Claude queues the command until the session is idle, an Esc drops it from the queue, and after an
+  Esc Claude refuses it until somebody sends input.** One that didn't run is tried again as a later
+  turn ends, so an agent interrupted before the link came back gets its tools after its next turn,
+  not during it.
+- **One that ran is never repeated for the same drop**, whatever is still missing. While it runs
+  Claude draws "Reconnecting N…" over the input box, and keys typed there are lost (a draft already
+  in the box is not): a moment when the servers answer, ~30 s when one accepts and hangs. Known and
+  accepted for the one run.
+- **`$.mcp.call` is not the way**, though its doc says it dials a server that is down: it does so
+  only for one configured without headers (2.1.354), and all of maiTerm's have them.
+- Not covered: an agent without the mod (another runtime, or a Claude started without
+  `CLAUDE_CODE_PLUGIN_DIRS`) and a drop in the ~10 s before the session's first poll is answered
+  (nothing noted yet), whose remedy is the same command typed; and an agent holding a port no tunnel
+  serves any more, which must be restarted.
+
 Verified against nova (2.1.295):
 - the copy matched byte for byte;
 - the shell had the variable;

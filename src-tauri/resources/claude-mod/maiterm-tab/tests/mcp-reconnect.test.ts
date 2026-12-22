@@ -1,0 +1,184 @@
+// `claude plugin test src-tauri/resources/claude-mod/maiterm-tab`. Not shipped (see session-send.test.ts).
+import { expect, mock, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
+
+const ALL = ['Bash', 'mcp__maiterm__listTasks', 'mcp__maiterm__openFile', 'mcp__linear__search']
+
+// A maiTerm tab whose link can be cut: every fetch fails while `up` is false. `tools` is what the
+// session has. The reconnect command doesn't change it, as Claude lists the tools only some time
+// after the command has returned. `refuse` is Claude after an Esc; `hold`, a turn that is running.
+function inMaitermTab(on: On) {
+  const s = {
+    up: true, polls: 0, tools: ALL, refuse: false, hold: undefined as Promise<void> | undefined,
+    ran: [] as string[], reports: [] as string[],
+  }
+  mock.env(on, { MAITERM_TAB_ID: 'tab-1', MAITERM_PORT: '1', MAITERM_AUTH: 'x' })
+  const clock = mock.clock(on)
+  on('env.set', () => ({ value: undefined }))
+  on('session.version', () => ({ value: { version: '2.1.354' } }))
+  on('session.id', () => ({ value: 'session-1' }))
+  on('session.start', () => ({ cwd: '/tmp' }) as never)
+  on('classic.Stop', () => ({}) as never)
+  on('tool.list', () => ({ value: s.tools.map(name => ({ name })) }) as never)
+  on('command.run', async (_$, e) => {
+    s.ran.push(`${e.command} ${e.args}`)
+    if (s.refuse) throw new Error('the session was stopped and nobody has sent input since')
+    await s.hold
+    return { text: '' } as never
+  })
+  on('http.fetch', (_$, e) => {
+    if (!s.up) throw new Error('ECONNREFUSED')
+    const url = String(e.url)
+    const reply = (status: number, text = '') => ({ value: { status, text, headers: {}, ok: status < 300 } }) as never
+    const report = /\/hooks\/mcp-reconnect\?.*(were=.*)/.exec(url)
+    if (report) s.reports.push(decodeURIComponent(report[1] ?? ''))
+    if (url.includes('/hooks/inbox')) s.polls++
+    // Not a parked poll: answered 503 the loop waits 5 s, so the mocked clock doesn't spin on it.
+    return reply(url.includes('/hooks/inbox') && s.polls % 2 === 0 ? 503 : 204)
+  })
+  return { s, clock }
+}
+
+const start = { source: 'startup', isInteractive: true, cwd: '/tmp' } as never
+const stop = {} as never
+
+type Clock = { advance(ms: number): Promise<void> }
+
+async function drop(s: { up: boolean; polls: number }, clock: Clock, ms: number) {
+  await clock.advance(20)
+  expect(s.polls > 0).toBe(true)
+  s.up = false
+  await clock.advance(ms)
+  s.up = true
+}
+
+// Up to 5 s for the next answered poll (10 when it hits the 503), then 20 s: the command has been
+// asked for, and its outcome, 10 s later, is not in.
+const ASKED_MS = 27_000
+
+test('servers Claude gave up on are reconnected once the link is back, and maiTerm is told', async ($, on) => {
+  const { s, clock } = inMaitermTab(on)
+  await $.session.start(start)
+  await drop(s, clock, 60_000)
+  s.tools = ['Bash']
+  await clock.advance(15_000)
+  expect(s.ran).toEqual([])
+  await clock.advance(ASKED_MS - 15_000)
+  expect(s.ran).toEqual(['mcp reconnect all'])
+  expect(s.reports).toEqual([])
+  s.tools = ALL
+  await clock.advance(10_000)
+  expect(s.reports).toEqual(['were=maiterm,linear&still='])
+  await $.classic.Stop(stop)
+  await clock.advance(60_000)
+  expect(s.ran.length).toBe(1)
+})
+
+test('one missing server is enough', async ($, on) => {
+  const { s, clock } = inMaitermTab(on)
+  await $.session.start(start)
+  await drop(s, clock, 60_000)
+  s.tools = ['mcp__maiterm__listTasks']
+  await clock.advance(ASKED_MS)
+  expect(s.ran).toEqual(['mcp reconnect all'])
+})
+
+test('a drop Claude recovered from by itself runs nothing', async ($, on) => {
+  const { s, clock } = inMaitermTab(on)
+  await $.session.start(start)
+  await drop(s, clock, 6_000)
+  await clock.advance(60_000)
+  expect(s.ran).toEqual([])
+})
+
+test('a server gone before the drop (disabled by the human) is not brought back', async ($, on) => {
+  const { s, clock } = inMaitermTab(on)
+  await $.session.start(start)
+  await clock.advance(20)
+  s.tools = ['mcp__maiterm__listTasks']
+  await clock.advance(20_000)
+  await drop(s, clock, 60_000)
+  await clock.advance(60_000)
+  expect(s.ran).toEqual([])
+})
+
+test('refused after an Esc, it is tried again as a later turn ends', async ($, on) => {
+  const { s, clock } = inMaitermTab(on)
+  await $.session.start(start)
+  await drop(s, clock, 60_000)
+  s.tools = []
+  s.refuse = true
+  await clock.advance(ASKED_MS + 60_000)
+  expect(s.ran.length).toBe(1)
+  s.refuse = false
+  await $.classic.Stop(stop)
+  await clock.advance(5_000)
+  expect(s.ran.length).toBe(2)
+  s.tools = ALL
+  await clock.advance(10_000)
+  expect(s.reports).toEqual(['were=maiterm,linear&still=maiterm,linear', 'were=maiterm,linear&still='])
+})
+
+test('refused, then a turn that ends seconds later: that turn already retries', async ($, on) => {
+  const { s, clock } = inMaitermTab(on)
+  await $.session.start(start)
+  await drop(s, clock, 60_000)
+  s.tools = []
+  s.refuse = true
+  await clock.advance(ASKED_MS)
+  s.refuse = false
+  await $.classic.Stop(stop)
+  await clock.advance(1_000)
+  expect(s.ran.length).toBe(2)
+})
+
+test('a command that ran is not repeated for a server that stays away, until the next drop', async ($, on) => {
+  const { s, clock } = inMaitermTab(on)
+  await $.session.start(start)
+  await drop(s, clock, 60_000)
+  s.tools = ['mcp__maiterm__listTasks']
+  await clock.advance(ASKED_MS + 15_000)
+  await $.classic.Stop(stop)
+  await clock.advance(15_000)
+  expect(s.ran.length).toBe(1)
+  expect(s.reports).toEqual(['were=linear&still=linear'])
+  await drop(s, clock, 60_000)
+  s.tools = []
+  await clock.advance(ASKED_MS)
+  expect(s.ran.length).toBe(2)
+})
+
+test('a command that ran while the link was down again does not end the repair', async ($, on) => {
+  const { s, clock } = inMaitermTab(on)
+  let endTurn = () => {}
+  s.hold = new Promise<void>(done => { endTurn = done })
+  await $.session.start(start)
+  await drop(s, clock, 60_000)
+  s.tools = []
+  await clock.advance(ASKED_MS)
+  s.up = false
+  await clock.advance(20_000)
+  endTurn()
+  s.hold = undefined
+  await clock.advance(1_000)
+  s.up = true
+  await clock.advance(ASKED_MS + 5_000)
+  expect(s.ran.length).toBe(2)
+})
+
+test('drops during one long turn queue one command', async ($, on) => {
+  const { s, clock } = inMaitermTab(on)
+  let endTurn = () => {}
+  s.hold = new Promise<void>(done => { endTurn = done })
+  await $.session.start(start)
+  await drop(s, clock, 60_000)
+  s.tools = []
+  await clock.advance(ASKED_MS)
+  await drop(s, clock, 60_000)
+  await clock.advance(ASKED_MS)
+  expect(s.ran.length).toBe(1)
+  endTurn()
+  s.tools = ALL
+  await clock.advance(15_000)
+  expect(s.reports).toEqual(['were=maiterm,linear&still='])
+})
