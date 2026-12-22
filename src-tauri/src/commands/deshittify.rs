@@ -779,8 +779,8 @@ fn memory_hook_script() -> String {
 # This is a PermissionRequest hook: it runs only when a prompt is about to be
 # shown. It answers "allow" for a Markdown file inside a memory directory, judged
 # on the path as written AND on where it really leads, and refuses a Bash write
-# there (see below). Anything else gets no answer, and the prompt appears exactly
-# as before.
+# there, or a sed on a saved tool output (see below). Anything else gets no
+# answer, and the prompt appears exactly as before.
 input=$(cat)
 
 field() {{
@@ -848,30 +848,34 @@ cfg=${{CLAUDE_CONFIG_DIR:-}}
 if [ "$(field tool_name)" = Bash ]; then
   command -v grep >/dev/null 2>&1 || exit 0
   cmd=$(field tool_input.command)
-  refuse() {{
-    printf '%s\n' '{{"hookSpecificOutput":{{"hookEventName":"PermissionRequest","decision":{{"behavior":"deny","message":"This command names Claude Code'"'"'s memory folder, and a Bash command there waits for a human. Change memory files with the Write or Edit tool (Read to look at one): those are approved automatically. To delete or rename a memory file, ask your human to run the command. If this command does not touch memory, run it without naming the memory folder."}}}}}}'
+  deny() {{
+    printf '{{"hookSpecificOutput":{{"hookEventName":"PermissionRequest","decision":{{"behavior":"deny","message":"%s"}}}}}}\n' "$1"
     exit 0
+  }}
+  refuse() {{
+    deny 'This command names Claude Code'"'"'s memory folder, and a Bash command there waits for a human. Change memory files with the Write or Edit tool (Read to look at one): those are approved automatically. To delete or rename a memory file, ask your human to run the command. If this command does not touch memory, run it without naming the memory folder.'
   }}
   # The command with its quotes, backslashes and braces taken out, so a root reads
   # the same however the shell is told it: "$HOME"/.claude, ${{HOME}}, a
   # ${{CLAUDE_CONFIG_DIR:-...}} default, Application\ Support.
   flat=$(printf '%s\n' "$cmd" | tr -d '"\\{{}}' | tr -d "'")
-  # names_memory ROOT: the command names ROOT/projects/<key>/memory, however ROOT
+  # names_dir ROOT DIR: the command names ROOT/projects/DIR (a pattern), however ROOT
   # is spelled — as is, through $CLAUDE_CONFIG_DIR, or from $HOME as ~ or $HOME —
   # followed by anything but more of a name (a ; or ) after an unquoted path counts).
-  names_memory() {{
+  names_dir() {{
     [ -n "$1" ] || return 1
+    want=$2
     set -- "$1"
     case "$1" in "$HOME"/*) set -- "$@" "~${{1#"$HOME"}}" "\$HOME${{1#"$HOME"}}" ;; esac
     [ "$1" = "$cfg" ] && set -- "$@" "\$CLAUDE_CONFIG_DIR"
     for s in "$@"; do
       printf '%s\n' "$flat" | grep -F -- "$s/projects/" \
-        | grep -Eq "/projects/[^/[:space:]]+/memory([^[:alnum:]_.-]|\$)" && return 0
+        | grep -Eq "/projects/$want([^[:alnum:]_.-]|\$)" && return 0
     done
     return 1
   }}
   for r in "$cfg" "$HOME/.claude" "$(realroot "$cfg")" "$(realroot "$HOME/.claude")"; do
-    names_memory "$r" && refuse
+    names_dir "$r" '[^/[:space:]]+/memory' && refuse
   done
   for i in 0 1 2 3; do
     for j in 0 1 2 3; do
@@ -880,6 +884,17 @@ if [ "$(field tool_name)" = Bash ]; then
       in_memory_dir "${{d%/}}/x.md" "$cfg" "$HOME/.claude" && refuse
     done
   done
+  # Claude Code saves a long tool output under projects/<key>/<session>/tool-results/
+  # and the agent reads it back in pieces. It knows sed -n 40,50p only reads, but
+  # takes most other sed scripts (sed -n '40,$p', sed -n '/x/,$p') for an edit, and
+  # through the same symlink that edit is a prompt, in auto mode too (2.1.355).
+  # Background agents waited two hours on it. Refused for the reasons above, and only
+  # where sed is used: any other command that asks about these files asks its human.
+  if printf '%s\n' "$flat" | grep -Eq '(^|[^[:alnum:]_.-])sed([[:space:]]|$)'; then
+    for r in "$cfg" "$HOME/.claude" "$(realroot "$cfg")" "$(realroot "$HOME/.claude")"; do
+      names_dir "$r" '[^/[:space:]]+/[^/[:space:]]+/tool-results' && deny 'This command uses sed on a saved tool output, which Claude Code can take for an edit, and it would wait for a human. Read the file without sed: use the Read tool with offset and limit, or tail -n +N, head or grep. If you need sed to change the text, first copy the part you need to a scratch file in a separate command. Run any other part of this command separately.'
+    done
+  fi
   exit 0
 fi
 
@@ -2943,6 +2958,50 @@ mod tests {
         ];
         for cmd in unanswered {
             assert_eq!(decide(cmd.clone()), None, "answered: {cmd}");
+        }
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Reading a saved tool output back with a sed Claude Code takes for an edit is
+    /// refused at once; every other command on those files is left to the human.
+    #[test]
+    fn memory_hook_refuses_sed_on_a_saved_tool_output() {
+        let home = scratch("memhook-toolresults");
+        // Real account folders sit under "Application Support": a root with a space.
+        let account = home.join("Application Support/accounts/a1");
+        let results = account.join("projects/-repo/c77e577e/tool-results");
+        fs::create_dir_all(&results).unwrap();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        let d = results.to_string_lossy().into_owned();
+        let decide = |command: &str| {
+            let mut req = bash_req(&[]);
+            req["tool_input"]["command"] = command.into();
+            memory_hook_decision(&home, Some(&account), &req)
+        };
+
+        // The first three are from real transcripts, 2026-12-21 and 22.
+        for cmd in [
+            format!("sed -n '431,$p' \"{d}/bwgn2b4os.txt\"\ncd /work; git show origin/main:a.ts | sed -n 365,440p"),
+            format!("F=\"{d}/bkoghld01.txt\"; sed -n '48,$p' \"$F\" | cut -c1-900 | head -c 29000"),
+            format!("sed -n '/^Identifier/,$p' \"{d}/bfuz2hmef.txt\" | cut -c1-180"),
+            format!("cd \"{d}/\"; sed -n '60,$p' b16c9xk6u.txt"),
+            "sed -n '4,$p' ~/.claude/projects/-repo/c77e577e/tool-results/a.txt".into(),
+            "cat \"$CLAUDE_CONFIG_DIR/projects/-repo/c77e577e/tool-results/a.txt\" | sed 's/a/b/'".into(),
+        ] {
+            assert_eq!(decide(&cmd).as_deref(), Some("deny"), "let through: {cmd}");
+        }
+
+        for cmd in [
+            format!("python3 -c 'print(1)' \"{d}/a.txt\""),
+            format!("rm \"{d}/a.txt\""),
+            format!("grep -n used-sed \"{d}/a.txt\""),
+            "sed -i '' 's/a/b/' src/main.rs".into(),
+            "sed -n '4,$p' /work/projects/app/x/tool-results/a.txt".into(),
+            format!("sed -n '4,$p' \"{}/projects/-repo/c77e577e/other/a.txt\"", account.to_string_lossy()),
+            format!("sed -n '4,$p' \"{d}-old/a.txt\""),
+        ] {
+            assert_eq!(decide(&cmd), None, "answered: {cmd}");
         }
 
         let _ = fs::remove_dir_all(&home);
