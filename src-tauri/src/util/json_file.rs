@@ -46,12 +46,14 @@ pub fn stamp(p: &Path) -> Option<(u64, std::time::SystemTime)> {
 /// - Redone when the file changed while it was being edited: agents in other projects keep
 ///   running and appending, and a rename over their write would drop it.
 pub fn update_file(p: &Path, mut edit: impl FnMut(&[u8]) -> Option<Vec<u8>>) -> std::io::Result<bool> {
+    // Before the lookup too: on Windows a file being renamed over is briefly not there, and this
+    // edit would be dropped as one of a file that doesn't exist.
+    let _serial = write_lock();
     let target = match fs::canonicalize(p) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
-    let _serial = write_lock();
     for _ in 0..5 {
         let before = stamp(&target);
         let bytes = fs::read(&target)?;
