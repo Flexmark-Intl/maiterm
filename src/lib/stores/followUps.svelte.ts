@@ -876,7 +876,9 @@ function createFollowUpsStore() {
       const live = preferencesStore.followUpsLive;
       return (tab?.follow_ups ?? []).map(f => {
         const status = statusOf(f, now);
-        const waiting = status !== 'due' ? null : !live ? 'held: follow-ups are off' : tab ? tabHold(tab) : null;
+        const waiting = status !== 'due' ? null : !live ? 'held: follow-ups are off'
+          : isRestartNote(f) && !preferencesStore.restartResumeLive ? 'resuming working agents after a restart is off'
+          : tab ? tabHold(tab) : null;
         return {
           id: f.id,
           text: f.text,

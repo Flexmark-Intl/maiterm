@@ -5,9 +5,12 @@
 //! Marked HERE, in Rust, because a Dock quit and the deploy script's AppleEvent never reach a
 //! webview: `run_shutdown_cleanup` is the one place every quit passes.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use serde_json::Value;
 
 use crate::state::app_state::{AgentSessionInfo, AgentSessionState, AppState};
@@ -25,6 +28,12 @@ const MAX_NAME_CHARS: usize = 120;
 
 /// The human answered "quit without resuming" for the quit now under way.
 static SKIP: AtomicBool = AtomicBool::new(false);
+
+/// Notes this process wrote, and when. The passes of one way out come within seconds of each
+/// other; an older one is left from an attempt that didn't end the process (an update whose
+/// relaunch failed), and says nothing about what its agent is doing now.
+static WRITTEN: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+const ONE_WAY_OUT: Duration = Duration::from_secs(120);
 
 pub fn set_skip(skip: bool) {
     SKIP.store(skip, Ordering::SeqCst);
@@ -45,7 +54,7 @@ fn running_tasks(event: &Value, stopping: &str) -> Option<Vec<BackgroundTask>> {
     let text = |t: &Value, k: &str| t.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
     Some(
         list.iter()
-            .filter(|t| text(t, "status") == "running")
+            .filter(|t| matches!(text(t, "status").as_str(), "running" | "pending"))
             .map(|t| {
                 let description = text(t, "description");
                 let name = if description.is_empty() { text(t, "command") } else { description };
@@ -67,8 +76,12 @@ pub fn subagent_ended(state: &AppState, session_id: &str, agent_id: &str, event:
     }
 }
 
-/// The process behind this session ended, or a new one took it over.
+/// The process behind this session ended, a new one took it over, or a new turn began: that
+/// turn's own end says what is running, and one stopped with Esc never says.
 pub fn forget(state: &AppState, session_id: &str) {
+    if !state.agent_background_tasks.read().contains_key(session_id) {
+        return;
+    }
     state.agent_background_tasks.write().remove(session_id);
 }
 
@@ -103,13 +116,30 @@ fn work_of(session: &AgentSessionInfo, background: Option<&Vec<BackgroundTask>>)
     background.filter(|b| !b.is_empty()).map(|b| Work::Background(b.clone()))
 }
 
-/// Tab id → what its agent is doing, for every tab whose agent is working now.
-fn working_tabs(state: &AppState) -> std::collections::HashMap<String, Work> {
+/// Whether something other than the tab's own shell has its terminal. A session record outlives an
+/// agent that never said goodbye (its ssh dropped, it was killed): the tab is then back at a shell
+/// prompt, or has no shell. Can't tell reads as an agent: a wrong note costs a turn, a missing one
+/// drops work.
+fn terminal_in_use(state: &AppState, tab_id: &str) -> bool {
+    let Some(pty) = state.tab_pty_map.read().get(tab_id).cloned() else { return false };
+    let Some(shell) = crate::pty::pty_child_pid_of(state, &pty) else { return false };
+    crate::pty::shell_holds_tty(shell) != Some(true)
+}
+
+/// Tab id → what its agent is doing, for every tab whose agent is working now. `in_use` is
+/// `terminal_in_use`, asked with no lock held.
+fn working_tabs(state: &AppState, in_use: impl Fn(&str) -> bool) -> HashMap<String, Work> {
+    let mut working = by_session(state);
+    working.retain(|tab, _| in_use(tab));
+    working
+}
+
+fn by_session(state: &AppState) -> HashMap<String, Work> {
     let sessions = state.agent_sessions.read();
     let seen = state.agent_session_seen.read();
     let background = state.agent_background_tasks.read();
     // A tab can hold a leftover record beside its running agent's: the one heard from last counts.
-    let mut current: std::collections::HashMap<&str, (&String, &AgentSessionInfo)> = Default::default();
+    let mut current: HashMap<&str, (&String, &AgentSessionInfo)> = Default::default();
     for (id, s) in sessions.iter() {
         let newer = current.get(s.tab_id.as_str()).is_none_or(|(other, _)| seen.get(id) > seen.get(*other));
         if newer {
@@ -135,19 +165,24 @@ fn live_tabs(data: &mut AppData) -> impl Iterator<Item = &mut Tab> {
         .flat_map(|p| p.tabs.iter_mut())
 }
 
-/// How many agents a quit now would leave with a note. 0 while the feature is off.
-pub fn working_count(state: &AppState) -> usize {
+/// How many agents would carry on after a quit now: the ones working, and any still holding a note
+/// from the last one. 0 while the feature is off.
+pub fn resume_count(state: &AppState) -> usize {
+    count(state, |tab| terminal_in_use(state, tab))
+}
+
+fn count(state: &AppState, in_use: impl Fn(&str) -> bool) -> usize {
     if !state.app_data.read().preferences.restart_resume_live() {
         return 0;
     }
-    let working = working_tabs(state);
+    let working = working_tabs(state, in_use);
     let data = state.app_data.read();
     data.windows
         .iter()
         .flat_map(|w| w.workspaces.iter())
         .flat_map(|ws| ws.panes.iter())
         .flat_map(|p| p.tabs.iter())
-        .filter(|t| wants_note(t) && working.contains_key(&t.id))
+        .filter(|t| t.follow_ups.iter().any(is_note) || (wants_note(t) && working.contains_key(&t.id)))
         .count()
 }
 
@@ -156,20 +191,43 @@ pub fn working_count(state: &AppState) -> usize {
 /// replaces it, and a tab that has gone quiet since keeps the one it has.
 pub fn mark_working_agents(state: &Arc<AppState>) {
     if SKIP.load(Ordering::SeqCst) {
+        // Theirs from the last quit too: not told yet, they would carry on after this one.
+        live_tabs(&mut state.app_data.write()).for_each(|t| t.follow_ups.retain(|f| !is_note(f)));
         log::info!("restart-resume: the human chose to quit without resuming agents");
         return;
     }
+    withdraw_stale(state);
+    mark(state, |tab| terminal_in_use(state, tab));
+}
+
+fn withdraw_stale(state: &AppState) {
+    // Let go of before `app_data` is taken: `mark` takes them the other way round.
+    let stale: Vec<String> = {
+        let mut written = WRITTEN.lock();
+        let (old, recent): (Vec<_>, Vec<_>) = written.drain(..).partition(|(_, at)| at.elapsed() > ONE_WAY_OUT);
+        *written = recent;
+        old.into_iter().map(|(id, _)| id).collect()
+    };
+    if stale.is_empty() {
+        return;
+    }
+    live_tabs(&mut state.app_data.write()).for_each(|t| t.follow_ups.retain(|f| !stale.contains(&f.id)));
+}
+
+fn mark(state: &AppState, in_use: impl Fn(&str) -> bool) {
     if !state.app_data.read().preferences.restart_resume_live() {
         return;
     }
-    let working = working_tabs(state);
+    let working = working_tabs(state, in_use);
     let now = unix_now();
     let mut data = state.app_data.write();
     let mut marked = 0;
     for tab in live_tabs(&mut data) {
         let Some(work) = working.get(&tab.id).filter(|_| wants_note(tab)) else { continue };
         tab.follow_ups.retain(|f| !is_note(f));
-        tab.follow_ups.push(note(work, now));
+        let note = note(work, now);
+        WRITTEN.lock().push((note.id.clone(), Instant::now()));
+        tab.follow_ups.push(note);
         marked += 1;
     }
     log::info!("restart-resume: {marked} working agent(s) will be told to carry on after the restart");
@@ -233,7 +291,6 @@ mod tests {
     use super::*;
     use crate::state::workspace::{Pane, WindowData, Workspace};
     use serde_json::json;
-    use std::time::{Duration, Instant};
 
     fn app(tabs: &[&str]) -> Arc<AppState> {
         let state = AppState::new();
@@ -279,8 +336,8 @@ mod tests {
         session(&state, "s1", "busy", AgentSessionState::Active);
         session(&state, "s2", "asking", AgentSessionState::WaitingPermission);
         session(&state, "s3", "idle", AgentSessionState::Stopped);
-        assert_eq!(working_count(&state), 2);
-        mark_working_agents(&state);
+        assert_eq!(count(&state, |_| true), 2);
+        mark(&state, |_| true);
         assert!(notes(&state, "busy")[0].text.starts_with("You were in the middle of a turn"));
         assert!(notes(&state, "asking")[0].text.starts_with("You were waiting for your human"));
         assert!(notes(&state, "idle").is_empty());
@@ -295,11 +352,12 @@ mod tests {
         let state = app(&["a", "b"]);
         session(&state, "s1", "a", AgentSessionState::Active);
         session(&state, "s2", "b", AgentSessionState::Active);
-        mark_working_agents(&state);
+        mark(&state, |_| true);
         let first = notes(&state, "a")[0].id.clone();
         let kept = notes(&state, "b")[0].id.clone();
         state.agent_sessions.write().remove("s2");
-        mark_working_agents(&state);
+        assert_eq!(count(&state, |_| true), 2, "a note not delivered yet still counts");
+        mark(&state, |_| true);
         assert_eq!(notes(&state, "a").len(), 1);
         assert_ne!(notes(&state, "a")[0].id, first);
         assert_eq!(notes(&state, "b")[0].id, kept);
@@ -312,8 +370,8 @@ mod tests {
         let mut own = note(&Work::MidTurn, 0);
         own.author = "agent".into();
         live_tabs(&mut state.app_data.write()).next().unwrap().follow_ups.push(own.clone());
-        mark_working_agents(&state);
-        mark_working_agents(&state);
+        mark(&state, |_| true);
+        mark(&state, |_| true);
         let mut d = state.app_data.write();
         let list = &live_tabs(&mut d).next().unwrap().follow_ups;
         assert_eq!(list.len(), 2);
@@ -330,8 +388,8 @@ mod tests {
             let state = app(&["a"]);
             session(&state, "s1", "a", AgentSessionState::Active);
             turn_off(&mut state.app_data.write().preferences);
-            assert_eq!(working_count(&state), 0);
-            mark_working_agents(&state);
+            assert_eq!(count(&state, |_| true), 0);
+            mark(&state, |_| true);
             assert!(notes(&state, "a").is_empty());
         }
     }
@@ -344,7 +402,7 @@ mod tests {
         }
         session(&state, "s1", "queen", AgentSessionState::Active);
         session(&state, "s2", "worker", AgentSessionState::Active);
-        mark_working_agents(&state);
+        mark(&state, |_| true);
         assert!(notes(&state, "queen").is_empty());
         assert_eq!(notes(&state, "worker").len(), 1);
     }
@@ -357,7 +415,7 @@ mod tests {
         let base = Instant::now();
         state.agent_session_seen.write().insert("old".into(), base);
         state.agent_session_seen.write().insert("new".into(), base + Duration::from_secs(5));
-        assert_eq!(working_count(&state), 0);
+        assert_eq!(count(&state, |_| true), 0);
     }
 
     #[test]
@@ -365,14 +423,14 @@ mod tests {
         let state = app(&["a"]);
         session(&state, "s1", "a", AgentSessionState::Stopped);
         turn_ended(&state, "s1", &json!({ "background_tasks": [bg("a1", "subagent", "running"), bg("b1", "shell", "running"), bg("b2", "shell", "completed")] }));
-        mark_working_agents(&state);
+        mark(&state, |_| true);
         let text = &notes(&state, "a")[0].text;
         assert!(text.contains("- subagent: the a1 job\n- command: the b1 job\n"), "{text}");
         assert!(!text.contains("b2"), "{text}");
 
         // The stopping subagent still lists itself.
         subagent_ended(&state, "s1", "a1", &json!({ "background_tasks": [bg("a1", "subagent", "running")] }));
-        assert_eq!(working_count(&state), 0);
+        assert!(working_tabs(&state, |_| true).is_empty());
     }
 
     #[test]
@@ -382,11 +440,48 @@ mod tests {
         let running = json!({ "background_tasks": [bg("a1", "subagent", "running")] });
         turn_ended(&state, "s1", &running);
         subagent_ended(&state, "s1", "zz", &json!({}));
-        assert_eq!(working_count(&state), 1, "a subagent's end that doesn't say changes nothing");
+        assert_eq!(count(&state, |_| true), 1, "a subagent's end that doesn't say changes nothing");
         turn_ended(&state, "s1", &json!({}));
-        assert_eq!(working_count(&state), 0, "a turn's end that doesn't say claims nothing");
+        assert_eq!(count(&state, |_| true), 0, "a turn's end that doesn't say claims nothing");
         turn_ended(&state, "s1", &running);
         forget(&state, "s1");
-        assert_eq!(working_count(&state), 0);
+        assert_eq!(count(&state, |_| true), 0);
+    }
+
+    #[test]
+    fn a_session_record_without_its_agent_is_not_work() {
+        let state = app(&["dropped", "live"]);
+        session(&state, "s1", "dropped", AgentSessionState::Active);
+        session(&state, "s2", "live", AgentSessionState::Active);
+        mark(&state, |tab| tab == "live");
+        assert!(notes(&state, "dropped").is_empty());
+        assert_eq!(notes(&state, "live").len(), 1);
+        assert!(!terminal_in_use(&state, "live"), "no shell in this test, so nothing runs there");
+    }
+
+    #[test]
+    fn a_note_from_an_attempt_that_did_not_quit_is_withdrawn_and_one_from_the_last_run_stays() {
+        let state = app(&["now-idle", "last-run"]);
+        session(&state, "s1", "now-idle", AgentSessionState::Active);
+        mark(&state, |_| true);
+        let mine = notes(&state, "now-idle")[0].id.clone();
+        live_tabs(&mut state.app_data.write()).nth(1).unwrap().follow_ups.push(note(&Work::MidTurn, 0));
+        withdraw_stale(&state);
+        assert_eq!(notes(&state, "now-idle").len(), 1, "the same way out");
+        let Some(long_ago) = Instant::now().checked_sub(ONE_WAY_OUT * 2) else { return };
+        WRITTEN.lock().iter_mut().filter(|(id, _)| *id == mine).for_each(|(_, at)| *at = long_ago);
+        withdraw_stale(&state);
+        assert!(notes(&state, "now-idle").is_empty());
+        assert_eq!(notes(&state, "last-run").len(), 1);
+    }
+
+    #[test]
+    fn declining_clears_notes_from_the_last_quit_too() {
+        let state = app(&["a"]);
+        live_tabs(&mut state.app_data.write()).next().unwrap().follow_ups.push(note(&Work::MidTurn, 0));
+        set_skip(true);
+        mark_working_agents(&state);
+        set_skip(false);
+        assert!(notes(&state, "a").is_empty());
     }
 }

@@ -1264,7 +1264,8 @@ fn follow_ups_priming(state: &Arc<AppState>, tab_id: &str) -> Option<String> {
         .flat_map(|w| w.workspaces.iter())
         .flat_map(|ws| ws.panes.iter().flat_map(|p| p.tabs.iter()))
         .find(|t| t.id == tab_id)
-        .map(|t| t.follow_ups.iter().collect())
+        // A restart note isn't the agent's own schedule, and reaches it by itself in a moment.
+        .map(|t| t.follow_ups.iter().filter(|f| !crate::restart_resume::is_note(f)).collect())
         .unwrap_or_default();
     // Expired ones are NOT pending: listing them under "do not schedule these again" told a
     // resumed agent not to reschedule something that will never fire (§6.3).
@@ -7457,6 +7458,7 @@ async fn hooks_handler(
 
             // Update session state to processing
             if !session_id.is_empty() {
+                crate::restart_resume::forget(&srv.state, &session_id);
                 COMPACT_MANUAL_SESSIONS.lock().remove(&session_id);
                 use crate::state::app_state::AgentSessionState;
                 let mut sessions = srv.state.agent_sessions.write();
@@ -7694,6 +7696,8 @@ async fn hooks_handler(
             if !session_id.is_empty() {
                 if crate::claude_code::gate::agent_key(&event).is_empty() {
                     COMPACT_MANUAL_SESSIONS.lock().remove(&session_id);
+                    // A turn a background task woke starts with no prompt.
+                    crate::restart_resume::forget(&srv.state, &session_id);
                 }
                 use crate::state::app_state::AgentSessionState;
                 let mut sessions = srv.state.agent_sessions.write();

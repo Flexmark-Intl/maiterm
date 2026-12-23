@@ -71,7 +71,7 @@
   }
 
   let { children }: Props = $props();
-  /** Agents working when the human chose Quit with "Ask to resume agents on quit" on; 0: not asking. */
+  /** Agents with unfinished work when the human chose Quit with "Ask to resume agents on quit" on; 0: not asking. */
   let quitResumeCount = $state(0);
   let showImportPreview = $state(false);
   /** Shared workspace files waiting for the import wizard, one at a time (docs/workspace-share.md §4). */

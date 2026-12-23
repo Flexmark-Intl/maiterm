@@ -863,12 +863,16 @@ work waits for the human to notice.
   before the first flush and before any shell is stopped. `begin_shutdown` marks as well: an
   update's relaunch may never reach the cleanup, and a last window closing on Windows and Linux
   stops its shells before it. Marking twice is safe: a tab holds one note, a later one replaces
-  it, and a note not yet delivered is never cleared.
+  it, and a note not yet delivered is never cleared. Two exceptions: "Quit, don't resume" clears
+  them all, and a note this process wrote over two minutes ago is from an update that failed to
+  relaunch, so the next real quit withdraws it.
 - **Working** means mid-turn, at a permission prompt or question, or idle with subagents or
   background commands still running. That last comes from the `background_tasks` list Claude puts on
-  its `Stop` and `SubagentStop` hooks (2.1.355), kept per session until the next one. At
+  its `Stop` and `SubagentStop` hooks (2.1.355), kept per session until the next one or until a new
+  turn begins (a turn ended with Esc never reports). At
   `SubagentStop` the stopping agent still lists itself and is left out. A tab's session is the one
-  a hook was last heard from.
+  a hook was last heard from, and it counts only while something other than the tab's shell has the
+  terminal: a record outlives an agent whose ssh dropped or that was killed.
 - **Not marked:** a Hive's coordinator, which is owed a digest instead (docs/hive.md §11.2). Its
   workers are.
 - **The note** is an `at` follow-up due at once, with `author: "maiterm"` and
@@ -881,7 +885,7 @@ work waits for the human to notice.
 - **Expires after 12 hours**, and is then removed with a log line rather than listed as expired.
 - **Preferences** (Preferences → Overlord, under follow-ups): `restart_resume_agents`, default on,
   live only with follow-ups (`restart_resume_live()` / `restartResumeLive`), and
-  `restart_resume_ask`, default off: Quit from the menu asks in one window first. A Dock quit, an
+  `restart_resume_ask`, default off: Quit from the menu brings one window forward and asks first. A Dock quit, an
   update and a deploy never ask.
 
 Known limits, accepted: a crash or a force-quit marks nobody. The quit that installs this feature

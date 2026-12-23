@@ -152,15 +152,20 @@ pub(crate) fn emit_to_focused_window(app_handle: &tauri::AppHandle, event: &str)
 }
 
 /// Ask in one window whether the agents working now should carry on after this quit; its answer
-/// is `quit_app`. False when there is nothing to ask: the preference is off, no agent is
-/// working, or no window can show the question.
+/// is `quit_app`. False when there is nothing to ask: the preference is off, no agent would carry
+/// on, or no window can show the question.
 fn ask_to_resume_agents(app_handle: &tauri::AppHandle) -> bool {
     let Some(state) = app_handle.try_state::<Arc<AppState>>() else { return false };
     if !state.app_data.read().preferences.restart_resume_ask {
         return false;
     }
-    let count = restart_resume::working_count(&state);
+    let count = restart_resume::resume_count(&state);
     let Some(label) = focused_app_window(app_handle).filter(|_| count > 0) else { return false };
+    let Some(window) = app_handle.get_webview_window(&label) else { return false };
+    // It may be minimized, or behind Preferences: a question nobody sees is a Quit that does nothing.
+    if window.unminimize().and_then(|_| window.show()).and_then(|_| window.set_focus()).is_err() {
+        return false;
+    }
     app_handle.emit_to(label.as_str(), "ask-resume-on-quit", count).is_ok()
 }
 

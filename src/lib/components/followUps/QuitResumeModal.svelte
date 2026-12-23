@@ -1,12 +1,12 @@
 <script lang="ts">
   /** "Ask to resume agents on quit" (docs/follow-ups.md §6.4): shown in one window when the human
-   *  quits from the menu while agents are working. Closing it cancels the quit. */
+   *  quits from the menu while agents are working, or some haven't been told to carry on yet. Closing it cancels the quit. */
   import * as commands from '$lib/tauri/commands';
   import Button from '$lib/components/ui/Button.svelte';
   import { error as logError } from '@tauri-apps/plugin-log';
 
   interface Props {
-    /** Agents working now; 0 is closed. */
+    /** Agents that would carry on; 0 is closed. */
     count: number;
     onclose: () => void;
   }
@@ -39,7 +39,7 @@
   <!-- svelte-ignore a11y_no_static_element_interactions a11y_click_events_have_key_events -->
   <div class="backdrop" onclick={(e) => { if (e.target === e.currentTarget) onclose(); }} {onkeydown}>
     <div class="modal" bind:this={dialogEl} role="dialog" aria-modal="true" aria-labelledby="quit-resume-title" tabindex="-1">
-      <h2 id="quit-resume-title">{count === 1 ? '1 agent is working' : `${count} agents are working`}</h2>
+      <h2 id="quit-resume-title">{count === 1 ? '1 agent has unfinished work' : `${count} agents have unfinished work`}</h2>
       <p>Should {count === 1 ? 'it' : 'they'} carry on when maiTerm starts again?</p>
       <div class="buttons">
         <Button variant="secondary" onclick={onclose}>Cancel</Button>
