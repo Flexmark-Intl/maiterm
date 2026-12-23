@@ -2000,6 +2000,11 @@ export interface Preferences {
   follow_ups_enabled: boolean;
   /** A due follow-up on a tab whose agent has exited relaunches it, then delivers (§6.2). */
   follow_ups_resume_agent: boolean;
+  /** Agents working when maiTerm quits carry on after it starts again (§6.4). Never read alone:
+   *  `preferencesStore.restartResumeLive`. */
+  restart_resume_agents: boolean;
+  /** Quit from the menu asks first whether they should. */
+  restart_resume_ask: boolean;
   /** Run agents' watch scripts without asking (§5.1). Off by default; never settable over MCP. */
   follow_ups_scripts_unattended: boolean;
   /** The Chrome extension link (docs/browser-link.md): host manifests + the browser MCP tools. */

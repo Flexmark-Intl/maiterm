@@ -69,6 +69,8 @@ function createPreferencesStore() {
   let hiveDefaults = $state<HiveDefaults>(EMPTY_HIVE_DEFAULTS);
   let followUpsEnabled = $state(true);
   let followUpsResumeAgent = $state(true);
+  let restartResumeAgents = $state(true);
+  let restartResumeAsk = $state(false);
   let followUpsScriptsUnattended = $state(false);
   let browserLinkEnabled = $state(false);
   let mailEnabled = $state(false);
@@ -213,6 +215,11 @@ function createPreferencesStore() {
     get followUpsLive() { return overlordEnabled && followUpsEnabled; },
     /** A due follow-up relaunches an exited agent, then delivers (docs/follow-ups.md §6.2). */
     get followUpsResumeAgent() { return followUpsResumeAgent; },
+    /** Agents working at a quit are told to carry on after it (docs/follow-ups.md §6.4). Mirrors
+     *  Rust's `restart_resume_live`; `restartResumeAgents` is the raw flag. */
+    get restartResumeLive() { return overlordEnabled && followUpsEnabled && restartResumeAgents; },
+    get restartResumeAgents() { return restartResumeAgents; },
+    get restartResumeAsk() { return restartResumeAsk; },
     /** Agents' watch scripts run without the human approving each (docs/follow-ups.md §5.1). */
     get followUpsScriptsUnattended() { return followUpsScriptsUnattended; },
     get browserLinkEnabled() { return browserLinkEnabled; },
@@ -347,6 +354,8 @@ function createPreferencesStore() {
       hiveDefaults = normalizeHiveDefaults(prefs.hive_defaults);
       followUpsEnabled = prefs.follow_ups_enabled ?? true;
       followUpsResumeAgent = prefs.follow_ups_resume_agent ?? true;
+      restartResumeAgents = prefs.restart_resume_agents ?? true;
+      restartResumeAsk = prefs.restart_resume_ask ?? false;
       followUpsScriptsUnattended = prefs.follow_ups_scripts_unattended ?? false;
       browserLinkEnabled = prefs.browser_link_enabled ?? false;
       mailEnabled = prefs.mail_enabled ?? false;
@@ -721,6 +730,16 @@ function createPreferencesStore() {
       await this.save();
     },
 
+    async setRestartResumeAgents(value: boolean) {
+      restartResumeAgents = value;
+      await this.save();
+    },
+
+    async setRestartResumeAsk(value: boolean) {
+      restartResumeAsk = value;
+      await this.save();
+    },
+
     async setFollowUpsScriptsUnattended(value: boolean) {
       followUpsScriptsUnattended = value;
       await this.save();
@@ -1077,6 +1096,8 @@ function createPreferencesStore() {
       hiveDefaults = normalizeHiveDefaults(prefs.hive_defaults);
       followUpsEnabled = prefs.follow_ups_enabled ?? true;
       followUpsResumeAgent = prefs.follow_ups_resume_agent ?? true;
+      restartResumeAgents = prefs.restart_resume_agents ?? true;
+      restartResumeAsk = prefs.restart_resume_ask ?? false;
       followUpsScriptsUnattended = prefs.follow_ups_scripts_unattended ?? false;
       browserLinkEnabled = prefs.browser_link_enabled ?? false;
       mailEnabled = prefs.mail_enabled ?? false;
@@ -1202,6 +1223,8 @@ function createPreferencesStore() {
         hive_defaults: hiveDefaults,
         follow_ups_enabled: followUpsEnabled,
         follow_ups_resume_agent: followUpsResumeAgent,
+        restart_resume_agents: restartResumeAgents,
+        restart_resume_ask: restartResumeAsk,
         follow_ups_scripts_unattended: followUpsScriptsUnattended,
         browser_link_enabled: browserLinkEnabled,
         mail_enabled: mailEnabled,

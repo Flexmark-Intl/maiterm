@@ -23,6 +23,7 @@ mod terminal;
 mod util;
 mod watch;
 mod relocate;
+mod restart_resume;
 mod windows_setup;
 
 pub const APP_DISPLAY_NAME: &str = if cfg!(debug_assertions) { "maiTermDev" } else { "maiTerm" };
@@ -148,6 +149,19 @@ pub(crate) fn emit_to_focused_window(app_handle: &tauri::AppHandle, event: &str)
             false
         }
     }
+}
+
+/// Ask in one window whether the agents working now should carry on after this quit; its answer
+/// is `quit_app`. False when there is nothing to ask: the preference is off, no agent is
+/// working, or no window can show the question.
+fn ask_to_resume_agents(app_handle: &tauri::AppHandle) -> bool {
+    let Some(state) = app_handle.try_state::<Arc<AppState>>() else { return false };
+    if !state.app_data.read().preferences.restart_resume_ask {
+        return false;
+    }
+    let count = restart_resume::working_count(&state);
+    let Some(label) = focused_app_window(app_handle).filter(|_| count > 0) else { return false };
+    app_handle.emit_to(label.as_str(), "ask-resume-on-quit", count).is_ok()
 }
 
 /// The terminal window something with no window of its own (a menu click, Preferences) means:
@@ -864,7 +878,9 @@ pub fn run() {
                         // Emit event so each window can save scrollback before exit.
                         // Don't close windows directly — that triggers closeWindow()
                         // which removes window data from state.
-                        let _ = app_handle.emit("quit-requested", ());
+                        if !ask_to_resume_agents(app_handle) {
+                            let _ = app_handle.emit("quit-requested", ());
+                        }
                     }
                     "preferences" => {
                         if let Some(win) = app_handle.get_webview_window("main") {
@@ -1057,6 +1073,7 @@ pub fn run() {
             commands::workspace::duplicate_workspace,
             commands::workspace::exit_app,
             commands::workspace::begin_shutdown,
+            commands::workspace::quit_app,
             commands::workspace::sync_state,
             commands::workspace::get_preferences,
             commands::workspace::set_preferences,

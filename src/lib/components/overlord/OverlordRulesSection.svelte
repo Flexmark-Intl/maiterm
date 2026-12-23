@@ -502,6 +502,57 @@
 
     <div class="setting" class:inert={!preferencesStore.followUpsLive}>
       <div class="setting-copy">
+        <label for="overlord-restart-resume">Resume working agents after a restart</label>
+        <p class="setting-hint">
+          When maiTerm quits, updates or is redeployed while agents are working, each one is
+          told to carry on once maiTerm is back, a few at a time. That includes an agent
+          whose turn was over but still had a subagent or a background command running.
+        </p>
+      </div>
+      <button
+        id="overlord-restart-resume"
+        class="toggle"
+        class:active={preferencesStore.restartResumeLive}
+        disabled={!preferencesStore.followUpsLive}
+        onclick={() => {
+          // Same as above: a click on a disabled button still lands in WebKit.
+          if (!preferencesStore.followUpsLive) return;
+          preferencesStore.setRestartResumeAgents(!preferencesStore.restartResumeAgents);
+        }}
+        aria-pressed={preferencesStore.restartResumeLive}
+        aria-label="Toggle resuming working agents after a restart"
+      >
+        <span class="toggle-knob"></span>
+      </button>
+    </div>
+
+    <div class="setting" class:inert={!preferencesStore.restartResumeLive}>
+      <div class="setting-copy">
+        <label for="overlord-restart-ask">Ask to resume agents on quit</label>
+        <p class="setting-hint">
+          Quitting from the menu or with the keyboard asks first, when an agent is working.
+          Quitting from the Dock, an update and a deploy never ask: they always resume.
+        </p>
+      </div>
+      <button
+        id="overlord-restart-ask"
+        class="toggle"
+        class:active={preferencesStore.restartResumeLive && preferencesStore.restartResumeAsk}
+        disabled={!preferencesStore.restartResumeLive}
+        onclick={() => {
+          // Same as above: a click on a disabled button still lands in WebKit.
+          if (!preferencesStore.restartResumeLive) return;
+          preferencesStore.setRestartResumeAsk(!preferencesStore.restartResumeAsk);
+        }}
+        aria-pressed={preferencesStore.restartResumeLive && preferencesStore.restartResumeAsk}
+        aria-label="Toggle asking to resume agents on quit"
+      >
+        <span class="toggle-knob"></span>
+      </button>
+    </div>
+
+    <div class="setting" class:inert={!preferencesStore.followUpsLive}>
+      <div class="setting-copy">
         <label for="overlord-follow-ups-scripts">Run watch scripts without asking</label>
         <p class="setting-hint">
           An agent can wait on a condition by writing a script that maiTerm runs on a schedule.

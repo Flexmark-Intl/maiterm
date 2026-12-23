@@ -1051,6 +1051,11 @@ export async function beginShutdown(): Promise<void> {
   return invoke('begin_shutdown');
 }
 
+/** Quit, with the human's answer to "Ask to resume agents on quit". */
+export async function quitApp(resumeAgents: boolean): Promise<void> {
+  return invoke('quit_app', { resumeAgents });
+}
+
 export async function restoreTerminalFromSaved(ptyId: string, tabId: string): Promise<void> {
   return invoke('restore_terminal_from_saved', { ptyId, tabId });
 }

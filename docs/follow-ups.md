@@ -851,6 +851,44 @@ seven review rounds; each one found a way a resume could be glued onto a human's
 - **Orphaned condition** — the service or task it waits on is gone. Fires, with the reason
   (§3).
 
+### 6.4 Working agents carry on after a restart
+
+Built 2026-12-23. When maiTerm ends (a quit, an update, a local deploy), every tab whose agent is
+working is left a **restart note**: a follow-up maiTerm writes, delivered through the gate above
+once the agent is back. Without it auto-resume brings the session back at an empty prompt, and the
+work waits for the human to notice.
+
+- **Marked in Rust at shutdown** (`src-tauri/src/restart_resume.rs`). The deploy script's
+  AppleEvent and a Dock quit reach no webview, only `run_shutdown_cleanup`, so it marks there,
+  before the first flush and before any shell is stopped. `begin_shutdown` marks as well: an
+  update's relaunch may never reach the cleanup, and a last window closing on Windows and Linux
+  stops its shells before it. Marking twice is safe: a tab holds one note, a later one replaces
+  it, and a note not yet delivered is never cleared.
+- **Working** means mid-turn, at a permission prompt or question, or idle with subagents or
+  background commands still running. That last comes from the `background_tasks` list Claude puts on
+  its `Stop` and `SubagentStop` hooks (2.1.355), kept per session until the next one. At
+  `SubagentStop` the stopping agent still lists itself and is left out. A tab's session is the one
+  a hook was last heard from.
+- **Not marked:** a Hive's coordinator, which is owed a digest instead (docs/hive.md §11.2). Its
+  workers are.
+- **The note** is an `at` follow-up due at once, with `author: "maiterm"` and
+  `due.label: "restart"` (`isRestartNote`): an older build delivers it as an ordinary one. It says
+  which of the three the agent was doing and names what stopped. It also says a restart the agent
+  started itself is done and must not be run again, because an agent that deploys is mid-turn when
+  its own deploy quits maiTerm.
+- **Paced:** three per window per tick. The sidebar counts them down ("Resuming 4 working agents")
+  with a Stop, for ten minutes; one still held then shows on its tab's clock badge.
+- **Expires after 12 hours**, and is then removed with a log line rather than listed as expired.
+- **Preferences** (Preferences → Overlord, under follow-ups): `restart_resume_agents`, default on,
+  live only with follow-ups (`restart_resume_live()` / `restartResumeLive`), and
+  `restart_resume_ask`, default off: Quit from the menu asks in one window first. A Dock quit, an
+  update and a deploy never ask.
+
+Known limits, accepted: a crash or a force-quit marks nobody. The quit that installs this feature
+is done by the build before it. Esc in Claude fires no hook, so an agent stopped by Esc reads as
+working for up to a minute; the note says to follow the human instead. A long-running background
+command, such as a dev server an agent started itself, counts as work.
+
 ## 7. What the agent sees
 
 A follow-up is **framed**, unlike an Overlord directive:

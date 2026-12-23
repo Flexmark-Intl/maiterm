@@ -2227,6 +2227,13 @@ pub struct Preferences {
     /// A preference because it starts a session, and spends quota, without the human there.
     #[serde(default = "default_true")]
     pub follow_ups_resume_agent: bool,
+    /// Agents working when maiTerm quits are told to carry on after it starts again
+    /// (docs/follow-ups.md §6.4). Never read this alone: ask `restart_resume_live()`.
+    #[serde(default = "default_true")]
+    pub restart_resume_agents: bool,
+    /// Quit from the menu asks first whether they should.
+    #[serde(default)]
+    pub restart_resume_ask: bool,
     /// Run agents' watch scripts (docs/follow-ups.md §5.1) without asking the human to approve
     /// each one. Off by default: a watch script runs later, unattended, outside the agent
     /// runtime's own permission check. NEVER in `preference_meta` — an agent that could set this
@@ -2667,6 +2674,8 @@ impl Default for Preferences {
             hive_defaults: HiveDefaults::default(),
             follow_ups_enabled: true,
             follow_ups_resume_agent: true,
+            restart_resume_agents: true,
+            restart_resume_ask: false,
             follow_ups_scripts_unattended: false,
             browser_link_enabled: false,
             mail_enabled: false,
@@ -2740,6 +2749,11 @@ impl Preferences {
     /// it as `preferencesStore.followUpsLive`.
     pub fn follow_ups_live(&self) -> bool {
         self.overlord_enabled && self.follow_ups_enabled
+    }
+
+    /// Whether working agents carry on after a restart (docs/follow-ups.md §6.4).
+    pub fn restart_resume_live(&self) -> bool {
+        self.follow_ups_live() && self.restart_resume_agents
     }
 
     /// Whether the Overlord agent answers escalations (docs/overlord.md §9.1.2). Decides what

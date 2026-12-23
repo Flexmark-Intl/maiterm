@@ -204,6 +204,31 @@ pub struct AgentSessionInfo {
     pub claude_gate: crate::claude_code::gate::GateLedger,
 }
 
+#[cfg(test)]
+impl AgentSessionInfo {
+    pub fn for_test(tab_id: &str, state: AgentSessionState) -> Self {
+        Self {
+            runtime: crate::state::AgentRuntime::Claude,
+            tab_id: tab_id.to_string(),
+            cwd: None,
+            state,
+            tool_name: None,
+            tool_detail: None,
+            pending_question: None,
+            pending_question_at: None,
+            model: None,
+            finished_a_turn: false,
+            interrupted: false,
+            transcript_path: None,
+            connection_id: None,
+            pending_approvals: Vec::new(),
+            approval_seq: 0,
+            recent_tool_calls: Vec::new(),
+            claude_gate: Default::default(),
+        }
+    }
+}
+
 /// How many `PreToolUse` records to retain per session for approval binding. Codex runs tools in
 /// parallel, so this must exceed the realistic parallel fan-out; it is bounded only to stop a long
 /// turn growing the row without limit.
@@ -324,6 +349,8 @@ pub struct AppState {
     // hooks_handler, after the mod dedup). Picks which of a tab's session records is the agent
     // actually running (mailink `current_session_id`): a leftover record sends nothing.
     pub agent_session_seen: RwLock<HashMap<String, Instant>>,
+    // Agent session id → what its last turn left running (restart_resume.rs).
+    pub agent_background_tasks: RwLock<HashMap<String, Vec<crate::restart_resume::BackgroundTask>>>,
     // Permission dialogs and questions a maiterm-tab mod hook is waiting to be answered on
     // (claude_code/mod_asks.rs): the delivery path that replaces keystrokes for those tabs.
     pub mod_asks: crate::claude_code::mod_asks::ModAsks,
@@ -406,6 +433,7 @@ impl AppState {
             contested_agent_sessions: RwLock::new(HashMap::new()),
             mod_agent_sessions: RwLock::new(HashMap::new()),
             agent_session_seen: RwLock::new(HashMap::new()),
+            agent_background_tasks: RwLock::new(HashMap::new()),
             mod_asks: Default::default(),
             mod_inbox: Default::default(),
             mailink_pairing_codes: RwLock::new(HashMap::new()),

@@ -41,6 +41,7 @@ import { sessionIdVar } from '$lib/agents/resume';
 import {
   resolveCreate, isDue, isExpired, dueAt, envelope, statusOf, serviceOutcome, taskOutcome, isWaitingOnEvent, triggerText, clockText,
   needsApproval,
+  isRestartNote,
   hostLabel,
   promptEvidence,
   localScriptFolder,
@@ -76,6 +77,13 @@ async function waitForQuiet(tabId: string, quietMs: number, maxMs: number): Prom
     await new Promise(r => setTimeout(r, Math.min(quietMs - since + 50, deadline - Date.now(), 500)));
   }
 }
+
+/** Restart notes (§6.4) one tick may act on: a deploy can leave dozens, and every one starts a
+ *  turn on the same plan. */
+const RESTART_NOTES_PER_TICK = 3;
+/** How long after launch the sidebar counts them. One still held then (its host is down, its tab
+ *  never opened) is shown by its tab's clock badge alone. */
+const RESTART_LINE_MS = 10 * 60_000;
 
 /** A watch script waiting for the human to allow it. */
 export interface PendingApproval {
@@ -120,6 +128,8 @@ function createFollowUpsStore() {
   let stopRustChanges: UnlistenFn | undefined;
   let destroyed = false;
   const stopShellFeed: (() => void)[] = [];
+  let restartLine = $state(true);
+  let restartLineTimer: ReturnType<typeof setTimeout> | undefined;
   const onWake = () => { void tick(); };
   /** Resumes maiTerm typed, by tab: typed ONCE, then watched — never retyped every tick. Cleared
    *  once the tab is seen with an agent again. In memory: a restart may try once more. */
@@ -614,13 +624,28 @@ function createFollowUpsStore() {
     return null;
   }
 
-  async function deliverDue(tab: Tab, now: number) {
+  /** Deliver the tab's next due follow-up. `restartNotes: false` leaves a restart note for a later
+   *  tick. True when a restart note was delivered, or its agent restarted for it. */
+  async function deliverDue(tab: Tab, now: number, restartNotes: boolean): Promise<boolean> {
     const due = (tab.follow_ups ?? [])
       .filter(f => isDue(f, now) || (wantedEarly.has(f.id) && !isExpired(f, now)))
+      .filter(f => restartNotes || !isRestartNote(f))
       .sort((a, b) => (dueAt(a) ?? now) - (dueAt(b) ?? now));
-    if (due.length === 0) return;
+    if (due.length === 0) return false;
     const f = due[0]; // one per tab per tick: the next goes on a later tick, in due order
-    await deliverOne(tab, f, now, !isDue(f, now));
+    const resumedAt = resumes.get(tab.id);
+    const held = await deliverOne(tab, f, now, !isDue(f, now));
+    return isRestartNote(f) && (held === null || resumes.get(tab.id) !== resumedAt);
+  }
+
+  /** An expired restart note goes, rather than staying listed as expired like one the agent or
+   *  the human set: nobody is waiting to hear about it. */
+  async function dropExpiredRestartNotes(now: number) {
+    for (const { tab } of [...everyTab()]) {
+      for (const f of (tab.follow_ups ?? []).filter(x => isRestartNote(x) && isExpired(x, now))) {
+        if (await take(tab.id, f.id)) logInfo(`follow-ups: tab ${tab.id.slice(0, 8)} was never told to carry on after the restart — its note expired`);
+      }
+    }
   }
 
   /** Deliver one follow-up through the full gate. Null when delivered; otherwise why not, in
@@ -694,7 +719,8 @@ function createFollowUpsStore() {
     settleApprovalNotices();
     // Off means held, not discarded: pending follow-ups stay on their tabs, visible and
     // cancellable, and go out once the feature is back on (§4).
-    if (running || !preferencesStore.followUpsLive) return;
+    // Nor while maiTerm is quitting: a note just left for the next launch is due already.
+    if (running || !preferencesStore.followUpsLive || terminalsStore.shuttingDown) return;
     running = true;
     try {
       const now = Date.now();
@@ -706,13 +732,16 @@ function createFollowUpsStore() {
         if (s && Math.max(s.updatedAt, s.idleSince ?? 0) > at) resumes.delete(tabId);
       }
       await checkConditions(now);
+      await dropExpiredRestartNotes(now);
+      let restartNotes = preferencesStore.restartResumeLive ? RESTART_NOTES_PER_TICK : 0;
       for (const ws of workspacesStore.workspaces) {
         // A suspended workspace's tabs have no agents to deliver to; waking one because a
         // timer fired is the human's call (§6.2). Archived tabs wait for their restore.
         if (ws.suspended) continue;
         for (const pane of ws.panes) {
           for (const tab of pane.tabs) {
-            if (tab.follow_ups?.length) await deliverDue(tab, now);
+            if (terminalsStore.shuttingDown) return;
+            if (tab.follow_ups?.length && await deliverDue(tab, now, restartNotes > 0)) restartNotes--;
           }
         }
       }
@@ -725,6 +754,7 @@ function createFollowUpsStore() {
     init() {
       if (timer) return;
       timer = setInterval(() => { void tick(); }, TICK_MS);
+      restartLineTimer = setTimeout(() => { restartLine = false; }, RESTART_LINE_MS);
       // Subscribed whether or not the feature is live: an event that happens while follow-ups are
       // off is still recorded, so it delivers when they are turned back on (§4 — off is held).
       stopTransitions = stackStore.onTransition(onServiceTransition);
@@ -746,6 +776,7 @@ function createFollowUpsStore() {
     destroy() {
       if (timer) clearInterval(timer);
       timer = undefined;
+      clearTimeout(restartLineTimer);
       destroyed = true;
       stopRustChanges?.();
       stopRustChanges = undefined;
@@ -790,6 +821,25 @@ function createFollowUpsStore() {
      *  script on one waits too, and allowing it now lets it run once the tab is restored. */
     get pendingApprovals(): PendingApproval[] {
       return pendingApprovals();
+    },
+
+    /** Agents in this window still to be told to carry on after the restart (§6.4), for the
+     *  sidebar. Not ones whose workspace is suspended: those wait for the human. */
+    get resumingCount(): number {
+      if (!restartLine || !preferencesStore.restartResumeLive) return 0;
+      const now = Date.now();
+      return workspacesStore.workspaces
+        .filter(ws => !ws.suspended)
+        .flatMap(ws => ws.panes.flatMap(p => p.tabs))
+        .filter(t => t.follow_ups?.some(f => isRestartNote(f) && !isExpired(f, now))).length;
+    },
+
+    /** The human's Stop on that line: the agents not told yet aren't. */
+    async stopResuming(): Promise<void> {
+      for (const { tab } of [...everyTab()]) {
+        for (const f of (tab.follow_ups ?? []).filter(isRestartNote)) await take(tab.id, f.id);
+      }
+      logInfo('follow-ups: the human stopped agents carrying on after the restart');
     },
 
     /** The human declined a watch script: it never runs, and the agent is TOLD — Rust meets it

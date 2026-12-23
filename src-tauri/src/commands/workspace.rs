@@ -52,10 +52,21 @@ pub fn is_shutting_down() -> bool {
 /// stays for the rest of the session — the updater already tells the human to quit and reopen,
 /// and a tab that closes without being deleted just comes back on that next launch.
 #[tauri::command]
-pub fn begin_shutdown(app: tauri::AppHandle) {
+pub fn begin_shutdown(app: tauri::AppHandle, state: State<'_, Arc<AppState>>) {
+    // Here too, not only in `run_shutdown_cleanup`: an update's relaunch can end the process
+    // without it, and a last window closing stops its shells before `exit_app`.
+    crate::restart_resume::mark_working_agents(&state);
     SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
     log::info!("begin_shutdown: tab and pane deletes are refused until exit");
     let _ = app.emit("app-shutting-down", ());
+}
+
+/// The human answered the "Ask to resume agents on quit" question: quit, or not at all if they
+/// never answer.
+#[tauri::command]
+pub fn quit_app(app: tauri::AppHandle, resume_agents: bool) {
+    crate::restart_resume::set_skip(!resume_agents);
+    let _ = app.emit("quit-requested", ());
 }
 
 #[tauri::command]
@@ -98,6 +109,9 @@ pub fn run_shutdown_cleanup(state: &Arc<AppState>) {
     // Clear the crash marker FIRST: even if a later step stalls, a graceful
     // quit must never look like a crash.
     crate::state::persistence::clear_running_marker();
+
+    // While every agent is still running, and before the flush that saves it.
+    crate::restart_resume::mark_working_agents(state);
 
     // Final state flush. Periodic autosave covers most of it, but a native
     // quit skips the frontend's on-quit save, so persist current app_data now.

@@ -1,9 +1,11 @@
 <script lang="ts">
   import { restoreQueue } from '$lib/stores/restoreQueue.svelte';
+  import { followUpsStore } from '$lib/stores/followUps.svelte';
 
   /** A couple of tabs come back before this could be read. */
   const MIN_TABS = 3;
   const pct = $derived(restoreQueue.total > 0 ? (restoreQueue.done / restoreQueue.total) * 100 : 0);
+  const resuming = $derived(followUpsStore.resumingCount);
 </script>
 
 {#if restoreQueue.total >= MIN_TABS}
@@ -26,6 +28,14 @@
     </div>
   </div>
 {/if}
+{#if resuming > 0}
+  <div class="restore">
+    <div class="row last">
+      <span class="text">Resuming {resuming} working {resuming === 1 ? 'agent' : 'agents'}</span>
+      <button class="stop" aria-label="Stop resuming agents" onclick={() => followUpsStore.stopResuming()}>Stop</button>
+    </div>
+  </div>
+{/if}
 
 <style>
   .restore {
@@ -39,6 +49,8 @@
     gap: 8px;
     margin-bottom: 4px;
   }
+
+  .row.last { margin-bottom: 0; }
 
   .text {
     flex: 1;

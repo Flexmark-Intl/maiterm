@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import type { FollowUp } from '$lib/tauri/types';
 import {
   resolveCreate, isDue, isExpired, statusOf, envelope, durationText, clockText, whenText, badgeSummary, hostLabel,
-  isConditionKind, promptEvidence, localScriptFolder,
+  isConditionKind, isRestartNote, promptEvidence, localScriptFolder,
   serviceOutcome, taskOutcome, needsApproval, MAX_PENDING, MAX_CREATED_PER_HOUR, type CreateContext,
 } from './model';
 
@@ -110,6 +110,23 @@ describe('due, expired, status', () => {
     const f = fu({ due: { kind: 'when_the_moon_is_full' } });
     expect(isDue(f, NOW + 999 * MIN)).toBe(false);
     expect(statusOf(f, NOW + 999 * MIN)).toBe('pending');
+  });
+});
+
+describe('a restart note', () => {
+  const note = (over: Partial<FollowUp> = {}) =>
+    fu({ author: 'maiterm', text: 'Carry on.', due: { kind: 'at', at: new Date(NOW).toISOString(), label: 'restart' }, ...over });
+
+  it('is told apart by its author and label together', () => {
+    expect(isRestartNote(note())).toBe(true);
+    expect(isRestartNote(note({ author: 'agent' }))).toBe(false);
+    expect(isRestartNote(fu({ author: 'maiterm' }))).toBe(false);
+  });
+
+  it('says maiTerm restarted, never that anything was scheduled or late', () => {
+    const text = envelope(note(), NOW + 30 * MIN);
+    expect(text).toBe('⟦FOLLOW-UP⟧ maiTerm quit at 14:02 while you were working, and has started again. This is from maiTerm, not a new message from your human:\nCarry on.');
+    expect(whenText(note(), NOW + 30 * MIN)).toBe('carrying on after the restart');
   });
 });
 

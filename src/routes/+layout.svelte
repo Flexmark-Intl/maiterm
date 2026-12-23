@@ -53,6 +53,7 @@
   import AgentBridgePicker from '$lib/components/AgentBridgePicker.svelte';
   import CommsMonitorModal from '$lib/components/CommsMonitorModal.svelte';
   import FollowUpsModal from '$lib/components/followUps/FollowUpsModal.svelte';
+  import QuitResumeModal from '$lib/components/followUps/QuitResumeModal.svelte';
   import MeshCockpit from '$lib/components/MeshCockpit.svelte';
   import { detectLanguageFromPath, isImageFile, isPdfFile } from '$lib/utils/languageDetect';
   import { readFile } from '$lib/tauri/commands';
@@ -70,6 +71,8 @@
   }
 
   let { children }: Props = $props();
+  /** Agents working when the human chose Quit with "Ask to resume agents on quit" on; 0: not asking. */
+  let quitResumeCount = $state(0);
   let showImportPreview = $state(false);
   /** Shared workspace files waiting for the import wizard, one at a time (docs/workspace-share.md §4). */
   /** Each entry gets its own id: the same file opened twice is two imports, and a `{#key}` on
@@ -271,6 +274,11 @@
       }
       await invoke('exit_app');
     }).then(unlisten => { unlistenQuit = unlisten; });
+
+    // "Ask to resume agents on quit": Rust asks ONE window, so the target is load-bearing here too.
+    let unlistenAskQuit: (() => void) | undefined;
+    listen<number>('ask-resume-on-quit', (e) => { quitResumeCount = e.payload; }, { target: appWindow.label })
+      .then(unlisten => { unlistenAskQuit = unlisten; });
 
     // File ▸ Duplicate Window. Clicking the menu item produces no keydown, so the
     // Cmd+Shift+N handler below never sees it — Rust emits this to us instead.
@@ -1627,6 +1635,7 @@
       window.removeEventListener('keyup', handleKeyupAlt, true);
       unlistenClose?.();
       unlistenQuit?.();
+      unlistenAskQuit?.();
       unlistenShuttingDown?.();
       unlistenDuplicateWindow?.();
       unlistenReloadTab?.();
@@ -1701,6 +1710,7 @@
   onimported={() => { showImportPreview = false; window.location.reload(); }}
 />
 <MoveProjectModal />
+<QuitResumeModal count={quitResumeCount} onclose={() => { quitResumeCount = 0; }} />
 {#if shareImportQueue.length > 0}
   {#key shareImportQueue[0].id}
     <ShareImportWizard path={shareImportQueue[0].path} onclose={() => { shareImportQueue = shareImportQueue.slice(1); }} />

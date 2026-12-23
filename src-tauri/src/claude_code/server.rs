@@ -6862,6 +6862,10 @@ async fn hooks_handler(
             // process that just came up from a compaction that fires mid-turn.
             let source = event.get("source").and_then(|v| v.as_str()).unwrap_or("");
             let mut started_active = false;
+            // A compaction keeps the process, and what it has running.
+            if source != "compact" {
+                crate::restart_resume::forget(&srv.state, &session_id);
+            }
 
             if !session_id.is_empty() && !tab_id.is_empty() {
                 use crate::state::app_state::{AgentSessionInfo, AgentSessionState};
@@ -7097,6 +7101,7 @@ async fn hooks_handler(
                     (true, _, _) => false,
                 };
                 if may_clear {
+                    crate::restart_resume::forget(&srv.state, &session_id);
                     MCP_SEEDED_SESSIONS.lock().remove(&session_id);
                     COMPACT_MANUAL_SESSIONS.lock().remove(&session_id);
                     sessions.remove(&session_id).map(|s| s.tab_id)
@@ -7234,6 +7239,8 @@ async fn hooks_handler(
             // (model ids stopped saying so in 2.1.311) and where it compacts on its own; the
             // context gauges and the Overlord read them from here.
             crate::mailink::transcript::record_mod_context(&session_id, &event);
+
+            crate::restart_resume::turn_ended(&srv.state, &session_id, &event);
 
             // Update session state to stopped + clear tool
             let mut subagent_gate = false;
@@ -7405,6 +7412,7 @@ async fn hooks_handler(
             }
             .or(tab_id_from_param);
             let agent = crate::claude_code::gate::agent_key(&event);
+            crate::restart_resume::subagent_ended(&srv.state, &session_id, &agent, &event);
             // The one state change this event makes: a prompt only this subagent could have
             // been holding is over. Emitted as a tool ending, which is what the frontend mirror
             // already knows how to settle.

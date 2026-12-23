@@ -477,6 +477,12 @@ export function isDue(f: FollowUp, now: number): boolean {
   return t != null && t <= now && !isExpired(f, now);
 }
 
+/** What maiTerm leaves on a tab whose agent was working when it quit (docs/follow-ups.md §6.4).
+ *  Written by Rust's `restart_resume.rs`; the two must agree on this. */
+export function isRestartNote(f: FollowUp): boolean {
+  return f.author === 'maiterm' && f.due.label === 'restart';
+}
+
 export type FollowUpStatus = 'pending' | 'due' | 'expired';
 
 /** How a follow-up reads right now — for `listFollowUps` and the human's list. */
@@ -528,6 +534,7 @@ export const BROKE_PREFIX = 'it BROKE';
  *  list can't disagree. */
 export function whenText(f: FollowUp, now: number): string {
   if (isExpired(f, now)) return `expired ${durationText(now - Date.parse(f.expires_at!))} ago`;
+  if (isRestartNote(f)) return 'carrying on after the restart';
   if (isConditionKind(f.due.kind) && !f.due.met_at) return `waiting for ${conditionText(f, 'wait')}`;
   const t = dueAt(f);
   if (t == null) return 'waiting';
@@ -594,6 +601,9 @@ export function clockText(ms: number, now: number): string {
  */
 export function envelope(f: FollowUp, now: number, early = false): string {
   const created = Date.parse(f.created_at);
+  if (isRestartNote(f)) {
+    return `⟦FOLLOW-UP⟧ maiTerm quit at ${clockText(created, now)} while you were working, and has started again. This is from maiTerm, not a new message from your human:\n${f.text}`.replace(CONTROL_CHARS, '');
+  }
   const due = dueAt(f) ?? now;
   const late = now - due;
   const event = isConditionKind(f.due.kind);
