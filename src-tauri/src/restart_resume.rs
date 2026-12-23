@@ -168,6 +168,8 @@ fn live_tabs(data: &mut AppData) -> impl Iterator<Item = &mut Tab> {
 /// How many agents would carry on after a quit now: the ones working, and any still holding a note
 /// from the last one. 0 while the feature is off.
 pub fn resume_count(state: &AppState) -> usize {
+    // The quit withdraws these first, so counting them would ask about agents that won't carry on.
+    withdraw_stale(state);
     count(state, |tab| terminal_in_use(state, tab))
 }
 
@@ -470,7 +472,7 @@ mod tests {
         assert_eq!(notes(&state, "now-idle").len(), 1, "the same way out");
         let Some(long_ago) = Instant::now().checked_sub(ONE_WAY_OUT * 2) else { return };
         WRITTEN.lock().iter_mut().filter(|(id, _)| *id == mine).for_each(|(_, at)| *at = long_ago);
-        withdraw_stale(&state);
+        assert_eq!(resume_count(&state), 1, "the quit question counts what the quit will keep");
         assert!(notes(&state, "now-idle").is_empty());
         assert_eq!(notes(&state, "last-run").len(), 1);
     }
