@@ -2420,7 +2420,8 @@ pub struct ForegroundPass {
 
 impl ForegroundPass {
     /// `(foreground is ssh, its pid and command line when readable)`: what `get_pty_foreground`
-    /// and `get_pty_foreground_ssh` say for this PTY, including noting a live ssh.
+    /// and `get_pty_foreground_ssh` say for this PTY. Notes a live ssh as they do, except from a
+    /// held sweep that has grown too old (`swept`).
     #[cfg(unix)]
     pub fn ssh(&self, state: &AppState, pty_id: &str) -> (bool, Option<(u32, String)>) {
         let Some(pid) = state.pty_registry.read().get(pty_id).and_then(|h| h.child_pid) else {
