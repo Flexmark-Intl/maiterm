@@ -34,6 +34,12 @@ you press **Resume** in its popup. Closing a tab, clicking **Unlink**, or turnin
 in maiTerm ends that tab's link (or all of them, for the last), and **Disconnect all** in the
 popup ends every link at once.
 
+Chrome doesn't let the debugger into a page while a password manager's popup is in it. So while an
+agent works in a linked tab, the extension asks 1Password not to open its popup on that page (with
+1Password's own opt-out mark, lifted seconds later), and removes a password manager's popup that is
+in the way, unless you have clicked into it. It does not read the popup or click in it. That is all
+the "scripting" permission and the access to all sites are used for.
+
 It does read the title and address of your open tabs, and which tab opened which, because it
 needs them to mark linked tabs, to tell maiTerm which page a link is on, and to know when a linked
 page opened a new tab. Those never leave your computer except as

@@ -295,17 +295,30 @@ focused and input lands. The agent never needs the human to switch to its tab.
 Cloudflare): Chrome refuses `chrome.debugger` on a tab holding another extension's frame ("Cannot
 access a chrome-extension:// URL of different extension") and detaches a session the moment one
 appears ("Detached while handling command"). In practice it is a password manager's autofill popup
-(1Password), shown while a sign-in or secret field has focus. Nothing on our side can get past it.
-So the driver retries the attach for 4 s (the popup usually closes on blur), then tells the agent
-in plain words to ask its human to dismiss it (a reload needs the debugger too); a read that was
-detached mid-command is repeated once, an action is reported as "may or may not have happened";
+(1Password), shown while a field it can fill has focus. The debugger can't get past it, but script
+injection can (0.11.0, `popups.js`; hence `scripting` + all sites, which add no install warning to
+`debugger`'s):
+- **Prevented**: around each action (and a read that has to attach) the page's `<body>` carries
+  1Password's own opt-out, `data-1p-ignore`, lifted by the page itself 3 s after (35 s if the worker
+  dies). Never on a page still loading or one the action just loaded: 1Password reads the mark
+  while it starts, and would then stay off there for the human too. A page's own mark is left alone.
+- **Cleared**: when the attach is refused, the popup's element is removed from the page and the attach
+  tried again. Only frames of the password managers listed in `popups.js`; any other extension's
+  frame is left, and the agent told to ask its human. At once, unless the human is on that tab (front
+  tab of the focused window): then after 4 s, and never one they have clicked into (the agent is told to
+  wait). Save offers go the same way. Nothing in a popup is read or clicked.
+  Tested against a stand-in with 1Password's id and element structure (8.12.50); the other managers
+  only by id.
+
+A read that was detached mid-command is repeated once, an action is reported as "may or may not have
+happened" (one cut off while still attaching just attaches again);
 and a detach that isn't the human's Cancel keeps the console and network record. Keeping it has
 two consequences, both handled in driver.js: re-enabling Runtime/Log makes Chrome REPLAY the page's
 stored console messages, so messages at or before the newest one recorded (or the agent's last
 `clear`) are skipped (`consoleFloor`); and requests in flight across the gap never report their
 end, so they are marked `failed: unknown…`. Both "Detached while handling command" and "Debugger is
 not attached" (a detach between two commands) count as the same thing. Turning off the
-password manager's in-page autofill menu stops it at the source (1Password: Autofill & save →
+password manager's in-page autofill menu still stops it at the source (1Password: Autofill & save →
 Suggestions → "Show autofill suggestions when a field is selected"; the website names the switch).
 It appears on any field it can fill, not only sign-in ones. `browserType`'s description tells
 agents never to fill sign-in forms or type credentials: they ask the human to sign in.

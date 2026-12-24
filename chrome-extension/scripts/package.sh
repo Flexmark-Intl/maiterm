@@ -30,6 +30,7 @@ FILES=(
   background.js
   driver.js
   marker.js
+  popups.js
   popup.html
   popup.css
   popup.js

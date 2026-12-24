@@ -112,10 +112,22 @@ Puts linked tabs into groups named for the selected agent, workspace or window, 
 Tells the extension which tab opened a new tab or popup, so a sign-in popup opened by a linked page can inherit the same access, and a tab the user opens themselves from a linked page is kept out of that agent's tab group. Chrome's tab opener information names the wrong tab when a background tab opens one; navigation events name the right one. Nothing from these events leaves the user's computer.
 ```
 
+`scripting`
+
+```
+Chrome refuses the debugger on a page while another extension's frame is in it, and a password manager's autofill popup is such a frame, so it stops the user's agent until the user dismisses it by hand. In a tab the user linked, while the agent works there, the extension runs a small packaged function that (1) sets the password manager's own documented opt-out attribute (data-1p-ignore) on the page for a few seconds so the popup does not open, and (2) removes such a popup if one is already in the way, but never one the user has clicked into. It reads nothing from the page or the popup, clicks nothing in it, and runs no remote code.
+```
+
+Host permission (`<all_urls>`)
+
+```
+Needed only for the scripting use above: the user can link any website's tab to their agent, so the site isn't known in advance. Scripts run only in tabs the user has linked, or approved closing. No page content is read this way.
+```
+
 `storage`
 
 ```
-Keeps the user's links (tab ids, titles, addresses, purpose notes and the agent tab, workspace or window each is linked to) in session storage, so a link survives Chrome restarting the extension's background worker. It is cleared when the browser closes. Local storage keeps a random profile id for reconnects and the names of the tab groups the extension made (the last 100), so it can ungroup ones a browser restart left behind without touching the user's own groups.
+Keeps the user's links (tab ids, titles, addresses, purpose notes and the agent tab, workspace or window each is linked to) in local storage, so a link survives a browser restart or an extension update; it is removed when the link ends. Local storage also keeps the popup's switches, a random profile id for reconnects and the names of the tab groups the extension made (the last 100), so it can ungroup ones a browser restart left behind without touching the user's own groups.
 ```
 
 `alarms`

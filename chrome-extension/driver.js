@@ -1,6 +1,8 @@
 // The DevTools Protocol side of the browser link (docs/browser-link.md §4): every action an
 // agent can take on its linked tab, run through chrome.debugger. maiTerm only relays.
 
+import { hush, clearPopups } from './popups.js';
+
 const CDP_VERSION = '1.3';
 const CONSOLE_KEEP = 200;
 const NETWORK_KEEP = 300;
@@ -32,13 +34,31 @@ const send = (tabId, method, params = {}) => chrome.debugger.sendCommand({ tabId
 
 /** Chrome refuses to debug a tab holding another extension's frame, and detaches a session the
  *  moment one appears. In practice that is a password manager's autofill popup (1Password,
- *  Bitwarden…), injected while a sign-in or secret field has focus, and gone when it loses it. */
+ *  Bitwarden…), shown while a field it can fill has focus: maiTerm takes it out of the page
+ *  (popups.js), in the tab the human is looking at only after BLOCKED_HOW_LONG_MS. */
 const OTHER_EXTENSION = /chrome-extension:\/\/ URL of different extension/i;
+/** A command cut off by that, or sent after it. */
+const CUT_OFF = /detached while handling command|debugger is not attached/i;
 const BLOCKED_HOW_LONG_MS = 4000;
+/** How much longer popups are taken out while they keep coming back. */
+const CLEARING_MS = 2000;
 const BLOCKED =
   "Another extension's frame is in this page, so Chrome won't let maiTerm in (it lets no extension debug a tab while one is there). " +
-  "It is almost always a password manager's autofill popup (1Password, Bitwarden…), shown while a sign-in or secret field has focus. " +
+  "maiTerm takes a password manager's popup out by itself, but couldn't this one: it belongs to another kind of extension, or it keeps coming back. " +
   'Ask your human to dismiss it (Escape, or a click elsewhere on the page), then try again. A reload needs maiTerm in the page too, so it is no way round this.';
+const BLOCKED_IN_USE =
+  "Your human is using their password manager's popup in this tab, so maiTerm left it open, and Chrome won't let maiTerm in while it is there. " +
+  'Wait a little and try again.';
+
+/** Is the human on this tab: the front tab of the window that has the focus? */
+async function humanOn(tabId) {
+  try {
+    const t = await chrome.tabs.get(tabId);
+    return t.active && (await chrome.windows.get(t.windowId)).focused;
+  } catch {
+    return false;
+  }
+}
 
 /** The human closed Chrome's debugging bar: nothing attaches until they press Resume, since an
  *  attach brings the bar straight back (background.js sets this, §1.4). */
@@ -68,8 +88,15 @@ export async function ensureAttached(tabId) {
       // Attached already (a service-worker restart forgot our Set): carry on.
       if (/already attached/i.test(msg)) break;
       if (!OTHER_EXTENSION.test(msg)) throw new Error(`Could not attach to the tab: ${msg}`);
-      // The popup usually closes on its own when the field loses focus.
-      if (Date.now() - start > BLOCKED_HOW_LONG_MS) throw new Error(BLOCKED);
+      const waited = Date.now() - start;
+      const inUse = await humanOn(tabId);
+      // Theirs to use for a moment: it usually closes by itself when the field loses focus.
+      if (!inUse || waited > BLOCKED_HOW_LONG_MS) {
+        const { removed, busy } = await clearPopups(tabId, { inUse });
+        if (busy) throw new Error(BLOCKED_IN_USE);
+        if (removed && waited < BLOCKED_HOW_LONG_MS + CLEARING_MS) continue;
+        if (waited > BLOCKED_HOW_LONG_MS) throw new Error(BLOCKED);
+      }
       await sleep(400);
     }
   }
@@ -1188,7 +1215,7 @@ async function uploadNow(tabId, args) {
       const be = (names) => (names.length === 1 ? 'was' : 'were');
       // Some messages already end "so nothing was uploaded" (onSite): said once, and only when true.
       let msg = String(e?.message ?? e).replace(/,?\s*so nothing was uploaded\.?\s*$/i, '.').replace(/\s*Nothing was uploaded\.?\s*$/, '');
-      if (/detached while handling command|debugger is not attached/i.test(msg)) {
+      if (CUT_OFF.test(msg)) {
         msg = "Chrome detached maiTerm from the tab (another extension's frame, usually a password manager's popup, appeared).";
       }
       if (!done.length && !unknown.length) throw new Error(`${msg} Nothing was uploaded.`);
@@ -1223,6 +1250,9 @@ export async function runAction(tabId, action, args = {}, onStart = () => {}) {
     // Navigating away is done through chrome.tabs, which needs no debugger.
     return { ...(await navigate(tabId, args)), ...(await tabInfo(tabId)) };
   }
+  // Before attaching too: focus emulation makes the page's focused field open the popup.
+  const hushed = !READS.has(action) || !attached.has(tabId);
+  if (hushed) await hush(tabId, HUSH_MS);
   try {
     if (READS.has(action)) return await perform(tabId, action, args, onStart);
     const { result, kept } = await answering(tabId, () => perform(tabId, action, args, onStart), { discard: action === 'navigate' && args.discard_changes === true });
@@ -1230,7 +1260,7 @@ export async function runAction(tabId, action, args = {}, onStart = () => {}) {
   } catch (e) {
     // Mid-command ("Detached while handling command") or between two commands ("Debugger is not
     // attached to the tab"): the same thing to the agent.
-    if (e?.isPageException || e?.partial || !/detached while handling command|debugger is not attached/i.test(String(e?.message ?? e))) throw e;
+    if (e?.isPageException || e?.partial || !CUT_OFF.test(String(e?.message ?? e))) throw e;
     // Pushed out mid-command (another extension's frame appeared). A read is safe to repeat; an
     // action may or may not have happened, so the agent is told to look before repeating it.
     attached.delete(tabId);
@@ -1245,8 +1275,14 @@ export async function runAction(tabId, action, args = {}, onStart = () => {}) {
       `Chrome detached maiTerm from the tab during that ${action} (another extension's frame, usually a password manager's popup, appeared). ` +
         'It may or may not have happened: take a snapshot before repeating it.',
     );
+  } finally {
+    // The human gets their password manager back in this tab moments after the agent is done.
+    if (hushed) hush(tabId, HUSH_AFTER_MS, { renew: true });
   }
 }
+/** Longer than any action: the page lifts the mark by itself if nothing shortens it. */
+const HUSH_MS = 35000;
+const HUSH_AFTER_MS = 3000;
 
 const STAYED = 'The page has unsaved changes and asked before leaving, so it was kept where it is: nothing was closed or loaded.';
 
@@ -1268,7 +1304,14 @@ async function settled(tabId, act) {
 }
 
 async function perform(tabId, action, args, onStart = () => {}) {
-  await ensureAttached(tabId);
+  try {
+    await ensureAttached(tabId);
+  } catch (e) {
+    // Pushed out while still attaching: nothing has been done yet, so once more is safe.
+    if (paused || !CUT_OFF.test(String(e?.message ?? e))) throw e;
+    attached.delete(tabId);
+    await ensureAttached(tabId);
+  }
   onStart();
   switch (action) {
     case 'navigate':
