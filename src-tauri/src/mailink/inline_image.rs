@@ -427,7 +427,7 @@ fn remote_script(expr: &str) -> String {
 async fn fetch_remote_capped(host_key: &str, ssh_args: &str, expr: &str) -> Result<Vec<u8>, String> {
     use tokio::io::AsyncWriteExt;
     let args = crate::commands::ssh_tunnel::mux_argv(host_key, ssh_args, "sh -s");
-    let mut child = tokio::process::Command::new("ssh")
+    let mut child = tokio::process::Command::new(crate::util::proc::program("ssh"))
         .args(&args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

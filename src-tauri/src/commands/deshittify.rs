@@ -1314,7 +1314,7 @@ fn managed_hooks_are_current(dir: &PathBuf) -> bool {
 
 /// `git config --global --get core.hooksPath`, or None when unset.
 fn global_hooks_path() -> Option<String> {
-    let out = Command::new("git")
+    let out = Command::new(crate::util::proc::program("git"))
         .args(["config", "--global", "--get", "core.hooksPath"])
         .output()
         .ok()?;
@@ -1408,7 +1408,7 @@ fn set_commit_hook(enabled: bool) -> Result<(), String> {
 
         install_managed_hooks(&ours)?;
 
-        let out = Command::new("git")
+        let out = Command::new(crate::util::proc::program("git"))
             .args(["config", "--global", "core.hooksPath", &ours_str])
             .output()
             .map_err(|e| format!("Could not run git: {e}"))?;
@@ -1423,7 +1423,7 @@ fn set_commit_hook(enabled: bool) -> Result<(), String> {
         // Only unset the config if it is still ours — the user may have repointed it.
         if let Some(configured) = global_hooks_path() {
             if hooks_path_is_ours(&configured, &ours) {
-                let out = Command::new("git")
+                let out = Command::new(crate::util::proc::program("git"))
                     .args(["config", "--global", "--unset", "core.hooksPath"])
                     .output()
                     .map_err(|e| format!("Could not run git: {e}"))?;

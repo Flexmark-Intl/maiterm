@@ -234,7 +234,7 @@ fn discard(u: Upload) {
 async fn remove_remote(host_key: &str, ssh_args: &str, remote_path: &str) {
     let quoted = format!("'{}'", remote_path.replace('\'', "'\\''"));
     let argv = crate::commands::ssh_tunnel::mux_argv(host_key, ssh_args, format!("rm -f {quoted}"));
-    let run = tokio::process::Command::new("ssh")
+    let run = tokio::process::Command::new(crate::util::proc::program("ssh"))
         .args(&argv)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -437,7 +437,7 @@ async fn push_file_remote(host_key: &str, ssh_args: &str, local: &Path, remote_p
 async fn stream_to_host(host_key: &str, ssh_args: &str, local: &Path, remote_path: &str, cancelled: &AtomicBool) -> Result<(), String> {
     let quoted = format!("'{}'", remote_path.replace('\'', "'\\''"));
     let argv = crate::commands::ssh_tunnel::mux_argv(host_key, ssh_args, format!("cat > {quoted}"));
-    let mut child = tokio::process::Command::new("ssh")
+    let mut child = tokio::process::Command::new(crate::util::proc::program("ssh"))
         .args(&argv)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())

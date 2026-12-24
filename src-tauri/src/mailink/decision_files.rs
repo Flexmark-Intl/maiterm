@@ -200,7 +200,7 @@ async fn stage_remote(
     created.push(&id)?;
     let quoted = format!("'{}'", path.replace('\'', "'\\''"));
     let argv = crate::commands::ssh_tunnel::mux_argv(host_key, ssh_args, format!("cat < {quoted}"));
-    let mut child = tokio::process::Command::new("ssh")
+    let mut child = tokio::process::Command::new(crate::util::proc::program("ssh"))
         .args(&argv)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

@@ -277,7 +277,7 @@ pub fn wide_listeners(ports: &[u16]) -> Result<Vec<(u16, String)>, String> {
         return Ok(Vec::new());
     }
     let list = ports.iter().map(u16::to_string).collect::<Vec<_>>().join(",");
-    let out = std::process::Command::new("lsof")
+    let out = std::process::Command::new(crate::util::proc::program("lsof"))
         .args(["-nP", "-w", &format!("-iTCP:{list}"), "-sTCP:LISTEN", &format!("-iUDP:{list}"), "-F", "n"])
         .stdin(std::process::Stdio::null())
         .output()

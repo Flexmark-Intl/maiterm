@@ -62,7 +62,7 @@ pub async fn project_root_of(path: String) -> Result<String, String> {
     if !dir.is_dir() {
         return Err(format!("{} is not a folder.", dir.display()));
     }
-    let out = tokio::process::Command::new("git")
+    let out = tokio::process::Command::new(crate::util::proc::program("git"))
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(&dir)
         .output()

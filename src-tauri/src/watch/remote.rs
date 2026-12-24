@@ -170,7 +170,7 @@ pub(super) async fn execute(c: &Candidate, host: &str, ssh_args: &str) -> Outcom
     // Mux over the bridge tunnel's master — never become one (mirror.rs does the same).
     let args = crate::commands::ssh_tunnel::mux_argv(host, ssh_args, "sh -s");
 
-    let mut cmd = tokio::process::Command::new("ssh");
+    let mut cmd = tokio::process::Command::new(crate::util::proc::program("ssh"));
     cmd.args(&args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

@@ -149,7 +149,7 @@ impl SshTarget {
 
     /// `ssh <options> <dest>`, to which the caller adds the remote command.
     pub fn ssh(&self, connect_timeout: u32) -> Command {
-        let mut c = Command::new("ssh");
+        let mut c = Command::new(crate::util::proc::program("ssh"));
         self.base(&mut c, connect_timeout);
         // A config's RemoteCommand would refuse ours; a forced terminal would mangle output.
         c.arg("-o").arg("RemoteCommand=none").arg("-T");
@@ -164,7 +164,7 @@ impl SshTarget {
 
     /// `scp <options>`, to which the caller adds the source and target (`remote(path)`).
     pub fn scp(&self, connect_timeout: u32) -> Command {
-        let mut c = Command::new("scp");
+        let mut c = Command::new(crate::util::proc::program("scp"));
         self.base(&mut c, connect_timeout);
         c
     }

@@ -93,7 +93,7 @@ async fn cm_master_alive(host_key: &str, ssh_args: &str) -> bool {
             return false;
         }
         let args = ssh_argv(vec!["-o".into(), format!("ControlPath={}", sock.display()), "-O".into(), "check".into()], ssh_args, std::iter::empty::<String>());
-        let Ok(child) = tokio::process::Command::new("ssh")
+        let Ok(child) = tokio::process::Command::new(crate::util::proc::program("ssh"))
             .args(&args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -356,7 +356,7 @@ fn probe_argv(ssh_args: &str) -> Vec<String> {
 /// One short ssh command on its own connection or over a socket, with its stdout.
 async fn ssh_capture(prefix: Vec<String>, ssh_args: &str, tail: &[&str], secs: u64) -> Option<(bool, String)> {
     let args = ssh_argv(prefix, ssh_args, tail.iter().copied());
-    let child = tokio::process::Command::new("ssh")
+    let child = tokio::process::Command::new(crate::util::proc::program("ssh"))
         .args(&args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -935,7 +935,7 @@ async fn establish_tunnel(
         log::info!("SSH forward mode=login {} local={local_port} requested={} reclaim={}",
             forward_label(&host_key), listen.unwrap_or(0), reclaim_port.is_some() && listen == reclaim_port);
 
-        let mut child = tokio::process::Command::new("ssh")
+        let mut child = tokio::process::Command::new(crate::util::proc::program("ssh"))
             .args(&cmd_args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -1189,7 +1189,7 @@ pub fn kill_orphaned_tunnels() {
         return;
     };
     let needle = format!("ControlPath={}/", dir.display());
-    let Ok(out) = std::process::Command::new("ps").args(["-eo", "pid=,ppid=,command="]).output() else {
+    let Ok(out) = std::process::Command::new(crate::util::proc::program("ps")).args(["-eo", "pid=,ppid=,command="]).output() else {
         return;
     };
     let mut killed = 0;
@@ -2046,7 +2046,7 @@ async fn run_setup_now(ssh_args: &str, setup_script: &str) -> SetupOutcome {
     // connection per retry.
     use crate::util::proc::{self, RunError};
     use tokio::io::AsyncWriteExt;
-    let mut child = tokio::process::Command::new("ssh")
+    let mut child = tokio::process::Command::new(crate::util::proc::program("ssh"))
         .args(&cmd_args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -2119,7 +2119,7 @@ fn setup_argv(ssh_args: &str) -> Vec<String> {
 #[tauri::command]
 pub async fn probe_ssh_host(ssh_args: String) -> bool {
     let cmd_args = probe_argv(&ssh_args);
-    let Ok(child) = tokio::process::Command::new("ssh")
+    let Ok(child) = tokio::process::Command::new(crate::util::proc::program("ssh"))
         .args(&cmd_args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

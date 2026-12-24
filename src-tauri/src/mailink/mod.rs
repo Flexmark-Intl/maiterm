@@ -4896,7 +4896,7 @@ pub(crate) async fn push_bytes_remote(
 
     // kill_on_drop: a timeout below drops the child, and without it the ssh (and the remote
     // `cat` it holds open) would keep running long after the caller was told it failed.
-    let mut child = tokio::process::Command::new("ssh")
+    let mut child = tokio::process::Command::new(crate::util::proc::program("ssh"))
         .args(&cmd_args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -4946,7 +4946,7 @@ pub(crate) async fn fetch_bytes_remote(
     // without this flag kept running, an ssh per stuck read.
     let output = tokio::time::timeout(
         REMOTE_COPY_DEADLINE,
-        tokio::process::Command::new("ssh")
+        tokio::process::Command::new(crate::util::proc::program("ssh"))
             .args(&cmd_args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())

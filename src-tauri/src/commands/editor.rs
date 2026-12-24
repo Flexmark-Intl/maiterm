@@ -779,7 +779,7 @@ fn remote_targets_size(user_host: &str, control_path: Option<&str>, targets: &[S
         return Some(0);
     }
     let quoted: Vec<String> = targets.iter().map(|t| shell_quote(t)).collect();
-    let mut cmd = std::process::Command::new("ssh");
+    let mut cmd = std::process::Command::new(crate::util::proc::program("ssh"));
     cmd.arg("-o").arg("BatchMode=yes").arg("-o").arg("ConnectTimeout=10");
     if let Some(sock) = control_path {
         cmd.arg("-o").arg(format!("ControlPath={}", sock));
@@ -914,7 +914,7 @@ fn run_scp_upload(
         .take(12)
         .collect();
     let control_sock = format!("/tmp/aiterm-scp-{}.sock", sanitized);
-    let master_ok = match std::process::Command::new("ssh")
+    let master_ok = match std::process::Command::new(crate::util::proc::program("ssh"))
         .arg("-o").arg("BatchMode=yes")
         .arg("-o").arg("ConnectTimeout=15")
         .arg("-o").arg("ControlMaster=yes")
@@ -947,7 +947,7 @@ fn run_scp_upload(
     impl Drop for MasterGuard<'_> {
         fn drop(&mut self) {
             if self.active {
-                let _ = std::process::Command::new("ssh")
+                let _ = std::process::Command::new(crate::util::proc::program("ssh"))
                     .arg("-o").arg(format!("ControlPath={}", self.sock))
                     .arg("-O").arg("exit")
                     .arg(self.user_host)
@@ -966,7 +966,7 @@ fn run_scp_upload(
 
     // Ensure remote directory exists.
     {
-        let mut cmd = std::process::Command::new("ssh");
+        let mut cmd = std::process::Command::new(crate::util::proc::program("ssh"));
         push_conn(&mut cmd);
         cmd.arg("-o").arg("ConnectTimeout=15");
         cmd.arg(&user_host).arg(format!("mkdir -p {}", shell_quote(&remote_dir)));
@@ -1010,7 +1010,7 @@ fn run_scp_upload(
     emit(0, 0.0, false);
 
     // --- Spawn scp as a tracked child. ---
-    let mut scp = std::process::Command::new("scp");
+    let mut scp = std::process::Command::new(crate::util::proc::program("scp"));
     if needs_recursive {
         scp.arg("-r");
     }
@@ -1046,7 +1046,7 @@ fn run_scp_upload(
             // Best-effort cleanup of partial destination files (non-recursive case).
             if !needs_recursive && !targets.is_empty() {
                 let quoted: Vec<String> = targets.iter().map(|t| shell_quote(t)).collect();
-                let mut cmd = std::process::Command::new("ssh");
+                let mut cmd = std::process::Command::new(crate::util::proc::program("ssh"));
                 push_conn(&mut cmd);
                 cmd.arg(&user_host).arg(format!("rm -f -- {}", quoted.join(" ")));
                 let _ = cmd.output();

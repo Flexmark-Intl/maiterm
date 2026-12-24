@@ -295,7 +295,7 @@ async fn fetch_once(host_key: &str, ssh_args: &str, session_id: &str, transcript
     let output = match tokio::time::timeout(
         tokio::time::Duration::from_secs(20),
         // Killed when the timeout drops it: its place is given up then, so it must be gone.
-        tokio::process::Command::new("ssh")
+        tokio::process::Command::new(crate::util::proc::program("ssh"))
             .args(&cmd_args)
             .kill_on_drop(true)
             .stdin(std::process::Stdio::null())

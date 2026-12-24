@@ -2939,7 +2939,7 @@ fn ps_snapshot() -> Option<PsSweep> {
     #[cfg(target_os = "linux")]
     let args: &[&str] = &["-e", "-o", "pid=,ppid=,pgid=,tpgid=,command="];
 
-    let output = std::process::Command::new("ps")
+    let output = std::process::Command::new(crate::util::proc::program("ps"))
         .args(args)
         .output()
         .ok()?;

@@ -12,19 +12,71 @@
 //! The std functions block, and callers run them under `spawn_blocking`. `output_timeout_async`
 //! and `wait_output_timeout` are the same deadline for tokio children.
 
-use std::ffi::OsStr;
+#[cfg(unix)]
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc;
+#[cfg(unix)]
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// A GUI app's console child opens a console window unless told not to.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// `program` with stdin closed and, on Windows, no console window.
-pub fn command(program: impl AsRef<OsStr>) -> Command {
-    let mut cmd = Command::new(program);
+/// Where `name` is on maiTerm's PATH, for `Command::new`: its full path, or `name` itself when it
+/// isn't found (the launch then fails as it always did).
+///
+/// Started by bare name on macOS, a program costs one process per PATH folder tried before the one
+/// it is in: `posix_spawnp` spawns each candidate and only then learns it isn't there. On a PATH
+/// of 28 folders `ssh` used 19 process ids and 1.2 ms a call, against 1 and 0.3 ms by full path,
+/// and maiTerm starts it for every remote tab it follows.
+///
+/// The user's PATH order decides, and the answer is kept until that file goes away: a copy
+/// installed earlier on PATH is picked up at the next start. Not for a command given a PATH of its
+/// own (`.env("PATH", …)`), whose lookup belongs to that one. Windows resolves names by its own
+/// rules and has no such cost, so the name is left alone there.
+pub fn program(name: &str) -> OsString {
+    #[cfg(unix)]
+    {
+        static FOUND: Mutex<BTreeMap<String, PathBuf>> = Mutex::new(BTreeMap::new());
+        let known = FOUND.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned();
+        if let Some(path) = known.filter(|p| runnable(p)) {
+            return path.into_os_string();
+        }
+        if let Some(path) = std::env::var_os("PATH").and_then(|path| find_on(&path, name)) {
+            FOUND.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), path.clone());
+            return path.into_os_string();
+        }
+    }
+    name.into()
+}
+
+/// The first runnable `name` on `path`. Only absolute folders count: a relative one would mean
+/// something else after a `current_dir`. A `name` with a slash is a path already.
+#[cfg(unix)]
+fn find_on(path: &OsStr, name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    std::env::split_paths(path).filter(|d| d.is_absolute()).map(|d| d.join(name)).find(|p| runnable(p))
+}
+
+#[cfg(unix)]
+fn runnable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// `name` (found once on PATH, see `program`) or a path, with stdin closed and, on Windows, no
+/// console window.
+pub fn command(name: impl AsRef<OsStr>) -> Command {
+    let name = name.as_ref();
+    let mut cmd = Command::new(name.to_str().map_or_else(|| name.to_owned(), program));
     cmd.stdin(Stdio::null());
     #[cfg(windows)]
     {
@@ -197,6 +249,42 @@ pub async fn wait_output_timeout(mut child: tokio::process::Child, timeout: Dura
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_is_the_first_runnable_one_in_path_order() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("proc-find-{}", uuid::Uuid::new_v4()));
+        let dir = |n: &str| tmp.join(n);
+        let put = |n: &str, mode: u32| {
+            std::fs::create_dir_all(dir(n)).unwrap();
+            std::fs::write(dir(n).join("tool"), "").unwrap();
+            std::fs::set_permissions(dir(n).join("tool"), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        put("not-executable", 0o644);
+        std::fs::create_dir_all(dir("a-folder").join("tool")).unwrap();
+        put("first", 0o755);
+        put("second", 0o755);
+        let path = |names: &[&str]| std::env::join_paths(names.iter().map(|n| dir(n))).unwrap();
+
+        let all = path(&["missing", "not-executable", "a-folder", "first", "second"]);
+        assert_eq!(find_on(&all, "tool"), Some(dir("first").join("tool")));
+        assert_eq!(find_on(&path(&["second", "first"]), "tool"), Some(dir("second").join("tool")));
+        assert_eq!(find_on(&all, "other"), None);
+        assert_eq!(find_on(OsStr::new("relative:"), "tool"), None);
+        assert_eq!(find_on(&all, "first/tool"), None, "a path is never looked up");
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_starts_by_full_path_and_an_unknown_one_keeps_its_name() {
+        assert!(Path::new(&program("ps")).is_absolute());
+        assert!(Path::new(command("ps").get_program()).is_absolute());
+        assert_eq!(program("maiterm-no-such-tool"), "maiterm-no-such-tool");
+        assert_eq!(program("/bin/sh"), "/bin/sh");
+        assert_eq!(program("./tool"), "./tool");
+    }
 
     #[test]
     fn output_is_captured_and_stdin_is_closed() {

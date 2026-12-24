@@ -188,7 +188,7 @@ async fn free_roots(state: &Arc<AppState>, tab_id: &str) -> (Vec<String>, Vec<St
     for cwd in sessions.iter().filter_map(|(_, c)| c.clone()) {
         let top = tokio::time::timeout(
             Duration::from_secs(5),
-            tokio::process::Command::new("git").args(["rev-parse", "--show-toplevel"]).current_dir(&cwd).kill_on_drop(true).output(),
+            tokio::process::Command::new(crate::util::proc::program("git")).args(["rev-parse", "--show-toplevel"]).current_dir(&cwd).kill_on_drop(true).output(),
         )
         .await
         .ok()
@@ -244,7 +244,7 @@ fn shell_quote(s: &str) -> String {
 async fn remote_sh(host_key: &str, ssh_args: &str, script: String) -> Result<Vec<u8>, String> {
     use tokio::io::AsyncWriteExt;
     let argv = crate::commands::ssh_tunnel::mux_argv(host_key, ssh_args, "sh -s");
-    let mut child = tokio::process::Command::new("ssh")
+    let mut child = tokio::process::Command::new(crate::util::proc::program("ssh"))
         .args(&argv)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

@@ -2862,7 +2862,7 @@ async fn run_ssh(ssh_args: &str, script: &str, stdin_data: Option<&str>) -> Resu
     // `ssh_tunnel::ssh_argv`, as every ssh maiTerm makes for itself.
     let args = crate::commands::ssh_tunnel::ssh_argv(args, ssh_args.trim_start_matches("ssh "), [script]);
 
-    let mut child = tokio::process::Command::new("ssh")
+    let mut child = tokio::process::Command::new(crate::util::proc::program("ssh"))
         .args(&args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

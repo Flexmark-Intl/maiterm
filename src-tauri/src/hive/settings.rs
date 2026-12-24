@@ -486,10 +486,10 @@ const SSH_G_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 /// it differs, None when it's the same name. Err when ssh failed or ran out of time, which the
 /// caller reads as "could be anywhere" (the final review).
 fn ssh_hostname(alias: &str, timeout: std::time::Duration) -> Result<Option<String>, ()> {
-    ssh_hostname_with("ssh", alias, timeout)
+    ssh_hostname_with(crate::util::proc::program("ssh"), alias, timeout)
 }
 
-fn ssh_hostname_with(program: &str, alias: &str, timeout: std::time::Duration) -> Result<Option<String>, ()> {
+fn ssh_hostname_with(program: impl AsRef<std::ffi::OsStr>, alias: &str, timeout: std::time::Duration) -> Result<Option<String>, ()> {
     use std::io::Read;
     if alias.starts_with('-') {
         return Err(());
