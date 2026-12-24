@@ -2828,8 +2828,19 @@ function createWorkspacesStore() {
         ? nextDuplicateName(sourceTab.name, allTabNames(ws!))
         : sourceTab.name;
 
-      // 3. Create new tab (appended at end)
-      const newTab = await commands.createTab(workspaceId, paneId, dupName, undefined, hiddenReload ? tabId : undefined);
+      // 3. Create new tab (appended at end). On a reload, pass `activate: false` so
+      //    `pane.active_tab_id` stays untouched while state is carried over; `delete_tab`
+      //    then hands focus atomically to `newTab.id` only if `tabId` is still active.
+      const newTab = await commands.createTab(
+        workspaceId,
+        paneId,
+        dupName,
+        undefined,
+        hiddenReload ? tabId : undefined,
+        undefined,
+        undefined,
+        isReload ? false : undefined,
+      );
 
       // 4. Copy custom name if source had one
       if (sourceTab.custom_name) {
@@ -3064,9 +3075,6 @@ function createWorkspacesStore() {
       // Remember the position before duplication; the name (and the rest of the record)
       // comes back via carry_tab_state_on_reload below.
       const sourceIndex = pane.tabs.findIndex(t => t.id === tabId);
-      // Captured BEFORE the duplicate, which activates what it creates.
-      const wasActiveBeforeDuplicate = pane.active_tab_id === tabId;
-      const activeBeforeDuplicate = pane.active_tab_id;
       // A live tab must come back live. In a workspace nobody is looking at, nothing mounts the
       // replacement until it is viewed, so its shell and auto-resume wait for that: an agent
       // reloaded there (an account switch, an agent's reloadTab) sat dead until someone looked.
@@ -3130,34 +3138,16 @@ function createWorkspacesStore() {
       if (oldIdx >= 0) reordered.splice(oldIdx, 1);
       await commands.reorderTabs(workspaceId, paneId, reordered);
 
-      // A reloaded strip-hidden tab (service or Hive) must not drag the pane onto itself: it
-      // is not in the strip, so showing it would leave the pane blank with nothing selected
-      // (docs/stack.md §7). `carry_tab_state_on_reload` copies `service_id` and `hive_role`
-      // to the replacement, so read them from the source tab we are about to delete.
+      // A reloaded strip-hidden tab (service or Hive) must never become the pane's active tab
+      // (docs/stack.md §7). Because `duplicateTab(..., { reload: true })` created `newTab`
+      // with `activate: false`, `pane.active_tab_id` was never disturbed; `deleteTab` now
+      // hands active focus atomically from `tabId` to `newTab.id` under the write lock ONLY
+      // if `tabId` is still the active tab and `newTab` is not strip-hidden — leaving
+      // background reloads and mid-reload user tab switches completely untouched.
+      // Passing `newTab.id` as `replacedBy` also lets the delete through if shutdown began.
       const reloadingSource = freshPane.tabs.find(t => t.id === tabId);
       const reloadingHidden = !!reloadingSource && isStripHidden(reloadingSource);
-      // Only follow the replacement when the pane was ALREADY showing the tab being reloaded.
-      // Read from the pre-duplicate snapshot: Rust `create_tab` activates what it creates on
-      // non-Hive workspaces, so by the time `freshPane` is fetched the pane's active_tab_id
-      // is `newTab.id`. If the user switched to a different tab mid-reload, leave it alone.
-      const wasActive = wasActiveBeforeDuplicate;
-      if (!reloadingHidden && wasActive) {
-        if (freshPane.active_tab_id === newTab.id || freshPane.active_tab_id === tabId) {
-          await commands.setActiveTab(workspaceId, paneId, newTab.id);
-        }
-      } else if (
-        activeBeforeDuplicate &&
-        activeBeforeDuplicate !== tabId &&
-        freshPane.active_tab_id === newTab.id
-      ) {
-        // Restore the tab the pane was actually showing (undoing `create_tab`'s activation)
-        // so background reloads never steal focus or yank the tab bar's scroll position.
-        await commands.setActiveTab(workspaceId, paneId, activeBeforeDuplicate).catch(() => {});
-      }
-      // Names the replacement so the delete still goes through if a shutdown began mid-reload:
-      // the duplicate is already saved, and refusing would bring back both.
       await commands.deleteTab(workspaceId, paneId, tabId, newTab.id);
-      // A hidden tab (Hive or stack service) must never remain the pane's active tab.
       if (reloadingHidden) {
         await commands.healPaneActiveTab(workspaceId, paneId).catch(() => {});
       }

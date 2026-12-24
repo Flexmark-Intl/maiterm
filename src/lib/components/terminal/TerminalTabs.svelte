@@ -539,12 +539,16 @@
     await workspacesStore.suspendTab(workspaceId, pane.id, tabId);
   }
 
-  async function handleTogglePin(tabId: string, e: MouseEvent) {
-    e.stopPropagation();
+  async function togglePin(tabId: string) {
     const tab = pane.tabs.find(t => t.id === tabId);
     if (!tab) return;
     await workspacesStore.setTabPinned(workspaceId, pane.id, tabId, !(tab.pinned ?? false));
     if (tabId === pane.active_tab_id) scrollTabIntoView(tabId);
+  }
+
+  async function handleTogglePin(tabId: string, e: MouseEvent) {
+    e.stopPropagation();
+    await togglePin(tabId);
   }
 
   async function handleCloseTab(tabId: string, e: MouseEvent) {
@@ -1226,7 +1230,7 @@
       ...(editorPathItems.length > 0 ? [{ label: '', separator: true, action: () => {} }] : []),
       {
         label: isPinned ? 'Unpin tab' : 'Pin tab',
-        action: () => workspacesStore.setTabPinned(workspaceId, pane.id, tabId, !isPinned),
+        action: () => togglePin(tabId),
       },
       // Mute (docs/mute.md). A muted workspace covers its tabs and is undone from the sidebar.
       ws?.muted

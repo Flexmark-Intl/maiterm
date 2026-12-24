@@ -408,6 +408,7 @@ pub fn create_tab(
     hive_copy_of: Option<String>,
     service_id: Option<String>,
     service_target: Option<String>,
+    activate: Option<bool>,
 ) -> Result<Tab, String> {
     let label = window.label().to_string();
     let mut tab = Tab::new(name);
@@ -417,8 +418,10 @@ pub fn create_tab(
         if let Some(workspace) = win.workspaces.iter_mut().find(|w| w.id == workspace_id) {
             crate::hive::refuse_tab_create(workspace, hive_copy_of.as_deref(), service_id.as_deref())?;
             // A Hive's pane has no active tab (§5); the only tabs made there are a reload's copy
-            // and service tabs, which are never active either (docs/stack.md §7).
-            let activate = workspace.hive.is_none() && service_id.is_none();
+            // and service tabs, which are never active either (docs/stack.md §7). Callers can
+            // also pass `activate: Some(false)` (e.g. tab reload) so creating the replacement
+            // never disturbs `pane.active_tab_id` while state is still being carried over.
+            let activate = activate.unwrap_or(true) && workspace.hive.is_none() && service_id.is_none();
             let Some(pane) = workspace.panes.iter_mut().find(|p| p.id == pane_id) else {
                 return Err("Pane not found".to_string());
             };
@@ -476,6 +479,22 @@ pub(crate) fn pick_active_after_close(tabs: &[crate::state::Tab], closed_index: 
         }
     }
     None
+}
+
+/// Which tab a pane shows after deleting the active tab: if this delete is the tail of a tab
+/// reload (`replaced_by`), hand focus atomically to the non-hidden replacement tab; otherwise
+/// fall back to `pick_active_after_close`.
+pub(crate) fn pick_active_after_delete(
+    tabs: &[crate::state::Tab],
+    closed_index: usize,
+    replaced_by: Option<&str>,
+) -> Option<String> {
+    if let Some(new_id) = replaced_by {
+        if tabs.iter().any(|t| t.id == new_id && !t.is_strip_hidden()) {
+            return Some(new_id.to_string());
+        }
+    }
+    pick_active_after_close(tabs, closed_index)
 }
 
 /// Apply the invariant to one pane: if its active tab is strip-hidden (a stack service or a
@@ -559,7 +578,7 @@ pub fn delete_tab(
                 if pane.active_tab_id.as_ref() == Some(&tab_id) {
                     let old_index = pane.tabs.iter().position(|t| t.id == tab_id).unwrap_or(0);
                     pane.tabs.retain(|t| t.id != tab_id);
-                    pane.active_tab_id = pick_active_after_close(&pane.tabs, old_index);
+                    pane.active_tab_id = pick_active_after_delete(&pane.tabs, old_index, replaced_by.as_deref());
                 } else {
                     pane.tabs.retain(|t| t.id != tab_id);
                 }
@@ -4753,5 +4772,33 @@ mod service_copy_binding_tests {
         // When every tab is pinned, appends at the end (right after the pinned cluster).
         let all_pinned = vec![mk("p1", true), mk("p2", true)];
         assert_eq!(super::tab_insert_index(&all_pinned, Some(&all_pinned[0].id)), 2);
+    }
+
+    #[test]
+    fn pick_active_after_delete_hands_focus_to_non_hidden_replacement() {
+        let a = Tab::new("a".into());
+        let rep = Tab::new("rep".into());
+        let mut hidden_rep = Tab::new("svc".into());
+        hidden_rep.service_id = Some("svc-1".into());
+        let b = Tab::new("b".into());
+
+        let tabs = vec![a.clone(), rep.clone(), b.clone()];
+        assert_eq!(
+            super::pick_active_after_delete(&tabs, 1, Some(&rep.id)),
+            Some(rep.id.clone()),
+            "reload hands active focus directly to its non-hidden replacement"
+        );
+        assert_eq!(
+            super::pick_active_after_delete(&tabs, 1, None),
+            Some(a.id.clone()),
+            "normal close still falls back to left neighbour"
+        );
+
+        let hidden_tabs = vec![a.clone(), hidden_rep.clone(), b.clone()];
+        assert_eq!(
+            super::pick_active_after_delete(&hidden_tabs, 1, Some(&hidden_rep.id)),
+            Some(a.id.clone()),
+            "strip-hidden replacement never becomes active"
+        );
     }
 }

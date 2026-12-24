@@ -1119,9 +1119,19 @@ export async function renamePane(workspaceId: string, paneId: string, name: stri
 /** `hiveCopyOf`: a reload's copy of that Hive tab, the one tab a Hive workspace takes (never
  *  made active there). */
 /** `serviceId`/`serviceTarget`: the tab is born bound to that stack row, hidden and never active
- *  (a service copy or a run-queue job; the only new tab a Hive takes). */
-export async function createTab(workspaceId: string, paneId: string, name: string, afterTabId?: string, hiveCopyOf?: string, serviceId?: string, serviceTarget?: string): Promise<Tab> {
-  return invoke('create_tab', { workspaceId, paneId, name, afterTabId, hiveCopyOf, serviceId, serviceTarget });
+ *  (a service copy or a run-queue job; the only new tab a Hive takes).
+ *  `activate`: pass `false` (e.g. tab reload) to keep `pane.active_tab_id` unchanged. */
+export async function createTab(
+  workspaceId: string,
+  paneId: string,
+  name: string,
+  afterTabId?: string,
+  hiveCopyOf?: string,
+  serviceId?: string,
+  serviceTarget?: string,
+  activate?: boolean,
+): Promise<Tab> {
+  return invoke('create_tab', { workspaceId, paneId, name, afterTabId, hiveCopyOf, serviceId, serviceTarget, activate });
 }
 
 /** `replacedBy`: the tab that replaces this one (a reload), already saved — lets the delete
