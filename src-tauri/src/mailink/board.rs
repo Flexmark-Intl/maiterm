@@ -296,9 +296,11 @@ fn name_task_ids(text: &str, tasks: &[Task]) -> String {
         let len = from.find(|c: char| !is_token(c)).unwrap_or(from.len());
         let (token, after) = from.split_at(len);
         let bounded = !out.chars().next_back().is_some_and(is_word) && !after.chars().next().is_some_and(is_word);
-        let lower = token.to_ascii_lowercase();
+        // Compared in place: this runs over every note of every task each 400 ms WS tick, and a
+        // lowercased copy of each id per token was most of what the tick's key pass cost.
+        let names = |t: &&Task| t.id.get(..token.len()).is_some_and(|p| p.eq_ignore_ascii_case(token));
         let task = (bounded && (6..=36).contains(&token.len()))
-            .then(|| tasks.iter().find(|t| t.id.to_ascii_lowercase().starts_with(&lower)))
+            .then(|| tasks.iter().find(names))
             .flatten();
         match task {
             Some(t) => {
@@ -385,10 +387,14 @@ fn workstream_name<'a>(ws: &'a Workspace, id: Option<&str>) -> Option<&'a str> {
 /// naming a workstream that no longer exists runs with the loose ones. Filtered to one tab, it is
 /// that tab's run order.
 fn run_order(ws: &Workspace) -> Vec<&Task> {
+    let mut order: HashMap<&str, usize> = HashMap::new();
+    for (i, w) in ws.workstreams.iter().enumerate() {
+        order.entry(w.id.as_str()).or_insert(i);
+    }
     let rank = |t: &Task| {
         t.workstream_id
             .as_deref()
-            .and_then(|id| ws.workstreams.iter().position(|w| w.id == id))
+            .and_then(|id| order.get(id).copied())
             .unwrap_or(ws.workstreams.len())
     };
     let mut rows: Vec<&Task> = ws.tasks.iter().collect();
