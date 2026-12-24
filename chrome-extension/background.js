@@ -1377,33 +1377,38 @@ chrome.tabs.onCreated.addListener((tab) => {
 // The human moved tabs to another window: a linked one joins its agent's group there. A group
 // arrives tab by tab, so once they are all in; and Chrome lets nothing be regrouped until the human
 // lets go, so it is asked again while they hold it.
-const arrived = new Set();
+/** Chrome tab id → the window it was taken from: a drag's first, whatever it passes through. */
+const arrived = new Map();
+const takenFrom = new Map();
 let gatherTimer;
 const GATHER_MS = 400;
 const HELD_MAX_MS = 60_000;
 function gatherSoon(since = Date.now()) {
   clearTimeout(gatherTimer);
   gatherTimer = setTimeout(() => {
-    let ids = new Set();
+    let ids = new Map();
     mutateLinks(async (links) => {
       // Taken now, not when done: a tab that moves again meanwhile is a new arrival for the next pass.
-      ids = new Set([...arrived].filter((id) => links.some((l) => l.chromeTabId === id)));
+      ids = new Map([...arrived].filter(([id]) => links.some((l) => l.chromeTabId === id)));
       arrived.clear();
       return ids.size && (await gather(links, ids)) ? links : null;
     }).catch((e) => {
       if (!heldByHuman(e) || Date.now() - since >= HELD_MAX_MS) return;
-      ids.forEach((id) => arrived.add(id));
+      ids.forEach((from, id) => arrived.set(id, from));
       gatherSoon(since);
     });
   }, GATHER_MS);
 }
+chrome.tabs.onDetached.addListener((tabId, { oldWindowId }) => takenFrom.set(tabId, oldWindowId));
 chrome.tabs.onAttached.addListener((tabId) => {
-  arrived.add(tabId);
+  if (!arrived.has(tabId)) arrived.set(tabId, takenFrom.get(tabId));
+  takenFrom.delete(tabId);
   gatherSoon();
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   arrived.delete(tabId);
+  takenFrom.delete(tabId);
   forget(tabId);
   agentActed.delete(tabId);
   agentActing.delete(tabId);
