@@ -188,7 +188,7 @@ suggests the most recent active topic as the likely default in tool descriptions
   `x-maiterm-tab` (the old `MeshSetupModal` and `/maiterm init` flow were removed). In a mesh
   workspace, any live agent tab that still isn't ready to join — either an unregistered agent
   tab past its 25s startup grace window, or a live agent tab without a custom name — shows an
-  amber `mesh-off` icon with an explanatory tooltip directly on its tab in `TerminalTabs.svelte`,
+  red `mesh` icon with an explanatory tooltip directly on its tab in `TerminalTabs.svelte`,
   so the human can visit the tab to resolve whatever is blocking it, close it, or ignore it.
   Plain non-agent shell tabs, suspended tabs, service tabs, and Hive tabs are never flagged.
 

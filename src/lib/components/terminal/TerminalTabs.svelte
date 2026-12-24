@@ -1436,7 +1436,7 @@
             now: Math.max(meshReadinessNow, Date.now()),
           }).issue}
           {#if meshIssue}
-            <Tooltip text={meshReadinessTooltip(meshIssue)}><span class="mesh-unready-indicator" aria-label="Not ready for mesh"><Icon name="mesh-off" size={12} /></span></Tooltip>
+            <Tooltip text={meshReadinessTooltip(meshIssue)}><span class="mesh-unready-indicator" aria-label="Not ready for mesh"><Icon name="mesh" size={12} /></span></Tooltip>
           {/if}
         {/if}
         {#if !isEditor && preferencesStore.claudeCodeIde && preferencesStore.claudeCodeIdeSsh}
@@ -1856,7 +1856,7 @@
     line-height: 1;
     display: flex;
     align-items: center;
-    color: var(--yellow, #e0af68);
+    color: var(--red, #f7768e);
     opacity: 0.95;
   }
 
