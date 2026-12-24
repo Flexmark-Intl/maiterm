@@ -47,16 +47,16 @@ const BLOCKED =
   "maiTerm takes a password manager's popup out by itself, but couldn't this one: it belongs to another kind of extension, or it keeps coming back. " +
   'Ask your human to dismiss it (Escape, or a click elsewhere on the page), then try again. A reload needs maiTerm in the page too, so it is no way round this.';
 const BLOCKED_IN_USE =
-  "Your human is using their password manager's popup in this tab, so maiTerm left it open, and Chrome won't let maiTerm in while it is there. " +
-  'Wait a little and try again.';
+  "Your human's password manager has something open in this tab that is theirs to finish, so maiTerm left it, and Chrome won't let maiTerm in while it is there. " +
+  'Wait a little and try again; if it stays, ask them.';
 
-/** Is the human on this tab: the front tab of the window that has the focus? */
-async function humanOn(tabId) {
+/** Is the tab the front one of its window (`shown`), and has that window the focus (`here`)? */
+async function whereHuman(tabId) {
   try {
     const t = await chrome.tabs.get(tabId);
-    return t.active && (await chrome.windows.get(t.windowId)).focused;
+    return { shown: t.active, here: t.active && (await chrome.windows.get(t.windowId)).focused };
   } catch {
-    return false;
+    return { shown: false, here: false };
   }
 }
 
@@ -76,7 +76,9 @@ function pausedError(text = PAUSED) {
   return e;
 }
 
-export async function ensureAttached(tabId) {
+/** `patient`: waiting for something the human may be doing (signing in), so in a tab they can see,
+ *  their password manager is left alone. */
+export async function ensureAttached(tabId, { patient = false } = {}) {
   if (paused) throw pausedError();
   if (attached.has(tabId)) return;
   for (const start = Date.now(); ; ) {
@@ -89,14 +91,17 @@ export async function ensureAttached(tabId) {
       if (/already attached/i.test(msg)) break;
       if (!OTHER_EXTENSION.test(msg)) throw new Error(`Could not attach to the tab: ${msg}`);
       const waited = Date.now() - start;
-      const inUse = await humanOn(tabId);
+      const { shown, here } = await whereHuman(tabId);
+      // Unlinked or paused meanwhile: the page is no longer ours to touch.
+      if (released.has(tabId)) throw new Error('That Chrome tab is no longer linked.');
+      if (paused) throw pausedError();
       // Theirs to use for a moment: it usually closes by itself when the field loses focus.
-      if (!inUse || waited > BLOCKED_HOW_LONG_MS) {
-        const { removed, busy } = await clearPopups(tabId, { inUse });
+      if (patient ? !shown : !here || waited > BLOCKED_HOW_LONG_MS) {
+        const { removed, busy } = await clearPopups(tabId);
         if (busy) throw new Error(BLOCKED_IN_USE);
         if (removed && waited < BLOCKED_HOW_LONG_MS + CLEARING_MS) continue;
-        if (waited > BLOCKED_HOW_LONG_MS) throw new Error(BLOCKED);
       }
+      if (waited > BLOCKED_HOW_LONG_MS) throw new Error(patient && shown ? BLOCKED_IN_USE : BLOCKED);
       await sleep(400);
     }
   }
@@ -482,6 +487,7 @@ async function waitFor(tabId, args) {
   const gone = args.gone === true;
   const timeoutMs = Math.min(Math.max(Number(args.timeout ?? 10), 0.5), WAIT_MAX_S) * 1000;
   const start = Date.now();
+  let kept = null;
   for (;;) {
     if (released.has(tabId)) {
       return { met: false, waited_ms: Date.now() - start, note: 'The tab was unlinked while waiting.' };
@@ -494,7 +500,8 @@ async function waitFor(tabId, args) {
       try {
         // Chrome may have cut maiTerm off meanwhile (a password manager's frame while the human
         // signs in, which is often what is being waited for): come back in once it lets us.
-        await ensureAttached(tabId);
+        await ensureAttached(tabId, { patient: true });
+        kept = null;
         // Taken after the attach, which can itself take seconds, so the slice stays inside the timeout.
         const remaining = timeoutMs - (Date.now() - start);
         // Give the page a slice at a time: a navigation ends this context, and the next slice runs in the new page.
@@ -511,13 +518,14 @@ async function waitFor(tabId, args) {
         if (released.has(tabId) || paused) continue; // unlinked or paused meanwhile: the checks above answer
         // The page navigated mid-wait (look again in the new one), or Chrome detached maiTerm.
         if (/not attached|detached/i.test(String(e?.message ?? e))) attached.delete(tabId);
-        await sleep(e?.message === BLOCKED ? 400 : 100);
+        kept = /^Could not attach/.test(e?.message) || e?.message === BLOCKED || e?.message === BLOCKED_IN_USE ? e.message : null;
+        await sleep(kept ? 400 : 100);
       }
     }
     if (urlOk && textOk) return { met: true, waited_ms: Date.now() - start, ...(await tabInfo(tabId)) };
     if (Date.now() - start >= timeoutMs) {
       const what = [text != null ? `${gone ? 'no' : ''} "${text}" on the page`.trim() : null, url != null ? `a URL containing "${url}"` : null].filter(Boolean).join(' and ');
-      return { met: false, waited_ms: Date.now() - start, note: `Gave up after ${Math.round(timeoutMs / 1000)} s waiting for ${what}.`, ...(await tabInfo(tabId)) };
+      return { met: false, waited_ms: Date.now() - start, note: `Gave up after ${Math.round(timeoutMs / 1000)} s waiting for ${what}.${kept ? ` The page couldn't be read: ${kept}` : ''}`, ...(await tabInfo(tabId)) };
     }
     if (!urlOk) await sleep(100);
   }
@@ -1251,8 +1259,9 @@ export async function runAction(tabId, action, args = {}, onStart = () => {}) {
     return { ...(await navigate(tabId, args)), ...(await tabInfo(tabId)) };
   }
   // Before attaching too: focus emulation makes the page's focused field open the popup.
-  const hushed = !READS.has(action) || !attached.has(tabId);
-  if (hushed) await hush(tabId, HUSH_MS);
+  // A read leaves the password manager to a human who is there, and a wait always does.
+  const quiet = !READS.has(action) || (action !== 'wait' && !attached.has(tabId) && !(await whereHuman(tabId)).here);
+  const unhush = quiet ? await hush(tabId) : null;
   try {
     if (READS.has(action)) return await perform(tabId, action, args, onStart);
     const { result, kept } = await answering(tabId, () => perform(tabId, action, args, onStart), { discard: action === 'navigate' && args.discard_changes === true });
@@ -1276,13 +1285,9 @@ export async function runAction(tabId, action, args = {}, onStart = () => {}) {
         'It may or may not have happened: take a snapshot before repeating it.',
     );
   } finally {
-    // The human gets their password manager back in this tab moments after the agent is done.
-    if (hushed) hush(tabId, HUSH_AFTER_MS, { renew: true });
+    unhush?.();
   }
 }
-/** Longer than any action: the page lifts the mark by itself if nothing shortens it. */
-const HUSH_MS = 35000;
-const HUSH_AFTER_MS = 3000;
 
 const STAYED = 'The page has unsaved changes and asked before leaving, so it was kept where it is: nothing was closed or loaded.';
 
@@ -1304,6 +1309,8 @@ async function settled(tabId, act) {
 }
 
 async function perform(tabId, action, args, onStart = () => {}) {
+  // It attaches itself, and goes on waiting while it can't.
+  if (action === 'wait') return waitFor(tabId, args);
   try {
     await ensureAttached(tabId);
   } catch (e) {
@@ -1327,8 +1334,6 @@ async function perform(tabId, action, args, onStart = () => {}) {
         await press(tabId, String(args.key ?? ''));
         return { pressed: true };
       });
-    case 'wait':
-      return waitFor(tabId, args);
     case 'screenshot':
       return screenshot(tabId, args);
     case 'eval':

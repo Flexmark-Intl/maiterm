@@ -298,17 +298,23 @@ appears ("Detached while handling command"). In practice it is a password manage
 (1Password), shown while a field it can fill has focus. The debugger can't get past it, but script
 injection can (0.11.0, `popups.js`; hence `scripting` + all sites, which add no install warning to
 `debugger`'s):
-- **Prevented**: around each action (and a read that has to attach) the page's `<body>` carries
-  1Password's own opt-out, `data-1p-ignore`, lifted by the page itself 3 s after (35 s if the worker
-  dies). Never on a page still loading or one the action just loaded: 1Password reads the mark
-  while it starts, and would then stay off there for the human too. A page's own mark is left alone.
-- **Cleared**: when the attach is refused, the popup's element is removed from the page and the attach
-  tried again. Only frames of the password managers listed in `popups.js`; any other extension's
-  frame is left, and the agent told to ask its human. At once, unless the human is on that tab (front
-  tab of the focused window): then after 4 s, and never one they have clicked into (the agent is told to
-  wait). Save offers go the same way. Nothing in a popup is read or clicked.
-  Tested against a stand-in with 1Password's id and element structure (8.12.50); the other managers
-  only by id.
+- **Prevented**: while an action runs, the page's fields carry 1Password's own opt-out,
+  `data-1p-ignore`, lifted 1.5 s after the last one (by the page itself after 35 s if the worker dies).
+  On the fields, never `<body>`: 1Password reads a body mark while it starts, and looks each sign-in
+  button and QR code over only once, so a mark there outlasts itself (review, 2026-12-24). A field that
+  appears during the action isn't marked; a popup on it is closed by the next one.
+- **Closed**: when the attach is refused, a synthetic `focusin` beside the focused field makes
+  1Password close its menu itself. Removed from outside it would believe the menu open, and one click
+  on its icon would end the menu in that page. What is still there is removed: a save offer (1Password
+  then makes no new one in that document) and other managers' popups. Only frames of the managers
+  listed in `popups.js`; another extension's is left, and the agent told to ask its human.
+- **The human's**: on the tab they are on (front tab of the focused window) it waits 4 s first. Never
+  taken, wherever they are: a popup they have clicked into, 1Password's dialog
+  (`com-1password-modal`), and a notice that makes the page `inert` (Device Trust). `browserWaitFor`
+  marks nothing and closes nothing in a tab that is showing: a sign-in is often what it waits for.
+  Nothing in a popup is read or clicked.
+  Tested against a stand-in with 1Password's id, elements and menu state (8.12.50), not a signed-in
+  1Password; the other managers only by id.
 
 A read that was detached mid-command is repeated once, an action is reported as "may or may not have
 happened" (one cut off while still attaching just attaches again);

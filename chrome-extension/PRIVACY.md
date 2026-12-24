@@ -1,6 +1,6 @@
 # Privacy Policy — maiTerm for Chrome
 
-Last updated: 19 December 2026
+Last updated: 24 December 2026
 
 ## The short version
 
@@ -35,9 +35,10 @@ in maiTerm ends that tab's link (or all of them, for the last), and **Disconnect
 popup ends every link at once.
 
 Chrome doesn't let the debugger into a page while a password manager's popup is in it. So while an
-agent works in a linked tab, the extension asks 1Password not to open its popup on that page (with
-1Password's own opt-out mark, lifted seconds later), and removes a password manager's popup that is
-in the way, unless you have clicked into it. It does not read the popup or click in it. That is all
+agent works in a linked tab, the extension asks 1Password not to open its popup on that page's fields
+(with 1Password's own opt-out mark, lifted seconds later), and closes a password manager's popup that
+is in the way, unless you have clicked into it. The same goes for a tab you approved an agent's request
+to close. It does not read the popup or click in it. That is all
 the "scripting" permission and the access to all sites are used for.
 
 It does read the title and address of your open tabs, and which tab opened which, because it

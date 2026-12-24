@@ -115,7 +115,7 @@ Tells the extension which tab opened a new tab or popup, so a sign-in popup open
 `scripting`
 
 ```
-Chrome refuses the debugger on a page while another extension's frame is in it, and a password manager's autofill popup is such a frame, so it stops the user's agent until the user dismisses it by hand. In a tab the user linked, while the agent works there, the extension runs a small packaged function that (1) sets the password manager's own documented opt-out attribute (data-1p-ignore) on the page for a few seconds so the popup does not open, and (2) removes such a popup if one is already in the way, but never one the user has clicked into. It reads nothing from the page or the popup, clicks nothing in it, and runs no remote code.
+Chrome refuses the debugger on a page while another extension's frame is in it, and a password manager's autofill popup is such a frame, so it stops the user's agent until the user dismisses it by hand. In a tab the user linked, while the agent works there, the extension runs a small packaged function that (1) sets the password manager's own documented opt-out attribute (data-1p-ignore) on the page's form fields for a few seconds so the popup does not open, and (2) closes such a popup if one is already in the way, but never one the user has clicked into. It reads nothing from the page or the popup, clicks nothing in it, and runs no remote code.
 ```
 
 Host permission (`<all_urls>`)
