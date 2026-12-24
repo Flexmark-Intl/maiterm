@@ -44,8 +44,7 @@ export function clearDeliveryHandshakes() {
  *  settle-scaled CR submits it. Shares bracketedPasteSubmit with the composer dock so the
  *  submit timing can't drift apart — a too-short gap here was dropping the CR on long replies
  *  (a 20-line message stages as `[Pasted text]` but never sends). Also used directly for
- *  one-off writes that intentionally bypass the queue (fork re-init directive, disconnect
- *  notice). A tab whose maiterm-tab mod takes prompts gets it submitted instead (`deliverPrompt`),
+ *  the one write that intentionally bypasses the queue (fork re-init directive). A tab whose maiterm-tab mod takes prompts gets it submitted instead (`deliverPrompt`),
  *  and only a typed one is subject to `clearToType`, the caller's draft check. */
 export async function injectPrompt(
   tabId: string,
@@ -61,8 +60,7 @@ export async function injectPrompt(
   try {
     // Every bridge and mesh write ends in a CR, and at Claude's workspace-trust dialog that CR
     // confirms "No, exit". The queued path never gets here for a tab with no session, but the
-    // one-off writes do: the disconnect notice goes to any partner that isn't `active`, and the
-    // fork directive goes in anyway once the fork's boot timeout expires.
+    // fork directive does: it goes in anyway once the fork's boot timeout expires.
     if (await trustDialogOpen(tabId)) {
       logInfo(`agentDelivery: ${tabId.slice(0, 8)} is at the workspace-trust dialog — not typing into it`);
       return false;

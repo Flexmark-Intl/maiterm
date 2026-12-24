@@ -398,9 +398,8 @@ function livePartner(tabId: string): string | null {
 
 const tabName = (tabId: string) => locateTab(tabId)?.tab.name ?? 'a closed tab';
 
-/** What the bridge's disconnect actually does about the other side: it tells it only when it is
- *  not mid-turn (agentBridge `disconnect`), so the card says no more than that. */
-const TOLD = (name: string) => `“${name}” is told, unless it is in the middle of a turn at that moment.`;
+/** What the bridge's disconnect does about the other side (agentBridge `disconnect`). */
+const TOLD = (name: string) => `“${name}” is told, if its agent is running.`;
 
 const BRIDGE_CHANGED = 'the bridges changed after it was asked (one of the tabs was bridged or disconnected meanwhile); nothing was done, ask again';
 

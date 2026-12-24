@@ -126,6 +126,12 @@
     return null;
   });
 
+  /** The caller's own live partner: bridging with anyone else closes that bridge. */
+  const callerPartner = $derived.by(() => {
+    if (!open || !callerTabId || !agentBridgeStore.isBridgedToLivePartner(callerTabId)) return null;
+    return { tabId: agentBridgeStore.getPartnerTabId(callerTabId), label: agentBridgeStore.getPartnerLabel(callerTabId) };
+  });
+
   $effect(() => {
     if (open) {
       selectedIndex = 0;
@@ -169,6 +175,7 @@
       // so the fork reconnects) — the same reading an approved bridgeWith request forks from.
       const target = await agentBridgeStore.forkTarget(c.tabId);
       if ('error' in target) { errorMsg = target.error; busy = false; return; }
+      if (callerPartner) agentBridgeStore.disconnect(callerTabId); // the dialog said so
       const res = await agentBridgeStore.establishBridge(callerTabId, target, purpose);
       if (!res.ok) {
         errorMsg = res.error;
@@ -277,6 +284,10 @@
           placeholder="Describe this agent for your agent (optional) — what's it an expert on? How should your agent use it?"
         ></textarea>
       </div>
+
+      {#if callerPartner}
+        <div class="own-bridge">{callerName ?? 'This tab'} is bridged with {callerPartner.label}. {mode === 'fork' ? 'Forking an agent' : 'Connecting to another agent'} closes that bridge.</div>
+      {/if}
 
       {#if errorMsg}
         <div class="error-banner">{errorMsg}</div>
@@ -588,6 +599,13 @@
     color: var(--fg-dim);
     flex-shrink: 0;
     margin-left: auto;
+  }
+
+  .own-bridge {
+    padding: 8px 14px 0;
+    font-size: 0.8rem;
+    color: var(--yellow, var(--fg-dim));
+    overflow-wrap: anywhere;
   }
 
   .bridged {

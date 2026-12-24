@@ -40,6 +40,8 @@ export interface DeliveryState {
   /** Consumers holding this slot ('bridge', 'mesh'). Empty = created by markReadyOrCreate
    *  without an owner; a release by anyone then removes it. */
   owners: Set<string>;
+  /** No owner left, kept only until its queue is delivered (`retire`). */
+  retiring?: boolean;
   busyTimer?: ReturnType<typeof setTimeout>;
 }
 
@@ -107,10 +109,20 @@ export function createDeliveryController(deps: DeliveryDeps, opts: DeliveryContr
     if (d.busyTimer) { clearTimeout(d.busyTimer); d.busyTimer = undefined; }
   }
 
+  function drop(tabId: string) {
+    const d = delivery.get(tabId);
+    if (d?.busyTimer) clearTimeout(d.busyTimer);
+    delivery.delete(tabId);
+  }
+
+  const retired = (d: DeliveryState) => !!d.retiring && d.owners.size === 0;
+
   function pumpQueues() {
     let anyQueued = false;
     for (const [tabId, d] of delivery) {
       if (d.queue.length === 0) continue;
+      // Its agent went away with nobody left to bring the slot back for.
+      if (retired(d) && !deps.liveState(tabId)) { drop(tabId); continue; }
       anyQueued = true;
       void flush(tabId);
     }
@@ -200,6 +212,7 @@ export function createDeliveryController(deps: DeliveryDeps, opts: DeliveryContr
   /** Try to deliver the next queued message to a tab (oldest first). */
   async function flush(tabId: string) {
     const d = delivery.get(tabId);
+    if (d && retired(d) && d.queue.length === 0 && !injecting.has(tabId)) { drop(tabId); return; }
     if (!d || !deliverable(tabId)) return;
     const next = d.queue.shift();
     if (next === undefined) return;
@@ -232,8 +245,21 @@ export function createDeliveryController(deps: DeliveryDeps, opts: DeliveryContr
       if (!d) return;
       d.owners.delete(owner);
       if (d.owners.size > 0) return;
-      if (d.busyTimer) clearTimeout(d.busyTimer);
-      delivery.delete(tabId);
+      drop(tabId);
+    },
+
+    /** Drop `owner`'s claim, but deliver what is queued first, then `lastWord`. With no live
+     *  agent there is nobody to tell: a plain release. */
+    retire(tabId: string, owner: string, lastWord: string) {
+      const d = delivery.get(tabId);
+      if (!d) return;
+      d.owners.delete(owner);
+      if (!deps.liveState(tabId)) {
+        if (d.owners.size === 0) drop(tabId);
+        return;
+      }
+      if (d.owners.size === 0) d.retiring = true;
+      void deliver(tabId, lastWord);
     },
 
     /** Does `owner` currently hold this tab's slot? */

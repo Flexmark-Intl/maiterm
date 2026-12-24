@@ -57,8 +57,10 @@ the card. The rules:
   fork (`supportsFork`: Claude, Codex) is forked.
 - **The card names what closes.** A bridge either side already has is closed by the new one, and
   the card says so for each (2026-12-23, Darryl: a tab bridged elsewhere used to be refused, and
-  had to disconnect first; the picker offers such a tab too, its row saying what closes) — and that the other agent is told unless it is mid-turn, which is all the
-  bridge's disconnect does. A fork is "a new agent" too, so its card asks *Allow this new agent
+  had to disconnect first; the picker offers such a tab too, its row saying what closes) — and that the other agent is told if it is running. That notice goes through the bridge's queue
+  (`agentDelivery.retire`), after messages still waiting and never into a dialog or over a draft: it
+  used to be typed straight in, which an agent closing its own bridge could aim at a permission
+  dialog (review of 0c3f7de7). A fork is "a new agent" too, so its card asks *Allow this new agent
   and bridge?* and says WHERE the copy runs: forking an agent that is over ssh starts the copy on
   that host, so the card names the ssh command, and approval refuses if the target has since
   moved to another host or to local (review of c9d2419c). Two refusals keep that card true and

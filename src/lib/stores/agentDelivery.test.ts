@@ -289,4 +289,56 @@ describe('agentDelivery — tryDeliverNow (follow-ups: inject now or not at all)
     expect(h.ctl.isReady('agy-tab')).toBe(true);
     expect(h.textsFor('agy-tab')).toEqual(['from-maistarter-1', 'from-maistarter-2']);
   });
+
+  it('retire delivers what is queued, then the last word, and never into a human prompt', async () => {
+    const h = makeHarness();
+    h.live.add('A');
+    h.ctl.claim('A', 'bridge', true);
+    h.awaiting.add('A');
+    await h.ctl.deliver('A', 'm1');
+
+    h.ctl.retire('A', 'bridge', 'closed');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(h.textsFor('A')).toEqual([]);
+
+    h.awaiting.delete('A');
+    await vi.runAllTimersAsync();
+    expect(h.textsFor('A')).toEqual(['m1', 'closed']);
+    expect(h.ctl.has('A')).toBe(false);
+  });
+
+  it('retire tells nobody when no agent is live, or once the agent goes away', async () => {
+    const h = makeHarness();
+    h.ctl.claim('gone', 'bridge', true);
+    h.ctl.retire('gone', 'bridge', 'closed');
+    expect(h.ctl.has('gone')).toBe(false);
+
+    h.live.add('A');
+    h.awaiting.add('A');
+    h.ctl.claim('A', 'bridge', true);
+    h.ctl.retire('A', 'bridge', 'closed');
+    h.live.delete('A');
+    await vi.runAllTimersAsync();
+    expect(h.attempts).toEqual([]);
+    expect(h.ctl.has('A')).toBe(false);
+  });
+
+  it('retire leaves a slot another owner holds, and one claimed again meanwhile', async () => {
+    const h = makeHarness();
+    for (const id of ['meshed', 'rebridged']) {
+      h.live.add(id);
+      h.awaiting.add(id);
+      h.ctl.claim(id, 'bridge', true);
+    }
+    h.ctl.claim('meshed', 'mesh', true);
+    h.ctl.retire('meshed', 'bridge', 'closed');
+    h.ctl.retire('rebridged', 'bridge', 'closed');
+    h.ctl.markReadyOrCreate('rebridged', 'bridge');
+    await h.ctl.deliver('rebridged', 'hello again');
+    h.awaiting.clear();
+    await vi.runAllTimersAsync();
+    expect(h.textsFor('meshed')).toEqual(['closed']);
+    expect(h.textsFor('rebridged')).toEqual(['closed', 'hello again']);
+    expect(h.ctl.has('meshed') && h.ctl.has('rebridged')).toBe(true);
+  });
 });

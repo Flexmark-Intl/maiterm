@@ -211,8 +211,8 @@ function createAgentBridgeStore() {
   // The recipient-keyed FIFO mailbox (gating, cooldown, queue, drain) is the live
   // controller in agentDeliveryLive.ts, shared with the mesh; this store holds its slots
   // under OWNER and drives it via deliveryCtl.deliver / .markReady / .claim / .remap /
-  // .release. injectPrompt (same module) is used directly for one-off writes that
-  // intentionally bypass the queue (fork re-init directive, disconnect notice).
+  // .release / .retire. injectPrompt (same module) is used directly for the one write that
+  // intentionally bypasses the queue (fork re-init directive).
 
   // ─── Envelopes (identity stamped by maiTerm) ──────────────────────────────────
 
@@ -358,8 +358,10 @@ function createAgentBridgeStore() {
 
   // ─── Lifecycle: bridge / disconnect ────────────────────────────────────────────────
 
-  function cleanup(tabId: string) {
-    deliveryCtl.release(tabId, OWNER);
+  /** `lastWord`: delivered after whatever is still queued for the tab, which is otherwise dropped. */
+  function cleanup(tabId: string, lastWord?: string) {
+    if (lastWord) deliveryCtl.retire(tabId, OWNER, lastWord);
+    else deliveryCtl.release(tabId, OWNER);
     bridges.delete(tabId);
     clearPendingOpener(tabId);
     mcpInitTabs.delete(tabId);
@@ -747,16 +749,14 @@ function createAgentBridgeStore() {
       if (!bridge) return;
       const partner = bridge.partnerTabId;
       cleanup(tabId);
-      cleanup(partner);
+      // Through the queue, like any peer message: an agent can close its bridge at any moment, and
+      // the partner may be at a permission dialog or hold its human's draft.
+      cleanup(partner, tabExists(partner) ? '⟦AGENT-BRIDGE⟧ The agent you were bridged with has disconnected. The bridge is closed.' : undefined);
       bump();
       // Clear the durable pairing on both tabs (persistBridge writes null when the
       // in-memory entry is gone). For a closed tab resolveTab fails and it's skipped.
       void persistBridge(tabId);
       void persistBridge(partner);
-      // Best-effort notice to the survivor (if it exists and isn't mid-turn).
-      if (tabExists(partner) && claudeStateStore.getState(partner)?.state !== 'active') {
-        void injectPrompt(partner, '⟦AGENT-BRIDGE⟧ The agent you were bridged with has disconnected. The bridge is closed.');
-      }
       logInfo(`agentBridge: disconnected ${tabId.slice(0, 8)} ⇄ ${partner.slice(0, 8)}`);
     },
 
