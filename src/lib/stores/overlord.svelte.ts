@@ -2,6 +2,16 @@ import { overlordVisibility, visibleScan, type ScanRow } from '$lib/overlord/vis
 import { contextBelowOrCompacted } from '$lib/overlord/compaction';
 import { reconcileChecklist } from '$lib/tasks/checklist';
 import { observeCommit } from '$lib/overlord/commit';
+import {
+  AGENT_ONLY_ESCALATIONS,
+  DEDUPED_ESCALATIONS,
+  HUMAN_BOARD_ESCALATIONS,
+  RECOVERED_STATES,
+  isDeliverableToAgent,
+  isHumanEscalation,
+  replyEscalationKind,
+  type OverlordEscalationKind,
+} from '$lib/overlord/escalations';
 import * as commands from '$lib/tauri/commands';
 import type { OverlordTabFacts } from '$lib/tauri/commands';
 import type {
@@ -180,20 +190,7 @@ export interface OverlordEscalation {
   tabId: string;
   workspaceId: string;
   ruleId: string | null;
-  kind:
-    | 'step_timeout'
-    | 'blocked'
-    | 'directive_unacked'
-    | 'permission_stuck'
-    | 'agent_report'
-    /** A tab answered a directive Overlord typed. For the AGENT, not the human — the deck
-     *  filters these out, since a normal answer is not a problem needing triage. */
-    | 'drive_reply'
-    /** The human handed a board task to the agent to carry ("Send" on the card). */
-    | 'task_handoff'
-    /** The human deleted a task and the owning tab could not be told directly — the agent
-     *  relays it, so the tab stops believing in work that is off the board. */
-    | 'task_dropped';
+  kind: OverlordEscalationKind;
   detail: string;
   /** The board task this is about (`task_handoff`), so the card's "Sent" receipt can be
    *  withdrawn if the handoff is ever swept undelivered. */
@@ -374,103 +371,15 @@ const OVERLORD_PRIMED_VAR = 'overlordPrimed';
  *  exists any more — recoverTab only relaunches, and refuses a running agent. */
 const DOCTRINE_VERSION = '11';
 
-/** Escalation kinds addressed to the Overlord AGENT rather than the human. The deck hides
- *  these, so nobody will ever dismiss one — `consumeEscalations` therefore DELETES them on
- *  delivery instead of marking them read, or they accumulate for the life of the window. */
-const AGENT_ONLY_ESCALATIONS = new Set<OverlordEscalation['kind']>([
-  'drive_reply',
-  'permission_stuck',
-  'task_handoff',
-  'task_dropped',
-]);
-
-/** Escalations that carry a HUMAN's board action to the agent rather than the engine's own
- *  judgement. They outlive exemption of the tab they name (see `sweepClosedTabs`). */
-const HUMAN_BOARD_ESCALATIONS = new Set<OverlordEscalation['kind']>(['task_handoff', 'task_dropped']);
-
-/**
- * Escalations addressed to the human's BOARD ONLY — never queued for the Overlord agent,
- * never ringing its doorbell.
+/** Escalation audience sets (`AGENT_ONLY_ESCALATIONS`, `BOARD_ONLY_ESCALATIONS`,
+ *  `HUMAN_BOARD_ESCALATIONS`, `DEDUPED_ESCALATIONS`, `RECOVERED_STATES`) live in
+ *  `$lib/overlord/escalations.ts` so routing and unit tests share one source of truth.
  *
- * The third audience, and the one a two-way split could not express.
- * `AGENT_ONLY_ESCALATIONS` hides a kind from the deck; nothing hid a kind from the AGENT, so
- * every card reached the supervisor whether or not there was anything for it to do with one.
- *
- * `agent_report` is the kind where that costs the human a second prompt. It is raised by
- * `needs_human` / `kind: 'escalate'`, whose whole definition is *this is not the agent's to
- * decide* — so the supervisor's only move is to put the question to the human with
- * AskUserQuestion, its only sanctioned channel (§9.2). Meanwhile the tab that raised it is
- * usually already asking the human the same question directly, in its own AskUserQuestion or
- * permission prompt. One decision, two prompts — and the supervisor's is the one that CANNOT
- * act on the answer: it lands in the supervisor's transcript while the tab sits at its own
- * prompt, still waiting, and the human has to go there anyway.
- *
- * Board-only keeps every push channel that does not cost a prompt — the deck, the sidebar
- * badge, and the phone doorbell, none of which route through the agent — and drops the one
- * that does. The card's remedy is "Open tab": answer it where answering it does something.
- *
- * **Not the same judgement as the other human-addressed kinds.** `blocked`, `step_timeout`
- * and `directive_unacked` all describe a tab the supervisor can ACT on — drive it, recover
- * it, re-issue the directive — so they stay in both queues: the agent may well fix one
- * before the human ever opens the board, which is most of the reason to run a supervisor.
- * The test for this set is not "is it about a human" but "is re-asking the human the only
- * thing the agent could do with it".
- *
- * **Unless the human made answering them the agent's job** (`escalationsToOverlord`,
- * docs/overlord.md §9.1.2). Then the tab was told to escalate and NOT ask its human, so the
- * agent is the one asker, and the card goes to both: the agent answers it with `driveTab`, and
- * the deck shows the human what it is handling.
- */
-const BOARD_ONLY_ESCALATIONS = new Set<OverlordEscalation['kind']>(['agent_report']);
-
-/** Does this kind reach the Overlord agent's queue at all?
- *
- *  One predicate behind the pull, the doorbell and the nudge's count, because they disagree
- *  the moment they are spelled separately: a card `consumeEscalations` refuses would still
- *  be counted in "N Overlord items pending", ringing the agent for a queue that then comes
- *  back short — or empty. */
+ *  `deliverableToAgent` backs the pull, the doorbell and the nudge's count so they never
+ *  disagree (a card `consumeEscalations` refuses must never ring the agent). */
 function deliverableToAgent(e: Pick<OverlordEscalation, 'kind' | 'toAgent'>): boolean {
-  // An `agent_report` reaches the agent only if it was filed while the agent answered them
-  // AND it still does. Filed earlier, its tab was primed to ask the human itself and already
-  // has — delivering it on a later flip would make the agent the second asker. Switched off
-  // since, the human has taken the job back and the card is theirs (it stays on the board).
-  if (e.kind === 'agent_report') return !!e.toAgent && preferencesStore.escalationsToOverlord;
-  return !BOARD_ONLY_ESCALATIONS.has(e.kind);
+  return isDeliverableToAgent(e, preferencesStore.escalationsToOverlord);
 }
-
-/**
- * Kinds where a second card for the same tab is the SAME fact restated, so `escalate`
- * refreshes the open one instead of appending. One chatty agent otherwise stacks a card per
- * report, and they linger: a human-addressed escalation is marked read by the agent's pull,
- * never deleted, so nothing disposes of the duplicates.
- *
- * **Deliberately just `blocked`, and the reasoning for every exclusion matters more than
- * the inclusion** — a wider net was proposed and would have been a worse bug than the one it
- * fixed:
- *
- * - `agent_report` is a distinct ASK each time. "A or B?" and "may I delete this?" are two
- *   questions from one tab, and collapsing them means the human answers the second and never
- *   sees the first.
- * - `step_timeout` is a distinct EVENT — this rule, this step, this moment. Two rules
- *   timing out on one tab are two facts, and the ritual has already aborted for each.
- * - `directive_unacked` fires once PER DIRECTIVE — `unackedNotified` is latched on the
- *   `OutstandingDirective`, not on the tab, so `clearOutstanding` followed by a new directive
- *   can raise a second card while the first is still up. That is correct: two directives are
- *   two facts with different text, and collapsing them would hide one.
- * - Everything in AGENT_ONLY_ESCALATIONS is DELETED on delivery rather than marked read, so
- *   it does not accumulate on the board at all. `permission_stuck` in particular must keep
- *   stacking — `permissionHandoff` is a list per tab precisely because one open gate is
- *   escalated again each time a `permission_pending` rule re-fires, and withdrawal has to
- *   retract all of them. `task_handoff`/`task_dropped` are per-TASK, and `sendTaskToOverlord`
- *   raises the former with `tabId: ''` for an unassigned task — so (tabId, kind) would
- *   collapse every unassigned handoff in the window onto one card.
- */
-const DEDUPED_ESCALATIONS = new Set<OverlordEscalation['kind']>(['blocked']);
-
-/** `replyToOverlord` states that mean a tab is no longer blocked, so its `blocked` card can
- *  be withdrawn. The other side of the declared enum, spelled out rather than inferred with
- *  `!== 'blocked'` — see the call site for why the difference is load-bearing. */
-const RECOVERED_STATES = new Set(['working', 'done', 'idle']);
 
 /** Guards an agent-created rule gets, whatever it asked for — the field-tier rule (§10):
  *  guards are human-only, unreachable from the MCP surface. Exported so the approval card
@@ -1471,27 +1380,16 @@ function createOverlordStore() {
     detail: string,
     taskId?: string,
   ): string {
-    // The same fact restated (see DEDUPED_ESCALATIONS). Refresh the open card in place so
-    // the board carries the agent's LATEST reason rather than its first — a stale card is a
-    // subtler lie than a duplicated one, and the duplicate at least tells you it is old.
+    // The same fact restated (see DEDUPED_ESCALATIONS). Refresh the open entry in place so
+    // an unread `blocked` escalation carries the tab's LATEST reason rather than stacking
+    // duplicates before the Overlord agent pulls (or while no agent tab is running).
     //
-    // **`ts` is NOT refreshed.** It means "raised at", and on a deduped card that is the
-    // more useful of the two readings: a tab restating `blocked` every 30s for two hours
-    // would otherwise render as "30s" forever on both the deck and the phone, and how long
-    // this has been true is most of what the human wants from the card. Stacked duplicates
-    // used to convey that, loudly — losing the duration while fixing the noise would trade
-    // one bad reading for another. The card reads "raised 2h ago, latest reason: …".
+    // **`ts` is NOT refreshed.** It means "raised at", so duration stays honest and
+    // `sweepUndeliverableEscalations` expires an unpulled entry on schedule instead of
+    // resetting its TTL on every report.
     //
-    // `read` is preserved, so this does not re-ring the doorbell or re-deliver to the agent.
-    // Deduping exists to cut noise; resetting it would restore the noise by another route.
-    // The human is NOT the party that loses out: `publishMirror` sends `humanEscalations`,
-    // which filters on kind and not on `read`, and the deck renders read cards until they
-    // are dismissed — so both human surfaces show the updated detail. Only the Overlord
-    // agent misses it, and only after it has already been told this tab is blocked.
-    //
-    // DO NOT "fix" that by adding `unNudged.add(open.id)` here. It is silently INERT for a
-    // read card: `wakeOverlordAgent` prunes every id that is not `!read` before it does
-    // anything, so the line would look like a fix and do nothing.
+    // `read` is preserved, so this does not re-ring the doorbell. DO NOT add `unNudged.add`
+    // here: `wakeOverlordAgent` prunes every id that is not `!read`.
     const open = DEDUPED_ESCALATIONS.has(kind)
       ? escalations.find((e) => e.tabId === tabId && e.kind === kind)
       : undefined;
@@ -1599,28 +1497,17 @@ function createOverlordStore() {
   }
 
   /**
-   * Drop a tab's open `blocked` cards, because the tab just said it isn't.
+   * Drop a tab's open undelivered `blocked` escalation, because the tab just said it isn't.
    *
-   * The queue-vs-derived split again (§3.1), and the same shape `permissionHandoff` names:
-   * a `blocked` card is DERIVED from a condition that changes on its own, but it was stored
-   * as a queue only a human could empty. `blocked` is not in AGENT_ONLY_ESCALATIONS, so the
-   * agent's pull marks it read rather than deleting it, and the only exits were a human
-   * dismissing it or the tab dying. A later report overwrites `agentReports` and never
-   * touched this list — so an agent that hit a wall, said so, and then carried on left a
-   * card asserting it needed a human, for the life of the window. On the phone, where the
-   * inbox badges rows off `escalations[].tabId`, that is a permanently flagged conversation.
-   *
-   * Withdrawal rather than deriving the lane from `agentReports`: deriving is the cleaner
-   * end state but stops `blocked` being an escalation at all, which changes what the mirror
-   * publishes — and the maiLink client anchors its Recover button to
-   * `kind === 'blocked' || kind === 'step_timeout'`, so it would lose recoverTab for exactly
-   * the case it exists to serve. See the board task before attempting it.
+   * `blocked` is in `AGENT_ONLY_ESCALATIONS` (deleted on delivery to the Overlord agent, and
+   * never surfaced in `humanEscalations` or on the phone — verified with maiLink, where
+   * `recoverTab` refuses running/registered agents anyway). Withdrawing on recovery still
+   * keeps an unpulled `blocked` report from waking the Overlord agent after the tab has
+   * already moved on.
    *
    * **Only the bare-blocked path.** `needs_human` / `kind: 'escalate'` files `agent_report`,
-   * which stays a queue: an agent can raise a question and go do other work, and the
-   * question does not stop needing an answer because the asker got unblocked. Withdrawing
-   * there would clear a card the human never saw, on the strength of the agent's own
-   * subsequent activity.
+   * which stays a human queue: an agent can raise a question and go do other work, and the
+   * question does not stop needing an answer because the asker got unblocked.
    */
   function withdrawBlocked(tabId: string) {
     const gone = escalations.filter((e) => e.kind === 'blocked' && e.tabId === tabId);
@@ -2022,7 +1909,7 @@ function createOverlordStore() {
       `  - You WILL get the answer back: when a tab you drove finishes its turn, its reply is queued for you and you are rung the same way as an escalation. So it is fine to ask a tab a question and wait — you do not need to ask it to report back, and you should not poll it.\n` +
       `  - If that tab stops at a prompt instead, you are told. Call getTabPrompt to see it, then ANSWER IT with answerTabPrompt — unblocking your own fleet is your job, and a tab left sitting at a prompt is the failure you exist to prevent. Pass back the prompt_id you were given.\n` +
       `  - A decision is CONSEQUENTIAL when it is destructive or irreversible (deleting data, force-push, dropping a database, rm -rf), touches money, credentials, production, or an external party, or is about what the human actually WANTS rather than how to carry out what they already asked for. Routine approvals in service of work already underway are yours to make. If you are genuinely unsure which side a decision falls on, treat it as consequential.\n` +
-      `  - Never answer a consequential prompt, and never relay one to your human either: a tab sitting at a prompt is already in front of them — on their board, in the Loom and in maiLink on their phone or tablet — and only an answer given where the tab is waiting does anything. A copy of the question from you is a second prompt for one decision, and yours cannot act on the reply. The same goes for blocked, step_timeout and directive_unacked escalations: act on them when driving, recovering or releasing the tab fixes it; when only your human can, leave it on their board.\n` +
+      `  - Never answer a consequential prompt, and never relay one to your human either: a tab sitting at a prompt is already in front of them — on their board, in the Loom and in maiLink on their phone or tablet — and only an answer given where the tab is waiting does anything. A copy of the question from you is a second prompt for one decision, and yours cannot act on the reply. The same goes for blocked, step_timeout and directive_unacked escalations: act on them when driving, recovering or releasing the tab fixes it; when only your human can, leave their own task blocker, prompt, or board card to them.\n` +
       escalationDoctrine() +
       `  - Your human can also hand you a board task directly ("Send" on a card): it arrives as a task_handoff escalation naming the task and the tab that owns it. Carry it — drive that tab, drive a better one, or do it yourself — and keep its status current with updateTasks so the board follows along. A task_dropped escalation is the reverse: the human deleted a task and the tab carrying it could not be told, so tell it yourself when it is reachable.\n` +
       `  - Use listWorkspaces to see the tabs; every injection you make is recorded verbatim in the ledger. Each agent tab reports THREE independent facts: \`pty\` ('live' | 'starting' | 'suspended' | 'none' — the terminal underneath; 'starting' comes up by itself, leave it), \`state\` (what the agent is doing, meaningful only over a live pty), and \`loaded\` (whether anything can reach it at all). Read all three. An 'idle' agent with loaded:false is healthy and undrivable; a suspended tab is not a dead one.\n` +
@@ -3360,7 +3247,7 @@ function createOverlordStore() {
      *  with a tooltip saying an item was waiting, while the deck deliberately showed nothing
      *  and offered no way to clear it. */
     get humanEscalations() {
-      return visibleEscalations.filter((e) => !AGENT_ONLY_ESCALATIONS.has(e.kind));
+      return visibleEscalations.filter((e) => isHumanEscalation(e.kind));
     },
     get recentLedger() { return recentLedger.filter((e) => visible.includes(e.tab_id, e.workspace_id)); },
     /** tabId of any in-flight ritual's target, for board display. */
@@ -4955,13 +4842,13 @@ function createOverlordStore() {
       // this withdrawal existed an off-vocabulary state was inert in BOTH directions; it
       // stays that way.
       if (RECOVERED_STATES.has(args.state)) withdrawBlocked(tabId);
-      if (args.needs_human || args.kind === 'escalate' || args.state === 'blocked') {
+      const kind = replyEscalationKind(args);
+      if (kind) {
         const blockers = args.blockers?.length ? ` — blockers: ${args.blockers.join('; ')}` : '';
-        // "I am stuck" and "I need you" are different cards. Filing both as `agent_report`
-        // left the `blocked` kind with no producer at all and flattened the deck's only
-        // distinction between a tab that has hit a wall and one asking for a decision — so
-        // an explicit ask wins, and a bare blocked state gets the kind the doctrine names.
-        const kind = args.needs_human || args.kind === 'escalate' ? 'agent_report' : 'blocked';
+        // Explicit asks (`needs_human` / `kind: 'escalate'`) file `agent_report` on the human
+        // board; a bare `state: 'blocked'` status files `blocked` (`AGENT_ONLY_ESCALATIONS`),
+        // which stays in `agentReports` and the Overlord agent's queue without creating a
+        // duplicate human Needs you card beside the tab's own task blocker.
         escalate(tabId, null, kind, `${tabDisplayName(tabId)} reports ${args.state}: ${summary}${blockers}`);
       }
       return { received: true, outstanding_directive: d && !d.acked ? d.text : null };

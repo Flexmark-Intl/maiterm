@@ -296,7 +296,7 @@ mod tests {
 
     fn esc(id: &str, tab: &str) -> Value {
         json!({ "id": id, "ts": 1, "tabId": tab, "workspaceId": "w", "ruleId": null,
-                "kind": "blocked", "detail": "agent said something", "read": false })
+                "kind": "step_timeout", "detail": "agent said something", "read": false })
     }
 
     #[test]

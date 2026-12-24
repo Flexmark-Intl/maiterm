@@ -2610,7 +2610,9 @@ interface OverlordWindow {
 }
 interface Escalation {
   id: string; ts: number; tabId: string; workspaceId: string; ruleId: string | null;
-  kind: 'step_timeout' | 'blocked' | 'directive_unacked' | 'agent_report';
+  // Older desktops may also send `'blocked'`; newer desktops route bare `state: 'blocked'`
+  // reports into `AGENT_ONLY_ESCALATIONS` (still visible in `agentReports`).
+  kind: 'step_timeout' | 'directive_unacked' | 'agent_report';
   detail: string; taskId?: string; read: boolean;
 }
 interface Proposal {
@@ -2645,10 +2647,12 @@ interface OutstandingDirective {
   (A first draft skipped unchanged publishes; that froze an idle board's `asOf` at launch and
   made a quiet desktop indistinguishable from a sleeping one.)
 - **Only human-addressed escalations cross.** The engine also raises agent-only kinds
-  (`drive_reply`, `permission_stuck`, `task_handoff`, `task_dropped`); the
-  desktop deck hides them because nobody can dismiss them. On the phone they would light a badge
-  nothing clears. The frontend publishes `humanEscalations`, and the union above is the whole
-  list the phone can receive.
+  (`blocked`, `drive_reply`, `permission_stuck`, `task_handoff`, `task_dropped`); the
+  desktop deck hides them because nobody can dismiss them (and bare `blocked` status reports
+  belong in `agentReports` and the Overlord agent's queue rather than human Needs you). On
+  the phone they would light a badge nothing clears. The frontend publishes `humanEscalations`,
+  and the union above is the whole list newer desktops send (phone clients may keep handling
+  `'blocked'` for older desktops).
 - **Designation gates the mirror.** Every row that names a tab (`escalations`, `proposals`,
   `agentReports`, `outstandingDirectives`, `ritualProgress`, `spentTabs`) is dropped desktop-side
   when that tab is not designated — an escalation's `detail` is agent text. So are the two

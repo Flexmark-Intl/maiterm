@@ -350,12 +350,19 @@ mirroring the permission withdrawal. Three boundaries:
   which stays queued — an agent can raise a question and go do other work, and the question
   does not stop needing an answer because the asker got unblocked. Withdrawing there would
   clear a card the human never saw, on the strength of the agent's own later activity.
-- **Withdrawal, not deriving the lane from `agentReports`.** Deriving is the cleaner end
-  state and is what §3.1 argues for, but it stops `blocked` being an escalation at all,
-  changing what the mirror publishes — and maiLink anchors its Recover button to
-  `kind === 'blocked' || kind === 'step_timeout'`, deliberately, so recover sits where the
-  symptom is. Deriving without coordinating would remove `recoverTab` for exactly the case it
-  exists to serve. Parked on the board with that constraint written down.
+- **Moved to `AGENT_ONLY_ESCALATIONS` (2026-12-24).** Priming instructs agents to call
+  `replyToOverlord({ kind: 'ready', ... })` on start/compaction-resume and to put human
+  questions on a task `blocker`, so a tab resuming while waiting on its own decision card
+  reported `state: 'blocked'` and raised a duplicate, Dismiss-only `blocked` card in human
+  Needs you (desktop deck, sidebar badge, phone Needs you, doorbell push) that answering the
+  decision card never cleared. Checking maiLink confirmed that while the phone still anchors
+  its Recover button to `kind === 'blocked' || kind === 'step_timeout'`, `recoverTab` refuses
+  any running/registered agent (`not_unready`), so Recover on a live tab's `replyToOverlord`
+  `blocked` report was a no-op anyway. Bare `blocked` reports now stay in `agentReports` and
+  in the Overlord agent's queue (`AGENT_ONLY_ESCALATIONS`, deleted on delivery and expired by
+  TTL when no Overlord agent is running), while `withdrawBlocked` still retracts an undelivered
+  entry on recovery. Human Needs you surfaces only real task blockers, explicit
+  `needs_human`/`escalate` (`agent_report`), `step_timeout`, and `directive_unacked`.
 
 **Two more from the same report, not yet fixed.** `step_timeout` is *not* the same bug — it
 records an event (the escalate is followed by `return`; the ritual aborted), so there is
@@ -474,15 +481,10 @@ disposed of them. It now refreshes the open card for `DEDUPED_ESCALATIONS` kinds
 the board carries the agent's latest reason — a stale card is a subtler lie than a duplicated
 one. Three fields behave deliberately:
 
-- **`ts` is NOT refreshed.** It means "raised at", and that is the more useful reading here:
-  a tab restating `blocked` every 30s for two hours would otherwise read as "30s" forever on
-  both the deck and the phone. Stacked duplicates used to convey the duration, loudly — losing
-  it while fixing the noise trades one bad reading for another. The card reads "raised 2h ago,
-  latest reason: …".
-- **`read` is preserved**, so a refresh does not re-ring the doorbell. The human loses nothing
-  by it: `publishMirror` sends `humanEscalations`, which filters on kind and *not* on `read`,
-  and the deck renders read cards until dismissed — both human surfaces show the update. Only
-  the Overlord agent misses it, and only after it has already been told the tab is blocked.
+- **`ts` is NOT refreshed.** It means "raised at", so duration stays honest and
+  `sweepUndeliverableEscalations` expires an unpulled entry on schedule instead of resetting
+  its TTL on every repeated report.
+- **`read` is preserved**, so a refresh does not re-ring the doorbell.
   Do **not** "fix" that with `unNudged.add()` on the refresh path: `wakeOverlordAgent` prunes
   every id that is not `!read` before doing anything, so the line is silently inert.
 - **`workspaceId` is re-resolved**, falling back to the stored value rather than `''`. A tab
@@ -499,11 +501,12 @@ would have been worse than the bug:
 - `directive_unacked` fires once per DIRECTIVE — `unackedNotified` is latched on the
   `OutstandingDirective`, not the tab, so a cleared-then-reissued directive can raise a second
   card while the first is up. Correct: two directives are two facts with different text.
-- `AGENT_ONLY_ESCALATIONS` kinds are deleted on delivery, so they never accumulate on the
-  board. `permission_stuck` in particular **must** keep stacking, for the list-per-tab reason
+- Other `AGENT_ONLY_ESCALATIONS` kinds are deleted on delivery and never deduped:
+  `permission_stuck` in particular **must** keep stacking, for the list-per-tab reason
   above; `task_handoff`/`task_dropped` are per-task, and `sendTaskToOverlord` raises the
   former with `tabId: ''` for an unassigned task, so `(tabId, kind)` would collapse every
-  unassigned handoff in the window onto one card.
+  unassigned handoff in the window onto one card. (`blocked` is both agent-only and deduped
+  so repeated status reports before the Overlord agent pulls refresh one entry in place.)
 
 ### 3.2 A proposal is a snapshot, so it has to be re-read
 
@@ -1111,12 +1114,15 @@ mirror, none of which route through the agent. The card carries **Open tab** and
 there is no second prompt — answer it where answering it does something.
 
 **The test for this set is not "is it about a human"** but *"is re-asking the human the
-only thing the agent could do with it"*. `blocked`, `step_timeout` and `directive_unacked`
-all describe a tab the supervisor can act on — drive it, recover it, re-issue the directive
-— and so stay in both queues. The agent fixing one before the human opens the board is most
-of the reason to run a supervisor at all. `permission_stuck` likewise stays agent-addressed:
-there, escalating to the human is the *exception* path for consequential gates, and the
-answer closes the loop through `answerTabPrompt`, which `agent_report` has no equivalent of.
+only thing the agent could do with it"*. `step_timeout` and `directive_unacked` describe a
+tab the supervisor can act on — drive it, recover it, re-issue the directive — and so stay in
+both queues. The agent fixing one before the human opens the board is most of the reason to
+run a supervisor at all. `blocked` (as of 2026-12-24, see §3.1) and `permission_stuck` stay
+agent-addressed (`AGENT_ONLY_ESCALATIONS`): bare `blocked` status reports stay in
+`agentReports` and the supervisor's queue without creating duplicate Dismiss-only cards on
+the human's board, and for `permission_stuck` escalating to the human is the *exception* path
+for consequential gates (closing the loop through `answerTabPrompt`, which `agent_report` has
+no equivalent of).
 
 **One predicate, three call sites.** `deliverableToAgent` backs the pull
 (`consumeEscalations`), the doorbell (`escalate` → `unNudged`/`wakeOverlordAgent`) and the
