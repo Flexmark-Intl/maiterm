@@ -1306,7 +1306,7 @@ pub fn tool_list_response(gates: ToolGates) -> Value {
         },
         {
             "name": "disconnectBridge",
-            "description": "Close your own 1:1 Agent Bridge, at once and without approval; messages of yours still waiting for the other agent are delivered first, then it is told. A mesh you share is not affected. Not needed before bridgeWith, which replaces a bridge.",
+            "description": "Close your own 1:1 Agent Bridge, at once and without approval; if the other agent is running, messages of yours still waiting for it are delivered first, then it is told. Messages still waiting for you are discarded. A mesh you share is not affected. Not needed before bridgeWith, which replaces a bridge.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

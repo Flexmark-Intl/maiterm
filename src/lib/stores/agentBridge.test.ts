@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { deliver, retire, persist, tabs } = vi.hoisted(() => ({
+const { deliver, retire, release, persist, tabs } = vi.hoisted(() => ({
   deliver: vi.fn(async (_tab: string, _text: string) => 'delivered'),
-  retire: vi.fn((_tab: string, _owner: string, _lastWord: string) => {}),
+  retire: vi.fn((_tab: string, _owner: string, _lastWord: string) => 0),
+  release: vi.fn((_tab: string, _owner: string) => 0),
   persist: vi.fn(async (_ws: string, _pane: string, _tab: string, _bridge: unknown) => {}),
   // Tests compile no runes.
   state: vi.stubGlobal('$state', (value: unknown) => value),
@@ -22,7 +23,7 @@ vi.mock('$lib/stores/agentMesh.svelte', () => ({ agentMeshStore: { isMeshTab: ()
 vi.mock('$lib/stores/preferences.svelte', () => ({ preferencesStore: {} }));
 vi.mock('$lib/agents/adapter', () => ({ getAdapter: () => ({ supportsFork: true }) }));
 vi.mock('$lib/stores/agentDeliveryLive', () => ({
-  agentDelivery: { deliver, release: vi.fn(), retire, markReadyOrCreate: vi.fn() },
+  agentDelivery: { deliver, release, retire, markReadyOrCreate: vi.fn() },
   injectPrompt: vi.fn(),
   DELIVERY_OWNER_BRIDGE: 'bridge',
   setDeliveryHandshakePending: vi.fn(),
@@ -63,5 +64,12 @@ describe('bridging with a tab that is bridged already', () => {
     expect(partners()).toEqual(['b', 'a', 'd', 'c']);
     expect(deliver).not.toHaveBeenCalled();
     expect(retire).not.toHaveBeenCalled();
+  });
+
+  it('tells each side about messages that never arrived', () => {
+    release.mockReturnValueOnce(2); // waiting for the side that closes
+    retire.mockReturnValueOnce(1); // waiting for a partner whose agent isn't running
+    expect(bridge.disconnect('a')).toBe(1);
+    expect(retire).toHaveBeenCalledWith('b', 'bridge', expect.stringContaining('2 messages still waiting for it were not delivered'));
   });
 });

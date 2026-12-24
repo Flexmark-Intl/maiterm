@@ -310,8 +310,14 @@ describe('agentDelivery — tryDeliverNow (follow-ups: inject now or not at all)
   it('retire tells nobody when no agent is live, or once the agent goes away', async () => {
     const h = makeHarness();
     h.ctl.claim('gone', 'bridge', true);
-    h.ctl.retire('gone', 'bridge', 'closed');
+    await h.ctl.deliver('gone', 'm1');
+    expect(h.ctl.retire('gone', 'bridge', 'closed')).toBe(1);
     expect(h.ctl.has('gone')).toBe(false);
+
+    h.live.add('starting fork');
+    h.ctl.claim('starting fork', 'bridge', false);
+    h.ctl.retire('starting fork', 'bridge', 'closed');
+    expect(h.ctl.has('starting fork')).toBe(false);
 
     h.live.add('A');
     h.awaiting.add('A');

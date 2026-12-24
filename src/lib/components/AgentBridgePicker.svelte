@@ -175,10 +175,11 @@
       // so the fork reconnects) — the same reading an approved bridgeWith request forks from.
       const target = await agentBridgeStore.forkTarget(c.tabId);
       if ('error' in target) { errorMsg = target.error; busy = false; return; }
-      if (callerPartner) agentBridgeStore.disconnect(callerTabId); // the dialog said so
+      const closed = callerPartner?.label;
+      if (closed) agentBridgeStore.disconnect(callerTabId); // the dialog said so
       const res = await agentBridgeStore.establishBridge(callerTabId, target, purpose);
       if (!res.ok) {
-        errorMsg = res.error;
+        errorMsg = closed ? `The bridge with ${closed} was closed, but the fork failed: ${res.error}` : res.error;
         busy = false;
         return;
       }

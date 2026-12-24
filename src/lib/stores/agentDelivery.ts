@@ -27,7 +27,8 @@
  * `injecting` guards for one PTY — the interleaving this module exists to prevent. So a
  * slot is OWNED, not created: each consumer `claim`s it under its own tag and `release`s
  * its tag; the entry (and its queue) goes away only when the last owner lets go, so a
- * bridge disconnect can't drop messages the mesh has queued for the same tab.
+ * bridge disconnect can't drop messages the mesh has queued for the same tab. A `retire`d
+ * entry outlives its last owner until its queue is delivered.
  */
 
 export interface DeliveryState {
@@ -109,10 +110,12 @@ export function createDeliveryController(deps: DeliveryDeps, opts: DeliveryContr
     if (d.busyTimer) { clearTimeout(d.busyTimer); d.busyTimer = undefined; }
   }
 
-  function drop(tabId: string) {
+  /** Remove the slot; how many messages were still waiting in it. */
+  function drop(tabId: string): number {
     const d = delivery.get(tabId);
     if (d?.busyTimer) clearTimeout(d.busyTimer);
     delivery.delete(tabId);
+    return d?.queue.length ?? 0;
   }
 
   const retired = (d: DeliveryState) => !!d.retiring && d.owners.size === 0;
@@ -239,27 +242,25 @@ export function createDeliveryController(deps: DeliveryDeps, opts: DeliveryContr
     /** Drop `owner`'s claim. The entry — queue included — is removed only when no owner
      *  remains, so one consumer leaving can't discard another's queued messages. No-op if
      *  `owner` never claimed it, EXCEPT for an ownerless entry (markReadyOrCreate without an
-     *  owner), which any release removes. */
-    release(tabId: string, owner: string) {
+     *  owner), which any release removes. Returns how many messages were discarded. */
+    release(tabId: string, owner: string): number {
       const d = delivery.get(tabId);
-      if (!d) return;
+      if (!d) return 0;
       d.owners.delete(owner);
-      if (d.owners.size > 0) return;
-      drop(tabId);
+      return d.owners.size > 0 ? 0 : drop(tabId);
     },
 
     /** Drop `owner`'s claim, but deliver what is queued first, then `lastWord`. With no live
-     *  agent there is nobody to tell: a plain release. */
-    retire(tabId: string, owner: string, lastWord: string) {
+     *  agent, or one not introduced yet (a fork still starting), there is nobody to tell: a
+     *  plain release. Returns how many messages were discarded. */
+    retire(tabId: string, owner: string, lastWord: string): number {
       const d = delivery.get(tabId);
-      if (!d) return;
+      if (!d) return 0;
       d.owners.delete(owner);
-      if (!deps.liveState(tabId)) {
-        if (d.owners.size === 0) drop(tabId);
-        return;
-      }
+      if (!d.ready || !deps.liveState(tabId)) return d.owners.size > 0 ? 0 : drop(tabId);
       if (d.owners.size === 0) d.retiring = true;
       void deliver(tabId, lastWord);
+      return 0;
     },
 
     /** Does `owner` currently hold this tab's slot? */

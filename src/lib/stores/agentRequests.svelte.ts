@@ -481,8 +481,9 @@ async function disconnectBridge(a: { tabId?: string }): Promise<ToolResult> {
   if (!locateTab(a.tabId)) return { error: 'Your tab is not in this window.' };
   if (!agentBridgeStore.isBridged(a.tabId)) return { unchanged: true, note: 'You are not bridged with any agent.' };
   const partner = livePartner(a.tabId);
-  agentBridgeStore.disconnect(a.tabId);
-  return { disconnected: true, note: partner ? `Your bridge with “${tabName(partner)}” is closed.` : 'Your bridge was to a tab that is gone; it is closed.' };
+  const undelivered = agentBridgeStore.disconnect(a.tabId);
+  const lost = undelivered ? ` Messages still waiting for its agent, which isn't running, were not delivered: ${undelivered}.` : '';
+  return { disconnected: true, note: partner ? `Your bridge with “${tabName(partner)}” is closed.${lost}` : 'Your bridge was to a tab that is gone; it is closed.' };
 }
 
 async function restartMaiterm(a: { tabId?: string; update?: boolean; reason?: string }): Promise<ToolResult> {
