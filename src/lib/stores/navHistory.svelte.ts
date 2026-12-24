@@ -161,6 +161,12 @@ function createNavHistoryStore() {
       return null;
     },
 
+    /** Replace `oldTabId` with `newTabId` in place (used by tab reload so Cmd+[/] stays intact). */
+    remapTab(oldTabId: string, newTabId: string) {
+      if (!history.some(e => e.tabId === oldTabId)) return;
+      history = history.map(e => e.tabId === oldTabId ? { ...e, tabId: newTabId } : e);
+    },
+
     /**
      * Remove `tabId` from history. If `anchorTabId` is given, point walkIndex
      * at that entry's new position so the walk continues from there. Otherwise

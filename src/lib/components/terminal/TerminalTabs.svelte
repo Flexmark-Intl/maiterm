@@ -534,6 +534,7 @@
     const tab = pane.tabs.find(t => t.id === tabId);
     if (!tab) return;
     await workspacesStore.setTabPinned(workspaceId, pane.id, tabId, !(tab.pinned ?? false));
+    if (tabId === pane.active_tab_id) scrollTabIntoView(tabId);
   }
 
   async function handleCloseTab(tabId: string, e: MouseEvent) {
@@ -575,8 +576,8 @@
       if (!el || !tabsBarEl || tabsBarEl.clientWidth === 0) return;
       const barRect = tabsBarEl.getBoundingClientRect();
       const tabRect = el.getBoundingClientRect();
-      // If tab is fully visible, do nothing
-      if (tabRect.left >= barRect.left && tabRect.right <= barRect.right) return;
+      // If tab is fully visible (with 1px subpixel tolerance), do nothing
+      if (tabRect.left >= barRect.left - 1 && tabRect.right <= barRect.right + 1) return;
       // el.offsetLeft is relative to the nearest positioned ancestor (BODY here, not the bar),
       // so derive the tab's position within the bar's scrollable content from the rects.
       const tabContentLeft = tabRect.left - barRect.left + tabsBarEl.scrollLeft;
