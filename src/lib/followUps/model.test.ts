@@ -202,6 +202,28 @@ describe('whenText', () => {
     expect(whenText(met('your human DECLINED it instead — it will not run'), NOW + 2 * MIN))
       .toBe('due: you declined watch script “CI” 2m ago — the agent will be told');
   });
+
+  it('does not round sub-minute remaining or overdue times to 1m / 1m ago', () => {
+    const due = NOW + 20 * MIN;
+    expect(whenText(fu(), due - 60_000)).toBe('in 1m');
+    expect(whenText(fu(), due - 59_999)).toBe('in <1m');
+    expect(whenText(fu(), due - 10_000)).toBe('in <1m');
+    expect(whenText(fu(), due)).toBe('due now');
+    expect(whenText(fu(), due + 10_000)).toBe('due now');
+    expect(whenText(fu(), due + 59_999)).toBe('due now');
+    expect(whenText(fu(), due + 60_000)).toBe('due 1m ago');
+
+    const exp = fu({ expires_at: new Date(NOW + 30 * MIN).toISOString() });
+    expect(whenText(exp, NOW + 30 * MIN + 10_000)).toBe('expired just now');
+
+    const met = fu({ due: { kind: 'script', label: 'CI', met_at: new Date(NOW).toISOString(), outcome: 'it passed' } });
+    expect(whenText(met, NOW + 10_000)).toBe('due: watch script “CI” passed just now');
+    const broke = fu({ due: { kind: 'script', label: 'CI', met_at: new Date(NOW).toISOString(), outcome: 'it BROKE instead' } });
+    expect(whenText(broke, NOW + 10_000)).toBe('due: watch script “CI” broke just now');
+
+    expect(badgeSummary([fu()], due - 10_000, true)!.tooltip).toContain('next in <1m:');
+    expect(badgeSummary([fu()], due + 10_000, true)!.tooltip).toContain('next due now:');
+  });
 });
 
 describe('badgeSummary', () => {

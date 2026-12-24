@@ -529,11 +529,18 @@ export function durationText(ms: number): string {
 export const DECLINED_PREFIX = 'your human DECLINED';
 export const BROKE_PREFIX = 'it BROKE';
 
-/** Where a follow-up stands, for a human: "in 12m", "due 3m ago", "expired 2h ago", or — for a
- *  trigger kind this build can't time — "waiting". The UI's one phrasing, so the badge and the
- *  list can't disagree. */
+/** Relative elapsed time for a human: "just now" under a minute, otherwise "3m ago" / "2h ago".
+ *  Avoids `durationText`'s 1m floor turning a follow-up due seconds ago (waiting on the next
+ *  15 s delivery tick) into "1m ago". */
+function agoText(elapsedMs: number): string {
+  return elapsedMs < 60_000 ? 'just now' : `${durationText(elapsedMs)} ago`;
+}
+
+/** Where a follow-up stands, for a human: "in 12m", "in <1m", "due now", "due 3m ago",
+ *  "expired 2h ago", or — for a trigger kind this build can't time — "waiting". The UI's one
+ *  phrasing, so the badge and the list can't disagree. */
 export function whenText(f: FollowUp, now: number): string {
-  if (isExpired(f, now)) return `expired ${durationText(now - Date.parse(f.expires_at!))} ago`;
+  if (isExpired(f, now)) return `expired ${agoText(now - Date.parse(f.expires_at!))}`;
   if (isRestartNote(f)) return 'carrying on after the restart';
   if (isConditionKind(f.due.kind) && !f.due.met_at) return `waiting for ${conditionText(f, 'wait')}`;
   const t = dueAt(f);
@@ -542,13 +549,14 @@ export function whenText(f: FollowUp, now: number): string {
     // A met script didn't necessarily PASS: Rust also meets one that broke, or that the human
     // declined, and the agent is told which (`watch.rs`, `DECLINED_OUTCOME`).
     const name = `watch script “${f.due.label ?? '?'}”`;
-    const ago = `${durationText(now - t)} ago`;
+    const ago = agoText(now - t);
     const outcome = f.due.outcome ?? '';
     if (outcome.startsWith(DECLINED_PREFIX)) return `due: you declined ${name} ${ago} — the agent will be told`;
     if (outcome.startsWith(BROKE_PREFIX)) return `due: ${name} broke ${ago}`;
   }
-  if (isConditionKind(f.due.kind)) return `due: ${conditionText(f, 'past')} ${durationText(now - t)} ago`;
-  return t > now ? `in ${durationText(t - now)}` : `due ${durationText(now - t)} ago`;
+  if (isConditionKind(f.due.kind)) return `due: ${conditionText(f, 'past')} ${agoText(now - t)}`;
+  if (t > now) return t - now < 60_000 ? 'in <1m' : `in ${durationText(t - now)}`;
+  return now - t < 60_000 ? 'due now' : `due ${durationText(now - t)} ago`;
 }
 
 /** What a tab's clock badge says (docs/follow-ups.md §8), or null when there is nothing to

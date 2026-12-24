@@ -1500,6 +1500,8 @@
                 class:due={fu.due}
                 class:approval={fu.approval}
                 class:held={!preferencesStore.followUpsLive || fu.count === 0}
+                onmouseenter={() => { followUpNow = Date.now(); }}
+                onfocus={() => { followUpNow = Date.now(); }}
                 onclick={(e) => {
                   // The list, and a watch script's approval card, one click from the tab — not
                   // a tab switch.
