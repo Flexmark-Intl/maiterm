@@ -221,6 +221,11 @@ async function ensureInbox($: EngineInterface, to: Link): Promise<void> {
 // dials a server that is down: it doesn't for one configured with headers, which all of
 // maiTerm's are; 2.1.354.)
 //
+// "Connected" is not "has its tools": when the link drops again while a server that just came back
+// is listing them, Claude keeps it connected with none, and `reconnect all` passes over it. Three
+// drops in 40 s left 60 agents like that (2026-12-24, 2.1.358). `/mcp reconnect <name>` does bring
+// them back, so whatever `all` left missing is then asked for by name.
+//
 // The poll above is the evidence: it goes through the same link, so its first answer after a
 // failure is the link coming back. What to bring back is what THIS session had while the link was
 // up, never what maiTerm serves: a server can be disabled in the project, added after the session
@@ -230,17 +235,21 @@ async function ensureInbox($: EngineInterface, to: Link): Promise<void> {
 // after one Claude refuses it until somebody sends input. So one that didn't run is tried again as
 // a later turn ends. One that ran is not, whatever is still missing: until it has heard from every
 // server that is down, Claude draws a panel over the input box and what the human types there is
-// lost, ~30 s of it for a server that hangs. The next drop starts over.
+// lost, ~30 s of it for a server that hangs (so the first one that hangs also ends the round by
+// name). The next drop starts over.
 
 // Longer than Claude's longest wait between two tries (~16 s): by then a server that is still
 // missing has been given up on.
 const RETRIES_SPENT_MS = 20_000
 // The command returns before the session lists the tools it brought back.
 const TOOLS_LISTED_MS = 10_000
+// A reconnect by name takes well under a second when the server answers.
+const HANGS_MS = 5_000
 
 // maiTerm couldn't be reached at the last poll.
 let linkLost = false
-// The servers the session had tools from, as of the last poll before any drop still unrepaired.
+// The servers the session had tools from, as of the last poll before any drop still unrepaired, and
+// any seen since: a drop while the session is still starting finds only some of them listed.
 let hadServers: string[] = []
 // The link came back, and those servers aren't known to be back too.
 let repairing = false
@@ -256,7 +265,8 @@ async function serversWithTools($: EngineInterface): Promise<string[]> {
 
 async function linkAnswered($: EngineInterface, to: Link): Promise<void> {
   if (!linkLost) {
-    if (!repairing) hadServers = await serversWithTools($)
+    const have = await serversWithTools($)
+    hadServers = repairing ? [...new Set([...hadServers, ...have])] : have
     return
   }
   linkLost = false
@@ -275,6 +285,30 @@ function retryReconnect($: EngineInterface, to: Link): void {
   if (repairing && !settling) $.clock.after(1, () => void reconnectServers($, to).catch(() => {}))
 }
 
+const pause = ($: EngineInterface, ms: number) => new Promise<void>(done => $.clock.after(ms, () => done()))
+
+// Settles once it has run, which on a working agent is after its turn (true), or been refused or
+// dropped (false).
+function runReconnect($: EngineInterface, what: string): Promise<boolean> {
+  return $.command.run({ command: 'mcp', args: `reconnect ${what}` }).then(() => true, () => false)
+}
+
+// False when one of them didn't run.
+async function reconnectByName($: EngineInterface, servers: string[], missing: () => Promise<string[]>): Promise<boolean> {
+  for (const server of servers) {
+    // Down again: the repair that follows its return covers the rest.
+    if (linkLost || settling) return true
+    let slow = false
+    $.clock.after(HANGS_MS, () => { slow = true })
+    if (!(await runReconnect($, server))) return false
+    if (!slow) continue
+    // It hung, or only waited for a turn to end.
+    await pause($, 1_000)
+    if ((await missing()).includes(server)) return true
+  }
+  return true
+}
+
 async function reconnectServers($: EngineInterface, to: Link): Promise<void> {
   // A pending one covers this drop too: it runs after it, or its outcome says it didn't work.
   if (reconnectPending || linkLost) return
@@ -289,10 +323,14 @@ async function reconnectServers($: EngineInterface, to: Link): Promise<void> {
       repairing = false
       return
     }
-    // Settles once it has run, which on a working agent is after its turn, or been refused or dropped.
-    const ran = await $.command.run({ command: 'mcp', args: 'reconnect all' }).then(() => true, () => false)
-    if (ran) await new Promise<void>(done => $.clock.after(TOOLS_LISTED_MS, () => done()))
-    const still = await missing()
+    let ran = await runReconnect($, 'all')
+    if (ran) await pause($, TOOLS_LISTED_MS)
+    let still = await missing()
+    if (ran && still.length > 0) {
+      ran = await reconnectByName($, still, missing)
+      await pause($, TOOLS_LISTED_MS)
+      still = await missing()
+    }
     // Unless the link dropped and came back meanwhile: that repair is the settling one's.
     if ((ran || still.length === 0) && !settling) repairing = false
     // For maiTerm's log.

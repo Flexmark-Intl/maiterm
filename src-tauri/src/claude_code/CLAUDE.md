@@ -530,7 +530,14 @@ inbox poll answers again after a failure, it waits 20 s for Claude's own retries
 this session had tools from before the drop has none in `$.tool.list()` it runs `/mcp reconnect all`
 through `$.command.run`, not typed: a draft stays in the box. Connected servers are left
 alone. The log says `[mcp-reconnect]`, with a warning when tools are still missing.
-- **What to bring back is what the session HAD** (noted at each healthy poll), never the list of what
+- **Connected is not "has its tools"** (2026-12-24). When the link drops again while a server that just
+  came back is listing its tools, Claude logs `Failed to fetch tools`, then `reconnection successful`:
+  connected, with none, and `reconnect all` passes over it. Three drops in 40 s left 60 agents like
+  that. `/mcp reconnect <name>` brings them back (2.1.358), so the mod asks by name for whatever `all`
+  left missing, and stops at the first server that hangs. Claude's own account of each server is on
+  the agent's machine: `~/.cache/claude-cli-nodejs/<folder>/mcp-logs-<server>/<start time>.jsonl`.
+- **What to bring back is what the session HAD** (noted at each healthy poll, and added to while a
+  repair is open: a drop seconds after the start finds only some servers listed), never the list of what
   maiTerm serves: a server disabled in the project, added after the session started or left out of a
   Hive worker's config would count as lost on every blip.
 - **Claude queues the command until the session is idle, an Esc drops it from the queue, and after an
