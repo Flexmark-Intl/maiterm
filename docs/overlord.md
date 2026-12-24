@@ -477,8 +477,8 @@ were the real costs and both are gone.
 ### 3.1.1 `escalate` dedupes one kind, and the exclusions are the point
 
 `escalate` was a bare append, so a chatty agent stacked a card per report and nothing
-disposed of them. It now refreshes the open card for `DEDUPED_ESCALATIONS` kinds in place, so
-the board carries the agent's latest reason — a stale card is a subtler lie than a duplicated
+disposed of them. It now refreshes the open entry for `DEDUPED_ESCALATIONS` kinds in place, so
+the queue carries the agent's latest reason — a stale entry is a subtler lie than a duplicated
 one. Three fields behave deliberately:
 
 - **`ts` is NOT refreshed.** It means "raised at", so duration stays honest and
