@@ -25,6 +25,7 @@
   import { error as logError } from '@tauri-apps/plugin-log';
   import type { HiveDiffStat, HiveTurnFailure, HiveWorkerCard, Task } from '$lib/tauri/types';
   import { hiveFailureNotice } from '$lib/agents/turnFailure';
+  import { createCardShiftState, updateCardShifts } from '$lib/utils/cardShiftGuard';
 
   interface Props {
     /** The Hive's own id: a retired worker's sessions are read under it. */
@@ -75,6 +76,25 @@
   /** Its land's card, while the land waits on the human (§8.3: "in the worker's column"). */
   const approval = $derived(landCard(agentRequestsStore.pending, card));
   let approvalNote = $state('');
+  let shiftTracker = createCardShiftState();
+  let lastShiftScope: string | null = null;
+  let shiftedAt = $state<Record<string, number>>({});
+  const approvalId = $derived(approval?.id ?? '');
+  $effect.pre(() => {
+    const scope = active ? card.task_id : null;
+    if (scope === null) {
+      lastShiftScope = null;
+      shiftTracker = createCardShiftState();
+      shiftedAt = {};
+      return;
+    }
+    if (scope !== lastShiftScope) {
+      lastShiftScope = scope;
+      shiftTracker = createCardShiftState();
+    }
+    shiftTracker = updateCardShifts(shiftTracker, approvalId ? [approvalId] : [], Date.now());
+    shiftedAt = shiftTracker.shiftedAt;
+  });
   const total = $derived(formatDiffStat(diff));
   const committed = $derived(
     diff && (diff.committed.insertions || diff.committed.deletions)
@@ -163,7 +183,7 @@
   {/if}
   {#if approval}
     <div class="approval">
-      <AgentRequestCard request={approval} onnote={(t) => (approvalNote = t)} />
+      <AgentRequestCard request={approval} listChangedAt={shiftedAt[approval.id] ?? 0} onnote={(t) => (approvalNote = t)} />
       {#if approvalNote}<p class="note" role="status">{approvalNote}</p>{/if}
     </div>
   {/if}

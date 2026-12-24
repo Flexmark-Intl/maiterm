@@ -11,6 +11,7 @@
   import { followUpsStore } from '$lib/stores/followUps.svelte';
   import { durationText, hostLabel } from '$lib/followUps/model';
   import type { FollowUp } from '$lib/tauri/types';
+  import { isCardFresh } from '$lib/utils/cardShiftGuard';
 
   interface Props {
     tabId: string;
@@ -19,24 +20,18 @@
     onnote?: (text: string) => void;
     /** 'card' for the Decisions queue and the follow-ups list; 'inline' for the narrow task panel. */
     variant?: 'card' | 'inline';
-    /** When the list holding this card last changed (ms). Anything inserted or removed ABOVE a
-     *  card moves it, so a card already on screen can be pushed under the pointer. */
+    /** When this card appeared inside an already-open list or shifted because items above it
+     *  changed (ms, from `updateCardShifts`). 0 on initial open so an existing script is
+     *  answerable on the first click. */
     listChangedAt?: number;
   }
   let { tabId, followUp: f, onnote, variant = 'card', listChangedAt = 0 }: Props = $props();
 
   /** Nothing is decided in a card's first moments, counted from the latest of: the agent asking
-   *  (BlockerCard's rule), this card appearing, and its list last changing. The list matters
-   *  because, unlike task blockers, scripts don't only arrive at the end of the queue: an older
-   *  one inserted above, or a card above answered or removed, moves this card — and a card that
-   *  has been on screen for minutes can land under the pointer (reviews of d56ac45, 30b4844). */
-  const FRESH_MS = 1500;
-  const shownAt = Date.now();
-  const isFresh = () => {
-    const age = Date.now() - Date.parse(f.created_at);
-    const settled = Date.now() - Math.max(shownAt, listChangedAt);
-    return (age >= 0 && age < FRESH_MS) || settled < FRESH_MS;
-  };
+   *  (BlockerCard's rule) and this card appearing/shifting inside an already-open list. Opening a
+   *  surface on an existing script does not lock it; an older one inserted above, or a card above
+   *  answered or removed, still shifts `listChangedAt` (reviews of d56ac45, 30b4844). */
+  const isFresh = () => isCardFresh(Date.parse(f.created_at), listChangedAt, Date.now());
   /** The second click of a double-click is never a decision. */
   const secondClick = (e: MouseEvent) => e.detail > 1;
 

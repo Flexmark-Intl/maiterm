@@ -67,16 +67,42 @@ fn strip_box_prompt(line: &str) -> &str {
     }
 }
 
+fn screen_rows(screen: &str) -> Vec<&str> {
+    screen.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect()
+}
+
+/// Locate the input box's row range `(prompt_row, closing_rule_row)` on `rows`: the bottom-most
+/// prompt line directly under a rule, down to the next rule. No closing rule means the screen
+/// isn't the layout this knows (or is mid-redraw): don't claim either way.
+fn box_bounds(rows: &[&str]) -> Option<(usize, usize)> {
+    let start = (1..rows.len()).rev().find(|&i| is_box_prompt(rows[i]) && is_rule(rows[i - 1]))?;
+    let end = (start + 1..rows.len()).find(|&i| is_rule(rows[i]))?;
+    Some((start, end))
+}
+
+/// Strip the prompt column on row `start` from an undimmed screen line. When `❯` / `>` was drawn
+/// with `Flags::DIM`, `screen_text_undimmed` blanked column 0 to `' '` (or trimmed an otherwise
+/// empty line to `""`), so a leading space is column 0's blanked prompt glyph.
+fn strip_undimmed_box_prompt(line: &str) -> &str {
+    if let Some(rest) = line.strip_prefix(CLAUDE_PROMPT) {
+        rest
+    } else if let Some(rest) = line.strip_prefix(AGY_PROMPT) {
+        rest
+    } else if let Some(rest) = line.strip_prefix(' ') {
+        rest
+    } else {
+        line
+    }
+}
+
 /// The box's lines, the prompt marker stripped from the first: `None` when the screen isn't the
 /// layout this knows.
 fn box_lines(screen: &str) -> Option<Vec<&str>> {
-    let lines: Vec<&str> = screen.lines().collect();
-    let start = (1..lines.len()).rev().find(|&i| is_box_prompt(lines[i]) && is_rule(lines[i - 1]))?;
-    // The box runs from the prompt line to the next rule. No closing rule means the screen
-    // isn't the layout this knows (or is mid-redraw): don't claim either way.
-    let end = (start + 1..lines.len()).find(|&i| is_rule(lines[i]))?;
-    let mut out = vec![strip_box_prompt(lines[start])];
-    out.extend_from_slice(&lines[start + 1..end]);
+    let rows = screen_rows(screen);
+    let (start, end) = box_bounds(&rows)?;
+    let mut out = Vec::with_capacity(end - start);
+    out.push(strip_box_prompt(rows[start]));
+    out.extend_from_slice(&rows[start + 1..end]);
     Some(out)
 }
 
@@ -109,17 +135,41 @@ pub fn parse(screen: &str) -> InputBox {
     if lines.iter().any(|l| !l.trim().is_empty()) { InputBox::HasText } else { InputBox::Empty }
 }
 
-/// `parse` on the undimmed screen, knowing what the full screen shows. Claude/Antigravity draw a
-/// hint with its first letter inverse (the cursor sitting on it) and the rest dim — so the
-/// undimmed screen shows "❯ P" or "> A", which alone reads as a one-letter draft. The full screen
-/// tells them apart: there the box holds a known hint (possibly wrapped in a narrow pane), and the
-/// undimmed box holds only its opening. A real "P" typed by the human shows as "P" on both.
+/// `parse` on the undimmed screen, knowing what the full screen shows.
+///
+/// The box's frame (top rule, prompt glyph, closing rule) is located on `full`, not `undimmed`:
+/// Claude Code / Ink can draw the horizontal rules (`─`) and/or `❯` with `Flags::DIM` (e.g.
+/// `borderDimColor`, unfocused `\x1b[O` when opening a corner card, or mid-turn busy state), and
+/// `screen_text_undimmed` blanks every `DIM` cell to a space. Only the interior of the box is
+/// read from `undimmed`, so dimmed placeholder text still reads empty without hiding the box
+/// frame itself.
+///
+/// Claude/Antigravity also draw a hint with its first letter inverse (the cursor sitting on it)
+/// and the rest dim — so the undimmed screen shows "❯ P" or "> A", which alone reads as a
+/// one-letter draft. The full screen tells them apart: there the box holds a known hint (possibly
+/// wrapped in a narrow pane), and the undimmed box holds only its opening. A real "P" typed by
+/// the human shows as "P" on both.
 pub fn parse_screens(undimmed: &str, full: &str) -> InputBox {
-    let r = parse(undimmed);
-    if r != InputBox::HasText {
-        return r;
+    let f_rows = screen_rows(full);
+    let u_rows = screen_rows(undimmed);
+    if f_rows.len() != u_rows.len() {
+        return parse(undimmed);
     }
-    let (Some(u_lines), Some(f_lines)) = (box_lines(undimmed), box_lines(full)) else { return r };
+    let Some((start, end)) = box_bounds(&f_rows) else {
+        return InputBox::Unknown;
+    };
+    let mut u_lines = Vec::with_capacity(end - start);
+    u_lines.push(strip_undimmed_box_prompt(u_rows[start]));
+    u_lines.extend_from_slice(&u_rows[start + 1..end]);
+    if is_placeholder_text(&u_lines) {
+        return InputBox::Empty;
+    }
+    if !u_lines.iter().any(|l| !l.trim().is_empty()) {
+        return InputBox::Empty;
+    }
+    let mut f_lines = Vec::with_capacity(end - start);
+    f_lines.push(strip_box_prompt(f_rows[start]));
+    f_lines.extend_from_slice(&f_rows[start + 1..end]);
     if is_placeholder_text(&f_lines) {
         let u: String = u_lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
         let f: String = f_lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
@@ -127,7 +177,7 @@ pub fn parse_screens(undimmed: &str, full: &str) -> InputBox {
             return InputBox::Empty;
         }
     }
-    r
+    InputBox::HasText
 }
 
 #[cfg(test)]
@@ -329,5 +379,72 @@ mod tests {
             "  ↑/↓ Navigate · enter Confirm",
         ]);
         assert_eq!(parse(&trust), InputBox::Unknown);
+    }
+
+    #[test]
+    fn dimmed_rules_and_prompt_still_read_box_via_full_screen() {
+        // When Claude Code / Ink draws the border rules and/or `❯` with Flags::DIM (unfocused
+        // after opening a corner card, mid-turn busy state, or borderDimColor),
+        // `screen_text_undimmed` blanks those cells to spaces (trimmed to "").
+        // Trailing dimmed status lines also test row alignment when `undimmed` ends in "\n".
+        let full_empty = screen(&[
+            "✻ Baked for 1s",
+            RULE,
+            "❯",
+            RULE,
+            "  status line",
+        ]);
+        let undimmed_all_dim = screen(&[
+            "✻ Baked for 1s",
+            "",
+            "",
+            "",
+            "",
+        ]);
+        assert_eq!(parse_screens(&undimmed_all_dim, &full_empty), InputBox::Empty);
+
+        // Dimmed rules + dimmed `❯` + dimmed placeholder suggestion -> still Empty.
+        let full_placeholder = screen(&[
+            RULE,
+            "❯\u{a0}Try \"fix lint errors\"",
+            RULE,
+            "  status",
+        ]);
+        let undimmed_placeholder = screen(&["", "", "", ""]);
+        assert_eq!(parse_screens(&undimmed_placeholder, &full_placeholder), InputBox::Empty);
+
+        // Dimmed rules + dimmed `❯` + cursor-lit known placeholder -> still Empty.
+        let full_queued = screen(&[
+            RULE,
+            "❯\u{a0}Press up to edit queued messages",
+            RULE,
+            "  status",
+        ]);
+        let undimmed_queued_cursor = screen(&["", " \u{a0}P", "", ""]);
+        assert_eq!(parse_screens(&undimmed_queued_cursor, &full_queued), InputBox::Empty);
+
+        // Dimmed rules + dimmed `❯` + real single-line human draft -> HasText.
+        let full_draft = screen(&[RULE, "❯\u{a0}ship it", RULE, "  status"]);
+        let undimmed_draft = screen(&["", " \u{a0}ship it", "", ""]);
+        assert_eq!(parse_screens(&undimmed_draft, &full_draft), InputBox::HasText);
+
+        // Dimmed rules + dimmed `❯` + single-letter human draft "P" -> HasText (not placeholder).
+        let full_p = screen(&[RULE, "❯\u{a0}P", RULE, "  status"]);
+        let undimmed_p = screen(&["", " \u{a0}P", "", ""]);
+        assert_eq!(parse_screens(&undimmed_p, &full_p), InputBox::HasText);
+
+        // Dimmed rules + dimmed `❯` + multi-line human draft on continuation line -> HasText.
+        let full_multi = screen(&[RULE, "❯", "  second line", RULE, "  status"]);
+        let undimmed_multi = screen(&["", "", "  second line", "", ""]);
+        assert_eq!(parse_screens(&undimmed_multi, &full_multi), InputBox::HasText);
+
+        // Same for Antigravity (`agy`) with dimmed rules and dimmed `>`.
+        let agy_full = screen(&[RULE, "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)", RULE, ""]);
+        let agy_undimmed = screen(&["", "  A", "", ""]);
+        assert_eq!(parse_screens(&agy_undimmed, &agy_full), InputBox::Empty);
+
+        // No box on `full` still reads Unknown even when rows match.
+        let no_box = screen(&["dMac[~]# ls", "src", "dMac[~]#"]);
+        assert_eq!(parse_screens(&no_box, &no_box), InputBox::Unknown);
     }
 }

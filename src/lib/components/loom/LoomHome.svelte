@@ -129,7 +129,7 @@
     {:else if loomStore.mode === 'weave'}
       <LoomView workspaces={scoped} {tasks} {now} multi={scoped.length > 1} />
     {:else}
-      <DecisionsView workspaces={scoped} {tasks} {approvals} {requests} {blockedPrograms} />
+      <DecisionsView workspaces={scoped} {tasks} {approvals} {requests} {blockedPrograms} {active} />
     {/if}
   </div>
 </section>

@@ -297,7 +297,17 @@ pub async fn run_shell_line_in_agent(state: State<'_, Arc<AppState>>, tab_id: St
         return Ok(serde_json::json!({ "status": "refused", "reason": "no_agent" }));
     }
     let text = format!("! {line}");
-    if let Some(reason) = crate::mailink::draft_hold::shell_line_refusal(&app, &tab_id, &text) {
+    // A click can catch a transient Ink mid-redraw frame where the closing rule isn't drawn yet:
+    // retry `box_unreadable` briefly before refusing, while refusing every other reason at once.
+    let mut refusal = crate::mailink::draft_hold::shell_line_refusal(&app, &tab_id, &text);
+    for _ in 0..2 {
+        if refusal != Some("box_unreadable") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        refusal = crate::mailink::draft_hold::shell_line_refusal(&app, &tab_id, &text);
+    }
+    if let Some(reason) = refusal {
         return Ok(serde_json::json!({ "status": "refused", "reason": reason }));
     }
     crate::mailink::inject_text(&app, &pty, &text, true).await?;

@@ -13,6 +13,7 @@
   import { agentStateStore } from '$lib/stores/agentState.svelte';
   import { fmtAge } from '$lib/overlord/format';
   import type { HiveAsker, NeedsYouItem } from '$lib/hive/needsYou';
+  import { createCardShiftState, updateCardShifts } from '$lib/utils/cardShiftGuard';
 
   interface Props {
     items: NeedsYouItem[];
@@ -26,13 +27,20 @@
   const mine = $derived(items.filter((i) => !i.held));
   const held = $derived(items.filter((i) => i.held));
 
-  /** When the list last changed, for the cards' click guard: anything in or out above a card
-   *  can move it under the pointer. */
-  let listChangedAt = $state(0);
-  const signature = $derived(items.map((i) => i.key).join('|'));
-  $effect(() => {
-    void signature;
-    listChangedAt = Date.now();
+  /** Per-card shift timestamps while Needs you is visible: opening Needs you on existing cards
+   *  leaves them immediately clickable, while items appearing or shifting above a card guard it. */
+  let shiftTracker = createCardShiftState();
+  let shiftedAt = $state<Record<string, number>>({});
+  const signature = $derived([...mine, ...held].map((i) => i.key).join('\0'));
+  $effect.pre(() => {
+    if (!active) {
+      shiftTracker = createCardShiftState();
+      shiftedAt = {};
+      return;
+    }
+    const keys = signature ? signature.split('\0') : [];
+    shiftTracker = updateCardShifts(shiftTracker, keys, Date.now());
+    shiftedAt = shiftTracker.shiftedAt;
   });
 
   /** Outcome lines: an answered card leaves the queue, so what happened is kept here. */
@@ -67,9 +75,9 @@
     {:else if i.kind === 'prompt'}
       <PromptCard tabId={i.asker.tabId} {active} pulse={agentStateStore.getState(i.asker.tabId)?.state} />
     {:else if i.kind === 'script'}
-      <ScriptApprovalCard tabId={i.approval.tabId} followUp={i.approval.followUp} {listChangedAt} onnote={noted(i.key, i.approval.followUp.due.label ?? 'Watch script')} />
+      <ScriptApprovalCard tabId={i.approval.tabId} followUp={i.approval.followUp} listChangedAt={shiftedAt[i.key] ?? 0} onnote={noted(i.key, i.approval.followUp.due.label ?? 'Watch script')} />
     {:else}
-      <AgentRequestCard request={i.request} {listChangedAt} onnote={noted(i.key, i.request.summary)} />
+      <AgentRequestCard request={i.request} listChangedAt={shiftedAt[i.key] ?? 0} onnote={noted(i.key, i.request.summary)} />
     {/if}
     {#if i.asker}
       {@const a = i.asker}

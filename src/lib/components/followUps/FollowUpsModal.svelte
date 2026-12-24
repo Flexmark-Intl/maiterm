@@ -13,6 +13,7 @@
   import * as commands from '$lib/tauri/commands';
   import type { WatchStatus } from '$lib/tauri/types';
   import ScriptApprovalCard from './ScriptApprovalCard.svelte';
+  import { createCardShiftState, updateCardShifts } from '$lib/utils/cardShiftGuard';
 
   interface Props {
     tabId: string | null;
@@ -76,12 +77,27 @@
   });
   const asking = $derived(rows.filter(r => r.v.awaiting_approval && r.v.status !== 'expired'));
   const listed = $derived(rows.filter(r => !(r.v.awaiting_approval && r.v.status !== 'expired')));
-  /** When the approval cards last changed, for their click guard (ScriptApprovalCard). */
-  let askingChangedAt = $state(0);
-  const askingIds = $derived(asking.map(r => r.f.id).join('|'));
-  $effect(() => {
-    void askingIds;
-    askingChangedAt = Date.now();
+  /** Per-card shift timestamps while the modal is open: opening on existing scripts leaves them
+   *  immediately clickable, while items appearing or shifting above a card guard it. */
+  let shiftTracker = createCardShiftState();
+  let lastShiftTab: string | null = null;
+  let shiftedAt = $state<Record<string, number>>({});
+  const askingIds = $derived(asking.map((r) => r.f.id).join('\0'));
+  $effect.pre(() => {
+    const scope = open ? (tabId ?? '') : null;
+    if (scope === null) {
+      lastShiftTab = null;
+      shiftTracker = createCardShiftState();
+      shiftedAt = {};
+      return;
+    }
+    if (scope !== lastShiftTab) {
+      lastShiftTab = scope;
+      shiftTracker = createCardShiftState();
+    }
+    const keys = askingIds ? askingIds.split('\0') : [];
+    shiftTracker = updateCardShifts(shiftTracker, keys, Date.now());
+    shiftedAt = shiftTracker.shiftedAt;
   });
 
   $effect(() => {
@@ -182,7 +198,7 @@
           <p class="status">This tab is gone — closed, or reloaded under a new id. Open Follow-ups from its tab again.</p>
         {:else}
           {#each asking as { f } (f.id)}
-            <ScriptApprovalCard tabId={tabId!} followUp={f} listChangedAt={askingChangedAt} onnote={(t) => (approvalNote = t)} />
+            <ScriptApprovalCard tabId={tabId!} followUp={f} listChangedAt={shiftedAt[f.id] ?? 0} onnote={(t) => (approvalNote = t)} />
           {/each}
           {#if approvalNote}<p class="outcome">{approvalNote}</p>{/if}
 

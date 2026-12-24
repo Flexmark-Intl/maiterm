@@ -42,6 +42,7 @@
   import { chatImages } from '$lib/loom/chatImages';
   import BlockerCard from '$lib/components/tasks/BlockerCard.svelte';
   import ScriptApprovalCard from '$lib/components/followUps/ScriptApprovalCard.svelte';
+  import { createCardShiftState, updateCardShifts } from '$lib/utils/cardShiftGuard';
   import { followUpsStore } from '$lib/stores/followUps.svelte';
   import ContextMenu from '$lib/components/ContextMenu.svelte';
   import PromptCard from './PromptCard.svelte';
@@ -156,13 +157,30 @@
   const openScripts = $derived(tabId ? followUpsStore.pendingApprovals.filter((a) => !a.archived && a.tabId === tabId) : []);
   /** Waiting on the human, as the chat list counts it: a task question or a script. */
   const asks = $derived(!!openAsk || openScripts.length > 0);
-  /** When those cards last changed, for their click guard: one inserted above or answered moves
-   *  the rest (ScriptApprovalCard). */
-  let scriptsChangedAt = $state(0);
-  const openScriptIds = $derived(openScripts.map((a) => a.followUp.id).join('|'));
-  $effect(() => {
-    void openScriptIds;
-    scriptsChangedAt = Date.now();
+  /** Per-card shift timestamps while this chat is shown: switching to a chat with an existing
+   *  script leaves it immediately clickable, while an ask or script appearing/changing above it
+   *  guards it for 1.5 s (ScriptApprovalCard). */
+  let shiftTracker = createCardShiftState();
+  let lastShiftTab: string | null = null;
+  let shiftedAt = $state<Record<string, number>>({});
+  const scriptGuardSig = $derived(
+    [...(openAsk ? [`ask:${openAsk.id}`] : []), ...openScripts.map((a) => a.followUp.id)].join('\0'),
+  );
+  $effect.pre(() => {
+    const scope = active && tabId ? tabId : null;
+    if (scope === null) {
+      lastShiftTab = null;
+      shiftTracker = createCardShiftState();
+      shiftedAt = {};
+      return;
+    }
+    if (scope !== lastShiftTab) {
+      lastShiftTab = scope;
+      shiftTracker = createCardShiftState();
+    }
+    const keys = scriptGuardSig ? scriptGuardSig.split('\0') : [];
+    shiftTracker = updateCardShifts(shiftTracker, keys, Date.now());
+    shiftedAt = shiftTracker.shiftedAt;
   });
   /** The last answer's outcome, for the chat it was given in. Keyed to the CHAT, not the task:
    *  the answer moves the task out of Blocked before the note arrives, so the question is gone
@@ -758,7 +776,7 @@
           {/if}
           {#each openScripts as a (a.followUp.id)}
             {@const chat = openId}
-            <ScriptApprovalCard tabId={chat} followUp={a.followUp} listChangedAt={scriptsChangedAt} onnote={(text) => (outcome = { chat, text })} />
+            <ScriptApprovalCard tabId={chat} followUp={a.followUp} listChangedAt={shiftedAt[a.followUp.id] ?? 0} onnote={(text) => (outcome = { chat, text })} />
           {/each}
           {#if outcome && outcome.chat === openId}<p class="hint">{outcome.text}</p>{/if}
         </div>

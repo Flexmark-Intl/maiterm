@@ -21,6 +21,7 @@
   import AgentRequestCard from '$lib/components/agentRequests/AgentRequestCard.svelte';
   import RuleChangeCard from '$lib/components/overlord/RuleChangeCard.svelte';
   import Tooltip from '$lib/components/Tooltip.svelte';
+  import { createCardShiftState, updateCardShifts } from '$lib/utils/cardShiftGuard';
 
   interface Props {
     tabId: string;
@@ -47,13 +48,21 @@
     return i.kind === 'script' ? 'A watch script to allow' : i.kind === 'rules' ? 'Rule changes to allow' : 'An agent request';
   }
 
-  /** When the list last changed: anything above a card moving can put it under the pointer
-   *  (the script and request cards' click guard; BlockerCard guards by its own asked_at). */
-  let listChangedAt = $state(0);
-  const signature = $derived(items.map((i) => i.key).join('|'));
-  $effect(() => {
-    void signature;
-    listChangedAt = Date.now();
+  /** Per-card shift timestamps while the corner is open: opening the corner on existing items
+   *  leaves them immediately clickable, while items appearing or shifting above an open card
+   *  are guarded for 1.5 s (BlockerCard guards by its own asked_at). */
+  let shiftTracker = createCardShiftState();
+  let shiftedAt = $state<Record<string, number>>({});
+  const signature = $derived(items.map((i) => i.key).join('\0'));
+  $effect.pre(() => {
+    if (!opened) {
+      shiftTracker = createCardShiftState();
+      shiftedAt = {};
+      return;
+    }
+    const keys = signature ? signature.split('\0') : [];
+    shiftTracker = updateCardShifts(shiftTracker, keys, Date.now());
+    shiftedAt = shiftTracker.shiftedAt;
   });
 
   /** The last outcome ("Answer sent to the agent."). An answered card leaves the list, so the
@@ -180,11 +189,11 @@
                 {/if}
                 <BlockerCard task={item.task} variant="card" onnote={showNote} onran={(where) => onran(item, where)} />
               {:else if item.kind === 'script'}
-                <ScriptApprovalCard tabId={item.approval.tabId} followUp={item.approval.followUp} {listChangedAt} onnote={showNote} />
+                <ScriptApprovalCard tabId={item.approval.tabId} followUp={item.approval.followUp} listChangedAt={shiftedAt[item.key] ?? 0} onnote={showNote} />
               {:else if item.kind === 'rules'}
-                <RuleChangeCard batch={item.batch} {listChangedAt} onnote={showNote} />
+                <RuleChangeCard batch={item.batch} listChangedAt={shiftedAt[item.key] ?? 0} onnote={showNote} />
               {:else}
-                <AgentRequestCard request={item.request} {listChangedAt} onnote={showNote} />
+                <AgentRequestCard request={item.request} listChangedAt={shiftedAt[item.key] ?? 0} onnote={showNote} />
               {/if}
             </article>
           {:else}

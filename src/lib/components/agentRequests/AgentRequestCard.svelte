@@ -14,26 +14,23 @@
   import { workspacesStore, tabDisplayName } from '$lib/stores/workspaces.svelte';
   import type { AgentRequest } from '$lib/tauri/types';
   import { APPROVED_NOTE as TOOL_SETUP_APPROVED_NOTE } from '$lib/hive/toolSetup';
+  import { isCardFresh } from '$lib/utils/cardShiftGuard';
 
   interface Props {
     request: AgentRequest;
     /** Receives one line saying what happened, for the surface to show. */
     onnote?: (text: string) => void;
-    /** When the list holding this card last changed (ms): anything above it moving can put a
-     *  card under the pointer (ScriptApprovalCard's rule). */
+    /** When this card appeared inside an already-open list or shifted because items above it
+     *  changed (ms, from `updateCardShifts`). 0 on initial open so an existing request is
+     *  answerable on the first click. */
     listChangedAt?: number;
   }
   let { request: r, onnote, listChangedAt = 0 }: Props = $props();
 
-  /** Nothing is decided in a card's first moments, counted from the latest of: the agent asking,
-   *  this card appearing, and its list last changing. */
-  const FRESH_MS = 1500;
-  const shownAt = Date.now();
-  const isFresh = () => {
-    const age = Date.now() - r.requested_at;
-    const settled = Date.now() - Math.max(shownAt, listChangedAt);
-    return (age >= 0 && age < FRESH_MS) || settled < FRESH_MS;
-  };
+  /** Nothing is decided in a card's first moments, counted from the latest of: the agent asking
+   *  and this card appearing/shifting inside an already-open list. Opening a surface on an
+   *  existing request does not lock it (matching BlockerCard). */
+  const isFresh = () => isCardFresh(r.requested_at, listChangedAt, Date.now());
   const secondClick = (e: MouseEvent) => e.detail > 1;
 
   let busy = $state(false);

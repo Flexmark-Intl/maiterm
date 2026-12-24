@@ -20,6 +20,7 @@
   import { blockedKindLabel, type ProgramTabStatus } from '$lib/programStatus/model';
   import type { PendingApproval } from '$lib/stores/followUps.svelte';
   import type { AgentRequest, Task, Workspace } from '$lib/tauri/types';
+  import { createCardShiftState, updateCardShifts } from '$lib/utils/cardShiftGuard';
 
   export interface BlockedProgramItem {
     tabId: string;
@@ -34,8 +35,11 @@
     approvals: PendingApproval[];
     /** Terminal programs waiting on user input via OSC 7501 (`state=blocked`). */
     blockedPrograms?: BlockedProgramItem[];
+    /** While shown: shifts are tracked only while visible so switching back to Decisions doesn't
+     *  lock cards that arrived while away. */
+    active?: boolean;
   }
-  let { workspaces, tasks, approvals, requests, blockedPrograms = [] }: Props = $props();
+  let { workspaces, tasks, approvals, requests, blockedPrograms = [], active = true }: Props = $props();
 
   type Item =
     | { kind: 'task'; at: number; task: Task }
@@ -67,13 +71,20 @@
       ...(batch ? [{ kind: 'rules', at: overlordStore.pendingRuleChangesAt, batch } as Item] : []),
     ].sort((a, b) => a.at - b.at);
   });
-  /** When the queue last changed — an item in, out or reordered — for the script cards' click
-   *  guard: any change can move a card under the pointer. Written, never read, here. */
-  let listChangedAt = $state(0);
-  const signature = $derived(queue.map(itemKey).join('|'));
-  $effect(() => {
-    void signature;
-    listChangedAt = Date.now();
+  /** Per-card shift timestamps while Decisions is visible: initial mount / switching back does
+   *  not lock existing cards, while items appearing or shifting above a card guard it. */
+  let shiftTracker = createCardShiftState();
+  let shiftedAt = $state<Record<string, number>>({});
+  const signature = $derived(queue.map(itemKey).join('\0'));
+  $effect.pre(() => {
+    if (!active) {
+      shiftTracker = createCardShiftState();
+      shiftedAt = {};
+      return;
+    }
+    const keys = signature ? signature.split('\0') : [];
+    shiftTracker = updateCardShifts(shiftTracker, keys, Date.now());
+    shiftedAt = shiftTracker.shiftedAt;
   });
   const unexplained = $derived(unexplainedBlocked(tasks, workspacesStore.parkedTaskIds, tasksStore.allInWindow));
   /** Receipts for "Ask for the reason", by task id. */
@@ -155,7 +166,7 @@
         </div>
         <RuleChangeCard
           batch={b}
-          {listChangedAt}
+          listChangedAt={shiftedAt[itemKey(item)] ?? 0}
           onnote={(text) => (answered = [{ tabId: b.tabId, id: b.id, title: 'Overlord rule changes', text }, ...answered.filter((x) => x.id !== b.id)].slice(0, 5))}
         />
       </article>
@@ -186,7 +197,7 @@
         </div>
         <AgentRequestCard
           request={r}
-          {listChangedAt}
+          listChangedAt={shiftedAt[itemKey(item)] ?? 0}
           onnote={(text) => (answered = [{ tabId: r.tab_id, id: r.id, title: r.summary, text }, ...answered.filter((x) => x.id !== r.id)].slice(0, 5))}
         />
       </article>
@@ -201,7 +212,7 @@
         <ScriptApprovalCard
           tabId={a.tabId}
           followUp={a.followUp}
-          {listChangedAt}
+          listChangedAt={shiftedAt[itemKey(item)] ?? 0}
           onnote={(text) => (answered = [{ tabId: a.tabId, id: a.followUp.id, title: a.followUp.due.label ?? 'Watch script', text }, ...answered.filter((x) => x.id !== a.followUp.id)].slice(0, 5))}
         />
         <div class="actions">

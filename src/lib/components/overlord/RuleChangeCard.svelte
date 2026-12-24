@@ -15,26 +15,22 @@
   import type { OverlordRuleChange, PendingRuleChangeBatch } from '$lib/stores/overlord.svelte';
   import type { OverlordRule } from '$lib/tauri/types';
   import { describeCondition, describeGate, guardsForCondition, ruleWarnings } from '$lib/overlord/format';
+  import { isCardFresh } from '$lib/utils/cardShiftGuard';
 
   interface Props {
     batch: PendingRuleChangeBatch;
     /** Receives one line saying what happened, for the surface to show. */
     onnote?: (text: string) => void;
-    /** When the list holding this card last changed (ms): anything above it moving can put a
-     *  card under the pointer (ScriptApprovalCard's rule). */
+    /** When this card appeared inside an already-open list or shifted because items above it
+     *  changed (ms, from `updateCardShifts`). 0 on initial open so an existing batch is
+     *  answerable on the first click. */
     listChangedAt?: number;
   }
   let { batch, onnote, listChangedAt = 0 }: Props = $props();
 
   /** Nothing is decided in a card's first moments, counted from the latest of: the batch being
-   *  proposed, this card appearing, and its list last changing. */
-  const FRESH_MS = 1500;
-  const shownAt = Date.now();
-  const isFresh = () => {
-    const age = Date.now() - overlordStore.pendingRuleChangesAt;
-    const settled = Date.now() - Math.max(shownAt, listChangedAt);
-    return (age >= 0 && age < FRESH_MS) || settled < FRESH_MS;
-  };
+   *  proposed and this card appearing/shifting inside an already-open list. */
+  const isFresh = () => isCardFresh(overlordStore.pendingRuleChangesAt, listChangedAt, Date.now());
 
   let unchecked = $state<Set<number>>(new Set());
   const approvedCount = $derived(batch.changes.length - unchecked.size);

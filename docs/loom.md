@@ -54,9 +54,10 @@ The Loom works with the engine off: it is the human's view, not supervision.
   `components/followUps/ScriptApprovalCard.svelte` answers them — maiTerm acts on Allow / Don't
   allow itself, nothing is typed to the agent. Pending scripts on suspended or archived
   tabs stay in the follow-up store until their tab returns to the deck.
-  The card's 1.5 s guard also runs from its own mount and from the queue's last change
-  (`listChangedAt`): scripts can be inserted above the card being read, which blockers never
-  are.
+  The card's 1.5 s guard also runs when it appears or shifts inside an already-open queue
+  (`listChangedAt`, per card via `utils/cardShiftGuard.ts`): scripts can be inserted above the
+  card being read, which blockers never are, while opening the view on an existing card leaves it
+  answerable on the first click.
 - **Chat** (Focus): `get_tab_transcript` serves `mailink::tab_transcript`, the same turns
   the phone's thread gets. `loom/model.ts` `chatRows` folds tool runs with the phone's
   vocabulary (`toolVerb`), and `focusSections` applies the phone's Focus rules. A chat with a

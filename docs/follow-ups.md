@@ -492,10 +492,11 @@ anything. So:
     is folded under it, and its foot gives the folder, the run limit and the script's line and
     character counts. It carries BlockerCard's two click guards (nothing in its first 1.5 s,
     never the second click of a double-click), with one difference: the 1.5 s runs from the
-    latest of the agent asking, the card appearing, and its LIST last changing
-    (`listChangedAt`, stamped by each surface on any change to the ids it shows). Blockers only
-    join the end of the queue; an older script inserted above, or a card above answered, moves
-    a card that has been on screen for minutes under the pointer (reviews of d56ac45, 30b4844).
+    latest of the agent asking and that card appearing or shifting inside an already-open list
+    (`listChangedAt`, tracked per card via `utils/cardShiftGuard.ts`). Opening a surface on an
+    existing script leaves it answerable on the first click, and changes strictly below a card do
+    not re-lock it; an older script inserted above, or a card above answered, still moves the
+    cards below it under the pointer and guards them for 1.5 s (reviews of d56ac45, 30b4844).
   - **Decisions shows every waiting script in the window**, awake workspace or not (the tasks
     beside them are limited to awake workspaces): a parked workspace's script is still a
     question, and its notification opens this view. Only an explicit workspace filter narrows
