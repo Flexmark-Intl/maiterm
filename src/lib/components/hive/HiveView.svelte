@@ -318,6 +318,9 @@
   const queenAskKeys = $derived(queenAsks(needs));
   const queenAsking = $derived(queenAskKeys.length > 0);
   let seenQueenAsks: { ws: string; keys: Set<string> } | null = null;
+  /** Workspace whose Needs you view was just auto-opened without a human click (queen ask), so
+   *  HiveNeedsYou guards pre-existing approval cards on initial mount for 1.5 s. */
+  let needsAutoOpenedWs = $state<string | null>(null);
   $effect(() => {
     const keys = queenAskKeys;
     const ws = workspaceId;
@@ -328,6 +331,7 @@
       const seen = seenQueenAsks?.ws === ws ? seenQueenAsks.keys : null;
       seenQueenAsks = { ws, keys: new Set(keys) };
       if (!seen || !keys.some((k) => !seen.has(k)) || typingOutsideQueen()) return;
+      if (view.view !== 'needs') needsAutoOpenedWs = ws;
       hiveView.setView(ws, 'needs');
     });
   });
@@ -376,6 +380,9 @@
   const showMemory = $derived(view.view === 'memory');
   const showGallery = $derived(view.view === 'gallery');
   const showNeeds = $derived(view.view === 'needs');
+  $effect.pre(() => {
+    if (!showNeeds || needsAutoOpenedWs !== workspaceId) needsAutoOpenedWs = null;
+  });
   const VIEW_TABS = [{ key: 'board', label: 'Board' }, { key: 'needs', label: 'Needs you' }, { key: 'gallery', label: 'Gallery' }, { key: 'memory', label: 'Memory' }] as const;
   /** Memory, the gallery or Needs you has the board's place. */
   const offBoard = $derived(showMemory || showGallery || showNeeds);
@@ -1423,7 +1430,7 @@
       <HiveMemoryView {workspaceId} />
     {/if}
     {#if showNeeds}
-      <HiveNeedsYou items={needs} active={showNeeds} onopen={openAsker} />
+      <HiveNeedsYou items={needs} active={showNeeds} autoOpened={needsAutoOpenedWs === workspaceId} onopen={openAsker} />
     {/if}
     {#if showGallery && hive}
       <GalleryView

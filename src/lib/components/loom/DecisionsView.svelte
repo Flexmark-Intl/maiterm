@@ -71,21 +71,6 @@
       ...(batch ? [{ kind: 'rules', at: overlordStore.pendingRuleChangesAt, batch } as Item] : []),
     ].sort((a, b) => a.at - b.at);
   });
-  /** Per-card shift timestamps while Decisions is visible: initial mount / switching back does
-   *  not lock existing cards, while items appearing or shifting above a card guard it. */
-  let shiftTracker = createCardShiftState();
-  let shiftedAt = $state<Record<string, number>>({});
-  const signature = $derived(queue.map(itemKey).join('\0'));
-  $effect.pre(() => {
-    if (!active) {
-      shiftTracker = createCardShiftState();
-      shiftedAt = {};
-      return;
-    }
-    const keys = signature ? signature.split('\0') : [];
-    shiftTracker = updateCardShifts(shiftTracker, keys, Date.now());
-    shiftedAt = shiftTracker.shiftedAt;
-  });
   const unexplained = $derived(unexplainedBlocked(tasks, workspacesStore.parkedTaskIds, tasksStore.allInWindow));
   /** Receipts for "Ask for the reason", by task id. */
   let asked = $state<Record<string, string>>({});
@@ -115,6 +100,23 @@
   let answered = $state<{ tabId?: string | null; workspaceId?: string; id: string; title: string; text: string }[]>([]);
 
   const receipts = $derived(answered.filter((a) => overlordStore.visibility.includes(a.tabId, a.workspaceId)));
+  /** Per-card shift timestamps while Decisions is visible: initial mount / switching back does
+   *  not lock existing cards, while any change to the top receipt banner or to items above a card
+   *  guards every card below it. */
+  let shiftTracker = createCardShiftState();
+  let shiftedAt = $state<Record<string, number>>({});
+  const bannerKey = $derived(`banner:${receipts.map((a) => `${a.id}:${a.text}`).join('\x1f')}`);
+  const signature = $derived([bannerKey, ...queue.map(itemKey)].join('\0'));
+  $effect.pre(() => {
+    if (!active) {
+      shiftTracker = createCardShiftState();
+      shiftedAt = {};
+      return;
+    }
+    const keys = signature.split('\0');
+    shiftTracker = updateCardShifts(shiftTracker, keys, Date.now());
+    shiftedAt = shiftTracker.shiftedAt;
+  });
   function streamName(t: Task): string {
     for (const w of workspaces) {
       if (tasksStore.find(w.id, t.id)) {

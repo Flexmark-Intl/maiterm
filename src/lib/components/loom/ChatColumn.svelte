@@ -158,8 +158,8 @@
   /** Waiting on the human, as the chat list counts it: a task question or a script. */
   const asks = $derived(!!openAsk || openScripts.length > 0);
   /** Per-card shift timestamps while this chat is shown: switching to a chat with an existing
-   *  script leaves it immediately clickable, while an ask or script appearing/changing above it
-   *  guards it for 1.5 s (ScriptApprovalCard). */
+   *  script leaves it immediately clickable, while any change in this bottom-anchored dock
+   *  guards all open script cards for 1.5 s (ScriptApprovalCard). */
   let shiftTracker = createCardShiftState();
   let lastShiftTab: string | null = null;
   let shiftedAt = $state<Record<string, number>>({});
@@ -179,7 +179,7 @@
       shiftTracker = createCardShiftState();
     }
     const keys = scriptGuardSig ? scriptGuardSig.split('\0') : [];
-    shiftTracker = updateCardShifts(shiftTracker, keys, Date.now());
+    shiftTracker = updateCardShifts(shiftTracker, keys, Date.now(), { anchor: 'bottom' });
     shiftedAt = shiftTracker.shiftedAt;
   });
   /** The last answer's outcome, for the chat it was given in. Keyed to the CHAT, not the task:

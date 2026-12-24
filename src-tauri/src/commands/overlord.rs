@@ -290,26 +290,28 @@ pub async fn run_shell_line_in_agent(state: State<'_, Arc<AppState>>, tab_id: St
     if line.is_empty() || line.contains('\n') {
         return Ok(serde_json::json!({ "status": "refused", "reason": "not_one_line" }));
     }
-    let Some(pty) = crate::mailink::pty_for_tab(&app, &tab_id) else {
-        return Ok(serde_json::json!({ "status": "refused", "reason": "no_terminal" }));
-    };
-    if !crate::comms::agent_owns_terminal(&app, &pty).await {
-        return Ok(serde_json::json!({ "status": "refused", "reason": "no_agent" }));
-    }
     let text = format!("! {line}");
     // A click can catch a transient Ink mid-redraw frame where the closing rule isn't drawn yet:
     // retry `box_unreadable` briefly before refusing, while refusing every other reason at once.
-    let mut refusal = crate::mailink::draft_hold::shell_line_refusal(&app, &tab_id, &text);
-    for _ in 0..2 {
-        if refusal != Some("box_unreadable") {
-            break;
+    // Re-resolve `pty` and re-check `agent_owns_terminal` on every attempt so every check between
+    // liveness and `inject_text` stays synchronous (an exited agent leaves its empty box on screen).
+    let mut attempt = 0u8;
+    let pty = loop {
+        let Some(pty) = crate::mailink::pty_for_tab(&app, &tab_id) else {
+            return Ok(serde_json::json!({ "status": "refused", "reason": "no_terminal" }));
+        };
+        if !crate::comms::agent_owns_terminal(&app, &pty).await {
+            return Ok(serde_json::json!({ "status": "refused", "reason": "no_agent" }));
         }
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-        refusal = crate::mailink::draft_hold::shell_line_refusal(&app, &tab_id, &text);
-    }
-    if let Some(reason) = refusal {
-        return Ok(serde_json::json!({ "status": "refused", "reason": reason }));
-    }
+        match crate::mailink::draft_hold::shell_line_refusal(&app, &tab_id, &text) {
+            None => break pty,
+            Some("box_unreadable") if attempt < 2 => {
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            }
+            Some(reason) => return Ok(serde_json::json!({ "status": "refused", "reason": reason })),
+        }
+    };
     crate::mailink::inject_text(&app, &pty, &text, true).await?;
     log::info!("[tasks] blocker command typed into tab {tab_id} as a shell-mode line");
     Ok(serde_json::json!({ "status": "typed" }))

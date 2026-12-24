@@ -48,9 +48,10 @@
     return i.kind === 'script' ? 'A watch script to allow' : i.kind === 'rules' ? 'Rule changes to allow' : 'An agent request';
   }
 
-  /** Per-card shift timestamps while the corner is open: opening the corner on existing items
-   *  leaves them immediately clickable, while items appearing or shifting above an open card
-   *  are guarded for 1.5 s (BlockerCard guards by its own asked_at). */
+  /** Per-card shift timestamps while the corner is open: deliberately opening the corner on
+   *  existing items leaves them immediately clickable (passive return guards on open), while any
+   *  list change in this bottom-anchored card shifts earlier items too and guards all cards for
+   *  1.5 s (BlockerCard guards by its own asked_at). */
   let shiftTracker = createCardShiftState();
   let shiftedAt = $state<Record<string, number>>({});
   const signature = $derived(items.map((i) => i.key).join('\0'));
@@ -61,7 +62,10 @@
       return;
     }
     const keys = signature ? signature.split('\0') : [];
-    shiftTracker = updateCardShifts(shiftTracker, keys, Date.now());
+    shiftTracker = updateCardShifts(shiftTracker, keys, Date.now(), {
+      anchor: 'bottom',
+      guardInitial: !!opened.passive,
+    });
     shiftedAt = shiftTracker.shiftedAt;
   });
 

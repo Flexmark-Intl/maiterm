@@ -19,35 +19,40 @@
     items: NeedsYouItem[];
     /** While shown: a prompt card polls its tab only then. */
     active: boolean;
+    /** Opened programmatically without a user click (e.g. a new queen ask auto-switching from the
+     *  Board): guard all visible approval cards for 1.5 s on initial mount. */
+    autoOpened?: boolean;
     /** Opens the asker's column (a worker's on the board, or the coordinator's). */
     onopen: (asker: HiveAsker, e: MouseEvent) => void;
   }
-  let { items, active, onopen }: Props = $props();
+  let { items, active, autoOpened = false, onopen }: Props = $props();
 
   const mine = $derived(items.filter((i) => !i.held));
   const held = $derived(items.filter((i) => i.held));
-
-  /** Per-card shift timestamps while Needs you is visible: opening Needs you on existing cards
-   *  leaves them immediately clickable, while items appearing or shifting above a card guard it. */
-  let shiftTracker = createCardShiftState();
-  let shiftedAt = $state<Record<string, number>>({});
-  const signature = $derived([...mine, ...held].map((i) => i.key).join('\0'));
-  $effect.pre(() => {
-    if (!active) {
-      shiftTracker = createCardShiftState();
-      shiftedAt = {};
-      return;
-    }
-    const keys = signature ? signature.split('\0') : [];
-    shiftTracker = updateCardShifts(shiftTracker, keys, Date.now());
-    shiftedAt = shiftTracker.shiftedAt;
-  });
 
   /** Outcome lines: an answered card leaves the queue, so what happened is kept here. */
   let answered = $state<{ key: string; title: string; text: string }[]>([]);
   const noted = (key: string, title: string) => (text: string) => {
     answered = [{ key, title, text }, ...answered.filter((a) => a.key !== key)].slice(0, 5);
   };
+
+  /** Per-card shift timestamps while Needs you is visible: deliberately opening Needs you on
+   *  existing cards leaves them immediately clickable, while auto-opening (queen ask) or any
+   *  change to the top receipt banner or items above a card guards every card below it. */
+  let shiftTracker = createCardShiftState();
+  let shiftedAt = $state<Record<string, number>>({});
+  const bannerKey = $derived(`banner:${answered.map((a) => `${a.key}:${a.text}`).join('\x1f')}`);
+  const signature = $derived([bannerKey, ...mine.map((i) => i.key), ...held.map((i) => i.key)].join('\0'));
+  $effect.pre(() => {
+    if (!active) {
+      shiftTracker = createCardShiftState();
+      shiftedAt = {};
+      return;
+    }
+    const keys = signature.split('\0');
+    shiftTracker = updateCardShifts(shiftTracker, keys, Date.now(), { guardInitial: autoOpened });
+    shiftedAt = shiftTracker.shiftedAt;
+  });
 
   const KIND: Record<NeedsYouItem['kind'], string> = {
     blocker: 'Question',
