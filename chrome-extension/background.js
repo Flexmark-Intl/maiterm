@@ -4,7 +4,7 @@
 // handles are local to one agent (b1…), shared handles are unique within maiTerm (s1…).
 
 import { runAction, hasUnsaved, closeTab, detach, forget, release, setPaused, PAUSED } from './driver.js';
-import { mark, unmark, retitle, releaseIfOurs, sweepOrphans, titleFor } from './marker.js';
+import { mark, unmark, gather, heldByHuman, retitle, releaseIfOurs, sweepOrphans, titleFor } from './marker.js';
 
 const PROTOCOL = 1;
 const VERSION = chrome.runtime.getManifest().version;
@@ -282,6 +282,34 @@ async function findTabs(host, { query = '', chromeTabIds, limit = FIND_MAX } = {
   return { tabs: out };
 }
 
+/** The window an agent's new tab opens in: the one with most of its own linked tabs (`mark` then
+ *  groups it with them), the latest linked deciding a tie. With none of its own open, the one with
+ *  the shared tabs it can use (`near`, from maiTerm); with no linked tab at all, the window the
+ *  human last used. Never an incognito one (with "Allow in incognito" on, the last used may be), nor
+ *  a popup window. Null when there is none: the tab gets a new window. */
+async function windowForAgent(host, target, near = []) {
+  const usable = (await chrome.windows.getAll({ windowTypes: ['normal'] })).filter((w) => !w.incognito).map((w) => w.id);
+  const mostIn = async (ids) => {
+    const count = new Map();
+    let best = null;
+    // Latest linked first, so a later window has to have more, not as many.
+    for (const id of [...ids].reverse()) {
+      const w = (await chrome.tabs.get(id).catch(() => null))?.windowId;
+      if (!usable.includes(w)) continue;
+      count.set(w, (count.get(w) ?? 0) + 1);
+    }
+    for (const [w, n] of count) if (best == null || n > count.get(best)) best = w;
+    return best;
+  };
+  const own = (await readLinksQueued())
+    .filter((l) => l.host === host && (l.scope ?? 'tab') === 'tab' && l.maitermTabId === target?.id)
+    .map((l) => l.chromeTabId);
+  const win = (await mostIn(own)) ?? (await mostIn(near));
+  if (win != null) return win;
+  const last = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
+  return usable.includes(last?.id) ? last.id : usable[0] ?? null;
+}
+
 /** The human approved an agent's request: link these tabs (and open the new one) to it. Each is
  *  checked again: the switch, still open and not incognito, still on the card's site, and linked
  *  to no one (a link MOVES a tab, which would take it from another agent). */
@@ -331,13 +359,10 @@ async function linkTabs(host, { target, tabs = [], open } = {}) {
       failed.push({ url: open.url, error: 'only an http(s) address opens' });
     } else {
       try {
-        // In the window they last used (behind what they are looking at, unless "bring to front
-        // when a tab is linked" is on), and never in an incognito one (with "Allow in incognito" on, the last-focused window may be): a normal
-        // window else, or a new one.
-        const last = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
-        const win = last && !last.incognito ? last : (await chrome.windows.getAll({ windowTypes: ['normal'] })).find((w) => !w.incognito);
-        const t = win
-          ? await chrome.tabs.create({ url: open.url, active: false, windowId: win.id })
+        // Behind what they are looking at, unless "bring to front when a tab is linked" is on.
+        const windowId = await windowForAgent(host, target, open.near);
+        const t = windowId != null
+          ? await chrome.tabs.create({ url: open.url, active: false, windowId })
           : (await chrome.windows.create({ url: open.url, focused: false, incognito: false })).tabs[0];
         try {
           if (t.incognito) throw new Error('it would have opened in an incognito window');
@@ -1160,8 +1185,10 @@ mutateLinks(async (links) => {
   const adopted = await adoptRestored(links, { fresh: await freshSession() });
   const next = await filterLiveLinks(adopted.links);
   const now = next ?? adopted.links;
+  // Before the sweep: it takes a group whose id our links don't know for one no link owns.
+  const gathered = await gather(now).catch(() => false);
   await sweepOrphans(now, await getPending());
-  return adopted.changed || next ? now : null;
+  return adopted.changed || next || gathered ? now : null;
 }).catch(() => {});
 
 // ── linking (only from the popup: the human's click) ────────────────────────
@@ -1347,7 +1374,36 @@ chrome.tabs.onCreated.addListener((tab) => {
   if (tab.groupId >= 0) guardGroup(tab.id);
 });
 
+// The human moved tabs to another window: a linked one joins its agent's group there. A group
+// arrives tab by tab, so once they are all in; and Chrome lets nothing be regrouped until the human
+// lets go, so it is asked again while they hold it.
+const arrived = new Set();
+let gatherTimer;
+const GATHER_MS = 400;
+const HELD_MAX_MS = 60_000;
+function gatherSoon(since = Date.now()) {
+  clearTimeout(gatherTimer);
+  gatherTimer = setTimeout(() => {
+    const ids = new Set(arrived);
+    mutateLinks(async (links) => {
+      if (!links.some((l) => ids.has(l.chromeTabId))) return null;
+      return (await gather(links, ids)) ? links : null;
+    }).then(
+      () => ids.forEach((id) => arrived.delete(id)),
+      (e) => {
+        if (heldByHuman(e) && Date.now() - since < HELD_MAX_MS) gatherSoon(since);
+        else ids.forEach((id) => arrived.delete(id));
+      },
+    );
+  }, GATHER_MS);
+}
+chrome.tabs.onAttached.addListener((tabId) => {
+  arrived.add(tabId);
+  gatherSoon();
+});
+
 chrome.tabs.onRemoved.addListener((tabId) => {
+  arrived.delete(tabId);
   forget(tabId);
   agentActed.delete(tabId);
   agentActing.delete(tabId);

@@ -58,12 +58,14 @@ async function titleGroup(groupId, link, extra = {}) {
   await chrome.tabGroups.update(groupId, { title, ...extra });
 }
 
+/** Whom a link's group is for: one agent, workspace or window of one maiTerm. */
+const ownerKey = (l) => JSON.stringify([l.host, l.scope ?? 'tab', l.targetId ?? l.maitermTabId]);
+
 /** The agent's live group in this window, from any of its other links. */
 async function agentGroupIn(link, links, windowId) {
   const ids = new Set(
     links
-      .filter((l) => l !== link && l.host === link.host && (l.scope ?? 'tab') === (link.scope ?? 'tab')
-        && (l.targetId ?? l.maitermTabId) === (link.targetId ?? link.maitermTabId) && l.placement?.groupId != null)
+      .filter((l) => l !== link && ownerKey(l) === ownerKey(link) && l.placement?.groupId != null)
       .map((l) => l.placement.groupId),
   );
   for (const id of ids) {
@@ -124,14 +126,62 @@ export async function mark(link, links, carried) {
   }
 }
 
+/**
+ * One group per agent and window, as `mark` makes it. The human can break that by moving a group (or
+ * a tab out of one) into a window that already has the agent's group: Chrome keeps two of the same
+ * name. The ones that `arrived` (Chrome tab ids) join the group that was there; without any, the
+ * smaller group joins the larger. A tab only taken out of the group within its window never arrives,
+ * so it stays out, and so does one dropped into a group of the human's own.
+ * Writes the new placements into `links` and says whether any changed. Throws Chrome's "cannot be
+ * edited" while the human still holds the tab; asking again is safe.
+ */
+export async function gather(links, arrived = new Set()) {
+  let changed = false;
+  const windows = new Map((await chrome.windows.getAll({ windowTypes: ['normal'] })).map((w) => [w.id, new Map()]));
+  const titles = new Map((await chrome.tabGroups.query({}).catch(() => [])).map((g) => [g.id, g.title]));
+  for (const link of links) {
+    const tab = await chrome.tabs.get(link.chromeTabId).catch(() => null);
+    const owners = tab && !tab.pinned && windows.get(tab.windowId);
+    if (!owners) continue;
+    const key = ownerKey(link);
+    owners.set(key, [...(owners.get(key) ?? []), { link, tab }]);
+  }
+  for (const [windowId, owners] of windows) {
+    for (const members of owners.values()) {
+      const groups = new Map();
+      for (const m of members) {
+        const id = m.tab.groupId;
+        if (id === NONE || (id !== m.link.placement?.groupId && titles.get(id) !== titleFor(m.link))) continue;
+        groups.set(id, [...(groups.get(id) ?? []), m]);
+      }
+      if (!groups.size) continue;
+      const stayed = (ms) => ms.some((m) => !arrived.has(m.tab.id));
+      const [keep] = [...groups].sort(([, a], [, b]) => stayed(b) - stayed(a) || b.length - a.length)[0];
+      const joining = members.filter((m) => m.tab.groupId !== keep
+        && (groups.has(m.tab.groupId) || (m.tab.groupId === NONE && arrived.has(m.tab.id))));
+      if (joining.length) await chrome.tabs.group({ groupId: keep, tabIds: joining.map((m) => m.tab.id) });
+      for (const { link } of [...groups.get(keep), ...joining]) {
+        const p = link.placement;
+        if (p?.groupId === keep && p.windowId === windowId) continue;
+        // Moved here by the human: the place it had in the other window is gone.
+        link.placement = p?.windowId === windowId ? { ...p, groupId: keep } : { windowId, groupId: keep, joined: true };
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
 /** Chrome refuses tab edits while the human is dragging a tab ("Tabs cannot be edited right
  *  now"): wait and try again, or a link ending mid-drag would leave its tab in the group. */
+export const heldByHuman = (e) => /cannot be edited/i.test(String(e?.message ?? e));
+
 async function retry(fn) {
   for (let i = 0; ; i++) {
     try {
       return await fn();
     } catch (e) {
-      if (i >= 10 || !/cannot be edited/i.test(String(e?.message ?? e))) throw e;
+      if (i >= 10 || !heldByHuman(e)) throw e;
       await new Promise((r) => setTimeout(r, 300));
     }
   }

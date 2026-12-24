@@ -146,8 +146,11 @@ is versioned on its own (`chrome-extension/manifest.json`, tags `ext-v*`).
    BACK after the tab it followed (else at its old index) — the human asked for exactly that.
    Moving a link between agents carries the original placement. Never touched: a tab already in
    the human's own group (not grouped), pinned or popup-window tabs (not grouped), and a tab the
-   human has since dragged out of our group or to another window (ungrouped only, left where
-   they put it). Chrome groups on its own as well (a tab opened from a grouped tab joins that
+   human has since dragged out of our group, or to a window without one (ungrouped only, left where
+   they put it). **One group per agent and window** (0.10.1, `gather`): a group or tab the human
+   moves into a window that has the agent's group joins it (`tabs.onAttached`, asked again while
+   they still hold it, since Chrome refuses edits mid-drag), and its old place is dropped (`joined`).
+   Two groups of one agent in a window, as older versions left them, become one at worker start. Chrome groups on its own as well (a tab opened from a grouped tab joins that
    group), so: a joined tab already in the agent's group is recorded as `joined` (ungrouped in
    place at the end, never moved); any tab in one of our groups that isn't linked is taken out
    after 600 ms (checked on `onCreated` too — a tab created inside a group reports no change);
@@ -220,7 +223,7 @@ maiTerm → extension:
 |---|---|---|
 | `command` | `{chromeTabId, scope, targetId, handle, action, args}` | action-specific, or `{error}` |
 | `findTabs` | `{query?, limit?}` or `{chromeTabIds:[n]}` (§4.2) | `{tabs:[{chromeTabId, title, url, active, linked:null\|{here, scope, target}}]}`, or `{error}` when the switch is off or links are paused |
-| `linkTabs` | `{target:{scope:"tab", id, name, workspace}, tabs:[{chromeTabId, url}], open?:{url}}` — an approved `browser_link` request | `{linked:[{chromeTabId, handle, url}], failed:[{url, error}]}` |
+| `linkTabs` | `{target:{scope:"tab", id, name, workspace}, tabs:[{chromeTabId, url}], open?:{url, near?:[chromeTabId]}}` — an approved `browser_link` request | `{linked:[{chromeTabId, handle, url}], failed:[{url, error}]}` |
 | `closeTabs` | `{target:{id}, tabs:[{chromeTabId, handle?, own?, page?, dirty?}], check?}` (§4.4) | `{tabs:[{chromeTabId, title, url, page, own, dirty?, closed?, error?}]}`; `check` only describes them |
 | `unlinked` (notif) | `{chromeTabId, reason}` | maiTerm dropped a link: its tab closed (checked every 5 s while connected), the human unlinked it in maiTerm, or turned the feature off |
 | `relinked` (notif) | `{chromeTabId, scope, targetId, maitermTabId?, maitermTabName, maitermWorkspaceName}` | its maiTerm tab was reloaded under a new id (without this the next `hello` re-announces the old id and maiTerm refuses it as a closed tab), renamed by the human, or moved to another workspace (the prune tick compares the names it last sent). The tab name is the one `listTabs` gave at link time too (`group_tab_name`): a Hive's "Queen", a name the human chose, or else the terminal's live title without its leading status glyph (an agent animates it every second), so every link of one agent carries the same name; the extension re-titles the group |
@@ -408,9 +411,13 @@ tab itself and asks for it, instead of asking the human to go and link it.
   switch, still open, not incognito, the same ORIGIN as on the card, and linked to no one — that
   last inside the links queue (`link(…, {onlyIfFree})`), because a link MOVES a tab and would
   take it from another agent. A tab already linked to this agent counts as linked. The new tab
-  opens in the background in the last-focused window unless that is incognito (with "Allow in
-  incognito" on it can be, and `tabs.create` without a window would follow it there), else in
-  another normal window, else in a new one; a tab that still reports `incognito` isn't linked. It
+  opens in the background, in the window that has most of the agent's own linked tabs (0.10.1,
+  `windowForAgent`; the latest linked decides a tie, and tabs linked by the same card count), so it
+  lands in their group. With none of its own open, the window with the shared tabs it can use
+  (`near`: maiTerm names them, the extension can't tell which agents a share reaches). Only an
+  agent with no linked tab gets the last-focused window, unless that is incognito (with "Allow in
+  incognito" on it can be, and `tabs.create` without a window would follow it there), else
+  another normal window, else a new one. A popup window never counts; a tab that still reports `incognito` isn't linked. It
   joins the agent's group; if its link fails it is closed again. Found-tab ids move with the agent
   on a reload (`find::remap`). Each tab is reported, so a partial approval reads truthfully;
   the request settles `done` when anything was linked. Linked tabs arrive as ordinary links
