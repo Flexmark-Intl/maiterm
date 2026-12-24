@@ -158,33 +158,11 @@
   /** Waiting on the human, as the chat list counts it: a task question or a script. */
   const asks = $derived(!!openAsk || openScripts.length > 0);
   /** Per-card shift timestamps while this chat is shown: switching to a chat with an existing
-   *  script leaves it immediately clickable, while any change in this bottom-anchored dock
-   *  guards all open script cards for 1.5 s (ScriptApprovalCard). */
+   *  script leaves it immediately clickable, while any change to items or bottom notes in this
+   *  bottom-anchored dock guards all open script cards for 1.5 s (ScriptApprovalCard). */
   let shiftTracker = createCardShiftState();
   let lastShiftTab: string | null = null;
   let shiftedAt = $state<Record<string, number>>({});
-  const scriptGuardSig = $derived(
-    [...(openAsk ? [`ask:${openAsk.id}`] : []), ...openScripts.map((a) => a.followUp.id)].join('\0'),
-  );
-  $effect.pre(() => {
-    const scope = active && tabId ? tabId : null;
-    if (scope === null) {
-      lastShiftTab = null;
-      shiftTracker = createCardShiftState();
-      shiftedAt = {};
-      return;
-    }
-    if (scope !== lastShiftTab) {
-      lastShiftTab = scope;
-      shiftTracker = createCardShiftState();
-    }
-    const keys = scriptGuardSig ? scriptGuardSig.split('\0') : [];
-    shiftTracker = updateCardShifts(shiftTracker, keys, Date.now(), { anchor: 'bottom' });
-    shiftedAt = shiftTracker.shiftedAt;
-  });
-  /** The last answer's outcome, for the chat it was given in. Keyed to the CHAT, not the task:
-   *  the answer moves the task out of Blocked before the note arrives, so the question is gone
-   *  by then, and the note ("the agent could not be told") is exactly what must still show. */
   let outcome = $state<{ chat: string; text: string } | null>(null);
 
   // ── What the Fleet card showed ────────────────────────────────────────────────────────────
@@ -300,6 +278,31 @@
     const n = sendNote;
     if (n?.turns === undefined || n.chat !== openId) return;
     if (turns.slice(n.turns).some((m) => m.role === 'agent')) sendNote = null;
+  });
+  const scriptGuardSig = $derived(
+    [
+      ...(openAsk ? [`ask:${openAsk.id}`] : []),
+      ...openScripts.map((a) => a.followUp.id),
+      `outcome:${outcome && outcome.chat === openId ? outcome.text : ''}`,
+      `send:${sendNote && sendNote.chat === openId ? sendNote.text : ''}`,
+      `head:${headNote && headNote.chat === openId ? headNote.text : ''}`,
+    ].join('\0'),
+  );
+  $effect.pre(() => {
+    const scope = active && tabId ? tabId : null;
+    if (scope === null) {
+      lastShiftTab = null;
+      shiftTracker = createCardShiftState();
+      shiftedAt = {};
+      return;
+    }
+    if (scope !== lastShiftTab) {
+      lastShiftTab = scope;
+      shiftTracker = createCardShiftState();
+    }
+    const keys = scriptGuardSig.split('\0');
+    shiftTracker = updateCardShifts(shiftTracker, keys, Date.now(), { anchor: 'bottom' });
+    shiftedAt = shiftTracker.shiftedAt;
   });
 
   /** Messages sent from here that the transcript hasn't echoed yet, shown as bubbles at the end

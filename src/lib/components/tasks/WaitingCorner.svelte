@@ -48,27 +48,6 @@
     return i.kind === 'script' ? 'A watch script to allow' : i.kind === 'rules' ? 'Rule changes to allow' : 'An agent request';
   }
 
-  /** Per-card shift timestamps while the corner is open: deliberately opening the corner on
-   *  existing items leaves them immediately clickable (passive return guards on open), while any
-   *  list change in this bottom-anchored card shifts earlier items too and guards all cards for
-   *  1.5 s (BlockerCard guards by its own asked_at). */
-  let shiftTracker = createCardShiftState();
-  let shiftedAt = $state<Record<string, number>>({});
-  const signature = $derived(items.map((i) => i.key).join('\0'));
-  $effect.pre(() => {
-    if (!opened) {
-      shiftTracker = createCardShiftState();
-      shiftedAt = {};
-      return;
-    }
-    const keys = signature ? signature.split('\0') : [];
-    shiftTracker = updateCardShifts(shiftTracker, keys, Date.now(), {
-      anchor: 'bottom',
-      guardInitial: !!opened.passive,
-    });
-    shiftedAt = shiftTracker.shiftedAt;
-  });
-
   /** The last outcome ("Answer sent to the agent."). An answered card leaves the list, so the
    *  receipt is kept here. */
   let note = $state<string | null>(null);
@@ -78,6 +57,27 @@
     clearTimeout(noteTimer);
     noteTimer = setTimeout(() => (note = null), 6000);
   }
+
+  /** Per-card shift timestamps while the corner is open: deliberately opening the corner on
+   *  existing items leaves them immediately clickable (passive return guards on open), while any
+   *  list or bottom-note change in this bottom-anchored card shifts earlier items too and guards
+   *  all cards for 1.5 s (BlockerCard guards by its own asked_at). */
+  let shiftTracker = createCardShiftState();
+  let shiftedAt = $state<Record<string, number>>({});
+  const signature = $derived([...items.map((i) => i.key), `note:${note ?? ''}`].join('\0'));
+  $effect.pre(() => {
+    if (!opened) {
+      shiftTracker = createCardShiftState();
+      shiftedAt = {};
+      return;
+    }
+    const keys = signature.split('\0');
+    shiftTracker = updateCardShifts(shiftTracker, keys, Date.now(), {
+      anchor: 'bottom',
+      guardInitial: !!opened.passive,
+    });
+    shiftedAt = shiftTracker.shiftedAt;
+  });
 
   let panelEl = $state<HTMLElement | null>(null);
   /** Where focus was when the human opened the card: almost always the terminal. */
@@ -204,8 +204,8 @@
             <p class="empty">Nothing else is waiting on you here.</p>
           {/each}
         </div>
-        <!-- Below the list, never above it: a line appearing above would push the cards down
-             under the pointer, and no card guard sees that move. -->
+        <!-- Included in `signature` above: in this bottom-anchored corner, `.note` mounting or
+             clearing shifts the cards above it vertically, so any change guards them for 1.5 s. -->
         {#if note}<p class="note">{note}</p>{/if}
       </div>
     {:else}

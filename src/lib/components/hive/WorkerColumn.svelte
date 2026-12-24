@@ -76,10 +76,17 @@
   /** Its land's card, while the land waits on the human (§8.3: "in the worker's column"). */
   const approval = $derived(landCard(agentRequestsStore.pending, card));
   let approvalNote = $state('');
+  let landNote = $state('');
   let shiftTracker = createCardShiftState();
   let lastShiftScope: string | null = null;
   let shiftedAt = $state<Record<string, number>>({});
   const approvalId = $derived(approval?.id ?? '');
+  const approvalGuardSig = $derived(
+    [
+      `banner:${landNote}\x1f${failure ? hiveFailureNotice(failure) : ''}`,
+      ...(approvalId ? [approvalId] : []),
+    ].join('\0'),
+  );
   $effect.pre(() => {
     const scope = active ? card.task_id : null;
     if (scope === null) {
@@ -92,7 +99,7 @@
       lastShiftScope = scope;
       shiftTracker = createCardShiftState();
     }
-    shiftTracker = updateCardShifts(shiftTracker, approvalId ? [approvalId] : [], Date.now());
+    shiftTracker = updateCardShifts(shiftTracker, approvalGuardSig.split('\0'), Date.now());
     shiftedAt = shiftTracker.shiftedAt;
   });
   const total = $derived(formatDiffStat(diff));
@@ -124,7 +131,6 @@
   const hasLanded = $derived(card.phase === 'landed' || (card.land?.repos ?? []).some((r) => r.status === 'landed'));
   const heldLand = $derived(card.phase === 'landing' && card.land?.state === 'held');
   let retrying = $state(false);
-  let landNote = $state('');
   async function retryLand() {
     if (retrying) return;
     retrying = true;

@@ -78,11 +78,13 @@
   const asking = $derived(rows.filter(r => r.v.awaiting_approval && r.v.status !== 'expired'));
   const listed = $derived(rows.filter(r => !(r.v.awaiting_approval && r.v.status !== 'expired')));
   /** Per-card shift timestamps while the modal is open: opening on existing scripts leaves them
-   *  immediately clickable, while items appearing or shifting above a card guard it. */
+   *  immediately clickable, while header notices or items appearing/shifting above a card guard it. */
   let shiftTracker = createCardShiftState();
   let lastShiftTab: string | null = null;
   let shiftedAt = $state<Record<string, number>>({});
-  const askingIds = $derived(asking.map((r) => r.f.id).join('\0'));
+  const askingIds = $derived(
+    [`banner:${live ? '1' : '0'}:${found?.archived ? '1' : '0'}`, ...asking.map((r) => r.f.id)].join('\0'),
+  );
   $effect.pre(() => {
     const scope = open ? (tabId ?? '') : null;
     if (scope === null) {
@@ -95,7 +97,7 @@
       lastShiftTab = scope;
       shiftTracker = createCardShiftState();
     }
-    const keys = askingIds ? askingIds.split('\0') : [];
+    const keys = askingIds.split('\0');
     shiftTracker = updateCardShifts(shiftTracker, keys, Date.now());
     shiftedAt = shiftTracker.shiftedAt;
   });
