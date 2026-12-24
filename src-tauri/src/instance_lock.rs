@@ -99,7 +99,9 @@ mod tests {
         let Outcome::Held(first) = acquire_at(&path, Duration::ZERO) else { panic!("first launch must hold the lock") };
         assert!(matches!(acquire_at(&path, Duration::from_millis(250)), Outcome::Taken));
         drop(first);
-        assert!(matches!(acquire_at(&path, Duration::ZERO), Outcome::Held(_)), "released on drop");
+        // Not at once: a program another test is starting holds a copy of every open file until
+        // its exec, a few milliseconds, and the lock lives as long as the last copy.
+        assert!(matches!(acquire_at(&path, Duration::from_secs(5)), Outcome::Held(_)), "released on drop");
     }
 
     #[test]
