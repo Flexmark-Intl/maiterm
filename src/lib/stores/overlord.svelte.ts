@@ -368,8 +368,12 @@ const OVERLORD_PRIMED_VAR = 'overlordPrimed';
  *
  *  v11 is recoverTab (2026-10-21). An agent on v10 holds "'unbound' → recoverTab (re-binds
  *  …)" and expects a rebind_failed escalation to correct a re-bind that didn't take; neither
- *  exists any more — recoverTab only relaunches, and refuses a running agent. */
-const DOCTRINE_VERSION = '11';
+ *  exists any more — recoverTab only relaunches, and refuses a running agent.
+ *
+ *  v12 is bare `blocked` moving to AGENT_ONLY_ESCALATIONS (2026-12-24). An agent on v11 holds
+ *  "leave it on their board" for `blocked` escalations, which are no longer on the human's
+ *  board (the tab's own task blocker or prompt is). */
+const DOCTRINE_VERSION = '12';
 
 /** Escalation audience sets (`AGENT_ONLY_ESCALATIONS`, `BOARD_ONLY_ESCALATIONS`,
  *  `HUMAN_BOARD_ESCALATIONS`, `DEDUPED_ESCALATIONS`, `RECOVERED_STATES`) live in
@@ -1388,8 +1392,10 @@ function createOverlordStore() {
     // `sweepUndeliverableEscalations` expires an unpulled entry on schedule instead of
     // resetting its TTL on every report.
     //
-    // `read` is preserved, so this does not re-ring the doorbell. DO NOT add `unNudged.add`
-    // here: `wakeOverlordAgent` prunes every id that is not `!read`.
+    // The dedupe branch returns without re-adding to `unNudged` or calling
+    // `wakeOverlordAgent()`, so a refresh does not re-ring the doorbell. `blocked` is in
+    // `AGENT_ONLY_ESCALATIONS` (deleted on delivery), so an open entry is always `read: false`
+    // — DO NOT add `unNudged.add(open.id)` here, or repeated reports before pull will re-ring.
     const open = DEDUPED_ESCALATIONS.has(kind)
       ? escalations.find((e) => e.tabId === tabId && e.kind === kind)
       : undefined;

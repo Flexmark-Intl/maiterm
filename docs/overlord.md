@@ -362,7 +362,7 @@ mirroring the permission withdrawal. Three boundaries:
   in the Overlord agent's queue (`AGENT_ONLY_ESCALATIONS`, deleted on delivery and expired by
   TTL when no Overlord agent is running), while `withdrawBlocked` still retracts an undelivered
   entry on recovery. Human Needs you surfaces only real task blockers, explicit
-  `needs_human`/`escalate` (`agent_report`), `step_timeout`, and `directive_unacked`.
+  `needs_human`/`escalate` (`agent_report`), `step_timeout`, and `directive_unacked`. Doctrine v12.
 
 **Two more from the same report, not yet fixed.** `step_timeout` is *not* the same bug — it
 records an event (the escalate is followed by `return`; the ritual aborted), so there is
@@ -484,9 +484,11 @@ one. Three fields behave deliberately:
 - **`ts` is NOT refreshed.** It means "raised at", so duration stays honest and
   `sweepUndeliverableEscalations` expires an unpulled entry on schedule instead of resetting
   its TTL on every repeated report.
-- **`read` is preserved**, so a refresh does not re-ring the doorbell.
-  Do **not** "fix" that with `unNudged.add()` on the refresh path: `wakeOverlordAgent` prunes
-  every id that is not `!read` before doing anything, so the line is silently inert.
+- **The doorbell is not re-rung.** The dedupe branch returns without re-adding to `unNudged`
+  or calling `wakeOverlordAgent()`. Because `blocked` is in `AGENT_ONLY_ESCALATIONS` and
+  deleted on delivery, an open entry is always `read: false` — do **not** add
+  `unNudged.add(open.id)` on the refresh path, or repeated reports before the Overlord agent
+  pulls would re-ring an already-nudged entry.
 - **`workspaceId` is re-resolved**, falling back to the stored value rather than `''`. A tab
   can be dragged between workspaces and a deduped card is never re-created, so without this
   the row keeps the workspace it was first raised in permanently.
@@ -1165,8 +1167,10 @@ that AND `overlord_enabled`, mirrored as `preferencesStore.escalationsToOverlord
 
 In **both** modes the agent never answers a consequential prompt and never relays one: the
 prompt is already on the board, in the Loom and on the phone. `blocked`/`step_timeout`/
-`directive_unacked` stay deliverable — the agent may drive, recover or release — but "only
-the human can fix this" means *leave it on the board*. The trust-dialog refusals
+`directive_unacked` stay deliverable — the agent may drive, recover or release — and when
+only the human can fix it, leave it alone (`step_timeout` and `directive_unacked` remain on
+the human's board; `blocked` is agent-only and deleted on delivery, while the tab's own task
+blocker or prompt is already in front of them). The trust-dialog refusals
 (`answerTabPrompt`, `recoverTab`, `getTabPrompt`'s note) used to tell the agent to escalate
 with `needs_human` — the agent filing an `agent_report` about someone else's tab, a card
 §9.1.1 then hid from it. They now say leave it.
