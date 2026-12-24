@@ -417,7 +417,10 @@ pub async fn carry_out(state: &Arc<AppState>, id: &str) -> Result<String, String
         }
     }
     for (conn_id, browser, tabs, open) in plan {
-        let params = json!({ "target": target_v, "tabs": tabs, "open": open.map(|u| json!({ "url": u })) });
+        // `near`: every tab this agent can use in that browser, shared ones included, which the
+        // extension can't tell are its. The new tab opens in their window when it has none of its own.
+        let near: Vec<i64> = links_of(&target).iter().filter(|l| l.conn_id == conn_id).map(|l| l.chrome_tab_id).collect();
+        let params = json!({ "target": target_v, "tabs": tabs, "open": open.map(|u| json!({ "url": u, "near": near })) });
         let v = match conn_request(&conn_id, "linkTabs", params, LINK_TIMEOUT).await {
             Ok(v) => v,
             Err(e) => {
