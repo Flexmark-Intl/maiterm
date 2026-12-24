@@ -376,7 +376,7 @@ when the machine is slow.
 | `mailink/mod.rs:3075` | prod | Pairing code is valid only before its expiry `Instant`, minted 120 s ahead at line 6893; `Instant::now()` direct, expiry untested | C |  |
 | `mailink/mod.rs:3391` | prod | WS loop rebuilds and diffs the chat snapshot every 1.5 s to push `chat_state`/`attention`/`chats_changed`; the hook state machine could push these | A |  |
 | `mailink/mod.rs:3394` | prod | WS loop checks transcript mtimes every 400 ms (Delay) to stream new turns; a file watcher or hook event could drive it | A |  |
-| `mailink/mod.rs:3403` | prod | WS loop schedules an SSH mirror fetch every 5 s while a phone watches, because a long remote turn appends with no hook | A |  |
+| `mailink/mod.rs:3403` | prod | WS loop schedules an SSH mirror fetch every 5 s while a phone watches, because a long remote turn appends with no hook (since 2026-12-23 an agent at rest is fetched every 20 s, and fetches are capped: `mirror::tick_due`) | A |  |
 | `mailink/mod.rs:3420` | prod | WS heartbeat: pings every 20 s (`WS_PING_INTERVAL`), closes if no pong within 20 s of the ping (decision at 3451); also logs a loop stall when a tick is >25 s late. Not injectable, untested | C |  |
 | `mailink/mod.rs:4171` | prod | `inject_text` sleeps 120–920 ms (scaled by text length) after a bracketed paste, then sends the CR | A | ⚠ sleep-and-hope on the main typing path: a slow TUI takes the CR as a newline and the message sits unsent |
 | `mailink/mod.rs:4252` | prod | Sleeps 220 ms (`IMAGE_SETTLE_MS`) between typed image paths so each becomes an `[Image #N]` chip | A | ⚠ a slow TUI misses the chip conversion |

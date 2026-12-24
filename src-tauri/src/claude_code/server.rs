@@ -6850,6 +6850,12 @@ async fn hooks_handler(
         record_agent_files(&srv, phase, &event, &session_id, runtime_key, tab_id_from_param.as_deref()).await;
     }
 
+    // Whose session a SessionEnd is about to remove: the transcript mirror at the end of this
+    // function still has its last rows to fetch.
+    let ended_tab = (hook_event_name == "SessionEnd")
+        .then(|| srv.state.agent_sessions.read().get(&session_id).map(|s| s.tab_id.clone()))
+        .flatten();
+
     match normalize_hook_event(runtime, hook_event_name, &event) {
         HookPhase::SessionStart => {
             // The mod sends where this session compacts at its start too: a resumed session
@@ -8014,7 +8020,9 @@ async fn hooks_handler(
                     s.transcript_path = Some(tp.clone());
                     s.tab_id.clone()
                 })
-            };
+            }
+            // SessionEnd has just removed it; its last rows are still to be fetched.
+            .or(ended_tab);
             if let Some(tab_id) = tab_id.filter(|t| !t.is_empty()) {
                 crate::mailink::mirror::schedule_fetch(&srv.state, &tab_id, &session_id, tp);
             }

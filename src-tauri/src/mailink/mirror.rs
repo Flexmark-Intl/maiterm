@@ -57,16 +57,20 @@ const FAILURE_BACKOFF_MS: u64 = 30_000;
 /// How many fetches run at once: per host, and in all. A tick over a fleet of remote tabs used to
 /// start one ssh for each at the same moment; starting a process is slow on a busy Mac and blocks
 /// a runtime worker, so those bursts held up the phone's own requests. The per-host share is
-/// taken FIRST, so tabs queued on a dead host (20 s a try) never hold the places other hosts use.
+/// taken FIRST, so a dead host (20 s a try) ties up its own share and no more; it takes four of
+/// them at once to use every place.
 const MAX_FETCHES_PER_HOST: usize = 3;
-const MAX_FETCHES: usize = 8;
+const MAX_FETCHES: usize = 12;
 
-/// The slow tick's floor between two fetches of one session (several phones each tick).
-const TICK_MIN_GAP_MS: u64 = 4_000;
-/// How long after new rows the tick keeps following a resting agent: rows land after Stop too.
-const TICK_SETTLE_MS: u64 = 30_000;
-/// How often the tick still looks at a resting agent, in case a hook never arrived.
-const TICK_REST_MS: u64 = 60_000;
+/// The slow tick's floor between two fetches of one session (several phones each tick), from
+/// start to start and well under the tick: near it, a slow fetch cost the next tick its turn.
+const TICK_MIN_GAP_MS: u64 = 2_000;
+/// How long the tick keeps following an agent after the last sign of life (`follow`).
+const FOLLOW_MS: u64 = 30_000;
+/// How often the tick looks at an agent at rest. Some turns announce themselves with no hook (one
+/// woken by a background task, text after a denied permission), so this is how late their
+/// opening words can be.
+const TICK_REST_MS: u64 = 20_000;
 
 /// Shadow files whose sessions haven't appended in this long are pruned at startup.
 const PRUNE_AFTER_SECS: u64 = 30 * 24 * 3600;
@@ -99,7 +103,21 @@ fn shadow_is_wanted(app: &Arc<AppState>) -> bool {
 /// something wants shadowed transcripts (see [`shadow_is_wanted`]) AND the tab rides a live
 /// SSH bridge tunnel (local tabs and bridge-down tabs fall through to the existing snapshot
 /// path untouched).
+///
+/// For an event that says something happened: the slow tick then follows the session for a while.
 pub fn schedule_fetch(app: &Arc<AppState>, tab_id: &str, session_id: &str, transcript_path: &str) {
+    start_fetch(app, tab_id, session_id, transcript_path, true);
+}
+
+/// Keep the slow tick on this session for `FOLLOW_MS` from `at`. On every hook (rows reach the
+/// file a beat AFTER the hook that announces them, so the fetch it starts can find nothing, and
+/// Stop's is the turn's last), on new rows, on a tick that sees the agent working (an interrupt
+/// ends a turn with no hook), and past a failure's backoff, so what it missed is retried.
+fn follow(entry: &mut RemoteMirrorEntry, at: u64) {
+    entry.follow_until_ms = entry.follow_until_ms.max(at + FOLLOW_MS);
+}
+
+fn start_fetch(app: &Arc<AppState>, tab_id: &str, session_id: &str, transcript_path: &str, event: bool) {
     if !shadow_is_wanted(app) {
         return;
     }
@@ -118,7 +136,11 @@ pub fn schedule_fetch(app: &Arc<AppState>, tab_id: &str, session_id: &str, trans
     {
         let mut mirrors = app.remote_mirrors.write();
         let entry = mirrors.entry(session_id.to_string()).or_insert_with(RemoteMirrorEntry::default);
-        if now_ms() < entry.backoff_until_ms {
+        let now = now_ms();
+        if event {
+            follow(entry, now.max(entry.backoff_until_ms));
+        }
+        if now < entry.backoff_until_ms {
             return;
         }
         if entry.in_flight {
@@ -137,6 +159,7 @@ pub fn schedule_fetch(app: &Arc<AppState>, tab_id: &str, session_id: &str, trans
             // Whatever landed while this was queued, the fetch about to start reads.
             if let Some(entry) = app.remote_mirrors.write().get_mut(&session_id) {
                 entry.dirty = false;
+                entry.started_at_ms = now_ms();
             }
             let grew = fetch_once(&host_key, &ssh_args, &session_id, &transcript_path).await;
             drop(slot);
@@ -144,13 +167,13 @@ pub fn schedule_fetch(app: &Arc<AppState>, tab_id: &str, session_id: &str, trans
             let entry = mirrors.entry(session_id.clone()).or_insert_with(RemoteMirrorEntry::default);
             let Some(grew) = grew else {
                 entry.backoff_until_ms = now_ms() + FAILURE_BACKOFF_MS;
+                follow(entry, entry.backoff_until_ms);
                 entry.in_flight = false;
                 entry.dirty = false;
                 return;
             };
-            entry.fetched_at_ms = now_ms();
             if grew {
-                entry.grew_at_ms = entry.fetched_at_ms;
+                follow(entry, now_ms());
             }
             if entry.dirty {
                 entry.dirty = false;
@@ -176,18 +199,20 @@ async fn fetch_slot(host_key: &str) -> (OwnedSemaphorePermit, OwnedSemaphorePerm
     (host, ALL.clone().acquire_owned().await.expect("never closed"))
 }
 
-/// Whether the slow tick should fetch this session now. A working agent: yes. One at rest
-/// appends nothing, and its next hook fetches; the tick only follows the rows that trail a turn
-/// (`TICK_SETTLE_MS`), then looks in once a minute. Never while a fetch runs or waits its turn:
-/// unlike a hook, a tick says nothing about new rows, so it must not queue another pass.
-fn tick_due(entry: Option<&RemoteMirrorEntry>, working: bool, now: u64) -> bool {
+/// Whether the slow tick should fetch this session now: every tick while its agent works and for
+/// a while after (`follow`), then every `TICK_REST_MS`. Never while a fetch runs or waits its
+/// turn: unlike a hook, a tick says nothing about new rows, so it must not queue another pass.
+/// `working` includes waiting on a permission, which ends without a hook when it is denied.
+fn tick_due(entry: Option<&mut RemoteMirrorEntry>, working: bool, now: u64) -> bool {
     let Some(e) = entry else { return true };
-    if e.in_flight {
+    if working {
+        follow(e, now);
+    }
+    if e.in_flight || now < e.backoff_until_ms {
         return false;
     }
-    let gap = now.saturating_sub(e.fetched_at_ms);
-    let following = working || now.saturating_sub(e.grew_at_ms) < TICK_SETTLE_MS;
-    gap >= if following { TICK_MIN_GAP_MS } else { TICK_REST_MS }
+    let gap = now.saturating_sub(e.started_at_ms);
+    gap >= if now < e.follow_until_ms { TICK_MIN_GAP_MS } else { TICK_REST_MS }
 }
 
 /// The maiterm-tab mod on the host says this session's transcript just grew (it stored a row:
@@ -207,12 +232,12 @@ pub fn on_appended(app: &Arc<AppState>, tab_id: &str, session_id: &str) -> bool 
 }
 
 /// Schedule a fetch for every given tab that has a live Claude or Antigravity (`agy`) session
-/// with a known transcript path and is due one ([`tick_due`]). Called from the maiLink WS loop on a slow tick (phone connected)
-/// so appends between hook events still stream.
+/// with a known transcript path and is due one ([`tick_due`]). Called from the maiLink WS
+/// loop on a slow tick (phone connected) so appends between hook events still stream.
 pub fn refresh_tabs(app: &Arc<AppState>, tab_ids: &[String]) {
     let targets: Vec<(String, String, String)> = {
         let sessions = app.agent_sessions.read();
-        let mirrors = app.remote_mirrors.read();
+        let mut mirrors = app.remote_mirrors.write();
         let now = now_ms();
         tab_ids
             .iter()
@@ -227,13 +252,16 @@ pub fn refresh_tabs(app: &Arc<AppState>, tab_ids: &[String]) {
                             )
                             && s.transcript_path.is_some()
                     })
-                    .filter(|(sid, s)| tick_due(mirrors.get(*sid), s.state == AgentSessionState::Active, now))
+                    .filter(|(sid, s)| {
+                        let working = matches!(s.state, AgentSessionState::Active | AgentSessionState::WaitingPermission);
+                        tick_due(mirrors.get_mut(*sid), working, now)
+                    })
                     .map(|(sid, s)| (tab.clone(), sid.clone(), s.transcript_path.clone().unwrap()))
             })
             .collect()
     };
     for (tab, sid, path) in targets {
-        schedule_fetch(app, &tab, &sid, &path);
+        start_fetch(app, &tab, &sid, &path, false);
     }
 }
 
@@ -266,8 +294,10 @@ async fn fetch_once(host_key: &str, ssh_args: &str, session_id: &str, transcript
 
     let output = match tokio::time::timeout(
         tokio::time::Duration::from_secs(20),
+        // Killed when the timeout drops it: its place is given up then, so it must be gone.
         tokio::process::Command::new("ssh")
             .args(&cmd_args)
+            .kill_on_drop(true)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -401,20 +431,39 @@ mod tests {
     #[test]
     fn the_slow_tick_follows_working_agents_and_mostly_leaves_resting_ones() {
         const NOW: u64 = 1_000_000_000;
-        let entry = |fetched_ago: u64, grew_ago: u64| RemoteMirrorEntry {
-            fetched_at_ms: NOW - fetched_ago,
-            grew_at_ms: NOW - grew_ago,
-            ..Default::default()
-        };
+        let started = |ago: u64| RemoteMirrorEntry { started_at_ms: NOW - ago, ..Default::default() };
+        let due = |mut e: RemoteMirrorEntry, working| tick_due(Some(&mut e), working, NOW);
         assert!(tick_due(None, false, NOW), "never fetched");
-        assert!(tick_due(Some(&RemoteMirrorEntry::default()), false, NOW), "never succeeded");
-        assert!(tick_due(Some(&entry(5_000, 600_000)), true, NOW), "working");
-        assert!(!tick_due(Some(&entry(1_000, 1_000)), true, NOW), "another phone's tick just did");
-        assert!(tick_due(Some(&entry(5_000, 10_000)), false, NOW), "rows still trailing its turn");
-        assert!(!tick_due(Some(&entry(5_000, 40_000)), false, NOW), "at rest");
-        assert!(tick_due(Some(&entry(60_000, 600_000)), false, NOW), "at rest, looked in on");
-        let busy = RemoteMirrorEntry { in_flight: true, ..entry(90_000, 1_000) };
-        assert!(!tick_due(Some(&busy), true, NOW), "one is running or queued already");
+        assert!(due(RemoteMirrorEntry::default(), false), "never fetched");
+        assert!(due(started(5_000), true), "working");
+        assert!(!due(started(1_000), true), "another phone's tick just did");
+        assert!(!due(started(5_000), false), "at rest");
+        assert!(due(started(TICK_REST_MS), false), "at rest, looked in on");
+        assert!(!due(RemoteMirrorEntry { in_flight: true, ..started(90_000) }, true), "running or queued already");
+    }
+
+    #[test]
+    fn the_slow_tick_keeps_following_after_a_turn_ends() {
+        const STOP: u64 = 1_000_000_000;
+        // A long quiet answer: nothing new for ages, and Stop's own fetch came back empty.
+        let mut e = RemoteMirrorEntry { started_at_ms: STOP, ..Default::default() };
+        follow(&mut e, STOP);
+        assert!(tick_due(Some(&mut e), false, STOP + 5_000), "the last row lands a beat after Stop");
+        e.started_at_ms = STOP + FOLLOW_MS;
+        assert!(!tick_due(Some(&mut e), false, STOP + FOLLOW_MS + 5_000), "then at rest");
+
+        // An interrupt fires no hook: the last tick that saw it working is what counts.
+        let mut e = RemoteMirrorEntry { started_at_ms: STOP - 5_000, ..Default::default() };
+        assert!(tick_due(Some(&mut e), true, STOP));
+        e.started_at_ms = STOP;
+        assert!(tick_due(Some(&mut e), false, STOP + 5_000));
+
+        // A failed fetch: nothing until the backoff ends, then the next tick.
+        let retry = STOP + FAILURE_BACKOFF_MS;
+        let mut e = RemoteMirrorEntry { started_at_ms: retry - 5_000, backoff_until_ms: retry, ..Default::default() };
+        follow(&mut e, retry);
+        assert!(!tick_due(Some(&mut e), true, retry - 1));
+        assert!(tick_due(Some(&mut e), false, retry));
     }
 
     #[tokio::test]
@@ -434,7 +483,7 @@ mod tests {
         assert!(tokio::time::timeout(soon, fetch_slot("me@one-more")).await.is_err(), "past the total");
         others.clear();
         stuck.pop();
-        tokio::time::timeout(soon * 10, queued).await.expect("its turn").unwrap();
+        drop(tokio::time::timeout(soon * 10, queued).await.expect("its turn").unwrap());
     }
 
     #[test]

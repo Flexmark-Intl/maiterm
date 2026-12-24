@@ -3801,8 +3801,8 @@ async fn ws_event_loop(mut socket: WebSocket, s: ApiState, device: String) {
     msg_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // SSH transcript mirror keep-fresh: hook events drive most fetches, but a long assistant
     // turn appends JSONL with no hook until Stop — while a phone is actually watching, pull
-    // the delta on a slow tick too. schedule_fetch coalesces, so ticks over an idle session
-    // cost one no-op ssh mux command; non-SSH tabs are filtered out inside.
+    // the delta on a slow tick too. Which tabs a tick really fetches is `mirror::tick_due`'s to
+    // say (an agent at rest: only now and then); non-SSH tabs are filtered out inside.
     let mut mirror_ticker = tokio::time::interval(std::time::Duration::from_secs(5));
     // Liveness. Everything else in this loop only writes when something CHANGES, so on a quiet
     // desktop a dead peer is never written to and never discovered — and even when there is a
