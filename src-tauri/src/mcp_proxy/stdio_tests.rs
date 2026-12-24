@@ -127,7 +127,7 @@ async fn added(prefix: &str) -> String {
 #[cfg(unix)]
 async fn post(id: &str, sid: &str, rid: Value, method: &str, params: Value) -> Value {
     let body = json!({ "jsonrpc": "2.0", "id": rid, "method": method, "params": params }).to_string();
-    let r = proxy::downstream_post(&entries::entry_name(id), Some(sid), None, &body).await;
+    let r = proxy::downstream_post(&entries::entry_name(id), Some(sid), None, false, &body).await;
     serde_json::from_str(&r.body.expect("a body")).unwrap()
 }
 

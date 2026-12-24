@@ -42,6 +42,13 @@ the child environment; no global `~/.gemini` config was modified during probing.
   with `x-maiterm-authorization`, `x-maiterm-tab`, and sticky `mcp-session-id`. No port or secret is
   written to disk, so dev and prod share one `~/.gemini/config/plugins/maiterm/` plugin cleanly.
 
+- **A stdio server that quits (probed on `agy 1.6.4`, 2026-12-24)**: whether it exits before
+  `initialize` or after answering `tools/list` with no tools, nothing appears on the main screen and
+  `agy` does not start it again; `/mcp` lists it as `✗ <name>  error: …`. `server/discover` is sent
+  before `initialize` over stdio too. Used by the helpers that have nothing to do (`docs/mcp-proxy.md` §6).
+- **1.6.4 fills `${VAR}` in headers only for a plugin's own configured variables**, per its changelog,
+  not from the environment, so the bridge stays.
+
 ### P2. Plugin auto-load (zero trust prompts)
 
 A plugin directory containing `plugin.json`, `mcp_config.json`, `hooks.json`, and

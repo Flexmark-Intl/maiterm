@@ -3555,7 +3555,7 @@ async fn proxy_post_handler(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let sid = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).filter(|s| !s.is_empty());
-    let reply = crate::mcp_proxy::downstream_post(&id, sid, declared_tab_id(&headers).as_deref(), &body).await;
+    let reply = crate::mcp_proxy::downstream_post(&id, sid, declared_tab_id(&headers).as_deref(), headers.contains_key(crate::mcp_proxy::HELPER_HEADER), &body).await;
     let mut builder = Response::builder().status(reply.status);
     if let Some(sid) = reply.session_id {
         builder = builder.header("mcp-session-id", sid);

@@ -209,6 +209,14 @@ def err_reply(raw, msg):
         return None
 
 
+def not_for_this_tab(out):
+    # maiTerm says this tab can't use the server: nothing left to do here.
+    try:
+        return json.loads(out)["error"]["code"] == -32010
+    except Exception:
+        return False
+
+
 def main():
     path = "/mcp"
     args = sys.argv[1:]
@@ -234,6 +242,7 @@ def main():
             continue
         headers = {
             "x-maiterm-authorization": auth,
+            "x-maiterm-helper": "1",
             "content-type": "application/json",
             "accept": "application/json, text/event-stream",
         }
@@ -286,6 +295,8 @@ def main():
         if out:
             sys.stdout.write(out + "\n")
             sys.stdout.flush()
+            if not_for_this_tab(out):
+                return
 
 
 if __name__ == "__main__":

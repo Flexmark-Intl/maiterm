@@ -432,6 +432,19 @@ maiTerm open until it can save the replacement after unlock. See
     bridged (`refreshProxyEntries`). A host not bridged now gets it at its next connect.
   - Code: `entries::remote` builds `{set}`; `sshMcpBridge.svelte.ts` merges it with python3, or jq
     where there is no python3.
+- **Antigravity (`agy`)**, here and on ssh hosts. `mcpServers.<name>` in
+  `~/.gemini/config/mcp_config.json`, as a stdio entry: `agy` expands no environment variables in a
+  URL or header (still so on 1.6.4), and only a child process inherits the tab's own. So `agy` runs
+  one helper (`--mcp-stdio`, or `mcp-stdio.py` on a host) per server per tab, about 10 MB each.
+  - The file is one for the whole account, so it names every server, whatever workspaces each is
+    offered to. **A helper with nothing to do ends itself**: it says it is one (`x-maiterm-helper`),
+    and `initialize` answers `NOT_FOR_THIS_TAB` when the server is off, not served here, or not
+    offered to the tab's workspace. It passes that on and exits.
+  - `agy` 1.6.4 then shows the server as failed in `/mcp`, with that reason, and nothing on the
+    main screen; it doesn't start it again by itself. A server later offered to the workspace, or a
+    tab moved into one, needs a restart from `/mcp` or a new session.
+  - Claude and Codex connect over HTTP and still get an empty server: it costs nothing there, and
+    a refusal would look like a fault.
 - **When they are written.**
   - At startup, before any tab spawns.
   - Re-asserted by the 30 s drift loop. That loop also checks each managed account root,

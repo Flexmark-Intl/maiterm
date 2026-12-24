@@ -103,6 +103,13 @@ fn rpc_error_for(raw: &str, message: &str) -> Option<String> {
     .ok()
 }
 
+/// maiTerm says this tab can't use the server: the agent has its answer, and this process would
+/// only sit there for the rest of the session.
+fn not_for_this_tab(reply: &str) -> bool {
+    serde_json::from_str::<Value>(reply)
+        .is_ok_and(|v| v.pointer("/error/code").and_then(Value::as_i64) == Some(crate::mcp_proxy::NOT_FOR_THIS_TAB))
+}
+
 async fn run_bridge<R: BufRead, W: Write>(cfg: BridgeConfig, mut reader: R, mut writer: W) {
     let client = match reqwest::Client::builder()
         .no_proxy()
@@ -133,6 +140,7 @@ async fn run_bridge<R: BufRead, W: Write>(cfg: BridgeConfig, mut reader: R, mut 
         let mut req = client
             .post(&url)
             .header("x-maiterm-authorization", &cfg.auth)
+            .header(crate::mcp_proxy::HELPER_HEADER, "1")
             .header("content-type", "application/json")
             .header("accept", "application/json, text/event-stream");
         if let Some(ref tab) = cfg.tab_id {
@@ -176,7 +184,7 @@ async fn run_bridge<R: BufRead, W: Write>(cfg: BridgeConfig, mut reader: R, mut 
         };
 
         if let Some(reply) = out_line {
-            if writeln!(writer, "{reply}").is_err() || writer.flush().is_err() {
+            if writeln!(writer, "{reply}").is_err() || writer.flush().is_err() || not_for_this_tab(&reply) {
                 break;
             }
         }
@@ -321,5 +329,75 @@ mod tests {
         // Subsequent calls carry the minted mcp-session-id.
         assert_eq!(calls[1].2.as_deref(), Some("sid-abc"));
         assert_eq!(calls[2].2.as_deref(), Some("sid-abc"));
+    }
+
+    /// A maiTerm that offers this tab nothing at `/mcp/x/closed`.
+    async fn closed_server() -> u16 {
+        let app = Router::new().route(
+            "/mcp/x/closed",
+            post(|headers: HeaderMap, body: String| async move {
+                assert!(headers.contains_key(crate::mcp_proxy::HELPER_HEADER));
+                let req: Value = serde_json::from_str(&body).unwrap();
+                // As Antigravity 1.6.4 does, a method nobody serves comes first.
+                let (code, message) = match req["method"].as_str() {
+                    Some("initialize") => (crate::mcp_proxy::NOT_FOR_THIS_TAB, "not enabled here"),
+                    _ => (-32601, "Method not found"),
+                };
+                axum::Json(json!({ "jsonrpc": "2.0", "id": req["id"], "error": { "code": code, "message": message } }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        port
+    }
+
+    const CLOSED_INPUT: &str = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"server/discover\"}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
+    );
+
+    fn assert_told_then_gone(out: &str) {
+        let lines: Vec<Value> = out.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 2, "nothing is served after the refusal: {out}");
+        assert_eq!((lines[1]["id"].as_i64(), lines[1]["error"]["message"].as_str()), (Some(1), Some("not enabled here")));
+    }
+
+    #[tokio::test]
+    async fn a_helper_with_nothing_to_do_passes_on_why_and_ends() {
+        let cfg = BridgeConfig { port: closed_server().await, auth: "t".into(), tab_id: Some("tab".into()), path: "/mcp/x/closed".into() };
+        let mut out: Vec<u8> = Vec::new();
+        run_bridge(cfg, io::Cursor::new(CLOSED_INPUT.as_bytes()), &mut out).await;
+        assert_told_then_gone(&String::from_utf8(out).unwrap());
+    }
+
+    /// The ssh hosts' helper does the same, with its stdin still open as an agent leaves it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_remote_helper_ends_too() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let port = closed_server().await;
+        let Ok(mut child) = tokio::process::Command::new("python3")
+            .args(["-c", crate::claude_code::agy::REMOTE_MCP_STDIO_PY, "--path", "/mcp/x/closed"])
+            .env("MAITERM_PORT", port.to_string())
+            .env("MAITERM_AUTH", "t")
+            .env("MAITERM_TAB_ID", "tab")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+        else {
+            return; // no python3 here
+        };
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(CLOSED_INPUT.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        let read = child.stdout.take().unwrap().read_to_string(&mut out).await;
+        drop(stdin);
+        read.unwrap();
+        assert_told_then_gone(&out);
     }
 }

@@ -827,14 +827,36 @@ impl DownReply {
 /// Is this tab's workspace one the server is offered to? An unknown tab is in scope only when
 /// the server is offered everywhere.
 fn in_scope(server: &ProxyServer, tab: Option<&str>) -> bool {
-    if server.workspaces.is_empty() {
-        return true;
-    }
-    let (Some(tab), Some((_, state))) = (tab, APP.get()) else { return false };
+    server.workspaces.is_empty() || tab_workspace(tab).is_some_and(|ws| server.workspaces.contains(&ws))
+}
+
+/// The workspace a tab is in, or None when it isn't one of ours (or nothing is loaded yet).
+fn tab_workspace(tab: Option<&str>) -> Option<String> {
+    let (Some(tab), Some((_, state))) = (tab, APP.get()) else { return None };
     let data = state.app_data.read();
-    data.windows.iter().flat_map(|w| w.workspaces.iter()).any(|ws| {
-        server.workspaces.contains(&ws.id) && ws.panes.iter().any(|p| p.tabs.iter().any(|t| t.id == tab))
-    })
+    let ws = data.windows.iter().flat_map(|w| w.workspaces.iter()).find(|ws| ws.panes.iter().any(|p| p.tabs.iter().any(|t| t.id == tab)))?;
+    Some(ws.id.clone())
+}
+
+/// Sent by the stdio helper (`--mcp-stdio`, and `mcp-stdio.py` on an ssh host) that Antigravity
+/// runs per server per tab, ~10 MB each: it wants to be told when it has nothing to do.
+pub const HELPER_HEADER: &str = "x-maiterm-helper";
+
+/// The JSON-RPC error `initialize` answers a helper whose tab can't use the server. The helper
+/// passes it on and exits, and Antigravity lists the server as failed with this text (verified on
+/// 1.6.4: nothing on the main screen, no restart). An HTTP client costs nothing while connected,
+/// and a failed server would alarm its human, so it still gets an empty tool list.
+pub const NOT_FOR_THIS_TAB: i64 = -32010;
+
+/// Why a helper for `server` has nothing to do in workspace `ws`, or None when it has. A tab in no
+/// known workspace is None: its helper stays rather than going on a guess.
+fn helper_unneeded(server: &ProxyServer, ws: Option<&str>) -> Option<String> {
+    if !server.enabled {
+        return Some(format!("{} is switched off in maiTerm.", server.id));
+    }
+    let ws = ws?;
+    (!server.workspaces.is_empty() && !server.workspaces.iter().any(|w| w == ws))
+        .then(|| format!("{} is not enabled for this workspace in maiTerm. If that changes, restart it here.", server.id))
 }
 
 /// Downstream session ids that are unknown (a client that never echoes the id, or one from
@@ -854,13 +876,14 @@ fn down_session(id: &str, sid: Option<&str>) -> Arc<DownSession> {
     d
 }
 
-/// `path`: the `/mcp/x/<path>` segment, an entry name (`id_from_path`).
-pub async fn downstream_post(path: &str, sid: Option<&str>, tab: Option<&str>, body: &str) -> DownReply {
+/// `path`: the `/mcp/x/<path>` segment, an entry name (`id_from_path`). `helper`: a stdio helper
+/// is asking (`HELPER_HEADER`).
+pub async fn downstream_post(path: &str, sid: Option<&str>, tab: Option<&str>, helper: bool, body: &str) -> DownReply {
     let Some(server) = id_from_path(path).and_then(get) else {
         if valid_id(path).is_err() {
             return DownReply::status(404);
         }
-        return not_served(path, body);
+        return not_served(path, helper, body);
     };
     let id = server.id.as_str();
     let msg: Value = match serde_json::from_str(body) {
@@ -878,6 +901,9 @@ pub async fn downstream_post(path: &str, sid: Option<&str>, tab: Option<&str>, b
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
     match method {
         "initialize" => {
+            if let Some(why) = helper.then(|| helper_unneeded(&server, tab_workspace(tab).as_deref())).flatten() {
+                return DownReply::error(rid, NOT_FOR_THIS_TAB, why, None);
+            }
             let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("");
             let protocol = if DOWN_PROTOCOLS.contains(&asked) { asked } else { "2025-06-18" };
             let catalog = server.catalog.clone();
@@ -935,12 +961,14 @@ pub async fn downstream_post(path: &str, sid: Option<&str>, tab: Option<&str>, b
 /// A server name this maiTerm doesn't serve: an entry for one it removed, or, on an ssh account
 /// shared with other people's maiTerms, one of THEIRS (remote entries name no instance, so each
 /// person's agents reach their own maiTerm with every name on the account). It answers as an
-/// empty server rather than failing, so such an entry costs nothing and alarms no one.
-fn not_served(id: &str, body: &str) -> DownReply {
+/// empty server rather than failing, so such an entry costs nothing and alarms no one. A stdio
+/// helper is told to go instead (`NOT_FOR_THIS_TAB`).
+fn not_served(id: &str, helper: bool, body: &str) -> DownReply {
     let Ok(msg) = serde_json::from_str::<Value>(body) else { return DownReply::status(400) };
     let Some(rid) = msg.get("id").cloned() else { return DownReply::status(202) };
     let text = format!("This maiTerm doesn't serve an MCP server named {id}: it was removed, or another maiTerm on this account added it.");
     match msg.get("method").and_then(Value::as_str).unwrap_or("") {
+        "initialize" if helper => DownReply::error(rid, NOT_FOR_THIS_TAB, text, None),
         "initialize" => {
             let asked = msg.pointer("/params/protocolVersion").and_then(Value::as_str).unwrap_or("");
             let protocol = if DOWN_PROTOCOLS.contains(&asked) { asked } else { "2025-06-18" };
@@ -1887,11 +1915,11 @@ mod tests {
     fn a_name_not_served_here_is_an_empty_server_not_a_failure() {
         let body = |m: &str| json!({ "jsonrpc": "2.0", "id": 1, "method": m, "params": { "protocolVersion": "2025-06-18" } }).to_string();
         let parse = |r: DownReply| -> Value { serde_json::from_str(&r.body.unwrap()).unwrap() };
-        let init = parse(not_served("theirs", &body("initialize")));
+        let init = parse(not_served("theirs", false, &body("initialize")));
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
-        assert_eq!(parse(not_served("theirs", &body("tools/list")))["result"]["tools"], json!([]));
-        assert_eq!(parse(not_served("theirs", &body("tools/call")))["result"]["isError"], true);
-        let note = not_served("theirs", &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string());
+        assert_eq!(parse(not_served("theirs", false, &body("tools/list")))["result"]["tools"], json!([]));
+        assert_eq!(parse(not_served("theirs", false, &body("tools/call")))["result"]["isError"], true);
+        let note = not_served("theirs", false, &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string());
         assert_eq!(note.status, 202);
     }
 
@@ -1938,6 +1966,46 @@ mod tests {
         let after = get(&id).unwrap().catalog.unwrap();
         assert_eq!(after, saved, "a failure never removes a tool or rewrites the list");
         assert_ne!(status(&id).state, "connected");
+        SERVERS.write().retain(|s| s.id != id);
+    }
+
+    /// Antigravity runs one helper process per server per tab: one with nothing to do is told so.
+    /// Claude and Codex connect over HTTP, where a refusal would show as a failed server.
+    #[tokio::test]
+    async fn only_a_stdio_helper_is_told_a_server_is_not_for_its_tab() {
+        let id = format!("helper-stub-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let server = |enabled: bool, workspaces: &[&str]| ProxyServer {
+            id: id.clone(),
+            url: "http://127.0.0.1:1/mcp".into(),
+            auth: AUTH_NONE.into(),
+            enabled,
+            workspaces: workspaces.iter().map(|w| w.to_string()).collect(),
+            catalog: None,
+            oauth: None,
+            added_at: 0,
+            added_by: "test".into(),
+            transport: stdio::TRANSPORT_HTTP.into(),
+            stdio: None,
+        };
+        assert_eq!(helper_unneeded(&server(true, &[]), Some("w1")), None, "offered everywhere");
+        assert_eq!(helper_unneeded(&server(true, &["w1", "w2"]), Some("w2")), None);
+        assert!(helper_unneeded(&server(true, &["w1"]), Some("w2")).is_some_and(|w| w.contains("not enabled for this workspace")));
+        assert_eq!(helper_unneeded(&server(true, &["w1"]), None), None, "a tab we can't place keeps its helper");
+        assert!(helper_unneeded(&server(false, &[]), None).is_some_and(|w| w.contains("switched off")));
+
+        let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }).to_string();
+        let ask = |path: String, helper: bool| {
+            let init = init.clone();
+            async move { serde_json::from_str::<Value>(&downstream_post(&path, None, None, helper, &init).await.body.unwrap()).unwrap() }
+        };
+        insert_for_test(server(false, &[]));
+        // Switched off, and one this maiTerm has never heard of (a shared ssh account).
+        for path in [entries::entry_name(&id), entries::entry_name("nobody-serves-this")] {
+            assert_eq!(ask(path.clone(), true).await["error"]["code"], json!(NOT_FOR_THIS_TAB), "{path}");
+            assert!(ask(path.clone(), false).await["result"].is_object(), "{path}: an HTTP client sees an empty server");
+        }
+        insert_for_test(server(true, &[]));
+        assert!(ask(entries::entry_name(&id), true).await["result"].is_object());
         SERVERS.write().retain(|s| s.id != id);
     }
 
