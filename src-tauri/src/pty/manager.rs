@@ -2415,7 +2415,7 @@ fn foreground_ssh_direct(_shell_pid: u32) -> Result<Option<(u32, String)>, ()> {
 #[derive(Default)]
 pub struct ForegroundPass {
     #[cfg(unix)]
-    rows: std::cell::OnceCell<Option<Arc<Vec<PsRow>>>>,
+    sweep: std::cell::OnceCell<Option<PsSweep>>,
 }
 
 impl ForegroundPass {
@@ -2426,18 +2426,29 @@ impl ForegroundPass {
         let Some(pid) = state.pty_registry.read().get(pty_id).and_then(|h| h.child_pid) else {
             return (false, None);
         };
-        let ssh = foreground_ssh_direct(pid).unwrap_or_else(|()| self.swept(pid));
+        let (ssh, seen_now) = match foreground_ssh_direct(pid) {
+            Ok(ssh) => (ssh, true),
+            Err(()) => self.swept(pid),
+        };
         if ssh.is_none() || !pty_still_alive(state, pty_id, pid) {
             return (false, None);
         }
-        note_live_ssh(state, pty_id, &ssh.as_ref().map(|(_, cmd)| cmd.clone()));
+        if seen_now {
+            note_live_ssh(state, pty_id, &ssh.as_ref().map(|(_, cmd)| cmd.clone()));
+        }
         (true, ssh)
     }
 
+    /// The held sweep's answer, and whether the sweep is still young enough to be noted as a
+    /// live ssh. `ssh_watch::STALE_SIGHTING` outlasts a probe up to `PROC_SNAPSHOT_TTL` old and
+    /// no older: an ssh logged out of during a long pass, noted from this sweep afterwards,
+    /// would be on record as live and could be reconnected to unattended.
     #[cfg(unix)]
-    fn swept(&self, shell_pid: u32) -> Option<(u32, String)> {
-        let rows = self.rows.get_or_init(ps_rows_snapshot).as_ref()?;
-        foreground_ssh_in(rows, shell_pid)
+    fn swept(&self, shell_pid: u32) -> (Option<(u32, String)>, bool) {
+        let Some((taken, rows)) = self.sweep.get_or_init(ps_snapshot).as_ref() else {
+            return (None, false);
+        };
+        (foreground_ssh_in(rows, shell_pid), taken.elapsed() < PROC_SNAPSHOT_TTL)
     }
 
     /// No pid to give (`foreground_ssh`), and the sysinfo tree walk keeps its own cache.
@@ -2864,7 +2875,11 @@ struct PsRow {
 }
 
 #[cfg(unix)]
-static PS_SNAPSHOT: Mutex<Option<(std::time::Instant, Arc<Vec<PsRow>>)>> = Mutex::new(None);
+static PS_SNAPSHOT: Mutex<Option<PsSweep>> = Mutex::new(None);
+
+/// One sweep, and when it was taken.
+#[cfg(unix)]
+type PsSweep = (std::time::Instant, Arc<Vec<PsRow>>);
 
 /// How recent a snapshot has to be to still answer a `fresh` probe. A single ssh
 /// transition fans out into several probes back-to-back (the title handler, the
@@ -2903,10 +2918,16 @@ fn invalidate_stale_ps_snapshot() {
 /// and then reads the fresh snapshot instead of spawning its own `ps`.
 #[cfg(unix)]
 fn ps_rows_snapshot() -> Option<Arc<Vec<PsRow>>> {
+    ps_snapshot().map(|(_, rows)| rows)
+}
+
+/// `ps_rows_snapshot`, with when the sweep was taken: for a caller that holds on to it.
+#[cfg(unix)]
+fn ps_snapshot() -> Option<PsSweep> {
     let mut guard = PS_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((taken, rows)) = guard.as_ref() {
         if taken.elapsed() < PROC_SNAPSHOT_TTL {
-            return Some(rows.clone());
+            return Some((*taken, rows.clone()));
         }
     }
 
@@ -2954,8 +2975,9 @@ fn ps_rows_snapshot() -> Option<Arc<Vec<PsRow>>> {
     }
 
     let rows = Arc::new(rows);
-    *guard = Some((std::time::Instant::now(), rows.clone()));
-    Some(rows)
+    let sweep = (std::time::Instant::now(), rows);
+    *guard = Some(sweep.clone());
+    Some(sweep)
 }
 
 /// `(pid, command)` for every direct child of `parent_pid`, from the shared `ps` snapshot.
@@ -3778,12 +3800,20 @@ mod fixed_size_tests {
     fn only_a_foreground_ssh_makes_a_shell_remote() {
         let gone = 4_000_000; // past any real pid: its argv is unreadable, so the ps line answers
         let row = |pid, pgid, tpgid, cmd: &str| PsRow { pid, ppid: 1, pgid, tpgid, cmd: cmd.into() };
-        let ask = |rows: Vec<PsRow>| ForegroundPass { rows: std::cell::OnceCell::from(Some(Arc::new(rows))) }.swept(7);
+        let held = |rows: Vec<PsRow>, age| {
+            let taken = std::time::Instant::now().checked_sub(age).expect("up longer than this");
+            ForegroundPass { sweep: std::cell::OnceCell::from(Some((taken, Arc::new(rows)))) }.swept(7)
+        };
+        let ask = |rows| held(rows, Duration::ZERO).0;
         let ssh = gone as i32;
         assert_eq!(ask(vec![row(7, 7, ssh, "-zsh"), row(gone, gone, ssh, "ssh box")]), Some((gone, "ssh box".into())));
         assert_eq!(ask(vec![row(7, 7, 7, "-zsh"), row(gone, gone, 7, "ssh box")]), None, "a background ssh");
         assert_eq!(ask(vec![row(7, 7, ssh, "-zsh"), row(gone, gone, ssh, "claude")]), None);
         assert_eq!(ask(vec![]), None, "its shell has exited");
+        // A sweep the pass outlived still answers, but is no sighting of a live ssh.
+        let on_ssh = || vec![row(7, 7, ssh, "-zsh"), row(gone, gone, ssh, "ssh box")];
+        assert!(held(on_ssh(), Duration::ZERO).1);
+        assert_eq!(held(on_ssh(), PROC_SNAPSHOT_TTL), (Some((gone, "ssh box".into())), false));
     }
 
     /// A real terminal: at its prompt, then with a foreground job whose argv says ssh.
