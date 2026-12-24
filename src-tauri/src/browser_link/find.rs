@@ -325,7 +325,9 @@ pub async fn request(state: &Arc<AppState>, app: &AppHandle, caller: &str, argum
                 Ok(c) => c,
                 Err(e) => return error(e),
             };
-            let mine_conn = links_of(caller).first().map(|l| l.conn_id.clone());
+            // Its own tabs' browser before one it only shares tabs in.
+            let mine = links_of(caller);
+            let mine_conn = mine.iter().find(|l| l.scope == Scope::Tab).or(mine.first()).map(|l| l.conn_id.clone());
             let prefer = by_conn.first().map(|(c, _)| c.clone()).or(mine_conn);
             let pick = prefer.and_then(|p| on.iter().find(|(c, _, _)| *c == p).cloned()).or_else(|| on.first().cloned());
             let Some((conn_id, client_id, browser)) = pick else { return error("No browser can open a tab for you.") };

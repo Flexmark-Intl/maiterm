@@ -149,7 +149,9 @@ is versioned on its own (`chrome-extension/manifest.json`, tags `ext-v*`).
    human has since dragged out of our group, or to a window without one (ungrouped only, left where
    they put it). **One group per agent and window** (0.10.1, `gather`): a group or tab the human
    moves into a window that has the agent's group joins it (`tabs.onAttached`, asked again while
-   they still hold it, since Chrome refuses edits mid-drag), and its old place is dropped (`joined`).
+   they still hold it, since Chrome refuses edits mid-drag: only where they let go counts, not the
+   window of its own a dragged tab passes through), and its old place is dropped (`joined`). A tab
+   pulled out and dropped back in the same window stays out.
    Two groups of one agent in a window, as older versions left them, become one at worker start. Chrome groups on its own as well (a tab opened from a grouped tab joins that
    group), so: a joined tab already in the agent's group is recorded as `joined` (ungrouped in
    place at the end, never moved); any tab in one of our groups that isn't linked is taken out
@@ -401,7 +403,7 @@ tab itself and asks for it, instead of asking the human to go and link it.
   those tabs (`findTabs {chromeTabIds}`) and builds the card from ITS answer, never from text the
   agent sends back; a tab that is closed or linked to anyone (the caller included) refuses the
   whole ask, with each reason. Within `MAX_LINKS_PER_TAB` in all. The new tab opens in the
-  browser the found tabs are in, else the one holding the agent's links. Stored per browser by
+  browser the found tabs are in, else the one holding the agent's own links, else its shared ones. Stored per browser by
   `client_id` as well as the socket, since 0.5.0 replaces sockets to re-announce links while a
   card can wait. The address is parsed by the WHATWG parser (`find::open_address`, `tauri::Url`),
   and its normal form is what the card shows and the tab opens: a browser reads `\\` as `/`, so a

@@ -130,13 +130,22 @@ export async function mark(link, links, carried) {
  * One group per agent and window, as `mark` makes it. The human can break that by moving a group (or
  * a tab out of one) into a window that already has the agent's group: Chrome keeps two of the same
  * name. The ones that `arrived` (Chrome tab ids) join the group that was there; without any, the
- * smaller group joins the larger. A tab only taken out of the group within its window never arrives,
- * so it stays out, and so does one dropped into a group of the human's own.
+ * smaller group joins the larger. A tab the human took out of the group stays out while it is in the
+ * same window (pulled off the strip and dropped back there, it arrives too), and so does one dropped
+ * into a group of their own.
  * Writes the new placements into `links` and says whether any changed. Throws Chrome's "cannot be
- * edited" while the human still holds the tab; asking again is safe.
+ * edited" while the human still holds a tab, before reading anything: where a tab passes on its way
+ * (a window of its own, mid-drag) is not where they put it. Asking again is safe.
  */
 export async function gather(links, arrived = new Set()) {
   let changed = false;
+  for (const id of arrived) {
+    const tab = await chrome.tabs.get(id).catch(() => null);
+    if (!tab) continue;
+    // To where it already is: changes nothing, and is refused during a drag.
+    await chrome.tabs.move(id, { index: tab.index });
+    break;
+  }
   const windows = new Map((await chrome.windows.getAll({ windowTypes: ['normal'] })).map((w) => [w.id, new Map()]));
   const titles = new Map((await chrome.tabGroups.query({}).catch(() => [])).map((g) => [g.id, g.title]));
   for (const link of links) {
@@ -154,11 +163,18 @@ export async function gather(links, arrived = new Set()) {
         if (id === NONE || (id !== m.link.placement?.groupId && titles.get(id) !== titleFor(m.link))) continue;
         groups.set(id, [...(groups.get(id) ?? []), m]);
       }
-      if (!groups.size) continue;
+      const loose = members.filter((m) => m.tab.groupId === NONE && arrived.has(m.tab.id) && m.link.placement?.windowId !== windowId);
+      if (!groups.size) {
+        // Put in a window without the group: its place in the other one is gone.
+        for (const { link } of loose.filter((m) => m.link.placement)) {
+          link.placement = undefined;
+          changed = true;
+        }
+        continue;
+      }
       const stayed = (ms) => ms.some((m) => !arrived.has(m.tab.id));
       const [keep] = [...groups].sort(([, a], [, b]) => stayed(b) - stayed(a) || b.length - a.length)[0];
-      const joining = members.filter((m) => m.tab.groupId !== keep
-        && (groups.has(m.tab.groupId) || (m.tab.groupId === NONE && arrived.has(m.tab.id))));
+      const joining = [...members.filter((m) => m.tab.groupId !== keep && groups.has(m.tab.groupId)), ...loose];
       if (joining.length) await chrome.tabs.group({ groupId: keep, tabIds: joining.map((m) => m.tab.id) });
       for (const { link } of [...groups.get(keep), ...joining]) {
         const p = link.placement;

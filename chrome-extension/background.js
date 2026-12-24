@@ -1384,17 +1384,17 @@ const HELD_MAX_MS = 60_000;
 function gatherSoon(since = Date.now()) {
   clearTimeout(gatherTimer);
   gatherTimer = setTimeout(() => {
-    const ids = new Set(arrived);
+    let ids = new Set();
     mutateLinks(async (links) => {
-      if (!links.some((l) => ids.has(l.chromeTabId))) return null;
-      return (await gather(links, ids)) ? links : null;
-    }).then(
-      () => ids.forEach((id) => arrived.delete(id)),
-      (e) => {
-        if (heldByHuman(e) && Date.now() - since < HELD_MAX_MS) gatherSoon(since);
-        else ids.forEach((id) => arrived.delete(id));
-      },
-    );
+      // Taken now, not when done: a tab that moves again meanwhile is a new arrival for the next pass.
+      ids = new Set([...arrived].filter((id) => links.some((l) => l.chromeTabId === id)));
+      arrived.clear();
+      return ids.size && (await gather(links, ids)) ? links : null;
+    }).catch((e) => {
+      if (!heldByHuman(e) || Date.now() - since >= HELD_MAX_MS) return;
+      ids.forEach((id) => arrived.add(id));
+      gatherSoon(since);
+    });
   }, GATHER_MS);
 }
 chrome.tabs.onAttached.addListener((tabId) => {
