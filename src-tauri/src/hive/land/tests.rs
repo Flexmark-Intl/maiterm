@@ -1460,7 +1460,7 @@ async fn handed_landing_the_coordinator_lands_and_undoes_a_config_change_without
 }
 
 #[tokio::test]
-async fn a_denial_or_a_lapse_puts_the_worker_back_and_the_coordinator_is_told() {
+async fn a_denial_or_an_approval_never_carried_out_puts_the_worker_back_and_the_coordinator_is_told() {
     let rig = Rig::with("deny", &["web"], ask_landing);
     let w = rig.reported("no", &["web"], "CLAUDE.md", "x\n");
     rig.land(&w).await.unwrap();
@@ -1482,9 +1482,9 @@ async fn a_denial_or_a_lapse_puts_the_worker_back_and_the_coordinator_is_told() 
     let w2 = rig.reported("late", &["web"], "AGENTS.md", "x\n");
     rig.land(&w2).await.unwrap();
     let (_, d2) = rig.last_card();
-    approval::closed(&rig.ctx(), &rig.caller, &d2, "expired").await.unwrap();
+    approval::closed(&rig.ctx(), &rig.caller, &d2, "failed").await.unwrap();
     assert_eq!(rig.record(&w2.task_id).phase, worker::PHASE_REPORTED);
-    assert!(rig.told().last().unwrap().contains("didn't answer its card within 24 hours, so it lapsed"), "{:?}", rig.told());
+    assert!(rig.told().last().unwrap().contains("Its card ended without an approval"), "{:?}", rig.told());
     assert!(rig.log().is_empty());
     rig.assert_no_leftovers();
 }
@@ -2691,12 +2691,12 @@ async fn land_cards_are_decisions_categorized_by_why_and_a_lapse_isnt_a_denial()
     assert_eq!((card.answered_by(), card.answered.as_ref().unwrap().answer.as_deref()), (Some("human"), Some("Don\u{2019}t land")));
     assert!(card.outcome.as_deref().is_some_and(|o| o.starts_with("refused: The human denied it")), "{:?}", card.outcome);
 
-    // A card nobody answered lapses: no answer is logged.
+    // A card that ended with neither answer: none is logged.
     let w2 = rig.reported("late", &["web"], "AGENTS.md", "x\n");
     rig.land(&w2).await.unwrap();
     let card_id = rig.record(&w2.task_id).land.unwrap().card_decision.unwrap();
     let (_, d2) = rig.last_card();
-    approval::closed(&rig.ctx(), &rig.caller, &d2, "expired").await.unwrap();
+    approval::closed(&rig.ctx(), &rig.caller, &d2, "failed").await.unwrap();
     let card = decisions_of(&rig).into_iter().find(|x| x.id == card_id).unwrap();
     assert!(card.answered.is_none() && card.lapsed.as_ref().is_some_and(|l| l.by == "maiterm"), "{card:?}");
 

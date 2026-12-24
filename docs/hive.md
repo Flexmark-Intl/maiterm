@@ -322,7 +322,7 @@ not at all. Only the budget is a second step, through Budget and generation's ow
 raise there also closes the budget row.
 
 On approval Rust applies the stored change, checked again against the record as it is then, and
-tells the coordinator; a denial or a lapse is told too. An approved checkpoint change hands any
+tells the coordinator; a denial is told too. An approved checkpoint change hands any
 prompt she holds under a checkpoint that is now Ask me to the human, as Hive settings → Autonomy
 does. Each card stands alone (at most five waiting, like any tab's). Cards live in memory: one
 pending across a maiTerm restart is gone, and the coordinator asks again. What applies at once
@@ -4425,7 +4425,7 @@ several releases a day).
    (`hive/land/approval.rs`), as agent requests of kind `hive_land` (`hive_undo` is reserved for
    6e). Rust alone files them (`agent_requests::file_hive`, from the coordinator's tab; the window
    path refuses both kinds), one per land (`args.land_id`; a newer land of the task supersedes the
-   card), exempt from the five-per-tab cap, 24 h to answer. Three things file one: the config rule
+   card), exempt from the five-per-tab cap, no deadline. Three things file one: the config rule
    in any mode, after every repo's step 1 and check and before any step 2 (one card for the whole
    land); Landing = Ask me (in either mode), at `hiveLand`, before step 1. While a card waits
    the land is `awaiting_human`: no lock, no temporary worktree, no delivery hold, `tested` and
@@ -4620,7 +4620,7 @@ several releases a day).
    coordinator's `hiveLand` under its Landing checkpoint is `answered` (`landing`, key `L-…`, one per
    land, kept while a held land resumes on its pins, new on new pins; `LandState.decision`), each
    card is its own (`card_decision`; category `landing` for Ask me in either mode, `config`; `integration` on lines from before 2026-11-18), the
-   human's approval `Land`, a denial `Don't land`, a lapse or a withdrawal `lapsed`, and the land's
+   human's approval `Land`, a denial `Don't land`, a withdrawal `lapsed`, and the land's
    refusal, hold (a restart's included, written by `reconcile`) or landing is the outcome on both; a
    card replaced when its land resumes says "asked again" only if the log shows it approved.
    `hiveResolve` is the coordinator's `other`.

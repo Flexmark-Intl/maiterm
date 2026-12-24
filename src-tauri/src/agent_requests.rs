@@ -12,16 +12,16 @@
 //! AskUserQuestion is not evidence (its answer is whatever the agent says it was), and Claude's
 //! tool-permission dialog is skipped by an allowlist or auto mode, so neither counts.
 //!
-//! In memory only: a request does not survive a restart, and a restart is one of the things that
-//! can be asked for.
+//! A request waits for as long as the human takes (2026-12-24, Darryl: a time limit only lost
+//! work). It ends unanswered only when nobody is left to tell or to carry it out
+//! (`end_orphans`). So a card can be days old: whoever carries it out checks that what it says is
+//! still true, and refuses with "ask again" when it isn't.
 
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::LazyLock;
 use tauri::{AppHandle, Emitter};
 
-/// How long a request waits for the human before it lapses.
-const PENDING_TTL_MS: u64 = 30 * 60 * 1000;
 /// How long a settled request is kept for `getRequestStatus` and the card's outcome line.
 const SETTLED_TTL_MS: u64 = 60 * 60 * 1000;
 /// How long an approved request may take to be carried out before it is reported failed.
@@ -29,9 +29,6 @@ const APPROVED_TTL_MS: u64 = 5 * 60 * 1000;
 const RESTART_APPROVED_TTL_MS: u64 = 30 * 60 * 1000;
 /// Pending requests one tab may hold: enough for a real reorganisation, not a flood of cards.
 const MAX_PENDING_PER_TAB: usize = 5;
-/// A Hive's land waits on the human a day (plan D14): a land is work already done and reviewed,
-/// and the human may be away for the evening. Re-filed from `worker.json` after a restart.
-const HIVE_PENDING_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 /// Rust carries an approved Hive land out itself and settles it once it is under way; a lock
 /// wait or a merge in a big repo can take a while before that.
 const HIVE_APPROVED_TTL_MS: u64 = 30 * 60 * 1000;
@@ -96,9 +93,6 @@ pub const KINDS: [&str; 22] = [
 
 /// `proposeHive`'s request (docs/hive.md §3.7).
 pub const PROPOSE_KIND: &str = "hive_propose";
-/// A proposal waits like the sticky notice it replaced: the human planned it with the agent and
-/// may come back to it in the evening.
-const PROPOSE_PENDING_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// The kinds Rust files and carries out itself: no window files one, and an approval runs in
 /// Rust (`hive::land::approval::on_approved`) instead of being handed to a window.
@@ -138,23 +132,13 @@ fn hive_approved(app: &AppHandle, r: &AgentRequest) {
     }
 }
 
-/// A Hive request denied or lapsed: the module that filed it tells the coordinator.
+/// A Hive request denied, or ended unanswered: the module that filed it tells the coordinator.
 fn hive_closed(app: &AppHandle, r: &AgentRequest) {
     match hive_route(&r.kind) {
         HiveRoute::Settings => crate::hive::change::on_closed(app, r),
         HiveRoute::ToolSetup => crate::hive::tool_setup::on_closed(app, r),
         HiveRoute::Land => crate::hive::land::approval::on_closed(app, r),
         HiveRoute::Unknown => {}
-    }
-}
-
-fn pending_ttl(kind: &str) -> u64 {
-    if is_hive_kind(kind) {
-        HIVE_PENDING_TTL_MS
-    } else if kind == PROPOSE_KIND {
-        PROPOSE_PENDING_TTL_MS
-    } else {
-        PENDING_TTL_MS
     }
 }
 
@@ -179,9 +163,7 @@ pub struct AgentRequest {
     pub asker_title: String,
     pub asker_workspace: String,
     pub requested_at: u64,
-    /// When a pending request lapses.
-    pub expires_at: u64,
-    /// pending → approved → done | failed; pending → denied | expired.
+    /// pending → approved → done | failed; pending → denied | failed (ended unanswered).
     pub status: String,
     pub decided_at: Option<u64>,
     /// "desktop" | "phone".
@@ -197,24 +179,23 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// For the events a lapse owes: set by the first filing, which is the only way a request (and so
-/// a lapse) comes to exist.
+/// For the events an unreported approval owes: set by whatever approves one.
 static APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
-/// Requests a sweep lapsed, waiting to be announced once the lock that found them is released.
-static LAPSED: LazyLock<parking_lot::Mutex<Vec<AgentRequest>>> = LazyLock::new(Default::default);
+/// Approvals a sweep found nobody reported on, waiting to be announced once the lock that found
+/// them is released.
+static UNREPORTED: LazyLock<parking_lot::Mutex<Vec<AgentRequest>>> = LazyLock::new(Default::default);
 
-/// Announce what a sweep lapsed, like any other settle: the card's toast goes, and the asking
-/// agent is told (`agent-request-settled`). Call with the REQUESTS lock released.
-fn flush_lapsed() {
-    let lapsed = std::mem::take(&mut *LAPSED.lock());
-    if lapsed.is_empty() {
+/// Announce what a sweep failed, like any other settle: the asking agent is told
+/// (`agent-request-settled`). Call with the REQUESTS lock released.
+fn flush_unreported() {
+    let failed = std::mem::take(&mut *UNREPORTED.lock());
+    if failed.is_empty() {
         return;
     }
     if let Some(app) = APP.get() {
-        for r in &lapsed {
-            log::info!("[requests] {} {} ({})", r.kind, r.status, r.id);
+        for r in &failed {
+            log::info!("[requests] {} {} ({}): never reported back", r.kind, r.status, r.id);
             let _ = app.emit("agent-request-settled", r);
-            // A Hive's land that lapsed puts its worker back; Rust tells the coordinator.
             if is_hive_kind(&r.kind) {
                 hive_closed(app, r);
             }
@@ -223,16 +204,11 @@ fn flush_lapsed() {
     }
 }
 
-/// Lapse what waited too long, forget what settled long ago.
+/// Fail an approval nobody reported back on, forget what settled long ago. A pending request has
+/// no deadline.
 fn sweep(list: &mut Vec<AgentRequest>, now: u64) {
     let mut moved = Vec::new();
     for r in list.iter_mut() {
-        // By its own deadline: a Hive land re-filed after a restart keeps the one it had.
-        if r.status == "pending" && now >= r.expires_at {
-            r.status = "expired".into();
-            r.decided_at = Some(now);
-            moved.push(r.clone());
-        }
         // Approved but never reported back: the window that was to carry it out closed or
         // reloaded. Said so, rather than showing "approved" for good.
         // A restart that installs an update first downloads it, which can take longer than any
@@ -249,11 +225,10 @@ fn sweep(list: &mut Vec<AgentRequest>, now: u64) {
         }
     }
     let moved = !moved.is_empty() && {
-        LAPSED.lock().extend(moved);
+        UNREPORTED.lock().extend(moved);
         true
     };
-    // Lapsing is found here, on a read, so it moves the revision itself: the phone's socket sends
-    // the list only when that moves, and would otherwise keep showing a lapsed card.
+    // Found here, on a read, so it moves the revision itself.
     if moved {
         REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -267,10 +242,10 @@ fn sweep(list: &mut Vec<AgentRequest>, now: u64) {
 /// Moves on every change, so the phone's socket sends the list only when it moved.
 static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// The current revision, after lapsing anything due: a poller's check is what finds a lapse.
+/// The current revision, after a sweep: a poller's check is what finds an unreported approval.
 pub fn revision() -> u64 {
     sweep(&mut REQUESTS.lock(), now_ms());
-    flush_lapsed();
+    flush_unreported();
     REVISION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -288,6 +263,10 @@ pub fn waiting_by_tab() -> std::collections::HashMap<String, u64> {
     out
 }
 
+/// 2100-01-01. A phone older than maiLink 0.40 drops a request whose `expiresAt` isn't a number
+/// and hides one past it, so it is served a time that never comes.
+const NO_DEADLINE_MS: u64 = 4_102_444_800_000;
+
 /// A request as the phone draws it (maiLink protocol 0.23 `AgentRequest`). Every word on the card
 /// is maiTerm's except `reason`.
 pub fn wire(r: &AgentRequest) -> Value {
@@ -302,7 +281,8 @@ pub fn wire(r: &AgentRequest) -> Value {
         "onDeny": "The agent is told you denied it.",
         "status": r.status,
         "requestedAt": r.requested_at,
-        "expiresAt": r.expires_at,
+        "expiresAt": NO_DEADLINE_MS,
+        "noDeadline": true,
     })
 }
 
@@ -364,7 +344,7 @@ fn replace_proposals(list: &mut [AgentRequest], tab_id: &str, args: &Value, now:
 /// A Hive's land or undo card (docs/hive.md §8.1, §8.3), filed by Rust from the coordinator's
 /// tab. One per land (`args.land_id`): the same land again is the same card, and a newer land of
 /// the same task supersedes an older card. `keep` is the id and filing time a restart re-files
-/// it under, so it keeps its place and its deadline.
+/// it under, so it keeps its place.
 #[allow(clippy::too_many_arguments)]
 pub fn file_hive(
     app: &AppHandle,
@@ -432,8 +412,7 @@ fn file_inner(
     reason: Option<String>,
     keep: Option<(String, u64)>,
 ) -> Result<AgentRequest, String> {
-    let _ = APP.set(app.clone());
-    flush_lapsed();
+    flush_unreported();
     let now = now_ms();
     let mut list = REQUESTS.lock();
     sweep(&mut list, now);
@@ -464,9 +443,10 @@ fn file_inner(
             tabs.len()
         };
         effects.insert(0, match working {
-            0 => "No other agent is in the middle of a turn right now.".to_string(),
-            1 => "1 other agent is in the middle of a turn right now and will be interrupted.".to_string(),
-            n => format!("{n} other agents are in the middle of a turn right now and will be interrupted."),
+            // As of filing: the human may approve hours later.
+            0 => "When this was asked, no other agent was in the middle of a turn. Any that are when you approve are interrupted.".to_string(),
+            1 => "When this was asked, 1 other agent was in the middle of a turn. Any that are when you approve are interrupted.".to_string(),
+            n => format!("When this was asked, {n} other agents were in the middle of a turn. Any that are when you approve are interrupted."),
         });
     }
     let mut list = REQUESTS.lock();
@@ -484,7 +464,6 @@ fn file_inner(
         asker_title,
         asker_workspace,
         requested_at,
-        expires_at: requested_at + pending_ttl(kind),
         status: "pending".into(),
         decided_at: None,
         decided_by: None,
@@ -526,7 +505,7 @@ pub fn list() -> Vec<AgentRequest> {
         sweep(&mut list, now_ms());
         list.clone()
     };
-    flush_lapsed();
+    flush_unreported();
     out
 }
 
@@ -541,14 +520,15 @@ pub fn get(id: &str) -> Option<AgentRequest> {
         sweep(&mut list, now_ms());
         list.iter().find(|r| r.id == id).cloned()
     };
-    flush_lapsed();
+    flush_unreported();
     out
 }
 
 /// The HUMAN's answer (a click, or the phone). Only a pending request moves; anything else
-/// returns `None` (already answered, lapsed, unknown). An approval is handed to the window that
+/// returns `None` (already answered, ended, unknown). An approval is handed to the window that
 /// filed it, which carries it out and reports back through `settle`.
 pub fn decide(app: &AppHandle, id: &str, approve: bool, by: &str) -> Option<AgentRequest> {
+    let _ = APP.set(app.clone());
     let now = now_ms();
     let r = {
         let mut list = REQUESTS.lock();
@@ -560,7 +540,7 @@ pub fn decide(app: &AppHandle, id: &str, approve: bool, by: &str) -> Option<Agen
             r.clone()
         })
     };
-    flush_lapsed();
+    flush_unreported();
     let r = r?;
     log::info!("[requests] {} {} ({}) by {by}", r.kind, r.status, &r.id);
     if approve && is_hive_kind(&r.kind) {
@@ -602,7 +582,7 @@ pub fn settle(app: &AppHandle, id: &str, ok: bool, outcome: String) -> Option<Ag
 /// Once a tab is reloaded it has a new id, so every other reload of it still waiting is moot:
 /// approving one could only fail ("the tab is gone"). Two agents asking for the same reload is
 /// ordinary (the Overlord and a deploy tab, 2026-12-17), and the leftovers stayed on the phone
-/// until they lapsed half an hour later.
+/// with nothing left to answer.
 fn fail_moot_reloads(list: &mut [AgentRequest], done: &AgentRequest, now: u64) -> Vec<AgentRequest> {
     if done.kind != "tab_reload" {
         return Vec::new();
@@ -648,6 +628,78 @@ pub fn fail_request(app: &AppHandle, id: &str, why: &str) -> bool {
     !failed.is_empty()
 }
 
+/// End every pending request nobody can be told about or carry out any more. The caller reads the
+/// tree first and passes it in, so no app-data lock is held under this module's own.
+///
+/// Run from the windows' own reads of the list (on every change, and each 30 s), not from each
+/// path that closes a tab: there are many, and one missed would leave a card for good.
+pub fn end_orphaned(app: &AppHandle, state: &crate::state::AppState) {
+    // A state file that didn't load has no tabs, which says nothing about these.
+    if !crate::state::state_loaded_successfully() {
+        return;
+    }
+    if !REQUESTS.lock().iter().any(|r| r.status == "pending") {
+        return;
+    }
+    let (tabs, windows) = {
+        let data = state.app_data.read();
+        (data.all_tab_ids(), data.windows.iter().map(|w| w.label.clone()).collect::<Vec<_>>())
+    };
+    let ended = end_orphans(&mut REQUESTS.lock(), &tabs, &windows, now_ms());
+    for r in &ended {
+        log::info!("[requests] {} failed ({}): {}", r.kind, r.id, r.outcome.as_deref().unwrap_or(""));
+        let _ = app.emit("agent-request-settled", r);
+    }
+    if !ended.is_empty() {
+        changed(app);
+    }
+}
+
+/// `tabs` holds the archived ones too: an archived agent can come back. A card is drawn only by
+/// the window that filed it, which also carries it out, so a closed window ends it.
+fn end_orphans(list: &mut [AgentRequest], tabs: &std::collections::HashSet<String>, windows: &[String], now: u64) -> Vec<AgentRequest> {
+    let mut ended = fail_open_where(list, |r| r.status == "pending" && !tabs.contains(&r.tab_id), "the tab whose agent asked was closed", now);
+    ended.extend(fail_open_where(
+        list,
+        |r| r.status == "pending" && !is_hive_kind(&r.kind) && !windows.contains(&r.window_label),
+        "the maiTerm window it was asked in was closed; nothing was done, ask again if you still need it",
+        now,
+    ));
+    ended
+}
+
+/// A reload gave a tab a new id (`carry_tab_state_on_reload`): its open requests go with it, and
+/// so does every mention of it in what a request would do (whose tab to move, which agents a mesh
+/// held). It is the same tab, so the card still says what it said.
+pub fn remap_tab(app: &AppHandle, from: &str, to: &str) {
+    if remap(&mut REQUESTS.lock(), from, to) {
+        changed(app);
+    }
+}
+
+fn remap(list: &mut [AgentRequest], from: &str, to: &str) -> bool {
+    fn walk(v: &mut Value, from: &str, to: &str) -> bool {
+        match v {
+            Value::String(s) if s == from => {
+                *s = to.to_string();
+                true
+            }
+            Value::Array(a) => a.iter_mut().fold(false, |hit, v| walk(v, from, to) | hit),
+            Value::Object(o) => o.values_mut().fold(false, |hit, v| walk(v, from, to) | hit),
+            _ => false,
+        }
+    }
+    let mut hit = false;
+    for r in list.iter_mut() {
+        if r.tab_id == from {
+            r.tab_id = to.to_string();
+            hit = true;
+        }
+        hit |= walk(&mut r.args, from, to);
+    }
+    hit
+}
+
 fn fail_open(list: &mut [AgentRequest], tab_ids: &[String], why: &str, now: u64) -> Vec<AgentRequest> {
     fail_open_where(list, |r| tab_ids.contains(&r.tab_id), why, now)
 }
@@ -685,7 +737,8 @@ pub fn file_agent_request(
 }
 
 #[tauri::command]
-pub fn list_agent_requests() -> Vec<AgentRequest> {
+pub fn list_agent_requests(app: AppHandle, state: tauri::State<'_, std::sync::Arc<crate::state::AppState>>) -> Vec<AgentRequest> {
+    end_orphaned(&app, &state);
     list()
 }
 
@@ -716,7 +769,6 @@ mod tests {
             asker_title: String::new(),
             asker_workspace: String::new(),
             requested_at,
-            expires_at: requested_at + PENDING_TTL_MS,
             status: status.into(),
             decided_at,
             decided_by: None,
@@ -724,26 +776,66 @@ mod tests {
         }
     }
 
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
     #[test]
-    fn a_lapse_is_queued_once_to_be_announced() {
+    fn an_unreported_approval_is_queued_once_to_be_announced() {
         // Its own id: tests run in parallel, and every sweep feeds the one shared queue.
-        let mut l = vec![AgentRequest { id: "lapse-once".into(), ..req("pending", 0, None) }];
-        sweep(&mut l, PENDING_TTL_MS);
-        sweep(&mut l, PENDING_TTL_MS + 1);
-        assert_eq!(LAPSED.lock().iter().filter(|r| r.id == "lapse-once").count(), 1);
+        let mut l = vec![AgentRequest { id: "once".into(), kind: "tab_move".into(), ..req("approved", 0, Some(0)) }];
+        sweep(&mut l, APPROVED_TTL_MS);
+        sweep(&mut l, APPROVED_TTL_MS + 1);
+        assert_eq!(UNREPORTED.lock().iter().filter(|r| r.id == "once").count(), 1);
     }
 
     #[test]
-    fn a_pending_request_lapses_and_is_kept_a_while_after() {
-        let mut l = vec![req("pending", 0, None)];
-        sweep(&mut l, PENDING_TTL_MS - 1);
-        assert_eq!(l[0].status, "pending");
-        sweep(&mut l, PENDING_TTL_MS);
-        assert_eq!(l[0].status, "expired");
-        sweep(&mut l, PENDING_TTL_MS + SETTLED_TTL_MS - 1);
-        assert_eq!(l.len(), 1);
-        sweep(&mut l, PENDING_TTL_MS + SETTLED_TTL_MS);
-        assert!(l.is_empty());
+    fn a_pending_request_has_no_deadline_and_a_settled_one_is_kept_a_while() {
+        let hive = AgentRequest { kind: "hive_land".into(), ..req("pending", 0, None) };
+        let propose = AgentRequest { kind: PROPOSE_KIND.into(), ..req("pending", 0, None) };
+        let mut l = vec![req("pending", 0, None), hive, propose, req("denied", 0, Some(0))];
+        sweep(&mut l, SETTLED_TTL_MS - 1);
+        assert_eq!(l.len(), 4);
+        sweep(&mut l, 365 * DAY_MS);
+        assert_eq!(l.iter().map(|r| r.status.as_str()).collect::<Vec<_>>(), ["pending"; 3]);
+        // The phone hides one past `expiresAt`, and drops one without it.
+        let w = wire(&l[0]);
+        assert!(w["expiresAt"].as_u64().unwrap() > now_ms() + 3650 * DAY_MS);
+        assert_eq!(w["noDeadline"], true);
+    }
+
+    #[test]
+    fn a_request_ends_with_its_asker_or_its_window_and_not_before() {
+        let r = |id: &str, tab: &str, window: &str, kind: &str, status: &str| AgentRequest {
+            id: id.into(),
+            tab_id: tab.into(),
+            window_label: window.into(),
+            kind: kind.into(),
+            ..req(status, 0, None)
+        };
+        let mut l = vec![
+            r("fine", "here", "main", "comms_post", "pending"),
+            r("asker", "gone", "main", "comms_post", "pending"),
+            r("window", "here", "closed", "tab_move", "pending"),
+            r("hive", "here", "closed", "hive_land", "pending"),
+            r("running", "gone", "main", "tab_move", "approved"),
+        ];
+        let tabs = ["here".to_string()].into_iter().collect();
+        let ended: Vec<String> = end_orphans(&mut l, &tabs, &["main".to_string()], 7).into_iter().map(|r| r.id).collect();
+        assert_eq!(ended, ["asker", "window"]);
+        assert_eq!(l.iter().map(|r| r.status.as_str()).collect::<Vec<_>>(), ["pending", "failed", "failed", "pending", "approved"]);
+        assert!(l[1].decided_by.is_none(), "nobody approved it, and the agent is told so");
+    }
+
+    #[test]
+    fn a_reloaded_tab_keeps_its_requests_and_its_place_in_others() {
+        let mut l = vec![
+            AgentRequest { tab_id: "old".into(), args: serde_json::json!({ "message": "about old" }), ..req("pending", 0, None) },
+            AgentRequest { args: serde_json::json!({ "target_tab_id": "old", "mesh": { "agents": ["a", "old"] } }), ..req("pending", 0, None) },
+        ];
+        assert!(remap(&mut l, "old", "new"));
+        assert_eq!(l[0].tab_id, "new");
+        assert_eq!(l[0].args["message"], "about old", "only a whole id is one");
+        assert_eq!(l[1].args, serde_json::json!({ "target_tab_id": "new", "mesh": { "agents": ["a", "new"] } }));
+        assert!(!remap(&mut l, "old", "new"));
     }
 
     #[test]
@@ -775,18 +867,12 @@ mod tests {
             id: id.into(),
             kind: "hive_land".into(),
             args: serde_json::json!({ "hive_id": "h1", "task_id": task, "land_id": land }),
-            expires_at: HIVE_PENDING_TTL_MS,
             ..req("pending", 0, None)
         }
     }
 
     #[test]
-    fn a_hive_land_waits_a_day_and_its_approval_has_time_to_run() {
-        let mut l = vec![hive("hive-ttl", "t1", "L-1")];
-        sweep(&mut l, PENDING_TTL_MS);
-        assert_eq!(l[0].status, "pending", "not the 30 minutes of the others");
-        sweep(&mut l, HIVE_PENDING_TTL_MS);
-        assert_eq!(l[0].status, "expired");
+    fn an_approved_hive_land_has_time_to_run() {
         let mut l = vec![AgentRequest { id: "hive-approved".into(), ..hive("x", "t1", "L-1") }];
         l[0].status = "approved".into();
         l[0].decided_at = Some(0);
@@ -848,7 +934,7 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_proposal_replaces_the_agents_pending_one_and_waits_a_day() {
+    fn a_newer_proposal_replaces_the_agents_pending_one() {
         let p = |id: &str, tab: &str, goal: &str| AgentRequest {
             id: id.into(),
             tab_id: tab.into(),
@@ -863,7 +949,6 @@ mod tests {
         // The same proposal again is left for `file_inner` to return as the same card.
         let mut l = vec![p("a", "t", "same")];
         assert!(replace_proposals(&mut l, "t", &serde_json::json!({ "goal": "same" }), 3).is_empty());
-        assert_eq!(pending_ttl(PROPOSE_KIND), PROPOSE_PENDING_TTL_MS);
     }
 
     /// The trap (docs/hive-media.md §8): every Hive kind but the settings change used to be run
@@ -881,7 +966,6 @@ mod tests {
         for k in KINDS.iter().filter(|k| is_hive_kind(k)) {
             assert_ne!(hive_route(k), HiveRoute::Unknown, "{k}");
         }
-        assert_eq!(pending_ttl(crate::hive::tool_setup::KIND), HIVE_PENDING_TTL_MS);
     }
 
     #[test]

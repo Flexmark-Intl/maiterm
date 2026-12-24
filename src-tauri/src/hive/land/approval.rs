@@ -10,7 +10,7 @@
 //! While a card waits the land holds no lock and no temporary worktree (plan D4), and nothing is
 //! held from the worker (plan D5: the pinned shas protect the land). `tested` and `base_before`
 //! stay, so an approval with Base unmoved goes straight to step 2. On approval Rust carries the
-//! land on from the arguments stored with the request and settles it; a denial or a lapse puts
+//! land on from the arguments stored with the request and settles it; a denial puts
 //! the worker back in Reported, and the coordinator hears each as `⟦HIVE LAND⟧`. Requests live in
 //! memory, so `refile_pending` files every waiting land's card again at startup, under its id.
 //!
@@ -206,7 +206,7 @@ pub(crate) async fn await_human<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller
         Err(e) => return driver::fail(ctx, caller, w, land, format!("maiTerm couldn't put this land to the human: {e}")).await,
     };
     // The decisions so far hear where it went. Only a card the log shows approved was outlived by
-    // its config change; one denied or lapsed (its land held, then resumed) was just replaced.
+    // its config change; one denied (its land held, then resumed) was just replaced.
     // `approved_by` can't tell: it outlives a later card's denial.
     let before = LandState { card_decision: land.card_decision.take(), ..land.clone() };
     if let Some(old) = before.card_decision.clone() {
@@ -262,7 +262,7 @@ pub(crate) async fn await_human<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller
         "why": why,
         "result": format!("Worker {label}'s land {} waits for the human's approval: {what}. Nothing has landed.", land.id),
         "note": "The card is in their Decisions, in the worker's column and in maiLink; don't ask them yourself. The result arrives \
-                 as ⟦HIVE LAND⟧ once they answer. A denial, or no answer within 24 hours, puts the worker back in Reported.",
+                 as ⟦HIVE LAND⟧ once they answer. The card waits as long as they take. A denial puts the worker back in Reported.",
     }))
 }
 
@@ -397,7 +397,7 @@ pub(crate) async fn approved<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d
     out
 }
 
-/// A denial, or a card that lapsed: the land ends as a refusal (its worker back in Reported with
+/// A denial, or an approval that was never carried out: the land ends as a refusal (its worker back in Reported with
 /// its branch as it was), or holds what's left once something of it landed. None when the card
 /// is no longer the worker's land's (it was stopped, retired or reported again meanwhile).
 pub(crate) async fn closed<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d: &Decision, status: &str) -> Option<Outcome> {
@@ -416,7 +416,6 @@ pub(crate) async fn closed<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d: 
     let land = w.land.clone()?;
     let why = match status {
         "denied" => format!("The human denied it{}.", d.where_from()),
-        "expired" => "The human didn't answer its card within 24 hours, so it lapsed.".to_string(),
         other => format!("Its card ended without an approval ({other})."),
     };
     log::info!("hive {}: land {} of {} {status} by the human", caller.hive.id, land.id, worker_label(&w));
@@ -445,10 +444,10 @@ pub(crate) fn hold_if_partial(cur: &mut WorkerRecord, why: &str) {
     l.updated_at = crate::commands::workspace::iso_now();
 }
 
-/// The card's decision closed in the log (§7.6): `approved`, `denied`, or a lapse. Blocks briefly.
+/// The card's decision closed in the log (§7.6): `approved`, `denied`, or ended without either. Blocks briefly.
 async fn card_closed<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, w: &WorkerRecord, status: &str, why: &str) {
     let Some(land) = w.land.clone().filter(|l| l.card_decision.is_some()) else { return };
-    // A lapse answers nothing.
+    // Any other end answers nothing.
     let answered = matches!(status, "approved" | "denied");
     let (paths, hive_id, rec, status, why) = (caller.paths.clone(), caller.hive.id.clone(), w.clone(), status.to_string(), why.to_string());
     let _ = blocking(move || {
@@ -479,8 +478,8 @@ pub(crate) fn withdraw<W: HiveWindow>(window: &W, caller: &Caller, w: &WorkerRec
 }
 
 /// Every land waiting on the human filed again in its window, under its own id and filing time:
-/// requests live in memory, and a restart is no answer. One a restart outlasted lapses at the
-/// next read, which puts its worker back. Blocks on git.
+/// a restart is no answer, and the card is built again from the worker as it is now, so these are
+/// the Hive's own to bring back. Blocks on git.
 pub(crate) fn refile_in<W: HiveWindow>(window: &W, caller: &Caller) -> usize {
     let mut n = 0;
     for w in worker::list_workers(&caller.paths) {
@@ -550,7 +549,7 @@ pub fn on_approved(app: &tauri::AppHandle, r: &crate::agent_requests::AgentReque
     });
 }
 
-/// A Hive request denied or lapsed: its land ends, and the coordinator is told.
+/// A Hive request denied, or approved and never carried out: its land ends, and the coordinator is told.
 pub fn on_closed(app: &tauri::AppHandle, r: &crate::agent_requests::AgentRequest) {
     let (app, r) = (app.clone(), r.clone());
     tauri::async_runtime::spawn(async move {

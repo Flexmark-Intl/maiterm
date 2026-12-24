@@ -565,7 +565,7 @@ async fn heartbeat(State(s): State<ApiState>) -> Json<Value> {
 /// stopped answering the only question it exists to answer. That is not hypothetical: `windowLabel`,
 /// `rules` and `agentTabIds` were added under an unchanged "0.5" and a phone that assumed them
 /// present crashed its Overlord screen against a desktop that predated them.
-const PROTOCOL_VERSION: &str = "0.39";
+const PROTOCOL_VERSION: &str = "0.40";
 
 /// GET /mailink/v1/chats — the maiLink-native tabs as chats, with live agent state.
 async fn chats_list(
@@ -3107,10 +3107,10 @@ async fn request_decision(s: &ApiState, id: &str, approve: bool) -> Result<Json<
     // An excluded tab's request is never served, so the phone can't have its id; refuse it all
     // the same rather than lean on that.
     if crate::agent_requests::get(id).is_some_and(|r| !is_designated(&s.app, &r.tab_id)) {
-        return Ok(Json(json!({ "ok": false, "reason": "not_pending", "detail": "It was already answered, or it lapsed." })));
+        return Ok(Json(json!({ "ok": false, "reason": "not_pending", "detail": "It was already answered, or it no longer applies." })));
     }
     let Some(r) = crate::agent_requests::decide(app, id, approve, "phone") else {
-        return Ok(Json(json!({ "ok": false, "reason": "not_pending", "detail": "It was already answered, or it lapsed." })));
+        return Ok(Json(json!({ "ok": false, "reason": "not_pending", "detail": "It was already answered, or it no longer applies." })));
     };
     if !approve {
         return Ok(Json(json!({ "ok": true, "status": "denied", "detail": "Denied. The agent is told." })));

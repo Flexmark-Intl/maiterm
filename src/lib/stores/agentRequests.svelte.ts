@@ -523,10 +523,7 @@ async function reloadTab(a: { tabId?: string; tab_id?: string; reason?: string }
   const resumes = resumesOnReload(at.tab);
   if (own) {
     if (!resumes) return { error: 'Your tab has no auto-resume, so a reload would end your session for good. Turn it on with setAutoResume first.' };
-    // Requests are keyed by the asking tab's id, which a reload replaces: the outcome of one still
-    // open would reach no one, and getRequestStatus from the new id would not find it.
-    const open = (await commands.listAgentRequests().catch(() => [])).filter((r) => r.tab_id === target && (r.status === 'pending' || r.status === 'approved'));
-    if (open.length) return { error: `You have ${count(open.length, 'request')} waiting on the human (${open.map((r) => r.summary).join('; ')}). A reload gives your tab a new id, and you would not be told the outcome; reload once they are answered.` };
+    // Its requests still waiting follow it to the new id (Rust `agent_requests::remap_tab`).
     // A reload kills the box with the shell: never take a human's draft with it.
     const hasDraft = async () => (await commands.agentInputBox(target).catch(() => 'unknown')) === 'has_text';
     if (await hasDraft()) return { error: 'The human has a draft typed in your input box; a reload would lose it. Not reloaded.' };
@@ -965,9 +962,7 @@ async function onSettled(r: AgentRequest) {
         ? `[maiTerm] The human approved your request${by} — ${r.summary} — but it could not be done: ${r.outcome ?? 'unknown error'}.`
         : r.status === 'denied'
           ? `[maiTerm] The human denied your request${by}: ${r.summary}. Do not ask again unless they bring it up.`
-          : r.status === 'expired'
-            ? `[maiTerm] Your request lapsed after ${r.kind === PROPOSE_KIND ? 'a day' : '30 minutes'} without an answer from the human: ${r.summary}. Nothing was done.`
-            : null;
+          : null;
   if (text && !(await overlordStore.tellTab(r.tab_id, text, 'agent-request'))) {
     logInfo(`agentRequests: could not tell ${r.tab_id.slice(0, 8)} about ${r.id} (${r.status}); getRequestStatus has it`);
   }
@@ -978,9 +973,9 @@ async function onSettled(r: AgentRequest) {
 function createAgentRequestsStore() {
   let requests = $state<AgentRequest[]>([]);
   let unlisten: UnlistenFn[] = [];
-  /** Rust lapses a request only when the list is read. maiLink reads it every few seconds, but
-   *  maiLink is off by default, and then a lapsed card stayed up and its agent was never told
-   *  (review of 3973dc21). This read is the clock. */
+  /** Rust ends a request whose tab or window is gone, and fails an approval nobody reported back
+   *  on, only when the list is read, and maiLink (off by default) may not be reading it. This read
+   *  is the clock. */
   let sweepTimer: ReturnType<typeof setInterval> | undefined;
 
   /** Rust-filed (Hive) cards already announced in this window. */

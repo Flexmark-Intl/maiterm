@@ -67,7 +67,6 @@ const req = (over: Partial<AgentRequest>): AgentRequest => ({
   asker_title: 'coordinator',
   asker_workspace: 'Make it',
   requested_at: 1_000,
-  expires_at: 2_000,
   status: 'done',
   decided_at: 1_500,
   decided_by: 'phone',
@@ -201,7 +200,7 @@ describe('missedOpenings', () => {
     expect(missedOpenings([req({ window_label: 'other' })], 'main', ws, new Set(), now)).toEqual([]);
     expect(missedOpenings([req({ args: { ...req({}).args, workspace_id: 'elsewhere' } })], 'main', ws, new Set(), now)).toEqual([]);
     expect(missedOpenings([req({ kind: 'hive_settings' })], 'main', ws, new Set(), now)).toEqual([]);
-    for (const status of ['pending', 'approved', 'failed', 'denied', 'expired'] as const) {
+    for (const status of ['pending', 'approved', 'failed', 'denied'] as const) {
       expect(missedOpenings([req({ status })], 'main', ws, new Set(), now)).toEqual([]);
     }
     expect(missedOpenings([req({})], 'main', ws, new Set(['r_1']), now)).toEqual([]);

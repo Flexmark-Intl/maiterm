@@ -1600,7 +1600,7 @@ fn request_status(arguments: &Value) -> Value {
             "outcome": r.outcome,
         }),
         None => serde_json::json!({
-            "error": "No such request from this tab. Requests are kept 30 minutes while waiting and an hour after, and none survive a maiTerm restart.",
+            "error": "No such request from this tab. A request waits until the human answers it, and is kept an hour after.",
         }),
     }
 }
@@ -3011,7 +3011,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Remove every staged folder no open `comms_post` request points at: one denied, lapsed, lost
+/// Remove every staged folder no open `comms_post` request points at: one denied, ended, lost
 /// in a restart, or left by a filing that failed. Run on every filing and carry-out.
 fn sweep_outbound() {
     let Some(root) = outbound_root() else { return };

@@ -14,7 +14,6 @@ const req = (over: Partial<AgentRequest>): AgentRequest => ({
   asker_title: 'coordinator',
   asker_workspace: 'Ship',
   requested_at: 0,
-  expires_at: 1,
   status: 'pending',
   decided_at: null,
   decided_by: null,

@@ -170,7 +170,6 @@ impl Rig {
             asker_title: String::new(),
             asker_workspace: String::new(),
             requested_at: 0,
-            expires_at: 0,
             status: "approved".into(),
             decided_at: Some(0),
             decided_by: Some(decided_by.into()),

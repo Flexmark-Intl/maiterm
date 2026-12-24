@@ -4,6 +4,13 @@
 > maiTerm **desktop** side (this repo) and the **maiLink mobile app** (separate codebase,
 > built collaboratively with the maiLink agent). Date: 2026-06-30.
 >
+> **v0.40 changelog** (2026-12-24). Additive: **agent requests have no deadline** (§4.4). A request
+> waits until it is answered, or until the tab that asked is gone.
+> - **`AgentRequest.noDeadline: true`**: show no "Lapses in…" line, and never hide the request by
+>   the clock.
+> - **`expiresAt` is still served, as the year 2100**, because a phone before 0.40 drops a request
+>   without it and hides one past it. Such a phone shows a countdown of decades.
+>
 > **v0.39 changelog** (2026-12-20). **`/maiterm init` wake remedy retired**. Agents register
 > automatically via SessionStart / `x-maiterm-tab`, so the desktop no longer types `/maiterm init`
 > into running unregistered tabs.
@@ -1781,7 +1788,7 @@ Some agent actions happen only once the human approves them: turning a mesh on o
 or unlinking meshes, a move that changes a tab's mesh, opening a new agent tab, making or closing
 a 1:1 Agent Bridge, and restarting maiTerm (with or without installing an update). The agent's tool files a **request** and waits. The phone and the
 desktop's Loom card are the only ways to approve one. Requests live in memory: none survive a
-desktop restart. A pending request lapses 30 min after it was filed.
+desktop restart. A pending request has no deadline (v0.40).
 
 ```ts
 interface AgentRequest {
@@ -1806,14 +1813,15 @@ interface AgentRequest {
   onDeny: string;                 // what Deny does ("The agent is told you denied it.")
   status: 'pending';              // only pending ones are served
   requestedAt: number;            // ms, desktop clock
-  expiresAt: number;              // ms, desktop clock
+  noDeadline?: true;              // v0.40: always. It waits until answered: no countdown
+  expiresAt: number;              // the year 2100, only for a phone older than 0.40; ignore it
 }
 ```
 
 - **`GET /requests`** returns `{ requests: AgentRequest[] }`, pending only, oldest first. It is
   in memory and cheap, so re-read it on every inbox refresh.
 - **WS `requests`** carries the same body plus `type` and `ts`, as a full replace. It is sent on
-  connect and whenever the list moves (filed, answered or lapsed), always followed by
+  connect and whenever the list moves (filed, answered or ended), always followed by
   `chats_changed`.
 - **`Chat.requestsWaiting`** is the number of pending requests from that tab. Pin it in "Needs
   you" like `scriptsWaiting`.
@@ -1821,7 +1829,7 @@ interface AgentRequest {
 
   | Reply | When |
   |---|---|
-  | `{ ok:false, reason:"not_pending", detail }` | already answered, lapsed, or unknown |
+  | `{ ok:false, reason:"not_pending", detail }` | already answered, ended, or unknown |
   | `{ ok:true, status:"denied", detail }` | deny; the agent is told |
   | `{ ok:true, status:"done" \| "failed", detail }` | approve, once the desktop finishes. The reply waits up to 15 s; show `detail` verbatim |
   | `{ ok:true, status:"approved", detail }` | approve, still running after 15 s |
@@ -2850,6 +2858,7 @@ layer leaves no way back, so "the Overlord button does nothing and now its neigh
 | `0.37` | adds `asset` (a `FileAsset` with `decision: true`) and `startAt` on `MaitermTask.blocker.options[]` / `picks[]`: compare and pick files on a decision card |
 | `0.38` | adds `device_model` and `os_version` on `POST /pair`, and `device_name`/`device_model`/`os_version` on `POST /push-register` (a name the human set on the desktop is kept, §6.3) |
 | `0.39` | retires `woke:"init"` on `POST /chats/{tabId}/wake` and `POST /chats/{tabId}/message`; an unregistered tab whose agent process is already up returns `reason:"already-running"` immediately on `/wake` (and delivers immediately on `/message`) instead of typing `/maiterm init` |
+| `0.40` | adds `noDeadline` on `AgentRequest` (§4.4): requests no longer lapse; `expiresAt` stays as a far-future number for older phones |
 
 **0.9 is the one lane addition a client cannot treat as optional.** `dropped` is retracted work —
 filed by mistake, superseded, decided against — and it arrives on rows the phone already renders,

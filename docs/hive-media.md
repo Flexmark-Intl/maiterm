@@ -553,7 +553,7 @@ are the window's, on this contract.
   Phone-startable is `install::phone_startable`: `plan_for` succeeds without Homebrew's installer.
   Those start through `install::start`, the same path as `hive_media_install`, in the Hive's
   window. Rust never adds an MCP server here: a remote MCP is added by the sheet, through the
-  human's add path and `mcp_add`'s checks. A denial or a lapse tells the coordinator.
+  human's add path and `mcp_add`'s checks. A denial tells the coordinator.
 - **When Ready.** An approved ask is watched in memory until its capability has a `ready` cover
   for the Hive (a day at most, after which it may be asked again). There is no polling. These
   re-check it (`tool_setup::recheck_soon`):

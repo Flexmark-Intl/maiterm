@@ -626,8 +626,8 @@ pub(crate) fn land_card_asked(paths: &HivePaths, hive_id: &str, w: &WorkerRecord
     record(paths, &l);
 }
 
-/// A land card's end: the human's approval or denial, or a lapse (`expired`, or withdrawn with
-/// `why`).
+/// A land card's end: the human's approval or denial, or an end with neither (withdrawn, or
+/// approved and never carried out, with `why`), logged as lapsed.
 pub(crate) fn land_card_closed(paths: &HivePaths, hive_id: &str, w: &WorkerRecord, land: &LandState, status: &str, why: &str) {
     let Some(id) = land.card_decision.as_deref() else { return };
     let category = card_category(land.approval.as_deref().unwrap_or_default());

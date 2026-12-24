@@ -673,10 +673,10 @@ pub(crate) async fn approved_in<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller
     Approved { ok: true, outcome, payload: Some(payload) }
 }
 
-/// Denied or lapsed: the coordinator is told.
+/// Denied, or approved and never carried out: the coordinator is told.
 pub(crate) async fn closed_in<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, r: &crate::agent_requests::AgentRequest) {
     let cap = arg(&r.args, "capability");
-    let how = if r.status == "denied" { "denied" } else { "didn\u{2019}t answer in time; it lapsed" };
+    let how = if r.status == "denied" { "denied" } else { "approved, but maiTerm never got to," };
     tell_coordinator(ctx, caller, format!("{}Your human {how} your ask for {cap}: nothing was set up. Plan without it, or ask again if the work can\u{2019}t do without it.", frame(cap))).await;
 }
 
@@ -710,7 +710,7 @@ pub fn on_approved(app: &tauri::AppHandle, r: &crate::agent_requests::AgentReque
     });
 }
 
-/// A `tool_setup` card denied or lapsed.
+/// A `tool_setup` card denied, or approved and never carried out.
 pub fn on_closed(app: &tauri::AppHandle, r: &crate::agent_requests::AgentRequest) {
     let (app, r) = (app.clone(), r.clone());
     tauri::async_runtime::spawn(async move {

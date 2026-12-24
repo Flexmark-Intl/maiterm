@@ -360,7 +360,7 @@ pub(crate) async fn approved<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d
     tell(ctx, caller, format!("\u{27e6}HIVE LAND\u{27e7} Your human approved landing {} into Base{}. {outcome}.", caller.hive.integration_branch(), d.where_from())).await;
 }
 
-/// Denied, or lapsed: the queen is told; nothing moved.
+/// Denied, or approved and never carried out: the queen is told.
 pub(crate) async fn closed<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d: &Decision, status: &str) {
     let (paths, request) = (caller.paths.clone(), d.id.clone());
     let _ = blocking(move || {
@@ -368,8 +368,13 @@ pub(crate) async fn closed<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d: 
         Ok(())
     })
     .await;
-    let what = if status == "denied" { "denied" } else { "didn't answer (the card lapsed)" };
-    tell(ctx, caller, format!("\u{27e6}HIVE LAND\u{27e7} Your human {what} landing {} into Base. Nothing moved.", caller.hive.integration_branch())).await;
+    let branch = caller.hive.integration_branch();
+    let text = if status == "denied" {
+        format!("Your human denied landing {branch} into Base. Nothing moved.")
+    } else {
+        format!("Your human approved landing {branch} into Base, but maiTerm never heard that it finished. Look at Base before you ask again.")
+    };
+    tell(ctx, caller, format!("\u{27e6}HIVE LAND\u{27e7} {text}")).await;
 }
 
 async fn tell<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, text: String) {

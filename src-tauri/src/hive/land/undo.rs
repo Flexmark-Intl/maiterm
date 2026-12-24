@@ -844,7 +844,7 @@ async fn await_human<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, mut u: Un
             driver::files_line(&u.config_hits)
         ),
         "note": "The card is in their Decisions and in maiLink; don't ask them yourself. The result arrives as ⟦HIVE UNDO⟧ once \
-                 they answer; a denial, or no answer within 24 hours, leaves the land as it is.",
+                 they answer, however long that takes; a denial leaves the land as it is.",
     }))
 }
 
@@ -898,7 +898,7 @@ pub(crate) async fn approved<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d
     out
 }
 
-/// A denial or a lapse: nothing is written, and the coordinator is told.
+/// A denial, or an approval never carried out: nothing is written, and the coordinator is told.
 pub(crate) async fn closed<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d: &super::approval::Decision, status: &str) -> Option<Outcome> {
     let id = d.args.get("undo_id").and_then(Value::as_str).unwrap_or_default().to_string();
     let (paths, i) = (caller.paths.clone(), id.clone());
@@ -908,7 +908,6 @@ pub(crate) async fn closed<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d: 
     }
     let why = match status {
         "denied" => format!("the human denied it{}", if d.by == "phone" { " from maiLink" } else { "" }),
-        "expired" => "the human didn't answer its card within 24 hours, so it lapsed".to_string(),
         other => format!("its card ended without an approval ({other})"),
     };
     let out = refuse(ctx, caller, u.clone(), why).await;

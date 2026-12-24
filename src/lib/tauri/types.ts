@@ -2180,8 +2180,7 @@ export interface AgentRequest {
   asker_title: string;
   asker_workspace: string;
   requested_at: number;
-  expires_at: number;
-  status: 'pending' | 'approved' | 'done' | 'failed' | 'denied' | 'expired';
+  status: 'pending' | 'approved' | 'done' | 'failed' | 'denied';
   decided_at: number | null;
   decided_by: 'desktop' | 'phone' | null;
   outcome: string | null;

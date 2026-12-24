@@ -881,10 +881,14 @@ pub(crate) async fn approved_in<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller
     }
 }
 
-/// Denied or lapsed: the coordinator is told.
+/// Denied, or approved and never carried out: the coordinator is told.
 pub(crate) async fn closed_in<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, status: &str) {
-    let how = if status == "denied" { "denied" } else { "didn\u{2019}t answer in time; it lapsed" };
-    tell_coordinator(ctx, caller, format!("[maiTerm] Your human {how} your settings change: nothing changed.")).await;
+    let text = if status == "denied" {
+        "[maiTerm] Your human denied your settings change: nothing changed."
+    } else {
+        "[maiTerm] Your human approved your settings change, but maiTerm never heard that it finished. Look at the settings before you ask again."
+    };
+    tell_coordinator(ctx, caller, text.to_string()).await;
 }
 
 fn app_and_caller(app: &tauri::AppHandle, r: &crate::agent_requests::AgentRequest) -> Option<(std::sync::Arc<crate::state::AppState>, Caller)> {
@@ -912,7 +916,7 @@ pub fn on_approved(app: &tauri::AppHandle, r: &crate::agent_requests::AgentReque
     });
 }
 
-/// A `hive_settings` card denied or lapsed.
+/// A `hive_settings` card denied, or approved and never carried out.
 pub fn on_closed(app: &tauri::AppHandle, r: &crate::agent_requests::AgentRequest) {
     let (app, r) = (app.clone(), r.clone());
     tauri::async_runtime::spawn(async move {

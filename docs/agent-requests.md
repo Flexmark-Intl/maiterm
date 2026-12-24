@@ -115,9 +115,7 @@ human sees agents being started. How it works:
 - **An agent reloads its own tab at once.** It is the one interrupted, so nobody else's work is at
   stake. The reload runs 1.5 s after the tool answers (it kills the shell the call came from), and
   is refused when the tab has no auto-resume: the replacement would come up at a shell prompt and
-  the agent's session would end for good. Also refused while the tab has a request still open
-  (requests are keyed by the asking tab's id, which the reload replaces, so the outcome would
-  reach no one) and while the human has a draft in its input box (read again when it fires).
+  the agent's session would end for good. Also refused while the human has a draft in its input box (read again when it fires).
 - **The replacement of a live tab is mounted** (`activate-tab`, without focus), in a workspace
   nobody is looking at too: otherwise its shell and auto-resume waited until someone viewed it.
 - **Approved requests run one at a time** in a window (`onApproved` chains them). A tab reload and
@@ -150,7 +148,7 @@ how people summon a tab with @bot. What an agent may post is decided per thread:
   `<app data>/comms-out/` (0700: never a shared temp dir, where another Linux user could swap a
   copy), so a file the agent changes afterwards is not what is posted, and a copy that no longer
   matches its hash posts nothing. A copy is removed once its request is carried out, and any
-  copy no open request points at (denied, lapsed, lost in a restart) on the next filing or
+  copy no open request points at (denied, ended, lost in a restart) on the next filing or
   carry-out.
   The card names the channel and the thread's permalink, the bot it posts as, each file and its
   size, and whether the tab is linked afterwards. It reaches the phone like any card, so whatever
@@ -173,7 +171,18 @@ restart. A request moves through these states:
 | `approved` | the human approves |
 | `done` / `failed` | the window carrying it out reports back |
 | `denied` | the human denies |
-| `expired` | 30 min with no answer |
+
+**A pending request has no deadline** (2026-12-24, Darryl: the 30-minute limit, a day for Hive
+cards, only lost track of work). It ends unanswered, as `failed` with the reason, in three cases:
+- the asking tab is gone (closed, or deleted from the archive; an archived tab still counts);
+- the window that filed it was closed, since only that window draws and carries out its card;
+- something replaced it (a newer proposal, a newer land of the same work, a reload already done).
+
+`end_orphaned` finds the first two on the windows' own reads of the list, never when the state file
+failed to load. Moving a tab or workspace to another window doesn't move a card.
+
+**A reload's new tab id is carried into its requests** (`remap_tab`): the asker, and every mention
+of that tab in the stored arguments. So an agent may reload its own tab with a request waiting.
 
 An approval nobody reports back on within 5 min (30 min for a restart, which may install an update first — `RESTART_APPROVED_TTL_MS`) becomes `failed`.
 
@@ -252,9 +261,9 @@ setup sheet, and settles at once with what happens next. `decide` routes each Hi
 **A Hive's land** (`hive_land`; `hive_undo` reserved) takes a different path (docs/hive.md §8.1,
 §8.3, `hive/land/approval.rs`). Rust files it itself (`file_hive`) from the coordinator's tab, and
 `file_agent_request` refuses both kinds, so no window or agent tool files one. One card per land,
-exempt from the five-per-tab limit, 24 h to answer, filed again at startup under its own id.
+exempt from the five-per-tab limit, filed again at startup under its own id.
 `decide` hands an approval to Rust, not to a window; Rust settles it and tells the coordinator as
-`⟦HIVE LAND⟧`, so the windows skip Hive kinds in steps 4 and 5. A denial or a lapse puts the land's
+`⟦HIVE LAND⟧`, so the windows skip Hive kinds in steps 4 and 5. A denial puts the land's
 worker back in Reported.
 
 ## 4. The phone

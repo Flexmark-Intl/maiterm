@@ -78,7 +78,7 @@
       const done = await agentRequestsStore.decide(r.id, approve);
       onnote?.(
         !done
-          ? 'It was already answered, or it lapsed.'
+          ? 'It was already answered, or it no longer applies.'
           : approve
             ? r.kind === 'restart' ? 'Approved. maiTerm is restarting.'
               : r.kind === 'hive_land' ? 'Approved. maiTerm lands it now, and the queen will be told.'
