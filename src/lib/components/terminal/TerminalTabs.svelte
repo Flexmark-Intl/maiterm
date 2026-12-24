@@ -35,6 +35,7 @@
   import { stageRemoteFileTemp } from '$lib/tauri/commands';
   import { error as logError } from '@tauri-apps/plugin-log';
   import { fileTreeStore } from '$lib/stores/fileTree.svelte';
+  import { stripScrollDelta } from '$lib/utils/horizontalWheel';
   import { observeResizeNextFrame } from '$lib/utils/frameResize';
   import { collectTabsToPromote, type PromotionState } from '$lib/utils/tabPromotion';
   import { isServiceTab, isStripHidden } from '$lib/workspace/hiddenTabs';
@@ -485,6 +486,15 @@
     if (next.size !== overflowTabIds.size || [...next].some(id => !overflowTabIds.has(id))) {
       overflowTabIds = next;
     }
+  }
+
+  // A mouse wheel scrolls the bar sideways; a sideways swipe is left to the browser.
+  function handleBarWheel(e: WheelEvent) {
+    if (!tabsBarEl) return;
+    const delta = stripScrollDelta(e, tabsBarEl.clientWidth);
+    if (delta === null) return;
+    e.preventDefault();
+    tabsBarEl.scrollLeft += delta;
   }
 
   async function handleOverflowActivate(tabId: string) {
@@ -1298,7 +1308,7 @@
     </div>
 
   <div class="tabs-scroll" bind:this={tabsBarEl}
-    onwheel={(e) => { if (tabsBarEl) { e.preventDefault(); tabsBarEl.scrollLeft += e.deltaY || e.deltaX; } }}
+    onwheel={handleBarWheel}
     onscroll={computeOverflow}
   >
   {#each displayTabs as tab, index (tab.id)}
