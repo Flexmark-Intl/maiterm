@@ -3,8 +3,8 @@
  *
  * Three jobs, all in the window that owns the thing an agent wants changed:
  * - the TOOL handlers (moveTab, moveWorkspace, setMesh, linkMeshes, unlinkMesh, createTab,
- *   bridgeWith, disconnectBridge, restartMaiterm): organisation happens at once; anything that changes which agents can message
- *   each other, starting a new agent, and any restart, is filed as a request instead, with the
+ *   bridgeWith, disconnectBridge, restartMaiterm): organisation, and closing the caller's own
+ *   bridge, happen at once; anything else that changes which agents can message each other, starting a new agent, and any restart, is filed as a request instead, with the
  *   card's wording built HERE from maiTerm's own state — the agent contributes only its `reason`,
  *   shown as its words;
  * - the EXECUTOR: Rust hands an approved request to the window that filed it, which re-checks
@@ -405,8 +405,8 @@ const TOLD = (name: string) => `“${name}” is told, unless it is in the middl
 const BRIDGE_CHANGED = 'the bridges changed after it was asked (one of the tabs was bridged or disconnected meanwhile); nothing was done, ask again';
 
 /** Bridge the CALLER with another tab in this window — the picker's two modes, under its rules:
- *  a tab live-bridged with a third agent is neither connected to nor forked, and only a runtime
- *  that can fork is forked. A bridge the caller already has is closed, and the card says so. */
+ *  a tab in a live bridge isn't forked, and only a runtime that can fork is. A bridge either side
+ *  already has is closed, and the card says so. Its own partner again is a repair, done at once. */
 async function bridgeWith(a: { tabId?: string; with_tab_id?: string; fork?: boolean; reason?: string }): Promise<ToolResult> {
   if (!a.tabId) return { error: 'No tab identity: run /maiterm init.' };
   if (!a.with_tab_id) return { error: 'with_tab_id is required (listWorkspaces gives tab ids).' };
@@ -428,16 +428,24 @@ async function bridgeWith(a: { tabId?: string; with_tab_id?: string; fork?: bool
   const fork = a.fork === true;
   const mine = livePartner(me.tab.id);
   const theirs = livePartner(them.tab.id);
-  if (!fork && mine === them.tab.id) return { unchanged: true, note: `You are already bridged with “${them.tab.name}”.` };
+  if (!fork && mine === them.tab.id) {
+    if (agentBridgeStore.isHandshaking(me.tab.id) || agentBridgeStore.isHandshaking(them.tab.id)) {
+      return { unchanged: true, note: `You are already bridged with “${them.tab.name}”; its agent is still starting.` };
+    }
+    const res = await agentBridgeStore.bridgeExistingTab(me.tab.id, them.tab.id);
+    if (!res.ok) return { error: res.error };
+    return { rebridged: true, note: `You were already bridged with “${them.tab.name}”; the bridge was reconnected. Use sendToBridgedAgent.` };
+  }
   if (fork && theirs) return { error: `“${them.tab.name}” is in a bridge already, so it is not forked (the human's picker has the same rule).` };
-  if (!fork && theirs) return { error: `“${them.tab.name}” is bridged with “${tabName(theirs)}”; it would have to disconnect first.` };
   if (fork && !getAdapter(workspacesStore.getTabRuntime(them.tab.id)).supportsFork) return { error: `“${them.tab.name}” runs an agent that cannot be forked; bridge with it without fork.` };
-  const closes = mine ? [`“${me.tab.name}”’s bridge with “${tabName(mine)}” is closed; ${TOLD(tabName(mine))}`] : [];
+  const closing = (side: string, partner: string | null) =>
+    partner ? [`“${side}”’s bridge with “${tabName(partner)}” is closed; ${TOLD(tabName(partner))}`] : [];
+  const closes = [...closing(me.tab.name, mine), ...closing(them.tab.name, theirs)];
   const where = them.ws.id === me.ws.id ? '' : ` (in “${them.ws.name}”)`;
   const agent = getDescriptor(workspacesStore.getTabRuntime(them.tab.id)).displayName;
   // No agent-written `purpose`: the bridge's opener presents it as the human operator's words,
   // and the card would not show it (review of c9d2419c). The agent's `reason` is on the card.
-  const args = { caller_tab_id: me.tab.id, target_tab_id: them.tab.id, caller_partner: mine };
+  const args = { caller_tab_id: me.tab.id, target_tab_id: them.tab.id, caller_partner: mine, target_partner: theirs };
   if (fork) {
     // Where the copy RUNS is the card's to say: forking an agent that is over ssh starts the copy
     // on that host (review of c9d2419c). Read now, compared again on approval.
@@ -468,21 +476,14 @@ async function bridgeWith(a: { tabId?: string; with_tab_id?: string; fork?: bool
   ], a.reason);
 }
 
-/** Close the CALLER's bridge. A bridge to a closed tab carries no messages, so it goes at once. */
-async function disconnectBridge(a: { tabId?: string; reason?: string }): Promise<ToolResult> {
+/** Close the CALLER's bridge, at once: it only takes away who can message whom. */
+async function disconnectBridge(a: { tabId?: string }): Promise<ToolResult> {
   if (!a.tabId) return { error: 'No tab identity: run /maiterm init.' };
   if (!locateTab(a.tabId)) return { error: 'Your tab is not in this window.' };
   if (!agentBridgeStore.isBridged(a.tabId)) return { unchanged: true, note: 'You are not bridged with any agent.' };
   const partner = livePartner(a.tabId);
-  if (!partner) {
-    agentBridgeStore.disconnect(a.tabId);
-    return { disconnected: true, note: 'Your bridge was to a tab that is gone; it is closed.' };
-  }
-  const me = tabName(a.tabId);
-  const them = tabName(partner);
-  return file(a.tabId, 'bridge_disconnect', { caller_tab_id: a.tabId, partner_tab_id: partner }, `Close the bridge between “${me}” and “${them}”`, [
-    `They can no longer message each other directly; ${TOLD(them)} A mesh they share is not affected.`,
-  ], a.reason);
+  agentBridgeStore.disconnect(a.tabId);
+  return { disconnected: true, note: partner ? `Your bridge with “${tabName(partner)}” is closed.` : 'Your bridge was to a tab that is gone; it is closed.' };
 }
 
 async function restartMaiterm(a: { tabId?: string; update?: boolean; reason?: string }): Promise<ToolResult> {
@@ -796,16 +797,14 @@ async function execute(r: AgentRequest): Promise<string> {
       if (!locateTab(me)) throw new Error('your tab is gone');
       const target = locateTab(them);
       if (!target) throw new Error('the other tab is gone');
-      // The card said which bridge of the caller's closes, and that the other side was free.
+      // The card named each side's bridge that closes, or said none does.
       if (livePartner(me) !== ((r.args.caller_partner as string | null) ?? null)) throw new Error(BRIDGE_CHANGED);
-      const theirs = livePartner(them);
-      if (theirs && theirs !== me) throw new Error(BRIDGE_CHANGED);
+      if (livePartner(them) !== ((r.args.target_partner as string | null) ?? null)) throw new Error(BRIDGE_CHANGED);
       if (r.kind === 'bridge_connect') {
-        const res = await agentBridgeStore.bridgeExistingTab(me, them);
+        const res = await agentBridgeStore.bridgeExistingTab(me, them, undefined, true);
         if (!res.ok) throw new Error(res.error);
         return `bridged with “${target.tab.name}”`;
       }
-      if (theirs) throw new Error(BRIDGE_CHANGED);
       if (!terminalsStore.get(them)) throw new Error(`“${target.tab.name}” is no longer loaded in this window; nothing was done, ask again`);
       const ft = await agentBridgeStore.forkTarget(them);
       if ('error' in ft) throw new Error(ft.error);
@@ -822,13 +821,6 @@ async function execute(r: AgentRequest): Promise<string> {
         throw new Error(old ? `your bridge with “${tabName(old)}” was closed, but the fork failed: ${res.error}` : res.error);
       }
       return `forked “${target.tab.name}” into tab ${res.partnerTabId} and bridged it with you; the copy is starting`;
-    }
-    case 'bridge_disconnect': {
-      const me = s('caller_tab_id');
-      if (!locateTab(me)) throw new Error('your tab is gone');
-      if (livePartner(me) !== s('partner_tab_id')) throw new Error(BRIDGE_CHANGED);
-      agentBridgeStore.disconnect(me);
-      return 'the bridge is closed';
     }
     case 'mcp_add': {
       const auth = s('auth');

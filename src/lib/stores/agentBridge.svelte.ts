@@ -378,6 +378,11 @@ function createAgentBridgeStore() {
       return bridges.has(tabId);
     },
 
+    /** A fork still starting: its bridge exists, but its agent hasn't been introduced yet. */
+    isHandshaking(tabId: string): boolean {
+      return pendingOpeners.has(tabId);
+    },
+
     getPartnerTabId(tabId: string): string | null {
       return bridges.get(tabId)?.partnerTabId ?? null;
     },
@@ -620,11 +625,14 @@ function createAgentBridgeStore() {
      * Bridge `callerTabId` to an ALREADY-RUNNING Claude tab — no fork, no new pane.
      * For when the split is already set up (e.g. auto-reconnect failed but both agents
      * are still live) and the human just wants to re-establish the bridge.
+     * `replace` closes a live bridge the target has with a third agent; pass it only where the
+     * human was shown that bridge (the picker's row, the request card).
      */
     async bridgeExistingTab(
       callerTabId: string,
       targetTabId: string,
       purpose?: string,
+      replace = false,
     ): Promise<{ ok: true; partnerTabId: string; partnerLabel: string } | { ok: false; error: string }> {
       if (callerTabId === targetTabId) return { ok: false, error: 'Cannot bridge a tab to itself.' };
       const callerLoc = resolveTab(callerTabId);
@@ -642,8 +650,11 @@ function createAgentBridgeStore() {
       // Don't hijack a bridge the target already has with a DIFFERENT, still-live agent.
       // A bridge to a closed tab (ghost) doesn't count — it gets overwritten below.
       const targetPartner = bridges.get(targetTabId)?.partnerTabId;
+      let replaced = '';
       if (targetPartner && targetPartner !== callerTabId && tabExists(targetPartner)) {
-        return { ok: false, error: `"${targetLabel}" is already bridged to another agent. Disconnect it there first.` };
+        if (!replace) return { ok: false, error: `"${targetLabel}" is already bridged to another agent. Disconnect it there first.` };
+        replaced = ` This replaces your bridge with "${oneLine(label(targetPartner), 120)}", which is closed: a message you send over the bridge now reaches the new agent.`;
+        this.disconnect(targetTabId);
       }
       // Abandon any stale bridge the caller has with a DIFFERENT agent (notify it).
       const callerPartner = bridges.get(callerTabId)?.partnerTabId;
@@ -675,7 +686,7 @@ function createAgentBridgeStore() {
         logInfo(`agentBridge: repaired existing bridge ${callerTabId.slice(0, 8)} ⇄ ${targetTabId.slice(0, 8)}`);
       } else {
         // Prime the target (it didn't initiate) and have the caller introduce itself.
-        void deliveryCtl.deliver(targetTabId, buildExistingBridgeNotice(callerTabId, targetTabId, callerLabel));
+        void deliveryCtl.deliver(targetTabId, buildExistingBridgeNotice(callerTabId, targetTabId, callerLabel) + replaced);
         void deliveryCtl.deliver(callerTabId, buildOpener(callerTabId, targetTabId, false));
         logInfo(`agentBridge: bridged existing ${callerTabId.slice(0, 8)} ⇄ ${targetTabId.slice(0, 8)} (no fork)`);
       }

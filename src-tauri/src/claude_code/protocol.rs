@@ -1292,7 +1292,7 @@ pub fn tool_list_response(gates: ToolGates) -> Value {
         },
         {
             "name": "bridgeWith",
-            "description": format!("Bridge yourself 1:1 with another agent's tab in this window, so the two of you can message each other directly with sendToBridgedAgent (the same bridge the human makes with the Agent Bridge picker). By default it connects you to that agent as it is. With `fork: true` it instead copies that agent's conversation into a new tab beside you and bridges you with the copy, leaving the original untouched (Claude and Codex only). A tab already bridged with a third agent cannot be connected to or forked; if you are bridged with someone else, that bridge is closed. Use the tab id from listWorkspaces.{AWAITS}"),
+            "description": format!("Bridge yourself 1:1 with another agent's tab in this window, so the two of you can message each other directly with sendToBridgedAgent (the same bridge the human makes with the Agent Bridge picker). By default it connects you to that agent as it is. With `fork: true` it instead copies that agent's conversation into a new tab beside you and bridges you with the copy, leaving the original untouched (Claude and Codex only). A bridge you or that agent already has is closed when the human approves (the card says so), so nobody has to disconnect first; an agent in a bridge cannot be forked. Naming the agent you are already bridged with reconnects that bridge at once, with no approval. Use the tab id from listWorkspaces.{AWAITS}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1306,14 +1306,13 @@ pub fn tool_list_response(gates: ToolGates) -> Value {
         },
         {
             "name": "disconnectBridge",
-            "description": format!("Close your 1:1 Agent Bridge; the agent you were bridged with is told, unless it is mid-turn at that moment. A mesh you share is not affected.{AWAITS}"),
+            "description": "Close your own 1:1 Agent Bridge, at once and without approval; the agent you were bridged with is told, unless it is mid-turn at that moment. A mesh you share is not affected. Not needed before bridgeWith, which replaces a bridge.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "tabId": { "type": "string", "description": "Your own tab (auto-injected)" },
-                    "reason": { "type": "string", "description": "One line: why, shown to the human" }
+                    "tabId": { "type": "string", "description": "Your own tab (auto-injected)" }
                 },
-                "required": ["reason"]
+                "required": []
             }
         },
         {
@@ -1380,7 +1379,7 @@ pub fn tool_list_response(gates: ToolGates) -> Value {
         },
         {
             "name": "getRequestStatus",
-            "description": "What became of a request you filed (setMesh, linkMeshes, unlinkMesh, createTab, bridgeWith, disconnectBridge, restartMaiterm, reloadTab, reloadWindow, addMcpServer, browserUpload, browserRequestTabs, browserCloseTabs, or a moveTab/moveWorkspace that needed approval): pending, approved (being carried out), done, failed, denied or expired, with the outcome.",
+            "description": "What became of a request you filed (setMesh, linkMeshes, unlinkMesh, createTab, bridgeWith, restartMaiterm, reloadTab, reloadWindow, addMcpServer, browserUpload, browserRequestTabs, browserCloseTabs, or a moveTab/moveWorkspace that needed approval): pending, approved (being carried out), done, failed, denied or expired, with the outcome.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

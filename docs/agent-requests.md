@@ -15,8 +15,8 @@ and "for organization and read operations it doesn't require the prompt".
 | `linkMeshes` | never: a request |
 | `unlinkMesh` | never: a request |
 | `createTab` (a new agent tab in a workspace, in a local folder or over ssh on a host) | never: a request |
-| `bridgeWith` (a 1:1 Agent Bridge with another tab in the caller's window; `fork: true` bridges with a copy of its conversation in a new tab) | never: a request |
-| `disconnectBridge` | never: a request, unless the partner's tab is gone (then at once) |
+| `bridgeWith` (a 1:1 Agent Bridge with another tab in the caller's window; `fork: true` bridges with a copy of its conversation in a new tab) | never: a request, except naming its current partner, which reconnects that bridge at once |
+| `disconnectBridge` | yes: the caller's own bridge only |
 | `restartMaiterm` (`update: true` installs the update first) | never: a request |
 | `reloadTab` (a terminal tab restarted as Cmd+Shift+R does, under a new tab id) | the caller's OWN tab at once (refused without auto-resume); another tab never: a request |
 | `reloadWindow` (a window's webview reloaded, as Reload Current Window does) | never: a request |
@@ -44,7 +44,7 @@ messages for the same reason). Any move that changes a tab's mesh is a mesh chan
   this window (which the move breaks) or matching saved `mesh_links` in the target window (which
   the move would rejoin).
 
-**A 1:1 Agent Bridge is asked like a mesh change** (`bridgeWith` / `disconnectBridge`, added
+**A 1:1 Agent Bridge is asked like a mesh change** (`bridgeWith`, added
 2026-10-12 on Darryl's ask). A bridge is the other way two agents come to message each other, and
 maiLink has no bridge picker: on the phone the human tells an agent to bridge itself and approves
 the card. The rules:
@@ -53,10 +53,11 @@ the card. The rules:
 - **One window.** The bridge store resolves tabs in its own window, so the other tab must be in
   the caller's; the tool says so rather than filing a card that cannot be carried out.
 - **The picker's rules, enforced when filed.** The other tab needs a running agent session. A tab
-  live-bridged with a third agent is neither connected to nor forked. Only a runtime that can
+  in a live bridge is not forked. Only a runtime that can
   fork (`supportsFork`: Claude, Codex) is forked.
-- **The card names what closes.** A bridge the caller already has is closed by the new one, and
-  the card says so — and that the other agent is told unless it is mid-turn, which is all the
+- **The card names what closes.** A bridge either side already has is closed by the new one, and
+  the card says so for each (2026-12-23, Darryl: a tab bridged elsewhere used to be refused, and
+  had to disconnect first; the picker offers such a tab too, its row saying what closes) — and that the other agent is told unless it is mid-turn, which is all the
   bridge's disconnect does. A fork is "a new agent" too, so its card asks *Allow this new agent
   and bridge?* and says WHERE the copy runs: forking an agent that is over ssh starts the copy on
   that host, so the card names the ssh command, and approval refuses if the target has since
@@ -71,11 +72,13 @@ the card. The rules:
   and never on the card, so the tools take none. The agent's `reason` is on the card, quoted.
 - **A fork that fails after closing the caller's old bridge says so**, rather than "nothing was
   done".
-- **Re-checked when carried out.** The caller's live partner must still be the one the card named
-  (or none), and the other tab must still be free; otherwise "the bridges changed… ask again".
+- **Re-checked when carried out.** Each side's live partner must still be the one the card named
+  (or none); otherwise "the bridges changed… ask again".
   A fork reads its target (`agentBridgeStore.forkTarget`, the picker's reading, ssh command and
   remote folder included) at that moment.
-- **A bridge to a closed tab carries no messages**, so `disconnectBridge` closes one at once.
+- **An agent closes its own bridge at once** (`disconnectBridge`, 2026-12-23, Darryl): it only takes
+  away who can message whom, and opening one again is asked.
+- **Naming the current partner reconnects the bridge at once**: it lets nobody message anybody new.
 
 Verified on dev 2026-10-12 over the real MCP path (an HTTP client sending the tab's
 `x-maiterm-tab`): connect, disconnect and fork each filed, drew the right card, and on approval

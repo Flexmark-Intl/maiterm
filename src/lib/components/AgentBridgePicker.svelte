@@ -30,6 +30,8 @@
     lastActivity: number;
     /** Runtime brand for the candidate row (e.g. 'Claude Code' | 'Codex'). */
     runtimeLabel: string;
+    /** The third agent it is bridged with; connecting closes that bridge. */
+    bridgedWith: string | null;
   }
 
   let selectedIndex = $state(0);
@@ -45,8 +47,7 @@
   // knows what the peer is for (instead of blindly firing questions).
   let purpose = $state('');
 
-  // Enumerate every terminal tab that has a live agent session, except the
-  // caller itself and any tab already in a bridge.
+  // Enumerate every terminal tab that has a live agent session, except the caller itself.
   const candidates = $derived.by((): Candidate[] => {
     void agentBridgeStore.version; // re-evaluate when bridges change
     const out: Candidate[] = [];
@@ -66,12 +67,12 @@
           // bridge — partner tab was closed — is effectively unbridged, so don't hide
           // the survivor (this is what previously made a tab invisible to the picker
           // after its old partner's tab was closed).
+          let bridgedWith: string | null = null;
           if (agentBridgeStore.isBridgedToLivePartner(tab.id)) {
-            // Fork mode: never fork a tab already in a live bridge. Existing mode: allow
-            // re-selecting the caller's OWN partner (to repair a failed reconnect), but
-            // not a tab live-bridged to a third agent.
+            // Fork mode: never fork a tab already in a live bridge. Existing mode: the caller's
+            // OWN partner is a repair, and a third agent's bridge is closed, which the row says.
             if (mode === 'fork') continue;
-            if (agentBridgeStore.getPartnerTabId(tab.id) !== callerTabId) continue;
+            if (agentBridgeStore.getPartnerTabId(tab.id) !== callerTabId) bridgedWith = agentBridgeStore.getPartnerLabel(tab.id);
           }
           const cs = claudeStateStore.getState(tab.id);
           if (!cs) continue;
@@ -93,6 +94,7 @@
             state: cs.state,
             lastActivity: cs.updatedAt,
             runtimeLabel: getDescriptor(runtime).displayName,
+            bridgedWith,
           });
         }
       }
@@ -157,7 +159,7 @@
     try {
       // Connect directly to the existing tab — no fork, no new pane.
       if (mode === 'existing') {
-        const res = await agentBridgeStore.bridgeExistingTab(callerTabId, c.tabId, purpose);
+        const res = await agentBridgeStore.bridgeExistingTab(callerTabId, c.tabId, purpose, !!c.bridgedWith);
         if (!res.ok) { errorMsg = res.error; busy = false; return; }
         onclose();
         return;
@@ -321,6 +323,7 @@
                   <span class="runtime-label">{c.runtimeLabel}</span>
                   <span class="ws-name">{c.workspaceName}</span>
                 </span>
+                {#if c.bridgedWith}<span class="bridged">Bridged with {c.bridgedWith}. Connecting closes that bridge.</span>{/if}
                 {#if c.cwd}<span class="cwd" title={c.cwd}>{shortCwd(c.cwd)}</span>{/if}
               </span>
             </button>
@@ -585,6 +588,12 @@
     color: var(--fg-dim);
     flex-shrink: 0;
     margin-left: auto;
+  }
+
+  .bridged {
+    font-size: 0.78rem;
+    color: var(--yellow, var(--fg-dim));
+    overflow-wrap: anywhere;
   }
 
   .cwd {

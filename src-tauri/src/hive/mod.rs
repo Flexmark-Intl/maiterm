@@ -807,7 +807,6 @@ mod tests {
         assert!(refused("bridge_connect", j!({ "caller_tab_id": "coord", "target_tab_id": "gone" })), "no live tab is no outsider");
         assert!(refused("bridge_fork", j!({ "caller_tab_id": "w1", "target_tab_id": "t1" })));
         assert!(!refused("bridge_connect", j!({ "caller_tab_id": "t1", "target_tab_id": "plain-in-hive" })));
-        assert!(!refused("bridge_disconnect", j!({ "caller_tab_id": "coord", "partner_tab_id": "t1" })), "closing a bridge is always allowed");
         assert!(!refused("restart", j!({ "update": false })));
     }
 

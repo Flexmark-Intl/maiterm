@@ -1790,7 +1790,8 @@ interface AgentRequest {
   asker: { tabId: string; title: string; workspace: string };  // as it read when it asked
   kind: string;                   // mesh_enable | mesh_disable | mesh_link | mesh_unlink | tab_move
                                   // | workspace_move | tab_create | restart | bridge_connect
-                                  // | bridge_fork | bridge_disconnect (added 2026-10-12, no bump)
+                                  // | bridge_fork | bridge_disconnect (added 2026-10-12, no bump;
+                                  // bridge_disconnect is no longer sent: an agent closes its own bridge)
                                   // | hive_propose (2026-11-01, no bump: an agent's offer of a
                                   // Hive or a Done Hive's new goal; Approve CREATES it as the
                                   // effects say, and those lines can be many — show them all)

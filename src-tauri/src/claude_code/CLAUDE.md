@@ -318,8 +318,8 @@ agent can pull a bug-report thread as a work item and post a resolution back. Mo
 Lets two running Claude agents in different panes talk to each other. The human bridges
 the active tab to another running Claude session via the **Agent Bridge picker**
 (`Cmd+Shift+L`, or terminal context menu → "Connect to Agent…"), or an agent asks for one with
-`bridgeWith` / `disconnectBridge`, which only file a request the human approves on a card in the
-Loom or on the phone (docs/agent-requests.md — maiLink has no picker). The agents then converse
+`bridgeWith`, which only files a request the human approves on a card in the Loom or on the phone
+(docs/agent-requests.md — maiLink has no picker); `disconnectBridge` closes its own at once. The agents then converse
 asynchronously via the `sendToBridgedAgent` tool; each message is injected as a real
 terminal turn in the recipient's pane, so the human watches the whole exchange and can
 interrupt with Esc.
@@ -331,7 +331,8 @@ interrupt with Esc.
 - **Connect existing tab** — `bridgeExistingTab()` bridges two already-running Claude tabs
   directly, no fork/new pane (for when the split already exists, e.g. a failed
   auto-reconnect). Idempotent: re-selecting the caller's own partner *repairs* a broken
-  bridge in place; it refuses to hijack a tab bridged to a third agent.
+  bridge in place. A tab bridged to a third agent is taken only with `replace`, passed where the
+  human was shown the bridge that closes (the picker's row, the request card).
 
 **Human-guided opener:** the picker has an optional textarea where the human describes
 the peer (what it's expert on / how to use it). The opener fed to the calling agent does
