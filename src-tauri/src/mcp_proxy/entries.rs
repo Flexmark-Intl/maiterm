@@ -395,7 +395,7 @@ pub fn sync(port: u16, auth: &str, prefs: &Preferences) -> Collisions {
 /// That is also why the remote side only ever ADDS, and never deletes: an entry marked by
 /// maiTerm can't say WHICH maiTerm wants it (the marker is the same for all of a flavor), so
 /// deleting the one this maiTerm removed would take it from a teammate still using it. One this
-/// maiTerm no longer serves answers as an empty server (`not_served`) instead. A native entry
+/// maiTerm no longer serves answers as an empty server (`not_served`), or tells an Antigravity helper to end. A native entry
 /// under a name is never overwritten there either (the setup script checks the marker).
 pub fn remote() -> Value {
     super::ensure_loaded();

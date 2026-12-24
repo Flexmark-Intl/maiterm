@@ -209,10 +209,14 @@ def err_reply(raw, msg):
         return None
 
 
-def not_for_this_tab(out):
-    # maiTerm says this tab can't use the server: nothing left to do here.
+def not_for_this_tab(line, out):
+    # maiTerm says this tab can't use the server: nothing left to do here. Only in answer to
+    # initialize: a call's error is the upstream server's own, with whatever code it chose.
     try:
-        return json.loads(out)["error"]["code"] == -32010
+        return (
+            json.loads(line)["method"] == "initialize"
+            and json.loads(out)["error"]["code"] == -32010
+        )
     except Exception:
         return False
 
@@ -295,7 +299,7 @@ def main():
         if out:
             sys.stdout.write(out + "\n")
             sys.stdout.flush()
-            if not_for_this_tab(out):
+            if not_for_this_tab(line, out):
                 return
 
 

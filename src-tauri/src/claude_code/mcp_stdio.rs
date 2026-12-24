@@ -104,9 +104,12 @@ fn rpc_error_for(raw: &str, message: &str) -> Option<String> {
 }
 
 /// maiTerm says this tab can't use the server: the agent has its answer, and this process would
-/// only sit there for the rest of the session.
-fn not_for_this_tab(reply: &str) -> bool {
-    serde_json::from_str::<Value>(reply)
+/// only sit there for the rest of the session. Only in answer to `initialize`: a call's error is the
+/// upstream server's own, passed on with whatever code it chose.
+fn not_for_this_tab(request: &str, reply: &str) -> bool {
+    let initialize = serde_json::from_str::<Value>(request)
+        .is_ok_and(|v| v.get("method").and_then(Value::as_str) == Some("initialize"));
+    initialize && serde_json::from_str::<Value>(reply)
         .is_ok_and(|v| v.pointer("/error/code").and_then(Value::as_i64) == Some(crate::mcp_proxy::NOT_FOR_THIS_TAB))
 }
 
@@ -184,7 +187,7 @@ async fn run_bridge<R: BufRead, W: Write>(cfg: BridgeConfig, mut reader: R, mut 
         };
 
         if let Some(reply) = out_line {
-            if writeln!(writer, "{reply}").is_err() || writer.flush().is_err() || not_for_this_tab(&reply) {
+            if writeln!(writer, "{reply}").is_err() || writer.flush().is_err() || not_for_this_tab(trimmed, &reply) {
                 break;
             }
         }
@@ -338,10 +341,11 @@ mod tests {
             post(|headers: HeaderMap, body: String| async move {
                 assert!(headers.contains_key(crate::mcp_proxy::HELPER_HEADER));
                 let req: Value = serde_json::from_str(&body).unwrap();
-                // As Antigravity 1.6.4 does, a method nobody serves comes first.
+                // As Antigravity 1.6.4 does, a method nobody serves comes first. Refused here with
+                // the same code, as an upstream server may use it for errors of its own.
                 let (code, message) = match req["method"].as_str() {
                     Some("initialize") => (crate::mcp_proxy::NOT_FOR_THIS_TAB, "not enabled here"),
-                    _ => (-32601, "Method not found"),
+                    _ => (crate::mcp_proxy::NOT_FOR_THIS_TAB, "the server's own error"),
                 };
                 axum::Json(json!({ "jsonrpc": "2.0", "id": req["id"], "error": { "code": code, "message": message } }))
             }),

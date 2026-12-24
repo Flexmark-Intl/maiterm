@@ -967,7 +967,8 @@ pub async fn downstream_post(path: &str, sid: Option<&str>, tab: Option<&str>, h
 fn not_served(id: &str, helper: bool, body: &str) -> DownReply {
     let Ok(msg) = serde_json::from_str::<Value>(body) else { return DownReply::status(400) };
     let Some(rid) = msg.get("id").cloned() else { return DownReply::status(202) };
-    let text = format!("This maiTerm doesn't serve an MCP server named {id}: it was removed, or another maiTerm on this account added it.");
+    // Short: `agy` cuts the middle out of a longer one.
+    let text = format!("{id} isn't served by this maiTerm: removed, or added by another one on this account");
     match msg.get("method").and_then(Value::as_str).unwrap_or("") {
         "initialize" if helper => DownReply::error(rid, NOT_FOR_THIS_TAB, text, None),
         "initialize" => {

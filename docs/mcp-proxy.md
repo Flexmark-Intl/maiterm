@@ -422,8 +422,9 @@ maiTerm open until it can save the replacement after unlock. See
       from a teammate still using it (review of e363dc33 — the first version had tombstones).
   - **An entry a maiTerm doesn't serve is inert.** `/mcp/x/<name>` for an unknown name answers
     as an empty server (`not_served`): `initialize` succeeds, `tools/list` is empty, a call says
-    why. So another person's entry, or a removed or disabled one, shows no failure. A teammate on
-    a maiTerm older than this feature answers it with 404, and sees it as a failed server.
+    why. So another person's entry, or a removed or disabled one, shows no failure, except in
+    Antigravity, whose helper is told to end (below). A teammate on a maiTerm older than this
+    feature answers it with 404, and sees it as a failed server.
   - **The path carries the entry name** (`/mcp/x/linear-dev` from a dev build). Both flavors'
     entries resolve `${MAITERM_PORT}` to whichever maiTerm launched the shell; with a bare id in
     both paths, that one maiTerm served the same server twice.
@@ -439,7 +440,8 @@ maiTerm open until it can save the replacement after unlock. See
   - The file is one for the whole account, so it names every server, whatever workspaces each is
     offered to. **A helper with nothing to do ends itself**: it says it is one (`x-maiterm-helper`),
     and `initialize` answers `NOT_FOR_THIS_TAB` when the server is off, not served here, or not
-    offered to the tab's workspace. It passes that on and exits.
+    offered to the tab's workspace. It passes that on and exits. Only for `initialize`: a call's
+    error is the upstream server's own and may carry the same code.
   - `agy` 1.6.4 then shows the server as failed in `/mcp`, with that reason, and nothing on the
     main screen; it doesn't start it again by itself. A server later offered to the workspace, or a
     tab moved into one, needs a restart from `/mcp` or a new session.
