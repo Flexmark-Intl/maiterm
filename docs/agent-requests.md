@@ -60,18 +60,19 @@ the card. The rules:
   had to disconnect first; the picker offers such a tab too, its row saying what closes) — and
   that the other agent is told if it is running. That notice goes through the bridge's queue
   (`agentDelivery.retire`), after messages still waiting for that agent and never into a dialog or
-  over a draft. Messages waiting for the side that closed, or for an agent that isn't running, are
-  discarded and their sender told. The notice used to be typed straight in, which an agent closing
-  its own bridge could aim at a permission dialog (reviews of 0c3f7de7 and 057f6b80). A fork is "a
-  new agent" too, so its card asks *Allow this new agent and bridge?* and says WHERE the copy
-  runs: forking an agent that is over ssh starts the copy on that host, so the card names the ssh
-  command, and approval refuses if the target has since moved to another host or to local (review
-  of c9d2419c). Two refusals keep that card true and clean (review of 3302b9e9): a target tab not
-  loaded in the window has no terminal to read where it runs, so it is not forked by request; and
-  a target ssh line that still holds maiTerm's export (`MAITERM_AUTH`) is refused rather than
-  shown on a card the phone also gets. Since `cleanSshCommand` also cleans a full-path ssh and
-  autossh (keeping the program, so the card shows `autossh -M 0 host`), that refusal is a backstop
-  for a form the cleaner does not know.
+  over a draft. Known and rare: a message still queued when the bridge closes may be dropped, or
+  on a tab that is also on a mesh arrive late; the notice says it may not have arrived. The notice
+  used to be typed straight in, which an agent closing its own bridge could aim at a permission
+  dialog (reviews of 0c3f7de7 and 057f6b80). A fork is "a new agent" too, so its card asks *Allow
+  this new agent and bridge?* and says WHERE the copy runs: forking an agent that is over ssh
+  starts the copy on that host, so the card names the ssh command, and approval refuses if the
+  target has since moved to another host or to local (review of c9d2419c). Two refusals keep that
+  card true and clean (review of 3302b9e9): a target tab not loaded in the window has no terminal
+  to read where it runs, so it is not forked by request; and a target ssh line that still holds
+  maiTerm's export (`MAITERM_AUTH`) is refused rather than shown on a card the phone also gets.
+  Since `cleanSshCommand` also cleans a full-path ssh and autossh (keeping the program, so the
+  card shows `autossh -M 0 host`), that refusal is a backstop for a form the cleaner does not
+  know.
 - **No agent-written opener text.** The picker's purpose box is the human's words, and the
   bridge's opener presents it as theirs; an agent's would have been shown to it as the human's
   and never on the card, so the tools take none. The agent's `reason` is on the card, quoted.

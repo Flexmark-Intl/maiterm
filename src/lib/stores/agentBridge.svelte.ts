@@ -358,15 +358,14 @@ function createAgentBridgeStore() {
 
   // ─── Lifecycle: bridge / disconnect ────────────────────────────────────────────────
 
-  /** `lastWord`: delivered after whatever is still queued for the tab, which is otherwise
-   *  discarded. Returns how many messages were discarded. */
-  function cleanup(tabId: string, lastWord?: string): number {
-    const lost = lastWord ? deliveryCtl.retire(tabId, OWNER, lastWord) : deliveryCtl.release(tabId, OWNER);
+  /** `lastWord`: delivered after whatever is still queued for the tab. */
+  function cleanup(tabId: string, lastWord?: string) {
+    if (lastWord) deliveryCtl.retire(tabId, OWNER, lastWord);
+    else deliveryCtl.release(tabId, OWNER);
     bridges.delete(tabId);
     clearPendingOpener(tabId);
     mcpInitTabs.delete(tabId);
     cwdHint.delete(tabId);
-    return lost;
   }
 
   return {
@@ -746,27 +745,23 @@ function createAgentBridgeStore() {
      *  teardown (user-initiated or tab closed) — it clears the persisted pairing too,
      *  unlike a session-end which only suspends.
      *
-     *  Messages still waiting for `tabId` are discarded, never delivered late: it may be in
-     *  another bridge by then, where its reply would go to the wrong agent. The partner, who was
-     *  told they would arrive, is told they didn't. Returns how many for the PARTNER were
-     *  discarded (its agent isn't running), for the caller to pass on. */
-    disconnect(tabId: string): number {
+     *  A message still waiting for `tabId` is dropped with its slot (or arrives late, where the
+     *  mesh shares the slot). Rare, so it isn't tracked: the notice says it may not have arrived. */
+    disconnect(tabId: string) {
       const bridge = bridges.get(tabId);
-      if (!bridge) return 0;
+      if (!bridge) return;
       const partner = bridge.partnerTabId;
-      const lost = cleanup(tabId);
-      const notice = '⟦AGENT-BRIDGE⟧ The agent you were bridged with has disconnected. The bridge is closed.'
-        + (lost ? ` ${lost === 1 ? 'A message' : `${lost} messages`} still waiting for it ${lost === 1 ? 'was' : 'were'} not delivered.` : '');
+      const notice = '⟦AGENT-BRIDGE⟧ The agent you were bridged with has disconnected. The bridge is closed. If your last message to it was queued, it may not have arrived.';
+      cleanup(tabId);
       // Through the queue, like any peer message: an agent can close its bridge at any moment, and
       // the partner may be at a permission dialog or hold its human's draft.
-      const undelivered = cleanup(partner, tabExists(partner) ? notice : undefined);
+      cleanup(partner, tabExists(partner) ? notice : undefined);
       bump();
       // Clear the durable pairing on both tabs (persistBridge writes null when the
       // in-memory entry is gone). For a closed tab resolveTab fails and it's skipped.
       void persistBridge(tabId);
       void persistBridge(partner);
       logInfo(`agentBridge: disconnected ${tabId.slice(0, 8)} ⇄ ${partner.slice(0, 8)}`);
-      return undelivered;
     },
 
     async init() {

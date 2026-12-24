@@ -110,12 +110,10 @@ export function createDeliveryController(deps: DeliveryDeps, opts: DeliveryContr
     if (d.busyTimer) { clearTimeout(d.busyTimer); d.busyTimer = undefined; }
   }
 
-  /** Remove the slot; how many messages were still waiting in it. */
-  function drop(tabId: string): number {
+  function drop(tabId: string) {
     const d = delivery.get(tabId);
     if (d?.busyTimer) clearTimeout(d.busyTimer);
     delivery.delete(tabId);
-    return d?.queue.length ?? 0;
   }
 
   const retired = (d: DeliveryState) => !!d.retiring && d.owners.size === 0;
@@ -242,25 +240,27 @@ export function createDeliveryController(deps: DeliveryDeps, opts: DeliveryContr
     /** Drop `owner`'s claim. The entry — queue included — is removed only when no owner
      *  remains, so one consumer leaving can't discard another's queued messages. No-op if
      *  `owner` never claimed it, EXCEPT for an ownerless entry (markReadyOrCreate without an
-     *  owner), which any release removes. Returns how many messages were discarded. */
-    release(tabId: string, owner: string): number {
+     *  owner), which any release removes. */
+    release(tabId: string, owner: string) {
       const d = delivery.get(tabId);
-      if (!d) return 0;
+      if (!d) return;
       d.owners.delete(owner);
-      return d.owners.size > 0 ? 0 : drop(tabId);
+      if (d.owners.size === 0) drop(tabId);
     },
 
     /** Drop `owner`'s claim, but deliver what is queued first, then `lastWord`. With no live
      *  agent, or one not introduced yet (a fork still starting), there is nobody to tell: a
-     *  plain release. Returns how many messages were discarded. */
-    retire(tabId: string, owner: string, lastWord: string): number {
+     *  plain release. */
+    retire(tabId: string, owner: string, lastWord: string) {
       const d = delivery.get(tabId);
-      if (!d) return 0;
+      if (!d) return;
       d.owners.delete(owner);
-      if (!d.ready || !deps.liveState(tabId)) return d.owners.size > 0 ? 0 : drop(tabId);
+      if (!d.ready || !deps.liveState(tabId)) {
+        if (d.owners.size === 0) drop(tabId);
+        return;
+      }
       if (d.owners.size === 0) d.retiring = true;
       void deliver(tabId, lastWord);
-      return 0;
     },
 
     /** Does `owner` currently hold this tab's slot? */

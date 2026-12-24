@@ -311,7 +311,7 @@ describe('agentDelivery — tryDeliverNow (follow-ups: inject now or not at all)
     const h = makeHarness();
     h.ctl.claim('gone', 'bridge', true);
     await h.ctl.deliver('gone', 'm1');
-    expect(h.ctl.retire('gone', 'bridge', 'closed')).toBe(1);
+    h.ctl.retire('gone', 'bridge', 'closed');
     expect(h.ctl.has('gone')).toBe(false);
 
     h.live.add('starting fork');
