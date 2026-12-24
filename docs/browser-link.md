@@ -304,14 +304,17 @@ injection can (0.11.0, `popups.js`; hence `scripting` + all sites, which add no 
   button and QR code over only once, so a mark there outlasts itself (review, 2026-12-24). A field that
   appears during the action isn't marked; a popup on it is closed by the next one.
 - **Closed**: when the attach is refused, a synthetic `focusin` beside the focused field makes
-  1Password close its menu itself. Removed from outside it would believe the menu open, and one click
+  1Password close its menu itself, and the page is watched until it has (it asks its worker first, and
+  a hidden tab's timers run once a second; 2.5 s at most). Removed from outside it would believe the menu open, and one click
   on its icon would end the menu in that page. What is still there is removed: a save offer (1Password
   then makes no new one in that document) and other managers' popups. Only frames of the managers
   listed in `popups.js`; another extension's is left, and the agent told to ask its human.
 - **The human's**: on the tab they are on (front tab of the focused window) it waits 4 s first. Never
-  taken, wherever they are: a popup they have clicked into, 1Password's dialog
-  (`com-1password-modal`), and a notice that makes the page `inert` (Device Trust). `browserWaitFor`
-  marks nothing and closes nothing in a tab that is showing: a sign-in is often what it waits for.
+  taken, wherever they are: a popup that has the focus (they clicked into it; not the sign-on bar,
+  `com-1password-uso`, which takes it by itself), 1Password's dialog (`com-1password-modal`), and a
+  notice that makes the page `inert` (Device Trust). `browserWaitFor` marks nothing, and once the human
+  has been on the tab during a wait it closes nothing: a sign-in is often what it waits for, and
+  unlocking 1Password moves the focus to another window.
   Nothing in a popup is read or clicked.
   Tested against a stand-in with 1Password's id, elements and menu state (8.12.50), not a signed-in
   1Password; the other managers only by id.

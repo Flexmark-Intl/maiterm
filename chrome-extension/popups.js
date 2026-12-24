@@ -19,12 +19,14 @@ const PASSWORD_MANAGERS = [
 
 /** An injection answers only once every frame has run it, and a hung one never does. */
 const INJECT_MS = 1000;
+/** 1Password not having closed its menu by then won't: it is taken out. */
+const CLOSE_MS = 2500;
 
 /** Run `func` in every frame of the tab it may run in. Never throws: a page that can't be injected
  *  (a file without file access, an error page) is left to the debugger. */
-async function inPage(tabId, func, args) {
+async function inPage(tabId, func, args, ms = INJECT_MS) {
   let timer;
-  const late = new Promise((resolve) => (timer = setTimeout(resolve, INJECT_MS, [])));
+  const late = new Promise((resolve) => (timer = setTimeout(resolve, ms, [])));
   const run = chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func, args, injectImmediately: true })
     .then((r) => r.map((x) => x.result).filter(Boolean), () => []);
   try {
@@ -81,15 +83,15 @@ function markFields(ms, more) {
 export async function clearPopups(tabId) {
   // Looked for first: a page without one is not touched. In every frame, since the field with the
   // focus can be in another than the popup.
-  const there = await inPage(tabId, popupsIn, [PASSWORD_MANAGERS, false]);
+  const there = await inPage(tabId, popupsIn, [PASSWORD_MANAGERS, false, 0]);
   const busy = there.some((f) => f.busy);
   if (busy || !there.some((f) => f.count)) return { removed: false, busy };
-  await inPage(tabId, popupsIn, [PASSWORD_MANAGERS, true]);
+  await inPage(tabId, popupsIn, [PASSWORD_MANAGERS, true, CLOSE_MS], CLOSE_MS + INJECT_MS);
   return { removed: true, busy };
 }
 
 /** Runs in the page: how many popups there are and whether one is the human's, or (`close`) closes them. */
-async function popupsIn(ids, close) {
+async function popupsIn(ids, close, closeMs) {
   const theirs = (f) => ids.some((id) => f.src.startsWith(`chrome-extension://${id}/`));
   /** The elements holding a manager's frame. */
   const find = (root, out = []) => {
@@ -107,13 +109,13 @@ async function popupsIn(ids, close) {
   };
   if (!close) {
     const all = find(document);
-    // The page's own content, all of it made unusable until they answer.
-    const rest = [...(document.body?.children ?? [])].filter((c) => !c.localName.startsWith('com-1password-'));
-    const pageBlocked = rest.length > 0 && rest.every((c) => c.hasAttribute('inert'));
     const busy = all.some((el) => el.localName === 'com-1password-modal'
-      || (pageBlocked && el.localName === 'com-1password-notification')
-      // Focus inside a frame or a shadow root shows as the element around it.
-      || el.getRootNode().activeElement === el);
+      // A notice 1Password blocks the page with (its way of writing the attribute): only answering it,
+      // not removing it, makes the page usable again.
+      || (el.localName === 'com-1password-notification' && document.querySelector('[inert="true"]'))
+      // Focus inside a frame or a shadow root shows as the element around it. 1Password's sign-on
+      // bar takes the focus by itself, so there it says nothing about the human.
+      || (el.localName !== 'com-1password-uso' && el.getRootNode().activeElement === el));
     return { count: all.length, busy };
   }
   // 1Password closes its menu when focus goes elsewhere, and then knows it is closed: taken out from
@@ -122,6 +124,19 @@ async function popupsIn(ids, close) {
   let at = document.activeElement;
   while (at?.shadowRoot?.activeElement) at = at.shadowRoot.activeElement;
   (at?.parentElement ?? document.body)?.dispatchEvent(new FocusEvent('focusin', { bubbles: true, composed: true }));
-  await new Promise((r) => setTimeout(r, 80));
+  // It asks its own worker first, and a hidden tab's timers run once a second: wait for the menu to go.
+  const menu = () => find(document).some((el) => el.localName === 'com-1password-menu');
+  if (menu()) {
+    await new Promise((done) => {
+      const seen = new MutationObserver(() => menu() || end());
+      const late = setTimeout(end, closeMs);
+      function end() {
+        seen.disconnect();
+        clearTimeout(late);
+        done();
+      }
+      seen.observe(document, { childList: true, subtree: true });
+    });
+  }
   for (const el of find(document)) el.remove();
 }

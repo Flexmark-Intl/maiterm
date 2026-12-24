@@ -50,13 +50,13 @@ const BLOCKED_IN_USE =
   "Your human's password manager has something open in this tab that is theirs to finish, so maiTerm left it, and Chrome won't let maiTerm in while it is there. " +
   'Wait a little and try again; if it stays, ask them.';
 
-/** Is the tab the front one of its window (`shown`), and has that window the focus (`here`)? */
-async function whereHuman(tabId) {
+/** Is the human on this tab: the front tab of the window that has the focus? */
+async function humanOn(tabId) {
   try {
     const t = await chrome.tabs.get(tabId);
-    return { shown: t.active, here: t.active && (await chrome.windows.get(t.windowId)).focused };
+    return t.active && (await chrome.windows.get(t.windowId)).focused;
   } catch {
-    return { shown: false, here: false };
+    return false;
   }
 }
 
@@ -76,9 +76,10 @@ function pausedError(text = PAUSED) {
   return e;
 }
 
-/** `patient`: waiting for something the human may be doing (signing in), so in a tab they can see,
- *  their password manager is left alone. */
-export async function ensureAttached(tabId, { patient = false } = {}) {
+/** `patient`: {seen}, one object for one wait, which may be for something the human is doing (signing
+ *  in). Once they have been on the tab during it, their password manager is left alone for the rest of
+ *  it, since unlocking 1Password takes the focus to its own window. */
+export async function ensureAttached(tabId, { patient = null } = {}) {
   if (paused) throw pausedError();
   if (attached.has(tabId)) return;
   for (const start = Date.now(); ; ) {
@@ -91,17 +92,18 @@ export async function ensureAttached(tabId, { patient = false } = {}) {
       if (/already attached/i.test(msg)) break;
       if (!OTHER_EXTENSION.test(msg)) throw new Error(`Could not attach to the tab: ${msg}`);
       const waited = Date.now() - start;
-      const { shown, here } = await whereHuman(tabId);
+      const here = await humanOn(tabId);
+      if (patient && here) patient.seen = true;
       // Unlinked or paused meanwhile: the page is no longer ours to touch.
       if (released.has(tabId)) throw new Error('That Chrome tab is no longer linked.');
       if (paused) throw pausedError();
       // Theirs to use for a moment: it usually closes by itself when the field loses focus.
-      if (patient ? !shown : !here || waited > BLOCKED_HOW_LONG_MS) {
+      if (!patient?.seen && (!here || waited > BLOCKED_HOW_LONG_MS)) {
         const { removed, busy } = await clearPopups(tabId);
         if (busy) throw new Error(BLOCKED_IN_USE);
         if (removed && waited < BLOCKED_HOW_LONG_MS + CLEARING_MS) continue;
       }
-      if (waited > BLOCKED_HOW_LONG_MS) throw new Error(patient && shown ? BLOCKED_IN_USE : BLOCKED);
+      if (waited > BLOCKED_HOW_LONG_MS) throw new Error(patient?.seen ? BLOCKED_IN_USE : BLOCKED);
       await sleep(400);
     }
   }
@@ -488,6 +490,7 @@ async function waitFor(tabId, args) {
   const timeoutMs = Math.min(Math.max(Number(args.timeout ?? 10), 0.5), WAIT_MAX_S) * 1000;
   const start = Date.now();
   let kept = null;
+  const patient = { seen: false };
   for (;;) {
     if (released.has(tabId)) {
       return { met: false, waited_ms: Date.now() - start, note: 'The tab was unlinked while waiting.' };
@@ -500,7 +503,7 @@ async function waitFor(tabId, args) {
       try {
         // Chrome may have cut maiTerm off meanwhile (a password manager's frame while the human
         // signs in, which is often what is being waited for): come back in once it lets us.
-        await ensureAttached(tabId, { patient: true });
+        await ensureAttached(tabId, { patient });
         kept = null;
         // Taken after the attach, which can itself take seconds, so the slice stays inside the timeout.
         const remaining = timeoutMs - (Date.now() - start);
@@ -1260,7 +1263,7 @@ export async function runAction(tabId, action, args = {}, onStart = () => {}) {
   }
   // Before attaching too: focus emulation makes the page's focused field open the popup.
   // A read leaves the password manager to a human who is there, and a wait always does.
-  const quiet = !READS.has(action) || (action !== 'wait' && !attached.has(tabId) && !(await whereHuman(tabId)).here);
+  const quiet = !READS.has(action) || (action !== 'wait' && !attached.has(tabId) && !(await humanOn(tabId)));
   const unhush = quiet ? await hush(tabId) : null;
   try {
     if (READS.has(action)) return await perform(tabId, action, args, onStart);
