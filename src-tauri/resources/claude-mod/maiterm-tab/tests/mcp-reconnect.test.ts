@@ -216,7 +216,7 @@ test('the first server that hangs ends the round by name', async ($, on) => {
   expect(s.reports).toEqual(['were=maiterm,linear&still=maiterm,linear'])
 })
 
-test('servers behind one that hung are asked for after the next drop', async ($, on) => {
+test('a server that hung, and those behind it, are asked for after the next drop', async ($, on) => {
   const { s, clock } = inMaitermTab(on)
   await $.session.start(start)
   await drop(s, clock, 60_000)
@@ -230,8 +230,8 @@ test('servers behind one that hung are asked for after the next drop', async ($,
   s.hangs = ''
   await drop(s, clock, 60_000)
   await clock.advance(ASKED_MS + 30_000)
-  expect(s.ran.slice(2)).toEqual(['mcp reconnect all', 'mcp reconnect linear'])
-  expect(s.reports[1]).toBe('were=linear&still=')
+  expect(s.ran.slice(2)).toEqual(['mcp reconnect all', 'mcp reconnect maiterm', 'mcp reconnect linear'])
+  expect(s.reports[1]).toBe('were=maiterm,linear&still=')
 })
 
 test('a server that waited for a turn and lists its tools late is not taken for one that hangs', async ($, on) => {
@@ -273,6 +273,24 @@ test('a drop while a reconnect by name waits for a turn is repaired too', async 
   await clock.advance(60_000)
   expect(s.ran.slice(2)).toEqual(['mcp reconnect all', 'mcp reconnect maiterm'])
   expect(s.reports.at(-1)).toBe('were=maiterm&still=')
+})
+
+test('a reconnect that was running as the link dropped and came back does not count for it', async ($, on) => {
+  const { s, clock } = inMaitermTab(on)
+  await $.session.start(start)
+  await drop(s, clock, 60_000)
+  s.tools = ['mcp__maiterm__listTasks']
+  s.byName = true
+  s.hangs = 'linear'
+  await clock.advance(ASKED_MS + 15_000)
+  expect(s.ran).toEqual(['mcp reconnect all', 'mcp reconnect linear'])
+  await drop(s, clock, 6_000)
+  await clock.advance(5_000)
+  s.hangs = ''
+  s.giveUp()
+  await clock.advance(80_000)
+  expect(s.ran.slice(2)).toEqual(['mcp reconnect all', 'mcp reconnect linear'])
+  expect(s.reports.at(-1)).toBe('were=linear&still=')
 })
 
 test('a reconnect by name that is refused is tried again as a later turn ends', async ($, on) => {

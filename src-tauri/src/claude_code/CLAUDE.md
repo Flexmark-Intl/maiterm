@@ -534,7 +534,7 @@ alone. The log says `[mcp-reconnect]`, with a warning when tools are still missi
   came back is listing its tools, Claude logs `Failed to fetch tools`, then `reconnection successful`:
   connected, with none, and `reconnect all` passes over it. Three drops in 40 s left 60 agents like
   that. `/mcp reconnect <name>` brings them back (2.1.358), so the mod asks by name for whatever `all`
-  left missing. It stops at the first server that hangs and keeps those behind it for the next drop. Claude's own account of each server is on
+  left missing. It stops at the first server that hangs. Claude's own account of each server is on
   the agent's machine: `~/.cache/claude-cli-nodejs/<folder>/mcp-logs-<server>/<start time>.jsonl`.
 - **What to bring back is what the session HAD** (noted at each healthy poll, and added to while a
   repair is open: a drop seconds after the start finds only some servers listed), never the list of what
@@ -545,7 +545,7 @@ alone. The log says `[mcp-reconnect]`, with a warning when tools are still missi
   turn ends, so an agent interrupted before the link came back gets its tools after its next turn,
   not during it.
 - **One that ran is never repeated for the same drop** (`all`, and each name), whatever is still
-  missing; a drop while one waits for a turn starts the round over. While it runs
+  missing; what is, is kept for the next drop. A drop during a round starts it over. While it runs
   Claude draws "Reconnecting N…" over the input box, and keys typed there are lost (a draft already
   in the box is not): a moment when the servers answer, ~30 s when one accepts and hangs, at most
   twice per drop (under `all`, then by name). Known and accepted.

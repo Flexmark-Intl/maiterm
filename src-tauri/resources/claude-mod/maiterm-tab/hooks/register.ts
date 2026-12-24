@@ -236,7 +236,7 @@ async function ensureInbox($: EngineInterface, to: Link): Promise<void> {
 // a later turn ends. One that ran is not, until the next drop: while it waits for a server that is
 // down, Claude draws a panel over the input box and what the human types there is lost, ~30 s of it
 // for a server that hangs. That can happen twice, under `all` and by name; then the round by name
-// ends, and the servers it hadn't come to are kept for the next drop.
+// ends. Whatever is still missing at the end is kept for the next drop.
 
 // Longer than Claude's longest wait between two tries (~16 s): by then a server that is still
 // missing has been given up on.
@@ -257,11 +257,11 @@ let repairing = false
 let settling: object | undefined
 // A reconnect is queued or running, or its outcome isn't in yet.
 let reconnectPending = false
-// How often the link has come back, and what has run since it last did.
+// How often the link has come back, and what has run, start to end, since it last did.
 let returns = 0
 let ranAll = false
 let ranByName = new Set<string>()
-// Never asked for, as a server before them hung.
+// Still missing when the last repair ended.
 let leftOver: string[] = []
 
 async function serversWithTools($: EngineInterface): Promise<string[]> {
@@ -331,11 +331,10 @@ async function reconnectRound($: EngineInterface, to: Link): Promise<boolean> {
   if (!ranAll) {
     ran = await runReconnect($, 'all')
     if (ran) {
-      ranAll = true
+      ranAll = returns === since
       await pause($, TOOLS_LISTED_MS)
     }
   }
-  let hung = false
   let named = false
   for (const server of ran ? await missingServers($) : []) {
     if (linkLost || returns !== since) break
@@ -345,19 +344,18 @@ async function reconnectRound($: EngineInterface, to: Link): Promise<boolean> {
     ran = await runReconnect($, server)
     if (!ran) break
     named = true
-    ranByName.add(server)
+    if (returns === since) ranByName.add(server)
     if (!slow) continue
     // It hung, or only waited for a turn to end.
     await pause($, TOOLS_LISTED_MS)
-    hung = (await missingServers($)).includes(server)
-    if (hung) break
+    if ((await missingServers($)).includes(server)) break
   }
   if (named) await pause($, TOOLS_LISTED_MS)
   const still = await missingServers($)
   // Unless the link dropped meanwhile: the repair goes on.
   if (!linkLost && returns === since && (ran || still.length === 0)) {
     repairing = false
-    leftOver = hung ? still.filter(s => !ranByName.has(s)) : []
+    leftOver = still
   }
   // For maiTerm's log.
   const query = `tab_id=${encodeURIComponent(to.tab)}&were=${encodeURIComponent(were.join(','))}&still=${encodeURIComponent(still.join(','))}`
