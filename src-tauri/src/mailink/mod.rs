@@ -7091,6 +7091,7 @@ fn build_chat_summaries_with_interrupted(app: &AppState) -> (Vec<Value>, HashSet
     let asks = board::asks_by_tab(app);
     let scripts = follow_ups::waiting_by_tab(app);
     let requests = crate::agent_requests::waiting_by_tab();
+    let accounts_pass = accounts::AccountPass::default();
     let summaries = designated_tabs(app)
         .into_iter()
         .map(|t| {
@@ -7124,7 +7125,7 @@ fn build_chat_summaries_with_interrupted(app: &AppState) -> (Vec<Value>, HashSet
                 "detail": v.detail,
                 // §14 — diffed by the WS ticker, which is also how a switch reaches every tab
                 // whose `stale` it flipped: the field is recomputed here each tick.
-                "account": accounts::chat_account(app, &t.tab_id, t.runtime.as_key()),
+                "account": accounts::chat_account(app, &t.tab_id, t.runtime.as_key(), &accounts_pass),
             });
             // v0.33, diffed by the WS ticker: "Show under ▸" moves nothing else.
             put_parent(&mut summary, &t.parent_workspace);
@@ -7135,6 +7136,7 @@ fn build_chat_summaries_with_interrupted(app: &AppState) -> (Vec<Value>, HashSet
 }
 
 fn build_chats(app: &AppState) -> Vec<Value> {
+    use std::{cell::Cell, time::Duration};
     let t_total = std::time::Instant::now();
     let ph = std::time::Instant::now();
     let tabs = designated_tabs(app);
@@ -7152,11 +7154,14 @@ fn build_chats(app: &AppState) -> Vec<Value> {
     let requests = crate::agent_requests::waiting_by_tab();
     // v0.25: one worker listing per Hive for the whole roster.
     let hives = crate::hive::phone::hive_tabs(&app.app_data);
+    let accounts_pass = accounts::AccountPass::default();
+    // Where the per-tab loop's time goes, for the slow line below.
+    let (view_t, account_t, activity_t, meta_t) = <(Cell<Duration>, Cell<Duration>, Cell<Duration>, Cell<Duration>)>::default();
     let ph = std::time::Instant::now();
     let chats: Vec<Value> = tabs
         .into_iter()
         .map(|t| {
-            let v = tab_view(app, &states, &t.tab_id, t.runtime, now);
+            let v = timed(&view_t, || tab_view(app, &states, &t.tab_id, t.runtime, now));
             let (state, runtime, tool, registered, finished) =
                 (v.state, v.runtime, v.tool.clone(), v.registered, v.finished);
             let ask_open = v.ask_open();
@@ -7172,7 +7177,7 @@ fn build_chats(app: &AppState) -> Vec<Value> {
                 // `POST /overlord/{windowLabel}/…` the phone might make from this thread.
                 "windowLabel": t.window_label,
                 // §14: which account this chat runs as — recorded at spawn, never inferred.
-                "account": accounts::chat_account(app, &t.tab_id, t.runtime.as_key()),
+                "account": timed(&account_t, || accounts::chat_account(app, &t.tab_id, t.runtime.as_key(), &accounts_pass)),
                 // Surfaced so the phone shows "Resume workspace" instead of a dead-end Initialize.
                 "workspaceSuspended": t.workspace_suspended,
                 // Mesh Workspace flag — the phone badges the group and offers Initialize-all.
@@ -7217,7 +7222,7 @@ fn build_chats(app: &AppState) -> Vec<Value> {
                 // is split out: `registered:false` means the state came from the liveness fallback
                 // rather than a tracked session, and the client should offer re-initialize.
                 "registered": registered,
-                "lastActivityTs": last_activity_ts(app, &t.tab_id, scrollback.get(&t.tab_id).copied(), now),
+                "lastActivityTs": timed(&activity_t, || last_activity_ts(app, &t.tab_id, scrollback.get(&t.tab_id).copied(), now)),
                 "preview": preview_for(state, tool.as_deref()),
                 // The live status line's two halves — the verb and its argument. `preview` above
                 // is maiTerm's own phrasing of the same facts ("Working… (Bash)"); these are the
@@ -7226,7 +7231,7 @@ fn build_chats(app: &AppState) -> Vec<Value> {
                 "detail": v.detail,
             });
             put_parent(&mut chat, &t.parent_workspace);
-            if let Some(meta) = build_meta(app, &t.tab_id) {
+            if let Some(meta) = timed(&meta_t, || build_meta(app, &t.tab_id)) {
                 chat["meta"] = meta;
             }
             chat
@@ -7236,11 +7241,20 @@ fn build_chats(app: &AppState) -> Vec<Value> {
     let ms_total = t_total.elapsed().as_millis();
     if ms_total > SLOW_BUILD_LOG_MS {
         log::warn!(
-            "mailink slow chat-list tabs={} total={}ms [tabs(app_data)={} states(sessions)={} scrollback(db)={} per_tab_loop={}]",
+            "mailink slow chat-list tabs={} total={}ms [tabs(app_data)={} states(sessions)={} scrollback(db)={} per_tab_loop={} (view={} account={} activity={} meta={})]",
             tab_count, ms_total, ms_tabs, ms_states, ms_scrollback, ms_loop,
+            view_t.get().as_millis(), account_t.get().as_millis(), activity_t.get().as_millis(), meta_t.get().as_millis(),
         );
     }
     chats
+}
+
+/// Run `f`, adding how long it took to `total`.
+fn timed<T>(total: &std::cell::Cell<std::time::Duration>, f: impl FnOnce() -> T) -> T {
+    let t = std::time::Instant::now();
+    let out = f();
+    total.set(total.get() + t.elapsed());
+    out
 }
 
 /// A chat_detail / chat-list build slower than this logs a per-phase WARN breakdown. Opening a
@@ -7306,7 +7320,7 @@ fn build_chat_detail(app: &AppState, tab_id: &str) -> Option<Value> {
         "workspace": meta.workspace,
         "workspaceId": meta.workspace_id,
         "windowLabel": meta.window_label,
-        "account": accounts::chat_account(app, &meta.tab_id, meta.runtime.as_key()),
+        "account": accounts::chat_account(app, &meta.tab_id, meta.runtime.as_key(), &accounts::AccountPass::default()),
         "workspaceSuspended": meta.workspace_suspended,
         "mesh": meta.mesh,
         "muted": meta.muted,

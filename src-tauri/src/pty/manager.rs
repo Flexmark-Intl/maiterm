@@ -1386,11 +1386,13 @@ fn is_safe_signal_target(id: i32) -> bool {
     id != self_pid && id != self_pgid
 }
 
-/// Read `(ppid, pgid)` for `pid` directly from the kernel (no `ps` spawn, no snapshot lag).
+/// `pid`'s `proc_bsdinfo`, or None when it is gone or not ours to read.
 #[cfg(target_os = "macos")]
-fn pid_ppid_and_pgid(pid: u32) -> Option<(u32, u32)> {
+fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is a zeroed `proc_bsdinfo` of `size` bytes; `PROC_PIDTBSDINFO` writes at
+    // most `size` bytes into it.
     let written = unsafe {
         libc::proc_pidinfo(
             pid as libc::c_int,
@@ -1400,11 +1402,14 @@ fn pid_ppid_and_pgid(pid: u32) -> Option<(u32, u32)> {
             size,
         )
     };
-    if written != size {
-        return None;
-    }
-    let info = unsafe { info.assume_init() };
-    Some((info.pbi_ppid, info.pbi_pgid))
+    // SAFETY: the kernel filled the full struct.
+    (written == size).then(|| unsafe { info.assume_init() })
+}
+
+/// Read `(ppid, pgid)` for `pid` directly from the kernel (no `ps` spawn, no snapshot lag).
+#[cfg(target_os = "macos")]
+fn pid_ppid_and_pgid(pid: u32) -> Option<(u32, u32)> {
+    bsd_info(pid).map(|info| (info.pbi_ppid, info.pbi_pgid))
 }
 
 #[cfg(target_os = "linux")]
@@ -2215,25 +2220,7 @@ pub fn list_live_ptys(state: &Arc<AppState>) -> Vec<String> {
 fn shell_pid_alive(pid: u32) -> bool {
     // XNU `<sys/proc.h>`: `SZOMB = 5` (exited, awaiting `waitpid`).
     const SZOMB: u32 = 5;
-    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    // SAFETY: `info` is a zeroed `proc_bsdinfo` of `size` bytes; `PROC_PIDTBSDINFO` writes at
-    // most `size` bytes into it.
-    let written = unsafe {
-        libc::proc_pidinfo(
-            pid as libc::c_int,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            size,
-        )
-    };
-    if written != size {
-        return false;
-    }
-    // SAFETY: the kernel filled the full struct.
-    let info = unsafe { info.assume_init() };
-    info.pbi_status != SZOMB
+    bsd_info(pid).is_some_and(|info| info.pbi_status != SZOMB)
 }
 
 #[cfg(target_os = "linux")]
@@ -2389,13 +2376,75 @@ fn foreground_ssh(shell_pid: u32, fresh: bool) -> Option<(u32, String)> {
     if fresh {
         invalidate_stale_ps_snapshot();
     }
-    let rows = ps_rows_snapshot()?;
+    foreground_ssh_in(&ps_rows_snapshot()?, shell_pid)
+}
+
+#[cfg(unix)]
+fn foreground_ssh_in(rows: &[PsRow], shell_pid: u32) -> Option<(u32, String)> {
     let shell_row = rows.iter().find(|r| r.pid == shell_pid)?;
     if shell_row.tpgid <= 0 || (shell_row.tpgid as u32) == shell_row.pgid {
         return None;
     }
     let leader = rows.iter().find(|r| r.pid == shell_row.tpgid as u32)?;
     is_ssh_command(&leader.cmd).then(|| (leader.pid, ssh_command_line(leader).0))
+}
+
+/// `foreground_ssh_in`, asked of the kernel about this one shell instead of read out of a full
+/// `ps` sweep (140 ms for 2500 processes on an idle Mac, against microseconds). `Err` when the
+/// foreground job's argv can't be read, where only the sweep's line can answer.
+#[cfg(target_os = "macos")]
+fn foreground_ssh_direct(shell_pid: u32) -> Result<Option<(u32, String)>, ()> {
+    let Some(shell) = bsd_info(shell_pid) else { return Ok(None) };
+    if (shell.e_tpgid as i32) <= 0 || shell.e_tpgid == shell.pbi_pgid {
+        return Ok(None);
+    }
+    let argv = crate::util::proc_argv::argv(shell.e_tpgid).ok_or(())?;
+    Ok(is_ssh_command(&argv.join(" ")).then(|| (shell.e_tpgid, crate::util::ssh_words::join(&argv))))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn foreground_ssh_direct(_shell_pid: u32) -> Result<Option<(u32, String)>, ()> {
+    Err(())
+}
+
+/// The foreground-ssh question asked of MANY tabs at once, for a poll over the whole roster.
+///
+/// Asks the kernel per tab where it can (`foreground_ssh_direct`); what that can't answer comes
+/// from one `ps` sweep held for the pass, so a pass outlasting `PROC_SNAPSHOT_TTL` on a busy
+/// machine never runs a second. Make one per pass and drop it: the sweep never refreshes.
+#[derive(Default)]
+pub struct ForegroundPass {
+    #[cfg(unix)]
+    rows: std::cell::OnceCell<Option<Arc<Vec<PsRow>>>>,
+}
+
+impl ForegroundPass {
+    /// `(foreground is ssh, its pid and command line when readable)`: what `get_pty_foreground`
+    /// and `get_pty_foreground_ssh` say for this PTY, including noting a live ssh.
+    #[cfg(unix)]
+    pub fn ssh(&self, state: &AppState, pty_id: &str) -> (bool, Option<(u32, String)>) {
+        let Some(pid) = state.pty_registry.read().get(pty_id).and_then(|h| h.child_pid) else {
+            return (false, None);
+        };
+        let ssh = foreground_ssh_direct(pid).unwrap_or_else(|()| self.swept(pid));
+        if ssh.is_none() || !pty_still_alive(state, pty_id, pid) {
+            return (false, None);
+        }
+        note_live_ssh(state, pty_id, &ssh.as_ref().map(|(_, cmd)| cmd.clone()));
+        (true, ssh)
+    }
+
+    #[cfg(unix)]
+    fn swept(&self, shell_pid: u32) -> Option<(u32, String)> {
+        let rows = self.rows.get_or_init(ps_rows_snapshot).as_ref()?;
+        foreground_ssh_in(rows, shell_pid)
+    }
+
+    /// No pid to give (`foreground_ssh`), and the sysinfo tree walk keeps its own cache.
+    #[cfg(not(unix))]
+    pub fn ssh(&self, state: &AppState, pty_id: &str) -> (bool, Option<(u32, String)>) {
+        (get_pty_foreground(state, pty_id, false).ok().flatten().is_some(), None)
+    }
 }
 
 #[cfg(not(unix))]
@@ -3722,6 +3771,67 @@ mod fixed_size_tests {
         spawn_size(&app, "p-worker", "worker", 120, 40);
         kill_pty(&app, "p-worker").unwrap();
         assert!(!app.fixed_size_ptys.read().contains("p-worker"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_foreground_ssh_makes_a_shell_remote() {
+        let gone = 4_000_000; // past any real pid: its argv is unreadable, so the ps line answers
+        let row = |pid, pgid, tpgid, cmd: &str| PsRow { pid, ppid: 1, pgid, tpgid, cmd: cmd.into() };
+        let ask = |rows: Vec<PsRow>| ForegroundPass { rows: std::cell::OnceCell::from(Some(Arc::new(rows))) }.swept(7);
+        let ssh = gone as i32;
+        assert_eq!(ask(vec![row(7, 7, ssh, "-zsh"), row(gone, gone, ssh, "ssh box")]), Some((gone, "ssh box".into())));
+        assert_eq!(ask(vec![row(7, 7, 7, "-zsh"), row(gone, gone, 7, "ssh box")]), None, "a background ssh");
+        assert_eq!(ask(vec![row(7, 7, ssh, "-zsh"), row(gone, gone, ssh, "claude")]), None);
+        assert_eq!(ask(vec![]), None, "its shell has exited");
+    }
+
+    /// A real terminal: at its prompt, then with a foreground job whose argv says ssh.
+    #[cfg(unix)]
+    #[test]
+    fn a_foreground_pass_agrees_with_the_ps_probes_on_a_real_terminal() {
+        let app = state();
+        let pair = native_pty_system()
+            .openpty(PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 })
+            .expect("openpty");
+        let mut cmd = CommandBuilder::new("/bin/bash");
+        cmd.args(["--norc", "--noprofile", "-i"]);
+        let mut child = pair.slave.spawn_command(cmd).expect("spawn bash in pty");
+        drop(pair.slave);
+        let shell = child.process_id().expect("pid");
+        let mut writer = pair.master.take_writer().expect("take writer");
+        let mut reader = pair.master.try_clone_reader().expect("clone reader");
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            while reader.read(&mut buf).is_ok_and(|n| n > 0) {}
+        });
+        app.pty_registry.write().insert(
+            "p".into(),
+            PtyHandle { sender: std::sync::mpsc::channel().0, child_pid: Some(shell) },
+        );
+        let ask = || ForegroundPass::default().ssh(&app, "p");
+        let at_prompt = ask();
+
+        // `sleep` under the name ssh: nothing connects anywhere.
+        writer.write_all(b"(exec -a ssh sleep 30)\n").unwrap();
+        writer.flush().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut on_ssh = ask();
+        while !on_ssh.0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            on_ssh = ask();
+        }
+        let by_ps = get_pty_foreground_ssh(&app, "p", true);
+        let unknown = ForegroundPass::default().ssh(&app, "never");
+
+        terminate_pty_on_kill(pair.master.as_ref(), &mut child, Duration::from_millis(500));
+        let after_exit = ask();
+        assert_eq!(at_prompt, (false, None));
+        assert!(on_ssh.0, "the foreground ssh was never seen");
+        assert_eq!(on_ssh.1.as_ref().map(|(_, c)| c.as_str()), Some("ssh 30"));
+        assert_eq!(on_ssh.1, by_ps, "the same process and command line `ps` gives");
+        assert_eq!(unknown, (false, None));
+        assert_eq!(after_exit, (false, None));
     }
 
     #[cfg(unix)]

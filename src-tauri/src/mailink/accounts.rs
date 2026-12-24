@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use tauri::Emitter;
 
 use crate::accounts::tab_record::{self, RemoteRecord, RemoteState};
+use crate::pty::manager::ForegroundPass;
 use crate::state::AppState;
 
 /// §14.5: observations this soon after start are session restore respawning every tab. A restart
@@ -25,22 +26,19 @@ const RING_BASELINE_WINDOW: std::time::Duration = std::time::Duration::from_secs
 /// which a typed ssh with the bridge off never gets and would then be served the LOCAL shell's
 /// account. The (pid, argv) pair used for binding is a separate, Unix-only probe; where it is
 /// missing the tab is still Remote, just with nothing to bind to, which reads as unknown.
-fn place(app: &AppState, tab_id: &str) -> tab_record::Place {
+fn place(app: &AppState, tab_id: &str, procs: &ForegroundPass) -> tab_record::Place {
     let pty = app.tab_pty_map.read().get(tab_id).cloned();
-    let fg = pty
-        .as_deref()
-        .and_then(|p| crate::pty::get_pty_foreground(app, p, false).ok().flatten());
+    let (is_ssh, ssh) = pty.as_deref().map_or((false, None), |p| procs.ssh(app, p));
     let tunnel = app.ssh_tunnels.read().values().any(|t| t.tab_ids.contains(tab_id));
-    if fg.is_none() && !tunnel {
+    if !is_ssh && !tunnel {
         return tab_record::Place::Local;
     }
-    let ssh = pty.as_deref().and_then(|p| crate::pty::get_pty_foreground_ssh(app, p, false));
     tab_record::Place::Remote { ssh }
 }
 
 /// Whether this tab's agent runs on another host right now.
 pub(crate) fn tab_runs_remote(app: &AppState, tab_id: &str) -> bool {
-    matches!(place(app, tab_id), tab_record::Place::Remote { .. })
+    matches!(place(app, tab_id, &ForegroundPass::default()), tab_record::Place::Remote { .. })
 }
 
 /// Fresh foreground-SSH `(pid, cmd)` probe for `tab_id` (used on one-shot edges like
@@ -67,23 +65,33 @@ pub(crate) fn remote_handle_is_not_applied(app: &AppState, tab_id: &str, handle:
         .is_some_and(|r| r.handle.as_deref() == Some(handle) && r.state == RemoteState::NotApplied)
 }
 
+/// What `chat_account` needs that is the same for every tab of one roster build: the process
+/// probe, and whether any account could be handed out now. Make one per pass, never keep it — the
+/// next pass must see a tab's ssh come and go, and an account switch flip `stale`.
+#[derive(Default)]
+pub(crate) struct AccountPass {
+    procs: ForegroundPass,
+    none_active: std::cell::OnceCell<bool>,
+}
+
 /// The wire `account` for one chat. `Value::Null` = known unmanaged (§14.1 rule 1).
 ///
 /// **The process probe is skipped only when nothing CAN be managed**: the record is empty and no
-/// account could be handed to a tab right now. This runs per tab on every WS and doorbell tick, and the probe spawns `ps` once
-/// its 800 ms cache lapses, so a machine that never turned the feature on pays nothing. Gating on
+/// account could be handed to a tab right now. This runs per tab on every WS and doorbell tick, and
+/// the probe can spawn `ps` (at most once per `pass`), so a machine that never turned the feature on pays nothing. Gating on
 /// the record alone was wrong: an empty record over SSH is `{known:false}`, not `null`.
-pub(crate) fn chat_account(app: &AppState, tab_id: &str, runtime_slug: &str) -> Value {
+pub(crate) fn chat_account(app: &AppState, tab_id: &str, runtime_slug: &str, pass: &AccountPass) -> Value {
     let record_empty = match app.tab_accounts.read().get(tab_id) {
         None => return json!({ "known": false }),
         Some(r) => r.local.is_empty() && r.remote.is_none(),
     };
     // Nothing to describe AND nothing that could be handed out now (feature off, or no supported
     // runtime with an active account — every Windows machine today): `null`, no probe.
-    if record_empty && crate::accounts::active_accounts(&app.app_data.read().preferences).is_empty() {
+    let none_active = || crate::accounts::active_accounts(&app.app_data.read().preferences).is_empty();
+    if record_empty && *pass.none_active.get_or_init(none_active) {
         return Value::Null;
     }
-    let place = place(app, tab_id);
+    let place = place(app, tab_id, &pass.procs);
     let mut records = app.tab_accounts.write();
     let data = app.app_data.read();
     tab_record::wire(records.get_mut(tab_id), runtime_slug, place, &data.preferences)
@@ -243,11 +251,12 @@ pub(crate) fn set_active(
 /// predicate `wire` serves, over the tabs the phone can see, so "N other tabs still on X" matches
 /// the badges it renders. An SSH tab's account follows its next connect, so it is not counted.
 fn tabs_off_active(app: &AppState, runtime: &str) -> usize {
+    let pass = AccountPass::default();
     super::designated_tabs(app)
         .into_iter()
         .filter(|t| t.runtime.as_key() == runtime)
         .filter(|t| app.tab_pty_map.read().contains_key(&t.tab_id))
-        .map(|t| chat_account(app, &t.tab_id, runtime))
+        .map(|t| chat_account(app, &t.tab_id, runtime, &pass))
         .filter(|v| v["stale"] == json!(true) && v.get("remote").is_none())
         .count()
 }
