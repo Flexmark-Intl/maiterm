@@ -107,6 +107,9 @@ takes days, so release the extension first when maiTerm can speak both.
 - **`invalid_grant`**: the consent screen is back in "Testing", or the token was revoked. Fix the
   screen, re-run `get-refresh-token.mjs`.
 - **"Version already exists"**: bump `manifest.json`.
+- **"Publish condition not met … justification"**: the version asks for a permission the last one
+  didn't. The upload is fine as a draft; the human pastes the text from STORE_LISTING.md into the
+  dashboard's Privacy practices tab (no API takes it), then publish with `publish_only`.
 - **Green pipeline, nothing live**: expected; publishing submits for review.
 - **Rejection**: arrives by email. The `debugger` justification in STORE_LISTING.md is the one a
   reviewer reads hardest.

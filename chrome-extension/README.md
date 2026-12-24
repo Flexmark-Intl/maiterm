@@ -8,6 +8,9 @@ Plain Manifest V3 JavaScript, no build step:
 - `background.js` — finds each running maiTerm over native messaging, holds a WebSocket to it,
   keeps the links, runs relayed actions.
 - `driver.js` — every action, through `chrome.debugger` (DevTools Protocol).
+- `marker.js` — the tab groups that show which tabs are linked.
+- `popups.js` — keeps a password manager's popup from locking the agent out, through
+  `chrome.scripting`.
 - `popup.*` — the one place a link is made.
 
 ## Developing
