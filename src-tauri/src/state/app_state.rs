@@ -88,6 +88,10 @@ pub struct RemoteMirrorEntry {
     pub dirty: bool,
     /// Unix-ms until which new fetches are skipped after a failure (backoff).
     pub backoff_until_ms: u64,
+    /// Unix-ms the last successful fetch finished, and the last one that brought anything new.
+    /// 0 = never. The phone's slow tick reads both (`mirror::tick_due`).
+    pub fetched_at_ms: u64,
+    pub grew_at_ms: u64,
 }
 
 /// Tracked Claude Code session (registered via hooks).

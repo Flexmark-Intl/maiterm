@@ -13,7 +13,8 @@
 //!   host, it also reports the rows the session stores ([`on_appended`], `GET /hooks/appended`),
 //!   about a second after each burst, which covers what a long turn writes between hooks — its
 //!   prose before a slow tool call, the rows after Stop. While a phone WS is connected,
-//!   `ws_event_loop` also calls [`refresh_tabs`] on a slow tick, for hosts without the mod.
+//!   `ws_event_loop` also calls [`refresh_tabs`] on a slow tick, for hosts without the mod; a resting agent is
+//!   mostly skipped ([`tick_due`]).
 //! * **How to fetch** — `tail -c +<offset+1>` over ssh, mux'd through the bridge tunnel's
 //!   maiTerm-owned ControlMaster socket (`cm_socket_path`): no re-auth, tens of ms. The
 //!   tunnel is alive exactly when remote hooks flow, so a working mirror and a working
@@ -34,10 +35,13 @@
 //! Scope: Claude and Antigravity (`agy`) runtimes (Codex keeps the snapshot). Neither feature
 //! enabled — no ssh traffic.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 
-use crate::state::app_state::RemoteMirrorEntry;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::state::app_state::{AgentSessionState, RemoteMirrorEntry};
 use crate::state::AppState;
 
 /// Where shadow files live: `<data_dir>/<slug>/remote-transcripts/<session_id>.jsonl`.
@@ -49,6 +53,20 @@ pub fn shadow_dir() -> Option<PathBuf> {
 /// Backoff after a failed fetch. Long enough not to hammer a dead tunnel from the hook
 /// stream, short enough that a recovered bridge resumes mirroring within a turn or two.
 const FAILURE_BACKOFF_MS: u64 = 30_000;
+
+/// How many fetches run at once: per host, and in all. A tick over a fleet of remote tabs used to
+/// start one ssh for each at the same moment; starting a process is slow on a busy Mac and blocks
+/// a runtime worker, so those bursts held up the phone's own requests. The per-host share is
+/// taken FIRST, so tabs queued on a dead host (20 s a try) never hold the places other hosts use.
+const MAX_FETCHES_PER_HOST: usize = 3;
+const MAX_FETCHES: usize = 8;
+
+/// The slow tick's floor between two fetches of one session (several phones each tick).
+const TICK_MIN_GAP_MS: u64 = 4_000;
+/// How long after new rows the tick keeps following a resting agent: rows land after Stop too.
+const TICK_SETTLE_MS: u64 = 30_000;
+/// How often the tick still looks at a resting agent, in case a hook never arrived.
+const TICK_REST_MS: u64 = 60_000;
 
 /// Shadow files whose sessions haven't appended in this long are pruned at startup.
 const PRUNE_AFTER_SECS: u64 = 30 * 24 * 3600;
@@ -96,6 +114,7 @@ pub fn schedule_fetch(app: &Arc<AppState>, tab_id: &str, session_id: &str, trans
         return;
     };
 
+    // The slots are awaited inside the task: a queued session counts as in flight.
     {
         let mut mirrors = app.remote_mirrors.write();
         let entry = mirrors.entry(session_id.to_string()).or_insert_with(RemoteMirrorEntry::default);
@@ -114,14 +133,24 @@ pub fn schedule_fetch(app: &Arc<AppState>, tab_id: &str, session_id: &str, trans
     let transcript_path = transcript_path.to_string();
     tauri::async_runtime::spawn(async move {
         loop {
-            let ok = fetch_once(&host_key, &ssh_args, &session_id, &transcript_path).await;
+            let slot = fetch_slot(&host_key).await;
+            // Whatever landed while this was queued, the fetch about to start reads.
+            if let Some(entry) = app.remote_mirrors.write().get_mut(&session_id) {
+                entry.dirty = false;
+            }
+            let grew = fetch_once(&host_key, &ssh_args, &session_id, &transcript_path).await;
+            drop(slot);
             let mut mirrors = app.remote_mirrors.write();
             let entry = mirrors.entry(session_id.clone()).or_insert_with(RemoteMirrorEntry::default);
-            if !ok {
+            let Some(grew) = grew else {
                 entry.backoff_until_ms = now_ms() + FAILURE_BACKOFF_MS;
                 entry.in_flight = false;
                 entry.dirty = false;
                 return;
+            };
+            entry.fetched_at_ms = now_ms();
+            if grew {
+                entry.grew_at_ms = entry.fetched_at_ms;
             }
             if entry.dirty {
                 entry.dirty = false;
@@ -131,6 +160,34 @@ pub fn schedule_fetch(app: &Arc<AppState>, tab_id: &str, session_id: &str, trans
             return;
         }
     });
+}
+
+/// A place to run one fetch to `host_key`, held until dropped (see `MAX_FETCHES`).
+async fn fetch_slot(host_key: &str) -> (OwnedSemaphorePermit, OwnedSemaphorePermit) {
+    static ALL: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(MAX_FETCHES)));
+    static HOSTS: LazyLock<Mutex<HashMap<String, Arc<Semaphore>>>> = LazyLock::new(Default::default);
+    let host = HOSTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(host_key.to_string())
+        .or_insert_with(|| Arc::new(Semaphore::new(MAX_FETCHES_PER_HOST)))
+        .clone();
+    let host = host.acquire_owned().await.expect("never closed");
+    (host, ALL.clone().acquire_owned().await.expect("never closed"))
+}
+
+/// Whether the slow tick should fetch this session now. A working agent: yes. One at rest
+/// appends nothing, and its next hook fetches; the tick only follows the rows that trail a turn
+/// (`TICK_SETTLE_MS`), then looks in once a minute. Never while a fetch runs or waits its turn:
+/// unlike a hook, a tick says nothing about new rows, so it must not queue another pass.
+fn tick_due(entry: Option<&RemoteMirrorEntry>, working: bool, now: u64) -> bool {
+    let Some(e) = entry else { return true };
+    if e.in_flight {
+        return false;
+    }
+    let gap = now.saturating_sub(e.fetched_at_ms);
+    let following = working || now.saturating_sub(e.grew_at_ms) < TICK_SETTLE_MS;
+    gap >= if following { TICK_MIN_GAP_MS } else { TICK_REST_MS }
 }
 
 /// The maiterm-tab mod on the host says this session's transcript just grew (it stored a row:
@@ -150,11 +207,13 @@ pub fn on_appended(app: &Arc<AppState>, tab_id: &str, session_id: &str) -> bool 
 }
 
 /// Schedule a fetch for every given tab that has a live Claude or Antigravity (`agy`) session
-/// with a known transcript path. Called from the maiLink WS loop on a slow tick (phone connected)
+/// with a known transcript path and is due one ([`tick_due`]). Called from the maiLink WS loop on a slow tick (phone connected)
 /// so appends between hook events still stream.
 pub fn refresh_tabs(app: &Arc<AppState>, tab_ids: &[String]) {
     let targets: Vec<(String, String, String)> = {
         let sessions = app.agent_sessions.read();
+        let mirrors = app.remote_mirrors.read();
+        let now = now_ms();
         tab_ids
             .iter()
             .filter_map(|tab| {
@@ -168,6 +227,7 @@ pub fn refresh_tabs(app: &Arc<AppState>, tab_ids: &[String]) {
                             )
                             && s.transcript_path.is_some()
                     })
+                    .filter(|(sid, s)| tick_due(mirrors.get(*sid), s.state == AgentSessionState::Active, now))
                     .map(|(sid, s)| (tab.clone(), sid.clone(), s.transcript_path.clone().unwrap()))
             })
             .collect()
@@ -178,9 +238,9 @@ pub fn refresh_tabs(app: &Arc<AppState>, tab_ids: &[String]) {
 }
 
 /// One ssh round trip: remote size + the byte delta past our shadow length, appended to the
-/// shadow file. Returns false on any failure (caller applies backoff).
-async fn fetch_once(host_key: &str, ssh_args: &str, session_id: &str, transcript_path: &str) -> bool {
-    let Some(dir) = shadow_dir() else { return false };
+/// shadow file. Whether anything new came, or None on any failure (caller applies backoff).
+async fn fetch_once(host_key: &str, ssh_args: &str, session_id: &str, transcript_path: &str) -> Option<bool> {
+    let Some(dir) = shadow_dir() else { return None };
     let shadow = dir.join(format!("{session_id}.jsonl"));
     let offset = std::fs::metadata(&shadow).map(|m| m.len()).unwrap_or(0);
 
@@ -218,11 +278,11 @@ async fn fetch_once(host_key: &str, ssh_args: &str, session_id: &str, transcript
         Ok(Ok(o)) => o,
         Ok(Err(e)) => {
             log::debug!("transcript mirror: ssh spawn failed for {}: {}", session_id_short(session_id), e);
-            return false;
+            return None;
         }
         Err(_) => {
             log::debug!("transcript mirror: fetch timed out for {}", session_id_short(session_id));
-            return false;
+            return None;
         }
     };
     if !output.status.success() {
@@ -232,12 +292,12 @@ async fn fetch_once(host_key: &str, ssh_args: &str, session_id: &str, transcript
             output.status.code(),
             String::from_utf8_lossy(&output.stderr).trim()
         );
-        return false;
+        return None;
     }
 
     let Some((remote_size, tasks_b64, delta)) = split_fetch_output(&output.stdout) else {
         log::debug!("transcript mirror: unparseable fetch output for {}", session_id_short(session_id));
-        return false;
+        return None;
     };
 
     // Which host this session lives on, beside its shadow: the transcript alone doesn't say, and
@@ -257,14 +317,14 @@ async fn fetch_once(host_key: &str, ssh_args: &str, session_id: &str, transcript
             session_id_short(session_id), remote_size, offset
         );
         let _ = std::fs::remove_file(&shadow);
-        return true;
+        return Some(true);
     }
     if delta.is_empty() {
-        return true;
+        return Some(false);
     }
 
     if std::fs::create_dir_all(&dir).is_err() {
-        return false;
+        return None;
     }
     use std::io::Write;
     let appended = std::fs::OpenOptions::new()
@@ -281,11 +341,11 @@ async fn fetch_once(host_key: &str, ssh_args: &str, session_id: &str, transcript
                 "transcript mirror: +{} bytes for {} (shadow now {})",
                 delta.len(), session_id_short(session_id), offset + delta.len() as u64
             );
-            true
+            Some(true)
         }
         Err(e) => {
             log::warn!("transcript mirror: shadow append failed for {}: {}", session_id_short(session_id), e);
-            false
+            None
         }
     }
 }
@@ -336,7 +396,46 @@ fn update_tasks_shadow(session_id: &str, tasks_b64: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::split_fetch_output;
+    use super::*;
+
+    #[test]
+    fn the_slow_tick_follows_working_agents_and_mostly_leaves_resting_ones() {
+        const NOW: u64 = 1_000_000_000;
+        let entry = |fetched_ago: u64, grew_ago: u64| RemoteMirrorEntry {
+            fetched_at_ms: NOW - fetched_ago,
+            grew_at_ms: NOW - grew_ago,
+            ..Default::default()
+        };
+        assert!(tick_due(None, false, NOW), "never fetched");
+        assert!(tick_due(Some(&RemoteMirrorEntry::default()), false, NOW), "never succeeded");
+        assert!(tick_due(Some(&entry(5_000, 600_000)), true, NOW), "working");
+        assert!(!tick_due(Some(&entry(1_000, 1_000)), true, NOW), "another phone's tick just did");
+        assert!(tick_due(Some(&entry(5_000, 10_000)), false, NOW), "rows still trailing its turn");
+        assert!(!tick_due(Some(&entry(5_000, 40_000)), false, NOW), "at rest");
+        assert!(tick_due(Some(&entry(60_000, 600_000)), false, NOW), "at rest, looked in on");
+        let busy = RemoteMirrorEntry { in_flight: true, ..entry(90_000, 1_000) };
+        assert!(!tick_due(Some(&busy), true, NOW), "one is running or queued already");
+    }
+
+    #[tokio::test]
+    async fn a_stuck_host_leaves_room_for_the_others() {
+        let soon = std::time::Duration::from_millis(100);
+        let mut stuck = Vec::new();
+        for _ in 0..MAX_FETCHES_PER_HOST {
+            stuck.push(fetch_slot("me@stuck").await);
+        }
+        let queued = tokio::spawn(fetch_slot("me@stuck"));
+        tokio::time::sleep(soon).await;
+        assert!(!queued.is_finished(), "past the host's share");
+        let mut others = Vec::new();
+        for i in 0..MAX_FETCHES - MAX_FETCHES_PER_HOST {
+            others.push(tokio::time::timeout(soon, fetch_slot(&format!("me@h{i}"))).await.expect("room"));
+        }
+        assert!(tokio::time::timeout(soon, fetch_slot("me@one-more")).await.is_err(), "past the total");
+        others.clear();
+        stuck.pop();
+        tokio::time::timeout(soon * 10, queued).await.expect("its turn").unwrap();
+    }
 
     #[test]
     fn splits_wc_board_and_delta() {
