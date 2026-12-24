@@ -850,13 +850,14 @@ pub const NOT_FOR_THIS_TAB: i64 = -32010;
 
 /// Why a helper for `server` has nothing to do in workspace `ws`, or None when it has. A tab in no
 /// known workspace is None: its helper stays rather than going on a guess.
+/// Short, because `agy` cuts the middle out of a reason over about 100 characters.
 fn helper_unneeded(server: &ProxyServer, ws: Option<&str>) -> Option<String> {
     if !server.enabled {
-        return Some(format!("{} is switched off in maiTerm.", server.id));
+        return Some("switched off in maiTerm".into());
     }
     let ws = ws?;
     (!server.workspaces.is_empty() && !server.workspaces.iter().any(|w| w == ws))
-        .then(|| format!("{} is not enabled for this workspace in maiTerm. If that changes, restart it here.", server.id))
+        .then(|| "not enabled for this workspace in maiTerm; restart it here if that changes".into())
 }
 
 /// Downstream session ids that are unknown (a client that never echoes the id, or one from
