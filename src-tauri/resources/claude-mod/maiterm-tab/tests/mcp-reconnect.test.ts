@@ -8,11 +8,11 @@ const ALL = ['Bash', 'mcp__maiterm__listTasks', 'mcp__maiterm__openFile', 'mcp__
 // session has. The reconnect command doesn't change it, as Claude lists the tools only some time
 // after the command has returned. `refuse` is Claude after an Esc; `hold`, a turn that is running. `byName` is
 // a server connected without its tools: only a reconnect that names it brings them back. `hangs` is
-// one that takes 30 s to fail.
+// one whose reconnect ends when the test calls `giveUp`, and fails.
 function inMaitermTab(on: On) {
   const s = {
     up: true, polls: 0, tools: ALL, refuse: false, hold: undefined as Promise<void> | undefined,
-    byName: false, hangs: '', ran: [] as string[], reports: [] as string[],
+    byName: false, hangs: '', giveUp: () => {}, ran: [] as string[], reports: [] as string[],
   }
   mock.env(on, { MAITERM_TAB_ID: 'tab-1', MAITERM_PORT: '1', MAITERM_AUTH: 'x' })
   const clock = mock.clock(on)
@@ -27,7 +27,7 @@ function inMaitermTab(on: On) {
     if (s.refuse) throw new Error('the session was stopped and nobody has sent input since')
     await s.hold
     const named = /^reconnect (.+)$/.exec(String(e.args))?.[1]
-    if (s.hangs && named === s.hangs) await new Promise<void>(done => clock.after(30_000, done))
+    if (s.hangs && named === s.hangs) await new Promise<void>(done => { s.giveUp = done })
     else if (s.byName) s.tools = [...s.tools, ...ALL.filter(t => t.startsWith(`mcp__${named}__`))]
     return { text: '' } as never
   })
@@ -209,9 +209,70 @@ test('the first server that hangs ends the round by name', async ($, on) => {
   s.tools = ['Bash']
   s.byName = true
   s.hangs = 'maiterm'
-  await clock.advance(ASKED_MS + 70_000)
+  await clock.advance(ASKED_MS + 40_000)
+  s.giveUp()
+  await clock.advance(30_000)
   expect(s.ran).toEqual(['mcp reconnect all', 'mcp reconnect maiterm'])
   expect(s.reports).toEqual(['were=maiterm,linear&still=maiterm,linear'])
+})
+
+test('servers behind one that hung are asked for after the next drop', async ($, on) => {
+  const { s, clock } = inMaitermTab(on)
+  await $.session.start(start)
+  await drop(s, clock, 60_000)
+  s.tools = ['Bash']
+  s.byName = true
+  s.hangs = 'maiterm'
+  await clock.advance(ASKED_MS + 40_000)
+  s.giveUp()
+  await clock.advance(60_000)
+  expect(s.ran).toEqual(['mcp reconnect all', 'mcp reconnect maiterm'])
+  s.hangs = ''
+  await drop(s, clock, 60_000)
+  await clock.advance(ASKED_MS + 30_000)
+  expect(s.ran.slice(2)).toEqual(['mcp reconnect all', 'mcp reconnect linear'])
+  expect(s.reports[1]).toBe('were=linear&still=')
+})
+
+test('a server that waited for a turn and lists its tools late is not taken for one that hangs', async ($, on) => {
+  const { s, clock } = inMaitermTab(on)
+  let endTurn = () => {}
+  await $.session.start(start)
+  await drop(s, clock, 60_000)
+  s.tools = ['Bash']
+  await clock.advance(ASKED_MS)
+  s.hold = new Promise<void>(done => { endTurn = done })
+  await clock.advance(30_000)
+  expect(s.ran).toEqual(['mcp reconnect all', 'mcp reconnect maiterm'])
+  endTurn()
+  s.hold = undefined
+  await clock.advance(3_000)
+  s.tools = ['Bash', 'mcp__maiterm__listTasks']
+  s.byName = true
+  await clock.advance(40_000)
+  expect(s.ran).toEqual(['mcp reconnect all', 'mcp reconnect maiterm', 'mcp reconnect linear'])
+  expect(s.reports).toEqual(['were=maiterm,linear&still='])
+})
+
+test('a drop while a reconnect by name waits for a turn is repaired too', async ($, on) => {
+  const { s, clock } = inMaitermTab(on)
+  let endTurn = () => {}
+  await $.session.start(start)
+  await drop(s, clock, 60_000)
+  s.tools = ['mcp__maiterm__listTasks']
+  s.byName = true
+  await clock.advance(ASKED_MS)
+  s.hold = new Promise<void>(done => { endTurn = done })
+  await clock.advance(15_000)
+  expect(s.ran).toEqual(['mcp reconnect all', 'mcp reconnect linear'])
+  await drop(s, clock, 60_000)
+  s.tools = []
+  await clock.advance(ASKED_MS + 5_000)
+  endTurn()
+  s.hold = undefined
+  await clock.advance(60_000)
+  expect(s.ran.slice(2)).toEqual(['mcp reconnect all', 'mcp reconnect maiterm'])
+  expect(s.reports.at(-1)).toBe('were=maiterm&still=')
 })
 
 test('a reconnect by name that is refused is tried again as a later turn ends', async ($, on) => {
@@ -227,7 +288,8 @@ test('a reconnect by name that is refused is tried again as a later turn ends', 
   s.byName = true
   await $.classic.Stop(stop)
   await clock.advance(25_000)
-  expect(s.ran.length).toBe(4)
+  // `all` ran already.
+  expect(s.ran.slice(2)).toEqual(['mcp reconnect linear'])
   expect(s.reports[1]).toBe('were=linear&still=')
 })
 

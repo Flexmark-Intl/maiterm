@@ -233,10 +233,10 @@ async function ensureInbox($: EngineInterface, to: Link): Promise<void> {
 //
 // Claude queues the command until the session is idle, but an Esc drops it from the queue, and
 // after one Claude refuses it until somebody sends input. So one that didn't run is tried again as
-// a later turn ends. One that ran is not, whatever is still missing: until it has heard from every
-// server that is down, Claude draws a panel over the input box and what the human types there is
-// lost, ~30 s of it for a server that hangs (so the first one that hangs also ends the round by
-// name). The next drop starts over.
+// a later turn ends. One that ran is not, until the next drop: while it waits for a server that is
+// down, Claude draws a panel over the input box and what the human types there is lost, ~30 s of it
+// for a server that hangs. That can happen twice, under `all` and by name; then the round by name
+// ends, and the servers it hadn't come to are kept for the next drop.
 
 // Longer than Claude's longest wait between two tries (~16 s): by then a server that is still
 // missing has been given up on.
@@ -257,6 +257,12 @@ let repairing = false
 let settling: object | undefined
 // A reconnect is queued or running, or its outcome isn't in yet.
 let reconnectPending = false
+// How often the link has come back, and what has run since it last did.
+let returns = 0
+let ranAll = false
+let ranByName = new Set<string>()
+// Never asked for, as a server before them hung.
+let leftOver: string[] = []
 
 async function serversWithTools($: EngineInterface): Promise<string[]> {
   const names = (await $.tool.list()).map(t => /^mcp__(.+?)__/.exec(t.name)?.[1])
@@ -266,11 +272,15 @@ async function serversWithTools($: EngineInterface): Promise<string[]> {
 async function linkAnswered($: EngineInterface, to: Link): Promise<void> {
   if (!linkLost) {
     const have = await serversWithTools($)
-    hadServers = repairing ? [...new Set([...hadServers, ...have])] : have
+    leftOver = leftOver.filter(s => !have.includes(s))
+    hadServers = [...new Set([...(repairing ? hadServers : leftOver), ...have])]
     return
   }
   linkLost = false
   repairing = true
+  returns++
+  ranAll = false
+  ranByName = new Set()
   const mine = {}
   settling = mine
   $.clock.after(RETRIES_SPENT_MS, () => {
@@ -293,54 +303,69 @@ function runReconnect($: EngineInterface, what: string): Promise<boolean> {
   return $.command.run({ command: 'mcp', args: `reconnect ${what}` }).then(() => true, () => false)
 }
 
-// False when one of them didn't run.
-async function reconnectByName($: EngineInterface, servers: string[], missing: () => Promise<string[]>): Promise<boolean> {
-  for (const server of servers) {
-    // Down again: the repair that follows its return covers the rest.
-    if (linkLost || settling) return true
-    let slow = false
-    $.clock.after(HANGS_MS, () => { slow = true })
-    if (!(await runReconnect($, server))) return false
-    if (!slow) continue
-    // It hung, or only waited for a turn to end.
-    await pause($, 1_000)
-    if ((await missing()).includes(server)) return true
-  }
-  return true
+async function missingServers($: EngineInterface): Promise<string[]> {
+  const have = await serversWithTools($)
+  return hadServers.filter(s => !have.includes(s))
 }
 
 async function reconnectServers($: EngineInterface, to: Link): Promise<void> {
-  // A pending one covers this drop too: it runs after it, or its outcome says it didn't work.
+  // The pending one sees that the link dropped meanwhile, and goes round again.
   if (reconnectPending || linkLost) return
   reconnectPending = true
   try {
-    const missing = async (): Promise<string[]> => {
-      const have = await serversWithTools($)
-      return hadServers.filter(s => !have.includes(s))
-    }
-    const were = await missing()
-    if (were.length === 0) {
-      repairing = false
-      return
-    }
-    let ran = await runReconnect($, 'all')
-    if (ran) await pause($, TOOLS_LISTED_MS)
-    let still = await missing()
-    if (ran && still.length > 0) {
-      ran = await reconnectByName($, still, missing)
-      await pause($, TOOLS_LISTED_MS)
-      still = await missing()
-    }
-    // Unless the link dropped and came back meanwhile: that repair is the settling one's.
-    if ((ran || still.length === 0) && !settling) repairing = false
-    // For maiTerm's log.
-    const query = `tab_id=${encodeURIComponent(to.tab)}&were=${encodeURIComponent(were.join(','))}&still=${encodeURIComponent(still.join(','))}`
-    await $.http.fetch(`http://127.0.0.1:${to.port}/hooks/mcp-reconnect?${query}`, {
-      headers: { 'x-claude-code-ide-authorization': to.auth },
-    })
+    while (await reconnectRound($, to));
   } finally {
     reconnectPending = false
   }
+}
+
+// True when the link dropped and came back during it, so what ran may have run too early.
+async function reconnectRound($: EngineInterface, to: Link): Promise<boolean> {
+  const since = returns
+  const were = await missingServers($)
+  if (were.length === 0) {
+    if (!linkLost && !settling) repairing = false
+    return false
+  }
+  let ran = true
+  if (!ranAll) {
+    ran = await runReconnect($, 'all')
+    if (ran) {
+      ranAll = true
+      await pause($, TOOLS_LISTED_MS)
+    }
+  }
+  let hung = false
+  let named = false
+  for (const server of ran ? await missingServers($) : []) {
+    if (linkLost || returns !== since) break
+    if (ranByName.has(server)) continue
+    let slow = false
+    $.clock.after(HANGS_MS, () => { slow = true })
+    ran = await runReconnect($, server)
+    if (!ran) break
+    named = true
+    ranByName.add(server)
+    if (!slow) continue
+    // It hung, or only waited for a turn to end.
+    await pause($, TOOLS_LISTED_MS)
+    hung = (await missingServers($)).includes(server)
+    if (hung) break
+  }
+  if (named) await pause($, TOOLS_LISTED_MS)
+  const still = await missingServers($)
+  // Unless the link dropped meanwhile: the repair goes on.
+  if (!linkLost && returns === since && (ran || still.length === 0)) {
+    repairing = false
+    leftOver = hung ? still.filter(s => !ranByName.has(s)) : []
+  }
+  // For maiTerm's log.
+  const query = `tab_id=${encodeURIComponent(to.tab)}&were=${encodeURIComponent(were.join(','))}&still=${encodeURIComponent(still.join(','))}`
+  await $.http.fetch(`http://127.0.0.1:${to.port}/hooks/mcp-reconnect?${query}`, {
+    headers: { 'x-claude-code-ide-authorization': to.auth },
+  }).catch(() => {})
+  // One still settling starts its own round when it has.
+  return ran && !linkLost && !settling && returns !== since
 }
 
 // --- Transcript growth, for an ssh host (mailink/mirror.rs) --------------------------------
