@@ -236,17 +236,20 @@ mod tests {
 
     #[test]
     fn a_taken_pinned_port_refuses_the_launch() {
-        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = held.local_addr().unwrap().port();
-        assert!(pinned_port_taken(port).is_some_and(|w| w.contains(&port.to_string())));
-        drop(held);
-        // Not at once: a program another test is starting holds a copy of the socket until its
-        // exec, a few milliseconds.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while pinned_port_taken(port).is_some() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        // A fresh port each time: one just released can still be held for a moment (a program
+        // another test is starting has a copy of the socket until its exec), or be handed to
+        // another test for as long as that one runs.
+        loop {
+            let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = held.local_addr().unwrap().port();
+            assert!(pinned_port_taken(port).is_some_and(|w| w.contains(&port.to_string())));
+            drop(held);
+            if pinned_port_taken(port).is_none() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "a released port always reads as taken");
         }
-        assert_eq!(pinned_port_taken(port), None);
         // The no-server sentinel can't pass a `[ "$MAITERM_PORT" = "<port>" ] || [ -z … ]` gate.
         assert!(!NO_SERVER_PORT.is_empty() && NO_SERVER_PORT.parse::<u16>() == Ok(0));
     }
