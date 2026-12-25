@@ -19,7 +19,8 @@ pub struct Awake {
 unsafe impl Send for Awake {}
 
 impl Awake {
-    /// `reason` shows in `pmset -g assertions` and Apple's own logs.
+    /// `reason` is for whoever debugs this; `pmset -g assertions` does not list it. To see whether
+    /// it holds, `ps -o pri= -p <pid>`: 4 is throttled, 20 and up is not.
     #[cfg(target_os = "macos")]
     pub fn hold(reason: &str) -> Self {
         use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};

@@ -19,8 +19,8 @@
 //!   so the tab's claude pid and its children's command lines answer "still alive?" — and give the pid
 //!   to kill, so Stop is a real signal rather than driving the TUI blind.
 //!
-//! The join between them is the COMMAND TEXT: the transcript's `command` appears verbatim inside
-//! the process's `eval '…'`. Identical concurrent commands are matched newest-first, so a
+//! The join between them is the COMMAND TEXT: the transcript's `command`, quoted, is the whole of
+//! the process's `eval '…'` (`eval_word`). Identical concurrent commands are matched newest-first, so a
 //! duplicate can at worst attribute one live process to the wrong one of two identical entries —
 //! both of which are genuinely running, so the roster stays truthful.
 //!
@@ -312,19 +312,21 @@ pub fn roster(session_id: &str, shell_pid: Option<u32>, exact: bool) -> Option<V
 /// Settle each shell's liveness against the OS, and attach the pid Stop will signal.
 ///
 /// `children` is `(pid, command line)` for the direct children of the tab's `claude` process. A
-/// shell the transcript last saw running is confirmed by finding its command inside a live child's
-/// `eval '…'`; unmatched ones DID exit — reported terminal with no `exitCode`, since nothing ever
+/// shell the transcript last saw running is confirmed by a live child whose `eval '…'` is exactly
+/// its command; unmatched ones DID exit — reported terminal with no `exitCode`, since nothing ever
 /// observed how they ended. Matched newest-first so identical concurrent commands each claim a
 /// distinct pid.
+///
+/// The whole command, never a part of it: the agent's FOREGROUND commands are children wrapped the
+/// same way, and `grep "npm run dev" log` must not be stopped in place of `npm run dev`.
 pub fn settle_liveness(shells: &mut [AgentShell], children: &[(u32, String)]) {
     let mut taken: Vec<u32> = Vec::new();
     for shell in shells.iter_mut().rev() {
         if shell.status != ShellStatus::Running {
             continue;
         }
-        let hit = children
-            .iter()
-            .find(|(pid, cmd)| !taken.contains(pid) && cmd.contains(shell.command.as_str()));
+        let word = eval_word(&shell.command);
+        let hit = children.iter().find(|(pid, cmd)| !taken.contains(pid) && cmd.contains(&word));
         match hit {
             Some((pid, _)) => {
                 taken.push(*pid);
@@ -337,6 +339,13 @@ pub fn settle_liveness(shells: &mut [AgentShell], children: &[(u32, String)]) {
             }
         }
     }
+}
+
+/// `command` as Claude Code's wrapper holds it: `eval '<command>' < /dev/null && …`, each quote in
+/// it written `'"'"'`. The closing quote and space are part of the match: inside the command a
+/// quote is always followed by `"`, so nothing longer can contain this.
+fn eval_word(command: &str) -> String {
+    format!("eval '{}' ", command.replace('\'', r#"'"'"'"#))
 }
 
 #[cfg(test)]
@@ -507,5 +516,36 @@ mod tests {
         crate::mailink::transcript::compare_marked_on_disk(SHELL_TAIL_BYTES, LINE_MARKERS, |l| {
             shells_from_lines(l).iter().map(AgentShell::to_json).collect()
         });
+    }
+
+    /// Wrappers as read off live processes (Claude Code 2.1.358).
+    #[test]
+    fn only_the_whole_command_claims_a_process() {
+        let wrap = |escaped: &str| {
+            format!("/bin/zsh -c source '/Users/x/.claude/shell-snapshots/snapshot-zsh-1.sh' 2>/dev/null || true && eval '{escaped}' < /dev/null && pwd -P >| /tmp/claude-1a-cwd")
+        };
+        let settle = |command: &str, children: &[(u32, String)]| {
+            let lines =
+                vec![start("u1", command, "A", "2026-07-26T10:00:00Z"), started_result("u1", "one", "2026-07-26T10:00:01Z")];
+            let mut shells = shells_from_lines(&lines);
+            settle_liveness(&mut shells, children);
+            shells[0].pid
+        };
+        // The agent's own foreground commands that mention it, listed first.
+        let mentions = [
+            (9u32, wrap("npm run dev:check")),
+            (8, wrap(r#"grep '"'"'npm run dev'"'"' log"#)),
+            (7, wrap("sleep 1; npm run dev")),
+            (6, wrap(r#"npm run dev'"'"' '"'"'"#)),
+        ];
+        assert_eq!(settle("npm run dev", &mentions), None);
+        let with_it: Vec<_> = mentions.iter().cloned().chain([(5, wrap("npm run dev"))]).collect();
+        assert_eq!(settle("npm run dev", &with_it), Some(5));
+        // Quotes and newlines.
+        let quoted = [(4, wrap("sleep 40; echo '\"'\"'one two'\"'\"' \"three\"\ntrue"))];
+        assert_eq!(settle("sleep 40; echo 'one two' \"three\"\ntrue", &quoted), Some(4));
+        // A command that redirects its own stdin gets no `< /dev/null`.
+        let heredoc = [(3, "… eval 'cat <<E\nhi\nE' && pwd -P >| /tmp/claude-1a-cwd".to_string())];
+        assert_eq!(settle("cat <<E\nhi\nE", &heredoc), Some(3));
     }
 }

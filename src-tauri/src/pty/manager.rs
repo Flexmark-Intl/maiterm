@@ -2736,7 +2736,11 @@ fn child_pids(parent_pid: u32) -> Result<Vec<u32>, ()> {
         let written = usize::try_from(written).map_err(|_| ())?;
         if written < size {
             pids.truncate(written / std::mem::size_of::<libc::pid_t>());
-            return Ok(pids.into_iter().filter(|p| *p > 0).map(|p| p as u32).collect());
+            let mut pids: Vec<u32> = pids.into_iter().filter(|p| *p > 0).map(|p| p as u32).collect();
+            // The kernel lists newest first; `ps` order, so that of two processes running the
+            // same command the earlier one is found first either way.
+            pids.sort_unstable();
+            return Ok(pids);
         }
         // Full, so there may be more.
         pids.resize(pids.len() * 2, 0);
