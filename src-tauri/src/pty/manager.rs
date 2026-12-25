@@ -2672,13 +2672,12 @@ pub fn agent_background_shells(shell_pid: u32) -> Vec<(u32, String)> {
 
 /// Which background shell `pid` is, from the output file it holds open: its stdout, or for a
 /// command that redirects itself (`{ …; } > log 2>&1`, a loop) the copy the shell keeps on a higher
-/// descriptor to restore afterwards. Never stdin, which may be another shell's output. A command
-/// that gives the file up for good (`exec > log 2>&1`) can't be told and shows as ended; none of
-/// 1,136 background commands did that (2026-12-24).
+/// descriptor to restore afterwards. Only one open for WRITING: a shell may be reading another's
+/// output, and taking it for that one would have Stop kill it. A command that gives the file up
+/// for good (`exec > log 2>&1`) can't be told and shows as ended; none of 1,136 background commands
+/// did that (2026-12-24).
 fn background_shell_id(pid: u32) -> Option<String> {
-    use crate::util::proc_fd;
-    proc_fd::list(pid).into_iter().filter(|fd| *fd > 0).find_map(|fd| {
-        let path = proc_fd::path(pid, fd)?;
+    crate::util::proc_fd::written(pid).into_iter().find_map(|path| {
         let in_tasks = path.parent()?.file_name()? == "tasks";
         let id = path.file_name()?.to_str()?.strip_suffix(".output")?;
         in_tasks.then(|| id.to_string())
@@ -4576,7 +4575,8 @@ mod fixed_size_tests {
 
     /// A stand-in tab: a shell running a process whose argv0 is `claude`, with children wrapped as
     /// Claude Code wraps them: two background shells running the same command, one that redirects
-    /// itself and reads another's output, a foreground one that writes elsewhere, and a child that isn't wrapped.
+    /// itself while reading the other two's output (one on a numbered descriptor, one as the stdin
+    /// it has to restore), a foreground one that writes elsewhere, and a child that isn't wrapped.
     #[cfg(unix)]
     #[test]
     fn background_shells_are_told_apart_by_their_output_files() {
@@ -4587,7 +4587,7 @@ mod fixed_size_tests {
             w=': shell-snapshots/snapshot-bash-1.sh; eval sleep\ 30; true'
             /bin/bash -c "$w" > tasks/bone11.output 2>&1 & echo $! > one
             /bin/bash -c "$w" > tasks/btwo22.output 2>&1 & echo $! > two
-            r=': shell-snapshots/snapshot-bash-1.sh; { sleep 30; } < tasks/bone11.output > log 2>&1; true'
+            r=': shell-snapshots/snapshot-bash-1.sh; { { sleep 30; } < /dev/null > log 2>&1; } < tasks/bone11.output 3< tasks/btwo22.output; true'
             /bin/bash -c "$r" > tasks/bthree33.output 2>&1 & echo $! > three
             /bin/bash -c "$w" > foreground 2>&1 &
             /bin/sleep 30 > tasks/bother.output &
