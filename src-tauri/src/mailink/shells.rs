@@ -20,7 +20,7 @@
 //!   Stop is a real signal rather than driving the TUI blind.
 //!
 //! The join between them is the SHELL ID: Claude Code sends each background shell's output to
-//! `…/tasks/<shell id>.output`, which its process holds open as stdout. Never join on the command
+//! `…/tasks/<shell id>.output`, which its process holds open (`background_shell_id`). Never join on the command
 //! text: the agent's foreground commands are wrapped the same way and may mention it, the wrapper
 //! quotes some commands and not others, and two shells can run the same one. Each of those has
 //! pointed Stop at the wrong process or lost a running shell (reviews of f7b4e9b2 and 43efc3b4).
@@ -290,8 +290,8 @@ const LINE_MARKERS: &[&str] = &["run_in_background", "KillShell", BG_ID_MARKER, 
 /// The roster for a Claude session id: transcript reconstruction settled against the live process
 /// tree under `shell_pid`. `None` for a session with no locatable transcript.
 /// `exact`: re-derive from the transcript as it is NOW (see `memo_by_transcript`) — required
-/// before signalling a pid, since a roster up to 5 s old can still list a shell the agent killed,
-/// which `settle_liveness` would then pair with a same-command successor's process.
+/// before signalling a pid: a shell started in the last 5 s would be missing, and Stop would answer
+/// that it had already ended.
 pub fn roster(session_id: &str, shell_pid: Option<u32>, exact: bool) -> Option<Vec<AgentShell>> {
     // The transcript half, re-derived only when the transcript changed; liveness is settled below
     // every call, since a shell exiting appends nothing.

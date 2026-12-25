@@ -1296,8 +1296,8 @@ interface FileAsset {
 //
 // The confirmation can't just count the agent's children: a live agent's direct children ALSO
 // include its stdio MCP servers, which look exactly like long-running processes and would each be
-// mistaken for a background shell. Matching is therefore keyed on the wrapper Claude Code actually
-// spawns (`bash -c source …/shell-snapshots/… && eval '<command>'`), which no MCP server has.
+// mistaken for a background shell. Matching is therefore keyed on the output file a shell's process
+// holds open, `…/tasks/<shell id>.output`, which names the shell itself.
 interface AgentShell {
   id: string;               // Claude Code's shell id, e.g. "bkbod6zxj"
   command: string;          // the command line as the agent wrote it

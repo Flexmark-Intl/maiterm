@@ -686,8 +686,7 @@ const MEMO_MAX_FILES: usize = 1024;
 /// `tail_facts`); a changed file is re-derived at most once per `MEMO_REPARSE_MIN`, and callers
 /// must keep asking (never cache "the file hasn't moved since") so the late re-derive reaches
 /// them. `exact` skips that allowance, for a caller that ACTS on the value rather than showing it
-/// (stopping a shell: a stale roster pairs a killed shell with the pid of its same-command
-/// successor). `None` (no transcript, or `compute` found nothing) is not kept.
+/// (stopping a shell: one started since would be missing and read as already ended). `None` (no transcript, or `compute` found nothing) is not kept.
 pub(crate) fn memo_by_transcript<T: Clone>(
     memo: &FileMemo<T>,
     session_id: &str,

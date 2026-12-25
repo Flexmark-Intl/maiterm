@@ -2670,11 +2670,15 @@ pub fn agent_background_shells(shell_pid: u32) -> Vec<(u32, String)> {
         .collect()
 }
 
-/// Which background shell `pid` is, from the output file it holds open. Stderr goes to the same
-/// file, and answers for a command that sent its own stdout elsewhere.
+/// Which background shell `pid` is, from the output file it holds open: its stdout, or for a
+/// command that redirects itself (`{ …; } > log 2>&1`, a loop) the copy the shell keeps on a higher
+/// descriptor to restore afterwards. Never stdin, which may be another shell's output. A command
+/// that gives the file up for good (`exec > log 2>&1`) can't be told and shows as ended; none of
+/// 1,136 background commands did that (2026-12-24).
 fn background_shell_id(pid: u32) -> Option<String> {
-    [1, 2].into_iter().find_map(|fd| {
-        let path = crate::util::proc_fd::path(pid, fd)?;
+    use crate::util::proc_fd;
+    proc_fd::list(pid).into_iter().filter(|fd| *fd > 0).find_map(|fd| {
+        let path = proc_fd::path(pid, fd)?;
         let in_tasks = path.parent()?.file_name()? == "tasks";
         let id = path.file_name()?.to_str()?.strip_suffix(".output")?;
         in_tasks.then(|| id.to_string())
@@ -2768,12 +2772,9 @@ fn process_gone(pid: u32) -> bool {
 }
 
 /// Whether a child of `claude` is one of its BACKGROUND SHELLS rather than something else it
-/// spawns. This filter is load-bearing: a live agent's children also include every stdio MCP
-/// server it launched (`npm exec …-mcp`, `railway mcp`, `node …/server.js`), and matching a
-/// shell's command text against those would let e.g. a `railway mcp` background shell claim the
-/// MCP server's pid — reporting a dead shell as alive, and aiming a kill at the wrong process.
-/// Claude Code wraps every background Bash the same way, sourcing a shell snapshot, so that
-/// wrapper is the signature.
+/// spawns, chiefly the stdio MCP servers it launched (`npm exec …-mcp`, `railway mcp`). Claude Code
+/// wraps every Bash the same way, sourcing a shell snapshot, so that wrapper is the signature. The
+/// agent's foreground commands pass too; `background_shell_id` says which shell each one is.
 fn is_background_shell_command(cmd: &str) -> bool {
     cmd.contains("shell-snapshots/snapshot-")
 }
@@ -4574,8 +4575,8 @@ mod fixed_size_tests {
     }
 
     /// A stand-in tab: a shell running a process whose argv0 is `claude`, with children wrapped as
-    /// Claude Code wraps them: two background shells running the same command, a foreground one
-    /// that writes elsewhere, and a child that isn't wrapped.
+    /// Claude Code wraps them: two background shells running the same command, one that redirects
+    /// itself and reads another's output, a foreground one that writes elsewhere, and a child that isn't wrapped.
     #[cfg(unix)]
     #[test]
     fn background_shells_are_told_apart_by_their_output_files() {
@@ -4586,6 +4587,8 @@ mod fixed_size_tests {
             w=': shell-snapshots/snapshot-bash-1.sh; eval sleep\ 30; true'
             /bin/bash -c "$w" > tasks/bone11.output 2>&1 & echo $! > one
             /bin/bash -c "$w" > tasks/btwo22.output 2>&1 & echo $! > two
+            r=': shell-snapshots/snapshot-bash-1.sh; { sleep 30; } < tasks/bone11.output > log 2>&1; true'
+            /bin/bash -c "$r" > tasks/bthree33.output 2>&1 & echo $! > three
             /bin/bash -c "$w" > foreground 2>&1 &
             /bin/sleep 30 > tasks/bother.output &
             wait"#;
@@ -4595,16 +4598,23 @@ mod fixed_size_tests {
             .process_group(0)
             .spawn()
             .unwrap();
-        let mut found = Vec::new();
+        let (mut found, mut want): (Vec<(u32, String)>, Vec<(u32, String)>) = Default::default();
         for _ in 0..250 {
             found = agent_background_shells(tab.id());
-            if found.len() == 2 {
+            want = [("one", "bone11"), ("two", "btwo22"), ("three", "bthree33")]
+                .into_iter()
+                .filter_map(|(file, id)| {
+                    let pid = std::fs::read_to_string(dir.join(file)).ok()?.trim().parse::<u32>().ok()?;
+                    Some((pid, id.to_string()))
+                })
+                .collect();
+            // The third only opens its log once it is under way.
+            if found.len() == 3 && want.len() == 3 && dir.join("log").exists() {
+                found = agent_background_shells(tab.id());
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let pid = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap().trim().parse::<u32>().unwrap();
-        let mut want = vec![(pid("one"), "bone11".to_string()), (pid("two"), "btwo22".to_string())];
         // Its own process group, so this reaches everything above and nothing else.
         unsafe { libc::killpg(tab.id() as libc::pid_t, libc::SIGKILL) };
         let _ = tab.wait();
