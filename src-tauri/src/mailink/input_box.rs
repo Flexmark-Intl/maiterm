@@ -12,7 +12,8 @@
 //! `❯` line with a horizontal rule directly above it, its text running on until the rule
 //! below. Submitted prompts in the history above ALSO start with `❯`, but never sit directly
 //! under a rule; the trust and permission dialogs use `❯` as a selection cursor, likewise not
-//! under a rule. So: the bottom-most `❯` line whose previous line is a rule.
+//! under a rule. The rule above carries the session's name once it has one (`is_top_rule`). So:
+//! the bottom-most `❯` line whose previous line is a rule.
 //!
 //! Anything else is `Unknown`, and the caller falls back to its weaker evidence. Callers pass
 //! text with DIM cells blanked (`screen_text_undimmed`): an empty box can show a dimmed
@@ -50,6 +51,14 @@ fn is_rule(line: &str) -> bool {
     t.starts_with('─') && t.chars().count() >= 10 && t.chars().all(|c| c == '─')
 }
 
+/// The rule above the box: a plain one, or with the session's name set into it near its right end
+/// (`──── MCP server ─`), which Claude Code draws once a session is named. Only that rule carries
+/// a name, so the closing one must still be plain. From column 0 for the same reason as `is_rule`.
+fn is_top_rule(line: &str) -> bool {
+    let t = line.trim_end();
+    is_rule(t) || t.starts_with("──") && t.ends_with(" ─") && t.chars().count() >= 10
+}
+
 /// The box's own prompt line: `❯` (Claude) or `>` (Antigravity `agy`) at COLUMN 0, for the same
 /// reason. A prompt char inside a draft is indented; dialog cursors do not sit directly under a
 /// rule and above a closing rule.
@@ -75,7 +84,7 @@ fn screen_rows(screen: &str) -> Vec<&str> {
 /// prompt line directly under a rule, down to the next rule. No closing rule means the screen
 /// isn't the layout this knows (or is mid-redraw): don't claim either way.
 fn box_bounds(rows: &[&str]) -> Option<(usize, usize)> {
-    let start = (1..rows.len()).rev().find(|&i| is_box_prompt(rows[i]) && is_rule(rows[i - 1]))?;
+    let start = (1..rows.len()).rev().find(|&i| is_box_prompt(rows[i]) && is_top_rule(rows[i - 1]))?;
     let end = (start + 1..rows.len()).find(|&i| is_rule(rows[i]))?;
     Some((start, end))
 }
@@ -204,6 +213,23 @@ mod tests {
             "  ⏸ manual mode on · ← for agents",
         ]);
         assert_eq!(parse(&s), InputBox::Empty);
+    }
+
+    #[test]
+    fn a_named_session_draws_its_name_in_the_top_rule() {
+        // The row above the box in a named session (captured 2026-12-24, 143 columns).
+        let named = format!("{} MCP server ─", "─".repeat(130));
+        let s = screen(&["  live without it.", "", &named, "❯\u{a0}", RULE, "  NOVA2 ews[…/phpapi] (master)"]);
+        assert_eq!(parse(&s), InputBox::Empty);
+        let draft = screen(&[&named, "❯\u{a0}half a draft", RULE, "  status"]);
+        assert_eq!(parse(&draft), InputBox::HasText);
+        // Drawn dim, it is found on the full screen.
+        let full = screen(&[&named, "❯", RULE, "  status"]);
+        assert_eq!(parse_screens(&screen(&["", "", "", ""]), &full), InputBox::Empty);
+        // One pasted into a draft is indented, and one below the box doesn't close it.
+        let pasted = screen(&[RULE, "❯ look:", &format!("  {named}"), "  ❯", RULE, "  status"]);
+        assert_eq!(parse(&pasted), InputBox::HasText);
+        assert_eq!(parse(&screen(&[RULE, "❯", &named, "  status"])), InputBox::Unknown);
     }
 
     #[test]
