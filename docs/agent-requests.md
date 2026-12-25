@@ -149,7 +149,8 @@ how people summon a tab with @bot. What an agent may post is decided per thread:
   copy), so a file the agent changes afterwards is not what is posted, and a copy that no longer
   matches its hash posts nothing. A copy is removed once its request is carried out, and any
   copy no open request points at (denied or ended) on the next filing or
-  carry-out.
+  carry-out. The files are read first, then that clean-up, the copying and the filing run under
+  one lock (`OUTBOUND_STAGING`), so one agent's post never clears another's copies.
   The card names the channel and the thread's permalink, the bot it posts as, each file and its
   size, and whether the tab is linked afterwards. It reaches the phone like any card, so whatever
   the agent wrote is on the phone too.

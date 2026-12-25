@@ -3011,8 +3011,13 @@ fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Held from a sweep through copying and filing, so one post's sweep never removes another's
+/// copies between their being written and their request being filed. Reading the files (over ssh,
+/// one fetch each) happens before it is taken.
+static OUTBOUND_STAGING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 /// Remove every staged folder no open `comms_post` request points at: one denied or ended,
-/// or left by a filing that failed. Run on every filing and carry-out.
+/// or left by a filing that failed. Run on every filing and carry-out, under `OUTBOUND_STAGING`.
 fn sweep_outbound() {
     let Some(root) = outbound_root() else { return };
     let Ok(entries) = std::fs::read_dir(&root) else { return };
@@ -3027,45 +3032,46 @@ fn sweep_outbound() {
     }
 }
 
-/// Copy the attachments where the approval uploads them from. Returns the folder's name and
-/// `[{path, name, size, sha256}]`; the hash is checked again before anything is uploaded.
-async fn stage_outbound(state: &Arc<AppState>, tab_id: &str, paths: &[String]) -> Result<(Option<String>, Vec<Value>), Value> {
-    if paths.is_empty() {
-        return Ok((None, Vec::new()));
-    }
-    let err = |e: String| serde_json::json!({ "error": format!("could not stage the attachments: {e}") });
-    let root = outbound_root().ok_or_else(|| err("no data folder".into()))?;
-    std::fs::create_dir_all(&root).map_err(|e| err(e.to_string()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
-    }
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    let dir = root.join(&id);
-    std::fs::create_dir(&dir).map_err(|e| err(e.to_string()))?;
+/// The attachments' `(name, bytes)`, read where the agent runs.
+async fn read_outbound(state: &Arc<AppState>, tab_id: &str, paths: &[String]) -> Result<Vec<(String, Vec<u8>)>, Value> {
     let staging = crate::comms::staging_target_for_tab(state, tab_id);
-    let mut out = Vec::new();
-    for (i, path) in paths.iter().enumerate() {
-        let staged = async {
-            let bytes = read_agent_file(&staging, path).await?;
-            let copy = dir.join(format!("{i}"));
-            std::fs::write(&copy, &bytes).map_err(|e| serde_json::json!({ "error": format!("could not stage '{path}': {e}") }))?;
-            Ok::<_, Value>((copy, bytes))
-        }
-        .await;
-        let (copy, bytes) = match staged {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                return Err(e);
-            }
-        };
+    let mut files = Vec::new();
+    for path in paths {
+        let bytes = read_agent_file(&staging, path).await?;
         let name = std::path::Path::new(path)
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "attachment".to_string());
-        out.push(serde_json::json!({ "path": copy.to_string_lossy(), "name": name, "size": bytes.len(), "sha256": sha256_hex(&bytes) }));
+        files.push((name, bytes));
+    }
+    Ok(files)
+}
+
+/// Copy the attachments where the approval uploads them from. Returns the folder's name and
+/// `[{path, name, size, sha256}]`; the hash is checked again before anything is uploaded.
+/// Not async on purpose: it runs under `OUTBOUND_STAGING`.
+fn stage_outbound(root: Option<&std::path::Path>, files: &[(String, Vec<u8>)]) -> Result<(Option<String>, Vec<Value>), String> {
+    if files.is_empty() {
+        return Ok((None, Vec::new()));
+    }
+    let root = root.ok_or("no data folder")?;
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let dir = root.join(&id);
+    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for (i, (name, bytes)) in files.iter().enumerate() {
+        let copy = dir.join(format!("{i}"));
+        if let Err(e) = std::fs::write(&copy, bytes) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("{name}: {e}"));
+        }
+        out.push(serde_json::json!({ "path": copy.to_string_lossy(), "name": name, "size": bytes.len(), "sha256": sha256_hex(bytes) }));
     }
     Ok((Some(id), out))
 }
@@ -3093,10 +3099,15 @@ async fn file_comms_post(
     let team = client.team_name(&channel.team_id).await.unwrap_or_default();
     let place = channel_label(&channel);
     let bot = client.me().await.map(|u| u.username).unwrap_or_default();
-    sweep_outbound();
-    let (staged_dir, staged) = match stage_outbound(state, tab_id, attachments).await {
-        Ok(s) => s,
+    let files = match read_outbound(state, tab_id, attachments).await {
+        Ok(f) => f,
         Err(e) => return e,
+    };
+    let _staging = OUTBOUND_STAGING.lock();
+    sweep_outbound();
+    let (staged_dir, staged) = match stage_outbound(outbound_root().as_deref(), &files) {
+        Ok(s) => s,
+        Err(e) => return serde_json::json!({ "error": format!("could not stage the attachments: {e}") }),
     };
     let drop_copies = || {
         if let (Some(d), Some(root)) = (&staged_dir, outbound_root()) {
@@ -3194,10 +3205,13 @@ pub(crate) async fn carry_out_comms_post(
     let s = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let posted = post_approved(state, a).await;
     // The copies are spent either way: a failed post is asked again, with fresh copies.
-    if let (Some(d), Some(root)) = (a.get("staged_dir").and_then(Value::as_str), outbound_root()) {
-        let _ = std::fs::remove_dir_all(root.join(d));
+    {
+        let _staging = OUTBOUND_STAGING.lock();
+        if let (Some(d), Some(root)) = (a.get("staged_dir").and_then(Value::as_str), outbound_root()) {
+            let _ = std::fs::remove_dir_all(root.join(d));
+        }
+        sweep_outbound();
     }
-    sweep_outbound();
     let (client, channel_id, posted) = posted?;
     let reply = s("target") == "reply";
     let tab_id = r.tab_id.as_str();
@@ -8230,6 +8244,26 @@ mod tests {
         assert!(super::comms_card_holds(&card, "https://chat.example.com", "boss").unwrap_err().contains("@boss"));
         let unnamed = serde_json::json!({ "server": "https://chat.example.com", "bot": "" });
         assert!(super::comms_card_holds(&unnamed, "https://chat.example.com", "boss").is_ok(), "the card named no bot");
+    }
+
+    #[test]
+    fn attachment_copies_keep_their_names_and_bytes() {
+        let root = std::env::temp_dir().join(format!("comms-out-{}", uuid::Uuid::new_v4().simple()));
+        assert_eq!(super::stage_outbound(Some(&root), &[]).unwrap(), (None, vec![]));
+        assert!(!root.exists(), "a post without files makes no folder");
+        // Two files of one name are two copies.
+        let files = [("a.txt".to_string(), b"one".to_vec()), ("a.txt".to_string(), b"two".to_vec())];
+        let (dir, staged) = super::stage_outbound(Some(&root), &files).unwrap();
+        let dir = root.join(dir.unwrap());
+        for (f, (name, bytes)) in staged.iter().zip(&files) {
+            let path = std::path::Path::new(f["path"].as_str().unwrap());
+            assert_eq!(path.parent(), Some(dir.as_path()));
+            let copy = std::fs::read(path).unwrap();
+            assert_eq!((&copy, f["name"].as_str().unwrap()), (bytes, name.as_str()));
+            assert_eq!(f["sha256"], super::sha256_hex(&copy));
+        }
+        assert_eq!(staged.len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Exercise the actual axum feature set and Host guard through the bundled SSH relay.
