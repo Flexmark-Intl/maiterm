@@ -1188,6 +1188,7 @@ pub fn run() {
             commands::overlord::send_tab_message,
             commands::overlord::trust_dialog_open,
             commands::overlord::agent_input_box,
+            commands::overlord::agent_announced,
             commands::overlord::agent_takes_prompt,
             commands::overlord::submit_prompt_to_agent,
             commands::overlord::deliver_to_agent,

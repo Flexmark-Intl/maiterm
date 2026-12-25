@@ -731,8 +731,7 @@ async function fileHiveProposal(tab: Tab, p: HiveProposal): Promise<ToolResult> 
 const AGENT_UP_MS = 90_000;
 
 /** Wait for a tab's agent while this window is still bringing its tabs back: a card can be answered
- *  right after a restart. Well under the 5 min an approval may take, since the next one waits for
- *  this one. At any other time an agent that isn't there isn't coming. */
+ *  right after a restart. At any other time an agent that isn't there isn't coming. */
 async function agentUp(tabId: string): Promise<void> {
   const until = Date.now() + AGENT_UP_MS;
   while (performance.now() < TELL_FOR_MS && Date.now() < until && locateTab(tabId)) {
@@ -833,6 +832,8 @@ async function execute(r: AgentRequest): Promise<string> {
       const target = locateTab(them);
       if (!target) throw new Error('the other tab is gone');
       await agentUp(them);
+      // The wait can outlast what an approval may take: reported failed, it must not run after all.
+      if ((await commands.listAgentRequests()).find((x) => x.id === r.id)?.status !== 'approved') throw new Error('it took too long for the other agent to come back');
       // The card named each side's bridge that closes, or said none does.
       if (livePartner(me) !== ((r.args.caller_partner as string | null) ?? null)) throw new Error(BRIDGE_CHANGED);
       if (livePartner(them) !== ((r.args.target_partner as string | null) ?? null)) throw new Error(BRIDGE_CHANGED);
@@ -1002,7 +1003,7 @@ async function tellAsker(r: AgentRequest, text: string): Promise<boolean> {
     // So a window without its terminal waits once before giving up on it.
     await terminalsStore.waitForRegister(tabId, TELL_AGAIN_MS);
     if (terminalsStore.get(tabId)) {
-      if (claudeStateStore.getState(tabId) && (await overlordStore.tellTab(tabId, text, 'agent-request'))) return true;
+      if ((await commands.agentAnnounced(tabId).catch(() => false)) && (await overlordStore.tellTab(tabId, text, 'agent-request'))) return true;
       await new Promise((done) => setTimeout(done, TELL_AGAIN_MS));
     }
     // A reload meanwhile gave it a new id, which Rust's copy of the request has.

@@ -736,6 +736,12 @@ export async function agentInputBox(tabId: string): Promise<'empty' | 'has_text'
   return invoke('agent_input_box', { tabId });
 }
 
+/** Whether an agent has announced itself in this tab since maiTerm started. A tab whose ssh is still
+ *  logging in has a process but no agent. */
+export async function agentAnnounced(tabId: string): Promise<boolean> {
+  return invoke('agent_announced', { tabId });
+}
+
 /** Whether a prompt for this tab goes to its maiterm-tab mod now rather than typed: then a
  *  draft in the agent's box doesn't hold it (claude_code/mod_inbox.rs `takes_now`). */
 export async function agentTakesPrompt(tabId: string): Promise<boolean> {

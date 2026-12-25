@@ -887,7 +887,7 @@ pub(crate) async fn closed_in<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, 
     let text = if status == "denied" {
         "[maiTerm] Your human denied your settings change: nothing changed."
     } else {
-        "[maiTerm] Your human approved your settings change, but maiTerm never heard that it finished. Look at the settings before you ask again."
+        "[maiTerm] Your human approved your settings change, but it may not have been applied. Look at the settings before you ask again."
     };
     tell_coordinator(ctx, caller, text.to_string()).await;
 }

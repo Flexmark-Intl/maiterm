@@ -201,6 +201,16 @@ pub fn agent_input_box(state: State<'_, Arc<AppState>>, tab_id: String) -> &'sta
     }
 }
 
+/// Whether an agent has announced itself in this tab since maiTerm started: it registered a
+/// session, or its maiterm-tab mod polls for messages. The two fail apart: over ssh Claude's one
+/// SessionStart can be lost while the tunnel is rebuilt, and the mod keeps polling; Codex and
+/// Antigravity have no mod and register as they connect. The process is no evidence over ssh,
+/// where the connection alone counts (`comms::agent_owns_terminal`).
+#[tauri::command]
+pub fn agent_announced(state: State<'_, Arc<AppState>>, tab_id: String) -> bool {
+    state.agent_sessions.read().values().any(|s| s.tab_id == tab_id) || state.mod_inbox.is_live(&tab_id)
+}
+
 /// Whether a prompt for this tab goes to its maiterm-tab mod now rather than typed
 /// (`claude_code::mod_inbox::takes_now`). Then a draft in the box doesn't hold it.
 #[tauri::command]

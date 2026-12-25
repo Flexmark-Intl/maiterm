@@ -269,7 +269,7 @@ an inferred identity. The ones that file requests, and `getRequestStatus`, are a
    tells its agent through `overlordStore.tellTab`, the board-notice path: idle, or typed into a
    busy Claude tab's empty box, never over a draft.
    - An agent that isn't up yet (a card answered right after a restart) is tried again for 10 min.
-     Up means it announced itself in this run: over ssh the connection alone counts as an agent, and
+     Up means it announced itself in this run (`agent_announced`: a session, or its mod polling): over ssh the connection alone counts as an agent, and
      the text would go to a login prompt or the remote shell.
    - A restart is not reported this way: the agent is restarted instead.
 
