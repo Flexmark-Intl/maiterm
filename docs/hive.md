@@ -321,11 +321,12 @@ combined result, and that copy is saved under one write lock. A change therefore
 not at all. Only the budget is a second step, through Budget and generation's own write, since a
 raise there also closes the budget row.
 
-On approval Rust applies the stored change, checked again against the record as it is then, and
+On approval Rust applies the stored change, checked again against the record as it is then (a
+change whose lines would now read differently is refused, and she asks again), and
 tells the coordinator; a denial is told too. An approved checkpoint change hands any
 prompt she holds under a checkpoint that is now Ask me to the human, as Hive settings → Autonomy
-does. Each card stands alone (at most five waiting, like any tab's). Cards live in memory: one
-pending across a maiTerm restart is gone, and the coordinator asks again. What applies at once
+does. Each card stands alone (at most five waiting, like any tab's). A pending card
+survives a maiTerm restart. What applies at once
 gets a notice to the human (`hive-settings-changed`) and a decision-log line as hers. Neither
 checkpoint is earnable (§7.6): only the human hands it over. Every change, by anyone, is a line in
 `logs/settings.jsonl`, and the human's own changes are told to the coordinator. The limits Rust
@@ -476,7 +477,7 @@ agent offers, the human creates.
   - A new-goal target doesn't apply any of them, and says so: they are Hive settings, which the
     queen changes with `hiveChangeSettings` (§3.4).
 - **What happens.** An agent request, kind `hive_propose` (docs/agent-requests.md), one per agent:
-  a second call ends the first (`replace_proposals`). It waits a day, not 30 minutes. It shows in
+  a second call ends the first (`replace_proposals`). It shows in
   the Loom's Decisions and on the phone. On the desktop its button is **Open in the sheet**, which
   makes a new workspace named for the Hive — nested under the proposing tab's top-level workspace
   in the sidebar (`parent_id`, respecting one-level nesting; Overlord stays top-level) with any
@@ -4444,7 +4445,7 @@ several releases a day).
    the read copy isn't detached after. An approved land whose worker's branch moved on since its pin
    lands the pin, and the worker stays, back in Reported, its branch unmoved ("the newer commits need
    a land of their own"). The log line says `by: human`, the `request`, and in the integration mode
-   `kind: integration` with its `merge_commit`. A denial or a lapse refuses the land (the worker back
+   `kind: integration` with its `merge_commit`. A denial refuses the land (the worker back
    in Reported, a task note, the coordinator told), or holds what's left once something landed.
    Rust settles the request and sends its own `⟦HIVE LAND⟧`; the window skips Hive kinds when
    carrying out and when telling the asker (`src/lib/hive/requests.ts`), and announces each card

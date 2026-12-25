@@ -11,8 +11,8 @@
 //! held from the worker (plan D5: the pinned shas protect the land). `tested` and `base_before`
 //! stay, so an approval with Base unmoved goes straight to step 2. On approval Rust carries the
 //! land on from the arguments stored with the request and settles it; a denial puts
-//! the worker back in Reported, and the coordinator hears each as `⟦HIVE LAND⟧`. Requests live in
-//! memory, so `refile_pending` files every waiting land's card again at startup, under its id.
+//! the worker back in Reported, and the coordinator hears each as `⟦HIVE LAND⟧`. A land's
+//! card isn't saved with the other requests: `refile_pending` files every waiting land's card again at startup, under its id.
 //!
 //! Every word on a card is maiTerm's but its reason, which quotes the coordinator's summary.
 
@@ -397,9 +397,10 @@ pub(crate) async fn approved<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d
     out
 }
 
-/// A denial, or an approval that was never carried out: the land ends as a refusal (its worker back in Reported with
+/// A card denied, or ended without an answer: the land ends as a refusal (its worker back in Reported with
 /// its branch as it was), or holds what's left once something of it landed. None when the card
-/// is no longer the worker's land's (it was stopped, retired or reported again meanwhile).
+/// is no longer the worker's land's (it was stopped, retired or reported again meanwhile), or was
+/// approved: the land moved on then.
 pub(crate) async fn closed<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d: &Decision, status: &str) -> Option<Outcome> {
     if d.kind == super::undo::KIND {
         return super::undo::closed(ctx, caller, d, status).await;
@@ -549,7 +550,7 @@ pub fn on_approved(app: &tauri::AppHandle, r: &crate::agent_requests::AgentReque
     });
 }
 
-/// A Hive request denied, or approved and never carried out: its land ends, and the coordinator is told.
+/// A Hive request denied or ended without an answer: its land ends, and the coordinator is told.
 pub fn on_closed(app: &tauri::AppHandle, r: &crate::agent_requests::AgentRequest) {
     let (app, r) = (app.clone(), r.clone());
     tauri::async_runtime::spawn(async move {

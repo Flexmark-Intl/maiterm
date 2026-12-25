@@ -573,17 +573,9 @@ This is the flow Darryl described:
 clock (`APPROVED_TTL_MS`) for the window to report back. A human who spends longer typing
 would see the request fail. That is why approve and settle happen together, at Done.
 
-**Request lifetime: what has to change in `agent_requests.rs`.** A `secret_values` request should
-wait 24 hours, since finding the right dashboard or waiting on a colleague takes time. Today:
-- `sweep` expires every request at `requested_at + PENDING_TTL_MS` and ignores `expires_at`;
-- the agent's notice hard-codes "lapsed after 30 minutes" (`agentRequests.svelte.ts`);
-- docs/mailink-protocol.md §4.4 promises phones 30 minutes.
-
-All three move to a per-kind TTL read from `expires_at`. Because a request that lives a day will
-meet a reload (a human's Cmd+Shift+R mints a new tab id), `reloadTab` must **remap the request's
-tab id**, like its other `remapTab` calls. A request held for a day must not block the agent's
-own reload for a day either. Requests stay in memory: after a restart the agent's
-`getRequestStatus` says the request is gone, and the agent asks again.
+**Request lifetime.** Nothing to change: since 2026-12-24 a request has no deadline, follows its tab
+through a reload and survives a restart (docs/agent-requests.md §2). It is saved in plain JSON, so
+a `secret_values` request must hold names only, like its card.
 
 **The webview holds a value for an instant.** It is the human's own machine, and the
 alternative, a native dialog per platform, costs three implementations. The rules: never in a

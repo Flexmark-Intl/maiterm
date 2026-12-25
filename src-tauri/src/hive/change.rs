@@ -852,9 +852,10 @@ pub(crate) async fn set_by_human<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Calle
 pub(crate) async fn approved_in<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, request_id: &str, args: &Value) -> Option<(Hive, Vec<String>)> {
     let change: Result<SettingsChange, String> =
         args.get("change").cloned().ok_or_else(|| "it had no change".to_string()).and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()));
+    let shown: Vec<String> = args.get("lines").and_then(Value::as_array).map(|a| a.iter().filter_map(|l| l.as_str().map(str::to_string)).collect()).unwrap_or_default();
     let res = match change {
         Ok(c) => match remotes_of(&caller.hive).await {
-            Ok(remotes) => super::change_plan::commit(ctx, caller, &c, By::Approved, &remotes).await.map(|done| (done, c)),
+            Ok(remotes) => super::change_plan::commit(ctx, caller, &c, By::Approved, &remotes, Some(&shown)).await.map(|done| (done, c)),
             Err(e) => Err(e),
         },
         Err(e) => Err(e),

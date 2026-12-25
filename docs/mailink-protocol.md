@@ -1787,8 +1787,8 @@ shortcut; this guarantees it can't corrupt a TUI mid-prompt.
 Some agent actions happen only once the human approves them: turning a mesh on or off, linking
 or unlinking meshes, a move that changes a tab's mesh, opening a new agent tab, making or closing
 a 1:1 Agent Bridge, and restarting maiTerm (with or without installing an update). The agent's tool files a **request** and waits. The phone and the
-desktop's Loom card are the only ways to approve one. Requests live in memory: none survive a
-desktop restart. A pending request has no deadline (v0.40).
+desktop's Loom card are the only ways to approve one. A pending request has no deadline
+(v0.40) and keeps its id through a desktop restart; an answered one doesn't outlive it.
 
 ```ts
 interface AgentRequest {

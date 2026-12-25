@@ -1379,7 +1379,7 @@ pub fn tool_list_response(gates: ToolGates) -> Value {
         },
         {
             "name": "getRequestStatus",
-            "description": "What became of a request you filed (setMesh, linkMeshes, unlinkMesh, createTab, bridgeWith, restartMaiterm, reloadTab, reloadWindow, addMcpServer, browserUpload, browserRequestTabs, browserCloseTabs, or a moveTab/moveWorkspace that needed approval): pending, approved (being carried out), done, failed, denied or expired, with the outcome.",
+            "description": "What became of a request you filed (setMesh, linkMeshes, unlinkMesh, createTab, bridgeWith, restartMaiterm, reloadTab, reloadWindow, addMcpServer, browserUpload, browserRequestTabs, browserCloseTabs, or a moveTab/moveWorkspace that needed approval): pending, approved (being carried out), done, failed (or ended unanswered) or denied, with the outcome.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

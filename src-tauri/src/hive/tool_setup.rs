@@ -16,7 +16,7 @@
 //!   plugin with a confirmed source), through the setup sheet's own install path; anything else
 //!   waits for the Mac, said in the outcome. maiTerm never adds an MCP server here: a remote MCP
 //!   is added by the sheet, through the human's add path and `mcp_add`'s checks.
-//! - **When Ready**: an approved ask is watched (in memory, like the requests) until the
+//! - **When Ready**: an approved ask is watched (in memory) until the
 //!   capability is Ready for the Hive. No polling: the signals that can make it Ready re-check it
 //!   (`recheck_soon`: an install's exit, a proxy server connecting, a Verify that says ready, a
 //!   status read that already shows it). Then its tools are added to `Hive.tools` through the

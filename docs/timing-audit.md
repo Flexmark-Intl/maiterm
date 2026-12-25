@@ -574,7 +574,7 @@ when the machine is slow.
 
 | Site | Where | What | Class | Flag |
 |---|---|---|---|---|
-| `agent_requests.rs:220` | prod | `sweep(list, now)` lapses a pending request at its `expires_at` (PENDING_TTL 30 min, Hive/propose 24 h), fails an approved one never reported back (5 min; restart and Hive 30 min), forgets settled ones after 1 h | C — `now` is already a parameter and the tests (l. 697–754) feed values; no real wait |  |
+| `agent_requests.rs:220` | prod | `sweep(list, now)` (since 2026-12-24 a pending request has no deadline) fails an approved one never reported back (5 min; restart and Hive 30 min), forgets settled ones after 1 h | C — `now` is already a parameter and the tests (l. 697–754) feed values; no real wait |  |
 
 #### browser_link
 

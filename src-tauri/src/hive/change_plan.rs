@@ -280,6 +280,17 @@ pub(crate) fn apply_all(h: &mut Hive, c: &SettingsChange, by: By, remotes: &[Str
     Ok(out)
 }
 
+/// `apply_all`, unless it would say something other than `shown`; then `h` is left as it was.
+fn apply_shown(h: &mut Hive, c: &SettingsChange, by: By, remotes: &[String], g: &Gathered, shown: Option<&[String]>) -> Result<Prepared, String> {
+    let mut next = h.clone();
+    let out = apply_all(&mut next, c, by, remotes, g)?;
+    if shown.is_some_and(|s| s != out.lines) {
+        return Err("The settings changed while the card waited, so it no longer says what would happen. Nothing was changed; ask again if it is still needed.".to_string());
+    }
+    *h = next;
+    Ok(out)
+}
+
 /// What `c` would do to `hive`, every part checked, nothing saved.
 pub(crate) async fn prepare<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, hive: &Hive, c: &SettingsChange, by: By, remotes: &[String]) -> Result<Prepared, String> {
     let g = gather(ctx, caller, hive, c, remotes).await?;
@@ -295,8 +306,9 @@ pub(crate) struct Committed {
 }
 
 /// `c` applied whole, checked again against the record under the write lock (`apply_all`), then
-/// its budget. Err when nothing applied.
-pub(crate) async fn commit<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, c: &SettingsChange, by: By, remotes: &[String]) -> Result<Committed, String> {
+/// its budget. Err when nothing applied. `shown`: the lines of the card the human approved; a
+/// change that would now read differently isn't what they approved, and doesn't apply.
+pub(crate) async fn commit<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, c: &SettingsChange, by: By, remotes: &[String], shown: Option<&[String]>) -> Result<Committed, String> {
     // A host the queen grants alone must resolve, and nowhere home; the human's may not resolve yet.
     let hosts: Vec<String> = c.add_hosts.iter().chain(c.add_generator_hosts.iter()).cloned().collect();
     change::refuse_private_hosts(&hosts, by == By::Coordinator, &change::ip_remotes(remotes)).await?;
@@ -305,7 +317,7 @@ pub(crate) async fn commit<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, c: 
     let mut outcome: Result<Prepared, String> = Err("This Hive is gone.".to_string());
     // A refused change leaves the record as it was (saved again, unchanged: harmless).
     let mut hive = super::finish::write_status(ctx, caller, &[STATUS_ACTIVE, super::fuses::STATUS_PAUSED], None, |h| {
-        outcome = apply_all(h, c, by, remotes, &g);
+        outcome = apply_shown(h, c, by, remotes, &g, shown);
     })?;
     let done = outcome?;
     let mut lines = done.lines;
@@ -401,7 +413,7 @@ pub(crate) async fn change_tool<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller
 
     let mut out = serde_json::Map::new();
     if !now.lines.is_empty() {
-        let done = commit(ctx, caller, &now.change, By::Coordinator, &remotes).await?;
+        let done = commit(ctx, caller, &now.change, By::Coordinator, &remotes, None).await?;
         let lines = done.lines.clone();
         change::log_line(caller, "coordinator", &lines, Some(&reason));
         let line = decision_line(&done.hive.id, &now.change, &lines, &reason);
@@ -448,7 +460,7 @@ pub(crate) async fn change_tool<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller
             tab_id: caller.tab_id.clone(),
             kind: change::KIND,
             // Only what the card shows: a field equal to the record now can't apply unseen later.
-            args: json!({ "hive_id": hive.id, "change": card.change }),
+            args: json!({ "hive_id": hive.id, "change": card.change, "lines": card.lines }),
             summary: format!("Change the Hive\u{2019}s settings ({})", one_line(&caller.workstream, 80)),
             effects,
             reason: Some(reason.clone()),
@@ -615,6 +627,23 @@ mod tests {
         assert!(apply_all(&mut h.clone(), &raise, By::Approved, &[], &g).is_ok());
         let same = SettingsChange { budget_cents: Some(1000), add_generator_hosts: vec!["old.example.com".into()], ..Default::default() };
         assert!(apply_all(&mut h.clone(), &same, By::Approved, &[], &g).unwrap().lines.is_empty(), "a no-op can't ride on a card");
+    }
+
+    /// A card can wait for days: approving it applies what it said, or nothing.
+    #[test]
+    fn an_approved_card_applies_only_while_it_still_reads_the_same() {
+        let c = SettingsChange { budget_cents: Some(5000), cap: Some(5), ..Default::default() };
+        let g = Gathered::default();
+        let shown = apply_all(&mut hive(), &c, By::Approved, &[], &g).unwrap().lines;
+        let mut h = hive();
+        assert!(apply_shown(&mut h, &c, By::Approved, &[], &g, Some(&shown)).is_ok());
+        assert_eq!(h.cap, 5);
+        // The human spent the wait raising the budget themselves: "from" is no longer true.
+        let mut moved = Hive { budget_cents: 2000, ..hive() };
+        let before = moved.clone();
+        assert!(apply_shown(&mut moved, &c, By::Approved, &[], &g, Some(&shown)).unwrap_err().contains("while the card waited"));
+        assert_eq!(moved, before);
+        assert!(apply_shown(&mut moved, &c, By::Approved, &[], &g, None).is_ok(), "no card, nothing to compare");
     }
 
     /// A refused part leaves the whole record as it was: nothing applies by halves.

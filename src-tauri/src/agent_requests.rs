@@ -16,9 +16,13 @@
 //! work). It ends unanswered only when nobody is left to tell or to carry it out
 //! (`end_orphans`). So a card can be days old: whoever carries it out checks that what it says is
 //! still true, and refuses with "ask again" when it isn't.
+//!
+//! The waiting ones are saved (`agent-requests.json` in the data folder), so they outlive a
+//! restart. Only those: an approval halfway through when maiTerm stops must not run again.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use tauri::{AppHandle, Emitter};
 
@@ -142,7 +146,7 @@ fn hive_closed(app: &AppHandle, r: &AgentRequest) {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentRequest {
     pub id: String,
     /// The tab whose agent asked (a STATED identity — see the tools' refusal lists).
@@ -171,7 +175,88 @@ pub struct AgentRequest {
     pub outcome: Option<String>,
 }
 
-static REQUESTS: LazyLock<parking_lot::Mutex<Vec<AgentRequest>>> = LazyLock::new(Default::default);
+/// Filled from disk by whoever touches it first, so nobody sees a list still to be loaded: the
+/// sweeps of staged attachments delete every copy no open request points at.
+static REQUESTS: LazyLock<parking_lot::Mutex<Vec<AgentRequest>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(store_path().map(|p| load_waiting(&p)).unwrap_or_default()));
+
+// ── On disk ─────────────────────────────────────────────────────────────────────────────────
+
+/// Kinds that don't outlive the run: a restart has done what the reloads and the restart asked
+/// for, and the Hive files its own lands and undos again at startup (`refile_pending`).
+const NOT_SAVED: [&str; 5] = ["restart", "tab_reload", "window_reload", "hive_land", "hive_undo"];
+
+fn is_saved(r: &AgentRequest) -> bool {
+    r.status == "pending" && KINDS.contains(&r.kind.as_str()) && !NOT_SAVED.contains(&r.kind.as_str())
+}
+
+fn store_path() -> Option<PathBuf> {
+    // Tests never touch the real data folder; they pass `load_waiting` and `write_waiting` a path.
+    #[cfg(test)]
+    return None;
+    #[cfg(not(test))]
+    crate::state::persistence::app_data_dir().map(|p| p.join("agent-requests.json"))
+}
+
+/// The saved requests, all pending. One this build can't read or doesn't know is left out; a file
+/// it can't read at all is moved aside for a human rather than overwritten by the next save.
+fn load_waiting(path: &Path) -> Vec<AgentRequest> {
+    let read = match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str::<Vec<Value>>(&raw).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => Err(e.to_string()),
+    };
+    match read {
+        Ok(rows) => rows.into_iter().filter_map(|v| serde_json::from_value::<AgentRequest>(v).ok()).filter(is_saved).collect(),
+        Err(e) => {
+            let aside = path.with_extension(format!("unreadable-{}.json", now_ms()));
+            let _ = std::fs::rename(path, &aside);
+            log::error!("[requests] {} is unreadable ({e}); moved aside to {}", path.display(), aside.display());
+            Vec::new()
+        }
+    }
+}
+
+/// 0600: a request holds what an agent wants to post.
+fn write_waiting(path: &Path, json: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    let written = open.open(&tmp).and_then(|mut f| f.write_all(json.as_bytes())).and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// What the file holds, and the lock that keeps two saves in order. Taken before REQUESTS, which
+/// is never held while writing.
+static SAVED: LazyLock<parking_lot::Mutex<Option<String>>> = LazyLock::new(Default::default);
+
+/// Write the waiting requests, when they differ from what was last written.
+fn save() {
+    let Some(path) = store_path() else { return };
+    let mut saved = SAVED.lock();
+    let waiting: Vec<AgentRequest> = REQUESTS.lock().iter().filter(|r| is_saved(r)).cloned().collect();
+    let written = serde_json::to_string_pretty(&waiting).map_err(std::io::Error::other).and_then(|json| {
+        if saved.as_ref() != Some(&json) {
+            write_waiting(&path, &json)?;
+            *saved = Some(json);
+        }
+        Ok(())
+    });
+    if let Err(e) = written {
+        *saved = None;
+        log::error!("[requests] cannot save the waiting requests to {}: {e}", path.display());
+    }
+}
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -250,6 +335,7 @@ pub fn revision() -> u64 {
 }
 
 fn changed(app: &AppHandle) {
+    save();
     REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let _ = app.emit("agent-requests-changed", ());
 }
@@ -322,9 +408,13 @@ pub fn file(
             return Err("A Hive agent can't propose a Hive.".to_string());
         }
         // One proposal per agent: a newer one is the one the human is asked about.
-        for r in &replace_proposals(&mut REQUESTS.lock(), tab_id, &args, now_ms()) {
+        let replaced = replace_proposals(&mut REQUESTS.lock(), tab_id, &args, now_ms());
+        for r in &replaced {
             log::info!("[requests] {} failed ({}): replaced by a newer proposal", r.kind, r.id);
             let _ = app.emit("agent-request-settled", r);
+        }
+        if !replaced.is_empty() {
+            changed(app);
         }
     }
     file_inner(app, state, tab_id, window_label, kind, args, summary, effects, reason, None)
@@ -543,6 +633,9 @@ pub fn decide(app: &AppHandle, id: &str, approve: bool, by: &str) -> Option<Agen
     flush_unreported();
     let r = r?;
     log::info!("[requests] {} {} ({}) by {by}", r.kind, r.status, &r.id);
+    // Off the disk before anything runs: maiTerm stopping halfway must not bring back a card
+    // whose approval would post or open it a second time.
+    save();
     if approve && is_hive_kind(&r.kind) {
         // Carried out in Rust from the stored arguments; it settles the request itself.
         hive_approved(app, &r);
@@ -670,8 +763,9 @@ fn end_orphans(list: &mut [AgentRequest], tabs: &std::collections::HashSet<Strin
 
 /// A reload gave a tab a new id (`carry_tab_state_on_reload`): its open requests go with it, and
 /// so does every mention of it in what a request would do (whose tab to move, which agents a mesh
-/// held). It is the same tab, so the card still says what it said.
-pub fn remap_tab(app: &AppHandle, from: &str, to: &str) {
+/// held). It is the same tab, so the card still says what it said. A window whose label changes at
+/// startup (lib.rs: the first one is always "main") is followed the same way.
+pub fn remap_id(app: &AppHandle, from: &str, to: &str) {
     if remap(&mut REQUESTS.lock(), from, to) {
         changed(app);
     }
@@ -685,7 +779,15 @@ fn remap(list: &mut [AgentRequest], from: &str, to: &str) -> bool {
                 true
             }
             Value::Array(a) => a.iter_mut().fold(false, |hit, v| walk(v, from, to) | hit),
-            Value::Object(o) => o.values_mut().fold(false, |hit, v| walk(v, from, to) | hit),
+            Value::Object(o) => o.iter_mut().fold(false, |hit, (k, v)| {
+                let here = walk(v, from, to);
+                // A mesh snapshot's agents are kept sorted, and compared in order (`snapshot` in
+                // agentRequests.svelte.ts): left in the old id's place, the new one reads as a change.
+                if let (true, "agents", Value::Array(a)) = (here, k.as_str(), v) {
+                    a.sort_by(|x, y| x.as_str().cmp(&y.as_str()));
+                }
+                here | hit
+            }),
             _ => false,
         }
     }
@@ -693,6 +795,10 @@ fn remap(list: &mut [AgentRequest], from: &str, to: &str) -> bool {
     for r in list.iter_mut() {
         if r.tab_id == from {
             r.tab_id = to.to_string();
+            hit = true;
+        }
+        if r.window_label == from {
+            r.window_label = to.to_string();
             hit = true;
         }
         hit |= walk(&mut r.args, from, to);
@@ -829,13 +935,67 @@ mod tests {
     fn a_reloaded_tab_keeps_its_requests_and_its_place_in_others() {
         let mut l = vec![
             AgentRequest { tab_id: "old".into(), args: serde_json::json!({ "message": "about old" }), ..req("pending", 0, None) },
-            AgentRequest { args: serde_json::json!({ "target_tab_id": "old", "mesh": { "agents": ["a", "old"] } }), ..req("pending", 0, None) },
+            AgentRequest { args: serde_json::json!({ "target_tab_id": "old", "mesh": { "agents": ["old", "p"] } }), ..req("pending", 0, None) },
         ];
-        assert!(remap(&mut l, "old", "new"));
-        assert_eq!(l[0].tab_id, "new");
+        assert!(remap(&mut l, "old", "z"));
+        assert_eq!(l[0].tab_id, "z");
         assert_eq!(l[0].args["message"], "about old", "only a whole id is one");
-        assert_eq!(l[1].args, serde_json::json!({ "target_tab_id": "new", "mesh": { "agents": ["a", "new"] } }));
-        assert!(!remap(&mut l, "old", "new"));
+        assert_eq!(l[1].args, serde_json::json!({ "target_tab_id": "z", "mesh": { "agents": ["p", "z"] } }), "still sorted");
+        assert!(!remap(&mut l, "old", "z"));
+    }
+
+    #[test]
+    fn a_window_renamed_at_startup_keeps_its_requests() {
+        let mut l = vec![AgentRequest { window_label: "window-1".into(), args: serde_json::json!({ "to_window": "window-1" }), ..req("pending", 0, None) }];
+        assert!(remap(&mut l, "window-1", "main"));
+        assert_eq!((l[0].window_label.as_str(), &l[0].args["to_window"]), ("main", &serde_json::json!("main")));
+    }
+
+    #[test]
+    fn waiting_requests_survive_a_restart_and_nothing_else_does() {
+        let dir = std::env::temp_dir().join(format!("maiterm-requests-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("agent-requests.json");
+        assert!(load_waiting(&path).is_empty(), "no file yet");
+        let post = AgentRequest {
+            id: "post".into(),
+            kind: "comms_post".into(),
+            args: serde_json::json!({ "message": "hi", "staged_dir": "d1" }),
+            effects: vec!["Posts as the bot".into()],
+            reason: Some("they asked".into()),
+            ..req("pending", 7, None)
+        };
+        let row = |id: &str, kind: &str, status: &str| AgentRequest { id: id.into(), kind: kind.into(), ..req(status, 0, None) };
+        // A hand-edited file, or another version's: only what this build may bring back.
+        let rows = vec![
+            post.clone(),
+            row("halfway", "comms_post", "approved"),
+            row("restart", "restart", "pending"),
+            row("reload", "tab_reload", "pending"),
+            row("land", "hive_land", "pending"),
+            row("later", "a_kind_from_the_future", "pending"),
+        ];
+        let mut json = serde_json::to_value(&rows).unwrap();
+        json.as_array_mut().unwrap().push(serde_json::json!({ "id": "another shape" }));
+        write_waiting(&path, &json.to_string()).unwrap();
+        let back = load_waiting(&path);
+        assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value([&post]).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // Unreadable: kept for a human, not overwritten.
+        std::fs::write(&path, "{ half").unwrap();
+        assert!(load_waiting(&path).is_empty());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every kind is decided on: one added later is saved unless it is named here.
+    #[test]
+    fn every_kind_left_off_the_disk_is_a_real_one() {
+        assert!(NOT_SAVED.iter().all(|k| KINDS.contains(k)));
     }
 
     #[test]

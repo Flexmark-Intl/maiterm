@@ -148,7 +148,7 @@ how people summon a tab with @bot. What an agent may post is decided per thread:
   `<app data>/comms-out/` (0700: never a shared temp dir, where another Linux user could swap a
   copy), so a file the agent changes afterwards is not what is posted, and a copy that no longer
   matches its hash posts nothing. A copy is removed once its request is carried out, and any
-  copy no open request points at (denied, ended, lost in a restart) on the next filing or
+  copy no open request points at (denied or ended) on the next filing or
   carry-out.
   The card names the channel and the thread's permalink, the bot it posts as, each file and its
   size, and whether the tab is linked afterwards. It reaches the phone like any card, so whatever
@@ -162,8 +162,7 @@ how people summon a tab with @bot. What an agent may post is decided per thread:
 
 ## 2. Where the approval lives
 
-`src-tauri/src/agent_requests.rs` keeps the requests: in memory, process-wide, and none survive a
-restart. A request moves through these states:
+`src-tauri/src/agent_requests.rs` keeps the requests, process-wide. A request moves through these states:
 
 | Status | How it gets there |
 |---|---|
@@ -181,7 +180,20 @@ cards, only lost track of work). It ends unanswered, as `failed` with the reason
 `end_orphaned` finds the first two on the windows' own reads of the list, never when the state file
 failed to load. Moving a tab or workspace to another window doesn't move a card.
 
-**A reload's new tab id is carried into its requests** (`remap_tab`): the asker, and every mention
+**A waiting request survives a restart** (2026-12-24). The pending ones are saved in
+`<app data>/agent-requests.json` (0600), under the same ids, on every change. What isn't saved:
+- **Anything answered.** An approval is taken off the disk before it runs, so maiTerm stopping
+  halfway never brings back a card whose approval would post or open it twice. The agent isn't told
+  how that one ended, and an outcome not yet delivered is lost.
+- **`restart`, `tab_reload`, `window_reload`:** the restart has done what they asked for.
+- **`hive_land`, `hive_undo`:** the Hive files its own again at startup (`refile_pending`).
+
+A kind this build doesn't know is left out on load, and an unreadable file is moved aside. A window
+renamed `main` at startup keeps its requests (`remap_id`). The staged attachment copies stay as long
+as their request does. An approval given (from the phone) before the window has loaded reaches
+nobody and fails after 5 minutes: rare, and nothing is done.
+
+**A reload's new tab id is carried into its requests** (`remap_id`): the asker, and every mention
 of that tab in the stored arguments. So an agent may reload its own tab with a request waiting.
 
 An approval nobody reports back on within 5 min (30 min for a restart, which may install an update first — `RESTART_APPROVED_TTL_MS`) becomes `failed`.
@@ -200,6 +212,11 @@ own state when the request is filed. The agent supplies only `reason`, and the c
 quote. The window carries out the request from the arguments stored in Rust, and first re-checks
 that the world still matches the card:
 - a tab that has moved since, fails;
+- a move into another window's mesh fails if the workspaces of that mesh changed (`meshElsewhere`);
+- an MCP server's card is built again (`mcpCard`) and fails if it would read differently: who gets
+  it, who you sign in with, a name now taken;
+- a Mattermost post fails if another server or another bot is connected (`comms_card_holds`);
+- a Hive's settings change fails if any of its lines would read differently (`apply_shown`);
 - for an update, a different version on offer than the one approved, fails.
 
 **A mesh request stores what its card named.** It records the workspaces of each mesh involved
@@ -240,11 +257,13 @@ an inferred identity. The ones that file requests, and `getRequestStatus`, are a
    guards as `ScriptApprovalCard`:
    - nothing is decided in a card's first 1.5 s after it appears or its list moves;
    - the second click of a double-click is ignored.
-4. Rust emits `agent-request-approved` to the filing window, which carries it out and calls
+4. Rust emits `agent-request-approved` to the filing window, which reads the request again (a tab
+   may have been reloaded while it queued behind another), carries it out and calls
    `settle_agent_request`.
 5. `agent-request-settled` reaches every window. The one holding the requesting tab's terminal
    tells its agent through `overlordStore.tellTab`, the board-notice path: idle, or typed into a
    busy Claude tab's empty box, never over a draft.
+   - An agent that isn't up yet (a card answered right after a restart) is tried again for 10 min.
    - A restart is not reported this way: the agent is restarted instead.
 
 **A Hive's settings change** (`hive_settings`, docs/hive.md §3.4) is Rust-filed the same way from

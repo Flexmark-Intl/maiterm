@@ -126,6 +126,15 @@ function sameSnapshot(stored: unknown, wss: Workspace[]): boolean {
   return !!s && same(s.workspaces, now.workspaces) && same(s.meshes, now.meshes) && same(s.agents, now.agents);
 }
 
+/** The workspaces whose agents a tab moved into `workspaceId` of another window can message: this
+ *  window's stores don't hold them, so they are read from Rust. Null when it isn't there. */
+function meshElsewhere(windows: MoveTargetWindow[], label: string, workspaceId: string): { id: string; name: string }[] | null {
+  const all = windows.find((w) => w.label === label)?.workspaces;
+  const ws = all?.find((w) => w.id === workspaceId);
+  if (!all || !ws) return null;
+  return ws.bridge_all ? meshNeighborhood(ws, all) : [];
+}
+
 const CHANGED = 'the meshes changed after it was asked (workspaces or agents moved); nothing was done, ask again';
 
 // ── Filing ──────────────────────────────────────────────────────────────────────────────────
@@ -186,6 +195,7 @@ async function moveTab(a: { tabId?: string; tab_id?: string; to_workspace_id?: s
   const destHere = dest.w.label === here ? wsById(dest.ws.id) : undefined;
   const beforeMesh = meshOf(at.ws);
   const afterMesh = destHere ? meshOf(destHere) : [];
+  const joinsElsewhere = destHere ? [] : (meshElsewhere(windows, dest.w.label, dest.ws.id) ?? []);
   // A mesh is per window: within one window, approval is needed whenever the tab's reachable
   // workspace set changes; across windows, being in a mesh on either side is a change.
   const changes = dest.w.label === here
@@ -198,6 +208,7 @@ async function moveTab(a: { tabId?: string; tab_id?: string; to_workspace_id?: s
     to_workspace_id: dest.ws.id,
     from_mesh: snapshot(beforeMesh),
     to_mesh: destHere ? snapshot(afterMesh) : null,
+    to_mesh_elsewhere: destHere ? null : joinsElsewhere.map((w) => w.id).sort(),
   };
   if (!changes) {
     const err = await moveTabToWindow(at.ws.id, at.paneId, a.tab_id, dest.w.label, dest.ws.id, true);
@@ -216,8 +227,8 @@ async function moveTab(a: { tabId?: string; tab_id?: string; to_workspace_id?: s
   }
   if (dest.w.label === here && gained.length) {
     effects.push(`It joins the mesh of ${names(gained)}: ${count(gained.flatMap(agentTabs).length, 'agent')} there can message it, and it them.`);
-  } else if (dest.w.label !== here && dest.ws.bridge_all) {
-    effects.push(`It joins the mesh of “${dest.ws.name}” in another window: every agent there can message it, and it them.`);
+  } else if (joinsElsewhere.length) {
+    effects.push(`It joins the mesh of ${names(joinsElsewhere)} in another window: every agent there can message it, and it them.`);
   }
   return file(a.tabId, 'tab_move', args, `Move “${at.tab.name}” from “${at.ws.name}” to “${dest.ws.name}”`, effects, a.reason);
 }
@@ -634,6 +645,15 @@ async function addMcpServer(a: { tabId?: string; url?: string; name?: string; re
   if (url.search) return { error: 'Propose the plain endpoint, without a query string.' };
   const name = (a.name ?? '').trim() || suggestServerName(url.href);
   if (!SERVER_NAME_RE.test(name)) return { error: `"${name}" can't be a server name: 1–40 lowercase letters, digits, - or _.` };
+  const card = await mcpCard(url, name);
+  if ('error' in card) return card;
+  return file(a.tabId, 'mcp_add', { name, url: url.href, auth: card.auth }, `Add the MCP server “${card.shown}” (${url.origin}${url.pathname}) through maiTerm`, card.effects, a.reason);
+}
+
+/** What an `mcp_add` card says about adding `url` as `name`, as things stand: who gets it, and who
+ *  the human signs in with. Built when it is asked and again when it is approved, which may be days
+ *  later: a card that would now read differently isn't carried out. */
+async function mcpCard(url: URL, name: string): Promise<{ error: string } | { auth: string; shown: string; effects: string[] }> {
   const existing = await commands.mcpServersList();
   if (existing.some((s) => s.id === name)) return { error: `maiTerm already has an MCP server named ${name}. listMcpServers shows it.` };
   // A name the human's own entry holds is never written over, so the server would quietly not
@@ -695,7 +715,7 @@ async function addMcpServer(a: { tabId?: string; url?: string; name?: string; re
     signIn,
     ...(probe.duplicates.length ? [`You also have it installed directly (${probe.duplicates.join('; ')}): agents would get every tool twice until you remove one (“Move to maiTerm” in Preferences).`] : []),
   ];
-  return file(a.tabId, 'mcp_add', { name, url: url.href, auth: probe.auth }, `Add the MCP server “${shown}” (${url.origin}${url.pathname}) through maiTerm`, effects, a.reason);
+  return { auth: probe.auth, shown, effects };
 }
 
 /** `proposeHive`'s card (docs/hive.md §3.7, lib/hive/proposalRequest.ts), filed for `tab`, the
@@ -752,6 +772,12 @@ async function execute(r: AgentRequest): Promise<string> {
       const dest = r.args.to_mesh ? wsById(s('to_workspace_id')) : undefined;
       if (!sameSnapshot(r.args.from_mesh, meshOf(at.ws)) || (r.args.to_mesh && (!dest || !sameSnapshot(r.args.to_mesh, meshOf(dest))))) {
         throw new Error(CHANGED);
+      }
+      if (!r.args.to_mesh) {
+        const now = meshElsewhere(await moveTargets(), s('to_window'), s('to_workspace_id'));
+        if (!now || !Array.isArray(r.args.to_mesh_elsewhere) || !sameSortedIds(r.args.to_mesh_elsewhere.map(String), now.map((w) => w.id).sort())) {
+          throw new Error(CHANGED);
+        }
       }
       const err = await moveTabToWindow(at.ws.id, at.paneId, at.tab.id, s('to_window'), s('to_workspace_id'), true);
       if (err) throw new Error(err);
@@ -820,7 +846,11 @@ async function execute(r: AgentRequest): Promise<string> {
     }
     case 'mcp_add': {
       const auth = s('auth');
-      // add() re-checks the name and URL, and probes again for a sign-in.
+      const card = await mcpCard(new URL(s('url')), s('name'));
+      if ('error' in card) throw new Error(card.error);
+      if (card.auth !== auth || card.effects.join('\n') !== r.effects.join('\n')) {
+        throw new Error('who would get this server, or how you sign in to it, changed after it was asked; nothing was added, ask again');
+      }
       const v = await commands.mcpServerAdd(s('name'), s('url'), auth, { requestId: r.id });
       const as = `added as the MCP server “${v.entry_name}”`;
       if (auth === 'oauth') {
@@ -919,7 +949,12 @@ function onApproved(r: AgentRequest): Promise<void> {
   return executing;
 }
 
-async function carryOut(r: AgentRequest) {
+async function carryOut(approved: AgentRequest) {
+  // As it is now: it can have waited behind another one, and a tab it names been reloaded under a
+  // new id meanwhile. One no longer approved was already reported failed, for taking too long.
+  const now = await commands.listAgentRequests().catch(() => null);
+  const r = now ? now.find((x) => x.id === approved.id && x.status === 'approved') : approved;
+  if (!r) return logInfo(`agentRequests: ${approved.kind} ${approved.id} is no longer waiting to be carried out`);
   logInfo(`agentRequests: carrying out ${r.kind} ${r.id}`);
   let ok = false;
   let outcome: string;
@@ -934,19 +969,35 @@ async function carryOut(r: AgentRequest) {
   if (!ok) toastStore.addToast('Approved, but it didn’t work', `${r.summary}: ${outcome}`, 'error');
 }
 
+/** How long an outcome is kept for an agent that isn't up yet. After a restart a card can be
+ *  answered at once, while its tab is still far back in the restore queue or its agent is
+ *  resuming. */
+const TELL_FOR_MS = 10 * 60_000;
+const TELL_AGAIN_MS = 10_000;
+
+/** Type `text` into the asking tab once its agent is there. False when this window doesn't have
+ *  the tab, or nobody came up in time. */
+async function tellAsker(tabId: string, text: string): Promise<boolean> {
+  const until = Date.now() + TELL_FOR_MS;
+  for (;;) {
+    // A tab moving here (an approved cross-window move of the asking tab itself) can be in
+    // neither window when the settle arrives: gone from the old one, not yet in this one's list.
+    // So a window without its terminal waits once before giving up on it.
+    await terminalsStore.waitForRegister(tabId, TELL_AGAIN_MS);
+    if (terminalsStore.get(tabId)) {
+      if (await overlordStore.tellTab(tabId, text, 'agent-request')) return true;
+      // Its shell is up and no agent is running in it (yet).
+      await new Promise((r) => setTimeout(r, TELL_AGAIN_MS));
+    }
+    if (!locateTab(tabId) || Date.now() >= until) return false;
+  }
+}
+
 /** Tell the agent that asked. Only the window holding its terminal can. */
 async function onSettled(r: AgentRequest) {
   toastStore.removeByKey(`agent-request:${r.id}`);
   // A Hive's land: Rust tells its coordinator itself (⟦HIVE LAND⟧).
   if (!windowTellsAsker(r)) return;
-  if (!terminalsStore.get(r.tab_id)) {
-    // A tab moving here (an approved cross-window move of the asking tab itself) can be in
-    // neither window when the settle arrives: gone from the old one, not yet in this one's list.
-    // So every window without its terminal waits a little, and whichever registers it says it;
-    // the rest time out (bounded, one timer each).
-    await terminalsStore.waitForRegister(r.tab_id, 10_000);
-    if (!terminalsStore.get(r.tab_id)) return;
-  }
   // The restart is its own outcome; a notice typed now would race the shutdown.
   if (r.kind === 'restart' && r.status === 'done') return;
   // So is a reload of the window the asker is in.
@@ -963,7 +1014,7 @@ async function onSettled(r: AgentRequest) {
         : r.status === 'denied'
           ? `[maiTerm] The human denied your request${by}: ${r.summary}. Do not ask again unless they bring it up.`
           : null;
-  if (text && !(await overlordStore.tellTab(r.tab_id, text, 'agent-request'))) {
+  if (text && !(await tellAsker(r.tab_id, text))) {
     logInfo(`agentRequests: could not tell ${r.tab_id.slice(0, 8)} about ${r.id} (${r.status}); getRequestStatus has it`);
   }
 }

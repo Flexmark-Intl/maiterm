@@ -3201,7 +3201,7 @@ pub fn carry_tab_state_on_reload(
     crate::browser_link::remap_tab(tauri::Manager::app_handle(&window), &from_tab_id, &to_tab_id);
     // So do its requests still waiting for the human (docs/agent-requests.md §2), before the
     // original is deleted: a request whose asker is gone ends.
-    crate::agent_requests::remap_tab(tauri::Manager::app_handle(&window), &from_tab_id, &to_tab_id);
+    crate::agent_requests::remap_id(tauri::Manager::app_handle(&window), &from_tab_id, &to_tab_id);
     save_state(&data_clone)
 }
 

@@ -311,6 +311,9 @@ pub fn run() {
 
     let app_state = Arc::new(AppState::new());
 
+    // The label the first window had, when it wasn't "main": its agent requests name it.
+    let mut renamed_window: Option<String> = None;
+
     // Load persisted state and run migration
     {
         let mut data = app_state.app_data.write();
@@ -354,7 +357,7 @@ pub fn run() {
         // Ensure the first window has label "main" (Tauri creates this from tauri.conf.json)
         if let Some(first) = data.windows.first_mut() {
             if first.label != "main" {
-                first.label = "main".to_string();
+                renamed_window = Some(std::mem::replace(&mut first.label, "main".to_string()));
             }
         }
     }
@@ -824,8 +827,11 @@ pub fn run() {
             // Lands a stopped maiTerm left running are settled from the repos and held, so the
             // coordinator's next hiveLand resumes each (docs/hive.md §8.1). Git, before any tab.
             hive::land::reconcile(&app_state.app_data);
-            // Agent requests live in memory: every land waiting on the human gets its card back,
-            // under its own id and deadline (docs/hive.md §8.1, §8.3). The windows read the list
+            if let Some(old) = &renamed_window {
+                agent_requests::remap_id(app.handle(), old, "main");
+            }
+            // A land's card isn't saved with the other agent requests: every land waiting on the
+            // human gets its card back, built from the land as it is, under its own id (docs/hive.md §8.1, §8.3). The windows read the list
             // when they load.
             hive::land::approval::refile_pending(&app_state, app.handle());
             // Each Hive's MEMORY.md rebuilt once (agents may have written while maiTerm was down),

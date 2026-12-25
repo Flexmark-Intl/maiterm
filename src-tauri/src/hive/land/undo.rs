@@ -898,7 +898,7 @@ pub(crate) async fn approved<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d
     out
 }
 
-/// A denial, or an approval never carried out: nothing is written, and the coordinator is told.
+/// A card denied, or ended without an answer: nothing is written, and the coordinator is told.
 pub(crate) async fn closed<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d: &super::approval::Decision, status: &str) -> Option<Outcome> {
     let id = d.args.get("undo_id").and_then(Value::as_str).unwrap_or_default().to_string();
     let (paths, i) = (caller.paths.clone(), id.clone());

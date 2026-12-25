@@ -356,7 +356,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Remove every staged folder no open upload request points at: denied, ended, lost in a restart.
+/// Remove every staged folder no open upload request points at: one denied or ended.
 fn sweep() {
     let Some(root) = staging_root() else { return };
     let Ok(entries) = std::fs::read_dir(&root) else { return };

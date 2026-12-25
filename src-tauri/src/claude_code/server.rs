@@ -1600,7 +1600,7 @@ fn request_status(arguments: &Value) -> Value {
             "outcome": r.outcome,
         }),
         None => serde_json::json!({
-            "error": "No such request from this tab. A request waits until the human answers it, and is kept an hour after.",
+            "error": "No such request from this tab. A request waits until the human answers it, and is kept an hour after, or until maiTerm restarts.",
         }),
     }
 }
@@ -3011,8 +3011,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Remove every staged folder no open `comms_post` request points at: one denied, ended, lost
-/// in a restart, or left by a filing that failed. Run on every filing and carry-out.
+/// Remove every staged folder no open `comms_post` request points at: one denied or ended,
+/// or left by a filing that failed. Run on every filing and carry-out.
 fn sweep_outbound() {
     let Some(root) = outbound_root() else { return };
     let Ok(entries) = std::fs::read_dir(&root) else { return };
@@ -3149,6 +3149,8 @@ async fn file_comms_post(
             .collect();
         effects.push(format!("Attaches {}: {}.", if files.len() == 1 { "1 file" } else { "these files" }, files.join(", ")));
     }
+    args["server"] = Value::from(client.base_url());
+    args["bot"] = Value::from(bot);
     args["message"] = Value::String(message.clone());
     args["attachments"] = Value::from(staged);
     args["staged_dir"] = staged_dir.clone().map(Value::String).unwrap_or(Value::Null);
@@ -3280,6 +3282,19 @@ pub(crate) async fn carry_out_comms_post(
     ))
 }
 
+/// The card said which bot posts, and its channel is one server's: the human can have connected
+/// another of either while it waited. A bot the card couldn't name isn't held to one.
+fn comms_card_holds(a: &Value, server: &str, bot: &str) -> Result<(), String> {
+    let s = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or_default();
+    if s("server") != server {
+        return Err("maiTerm is connected to another Mattermost server than when this was asked; nothing was posted, ask again".to_string());
+    }
+    if !s("bot").is_empty() && s("bot") != bot {
+        return Err(format!("the card said @{} would post this, and the bot is now @{bot}; nothing was posted, ask again", s("bot")));
+    }
+    Ok(())
+}
+
 /// Upload the copies (each checked against the hash taken when the card was made) and post the
 /// stored message. Nothing is posted unless every copy is still what the card showed.
 async fn post_approved(
@@ -3288,6 +3303,8 @@ async fn post_approved(
 ) -> Result<(crate::comms::mattermost::MattermostClient, String, crate::comms::mattermost::Post), String> {
     let s = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let client = crate::comms::client_from_prefs(state, reqwest::Client::new()).map_err(|e| e.to_string())?;
+    let bot = client.me().await.map_err(|e| format!("Mattermost couldn\u{2019}t say who the bot is ({e}); nothing was posted"))?.username;
+    comms_card_holds(a, client.base_url(), &bot)?;
     let channel_id = s("channel_id");
     let mut file_ids = Vec::new();
     for f in a.get("attachments").and_then(Value::as_array).cloned().unwrap_or_default() {
@@ -8205,6 +8222,16 @@ async fn handle_message(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_mattermost_card_holds_for_the_server_and_bot_it_named() {
+        let card = serde_json::json!({ "server": "https://chat.example.com", "bot": "helper" });
+        assert!(super::comms_card_holds(&card, "https://chat.example.com", "helper").is_ok());
+        assert!(super::comms_card_holds(&card, "https://other.example.com", "helper").unwrap_err().contains("another Mattermost server"));
+        assert!(super::comms_card_holds(&card, "https://chat.example.com", "boss").unwrap_err().contains("@boss"));
+        let unnamed = serde_json::json!({ "server": "https://chat.example.com", "bot": "" });
+        assert!(super::comms_card_holds(&unnamed, "https://chat.example.com", "boss").is_ok(), "the card named no bot");
+    }
+
     /// Exercise the actual axum feature set and Host guard through the bundled SSH relay.
     #[tokio::test]
     #[ignore = "requires Node 20+ and loopback sockets"]

@@ -1460,7 +1460,7 @@ async fn handed_landing_the_coordinator_lands_and_undoes_a_config_change_without
 }
 
 #[tokio::test]
-async fn a_denial_or_an_approval_never_carried_out_puts_the_worker_back_and_the_coordinator_is_told() {
+async fn a_card_that_ends_unapproved_puts_the_worker_back_and_the_coordinator_is_told() {
     let rig = Rig::with("deny", &["web"], ask_landing);
     let w = rig.reported("no", &["web"], "CLAUDE.md", "x\n");
     rig.land(&w).await.unwrap();

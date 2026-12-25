@@ -213,7 +213,7 @@ pub(crate) async fn tool<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, args:
     }))
 }
 
-/// A waiting card filed again after a restart (agent requests live in memory).
+/// A waiting card filed again after a restart (a land's card isn't saved with the other requests).
 pub(crate) fn refile_in<W: HiveWindow>(window: &W, caller: &Caller) -> usize {
     let Some(v) = std::fs::read(pending_path(&caller.paths)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return 0 };
     let (Some(id), Some(at)) = (v["request"].as_str(), v["at"].as_u64()) else { return 0 };
@@ -360,7 +360,7 @@ pub(crate) async fn approved<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d
     tell(ctx, caller, format!("\u{27e6}HIVE LAND\u{27e7} Your human approved landing {} into Base{}. {outcome}.", caller.hive.integration_branch(), d.where_from())).await;
 }
 
-/// Denied, or approved and never carried out: the queen is told.
+/// Denied, or ended without an answer: the queen is told.
 pub(crate) async fn closed<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d: &Decision, status: &str) {
     let (paths, request) = (caller.paths.clone(), d.id.clone());
     let _ = blocking(move || {
