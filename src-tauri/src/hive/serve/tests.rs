@@ -153,7 +153,10 @@ async fn a_fetch_reads_the_answer_bounded_framed_and_never_follows_a_redirect() 
     assert!(f.truncated && f.body.chars().count() == MAX_BODY_CHARS);
 
     assert!(fetch(port, "/", "TRACE", None).await.unwrap_err().contains("method"));
-    assert!(fetch(free_port(), "/", "GET", None).await.unwrap_err().contains("nothing answered"));
+    // Bound and never listening: it refuses, and no parallel test can take the port meanwhile.
+    let held = tokio::net::TcpSocket::new_v4().unwrap();
+    held.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    assert!(fetch(held.local_addr().unwrap().port(), "/", "GET", None).await.unwrap_err().contains("nothing answered"));
 }
 
 #[test]
