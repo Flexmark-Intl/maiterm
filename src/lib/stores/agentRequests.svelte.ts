@@ -728,6 +728,19 @@ async function fileHiveProposal(tab: Tab, p: HiveProposal): Promise<ToolResult> 
 
 // ── Carrying out an approved request ────────────────────────────────────────────────────────
 
+const AGENT_UP_MS = 90_000;
+
+/** Wait for a tab's agent while this window is still bringing its tabs back: a card can be answered
+ *  right after a restart. Well under the 5 min an approval may take, since the next one waits for
+ *  this one. At any other time an agent that isn't there isn't coming. */
+async function agentUp(tabId: string): Promise<void> {
+  const until = Date.now() + AGENT_UP_MS;
+  while (performance.now() < TELL_FOR_MS && Date.now() < until && locateTab(tabId)) {
+    if (terminalsStore.get(tabId) && claudeStateStore.getState(tabId)) return;
+    await new Promise((done) => setTimeout(done, 1000));
+  }
+}
+
 /** Re-check that the world still matches what the human approved, then do it. Resolves the
  *  outcome line, or throws with why it could not be done. */
 async function execute(r: AgentRequest): Promise<string> {
@@ -819,6 +832,7 @@ async function execute(r: AgentRequest): Promise<string> {
       if (!locateTab(me)) throw new Error('your tab is gone');
       const target = locateTab(them);
       if (!target) throw new Error('the other tab is gone');
+      await agentUp(them);
       // The card named each side's bridge that closes, or said none does.
       if (livePartner(me) !== ((r.args.caller_partner as string | null) ?? null)) throw new Error(BRIDGE_CHANGED);
       if (livePartner(them) !== ((r.args.target_partner as string | null) ?? null)) throw new Error(BRIDGE_CHANGED);
@@ -975,20 +989,24 @@ async function carryOut(approved: AgentRequest) {
 const TELL_FOR_MS = 10 * 60_000;
 const TELL_AGAIN_MS = 10_000;
 
-/** Type `text` into the asking tab once its agent is there. False when this window doesn't have
- *  the tab, or nobody came up in time. */
-async function tellAsker(tabId: string, text: string): Promise<boolean> {
+/** Type `text` into the asking tab once its agent has announced itself in this run. Its process
+ *  alone isn't enough: over ssh the connection itself counts as an agent, so a tab still logging in
+ *  would get the text at its password prompt or in the remote shell. False when this window doesn't
+ *  have the tab, or nobody came up in time. */
+async function tellAsker(r: AgentRequest, text: string): Promise<boolean> {
   const until = Date.now() + TELL_FOR_MS;
+  let tabId = r.tab_id;
   for (;;) {
     // A tab moving here (an approved cross-window move of the asking tab itself) can be in
     // neither window when the settle arrives: gone from the old one, not yet in this one's list.
     // So a window without its terminal waits once before giving up on it.
     await terminalsStore.waitForRegister(tabId, TELL_AGAIN_MS);
     if (terminalsStore.get(tabId)) {
-      if (await overlordStore.tellTab(tabId, text, 'agent-request')) return true;
-      // Its shell is up and no agent is running in it (yet).
-      await new Promise((r) => setTimeout(r, TELL_AGAIN_MS));
+      if (claudeStateStore.getState(tabId) && (await overlordStore.tellTab(tabId, text, 'agent-request'))) return true;
+      await new Promise((done) => setTimeout(done, TELL_AGAIN_MS));
     }
+    // A reload meanwhile gave it a new id, which Rust's copy of the request has.
+    tabId = (await commands.listAgentRequests().catch(() => [])).find((x) => x.id === r.id)?.tab_id ?? tabId;
     if (!locateTab(tabId) || Date.now() >= until) return false;
   }
 }
@@ -1014,7 +1032,7 @@ async function onSettled(r: AgentRequest) {
         : r.status === 'denied'
           ? `[maiTerm] The human denied your request${by}: ${r.summary}. Do not ask again unless they bring it up.`
           : null;
-  if (text && !(await tellAsker(r.tab_id, text))) {
+  if (text && !(await tellAsker(r, text))) {
     logInfo(`agentRequests: could not tell ${r.tab_id.slice(0, 8)} about ${r.id} (${r.status}); getRequestStatus has it`);
   }
 }

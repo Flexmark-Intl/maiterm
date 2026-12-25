@@ -240,9 +240,9 @@ fn write_waiting(path: &Path, json: &str) -> std::io::Result<()> {
 /// is never held while writing.
 static SAVED: LazyLock<parking_lot::Mutex<Option<String>>> = LazyLock::new(Default::default);
 
-/// Write the waiting requests, when they differ from what was last written.
-fn save() {
-    let Some(path) = store_path() else { return };
+/// Write the waiting requests, when they differ from what was last written. False when it couldn't.
+fn save() -> bool {
+    let Some(path) = store_path() else { return true };
     let mut saved = SAVED.lock();
     let waiting: Vec<AgentRequest> = REQUESTS.lock().iter().filter(|r| is_saved(r)).cloned().collect();
     let written = serde_json::to_string_pretty(&waiting).map_err(std::io::Error::other).and_then(|json| {
@@ -255,7 +255,9 @@ fn save() {
     if let Err(e) = written {
         *saved = None;
         log::error!("[requests] cannot save the waiting requests to {}: {e}", path.display());
+        return false;
     }
+    true
 }
 
 fn now_ms() -> u64 {
@@ -634,8 +636,15 @@ pub fn decide(app: &AppHandle, id: &str, approve: bool, by: &str) -> Option<Agen
     let r = r?;
     log::info!("[requests] {} {} ({}) by {by}", r.kind, r.status, &r.id);
     // Off the disk before anything runs: maiTerm stopping halfway must not bring back a card
-    // whose approval would post or open it a second time.
-    save();
+    // whose approval would post or open it a second time. So when it can't be taken off, nothing
+    // runs.
+    if !save() && approve && !NOT_SAVED.contains(&r.kind.as_str()) {
+        fail_request(app, id, "maiTerm couldn\u{2019}t write to its data folder, so nothing was done");
+        if is_hive_kind(&r.kind) {
+            hive_closed(app, &r);
+        }
+        return get(id);
+    }
     if approve && is_hive_kind(&r.kind) {
         // Carried out in Rust from the stored arguments; it settles the request itself.
         hive_approved(app, &r);

@@ -79,6 +79,8 @@
       onnote?.(
         !done
           ? 'It was already answered, or it no longer applies.'
+          : approve && done.status === 'failed'
+            ? `${done.outcome}.`
           : approve
             ? r.kind === 'restart' ? 'Approved. maiTerm is restarting.'
               : r.kind === 'hive_land' ? 'Approved. maiTerm lands it now, and the queen will be told.'

@@ -406,7 +406,7 @@ pub(crate) async fn change_tool<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller
     let (now, card) = route(&hive, &change);
     // Both halves checked, and reduced to what differs, before either applies.
     let now = if is_empty(&now) { Prepared::default() } else { prepare(ctx, caller, &hive, &now, By::Coordinator, &remotes).await? };
-    let card = if is_empty(&card) { Prepared::default() } else { prepare(ctx, caller, &hive, &card, By::Approved, &remotes).await? };
+    let mut card = if is_empty(&card) { Prepared::default() } else { prepare(ctx, caller, &hive, &card, By::Approved, &remotes).await? };
     if now.lines.is_empty() && card.lines.is_empty() {
         return Err(change::NOTHING.to_string());
     }
@@ -414,6 +414,11 @@ pub(crate) async fn change_tool<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller
     let mut out = serde_json::Map::new();
     if !now.lines.is_empty() {
         let done = commit(ctx, caller, &now.change, By::Coordinator, &remotes, None).await?;
+        // The card is approved only while it still reads the same, so it is read off the record as
+        // this left it: a tool just added can bring an output folder the card would add too.
+        if !card.lines.is_empty() {
+            card = prepare(ctx, caller, &done.hive, &card.change, By::Approved, &remotes).await.unwrap_or(card);
+        }
         let lines = done.lines.clone();
         change::log_line(caller, "coordinator", &lines, Some(&reason));
         let line = decision_line(&done.hive.id, &now.change, &lines, &reason);

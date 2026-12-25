@@ -183,7 +183,8 @@ failed to load. Moving a tab or workspace to another window doesn't move a card.
 **A waiting request survives a restart** (2026-12-24). The pending ones are saved in
 `<app data>/agent-requests.json` (0600), under the same ids, on every change. What isn't saved:
 - **Anything answered.** An approval is taken off the disk before it runs, so maiTerm stopping
-  halfway never brings back a card whose approval would post or open it twice. The agent isn't told
+  halfway never brings back a card whose approval would post or open it twice (when that write
+  fails, nothing runs and the request fails). The agent isn't told
   how that one ended, and an outcome not yet delivered is lost.
 - **`restart`, `tab_reload`, `window_reload`:** the restart has done what they asked for.
 - **`hive_land`, `hive_undo`:** the Hive files its own again at startup (`refile_pending`).
@@ -218,6 +219,10 @@ that the world still matches the card:
 - a Mattermost post fails if another server or another bot is connected (`comms_card_holds`);
 - a Hive's settings change fails if any of its lines would read differently (`apply_shown`);
 - for an update, a different version on offer than the one approved, fails.
+
+Right after a restart a bridge waits up to 90 s for the other agent to come back (`agentUp`). The
+browser kinds don't wait: until the Chrome extension reconnects (within 30 s) an approval fails and
+the agent asks again.
 
 **A mesh request stores what its card named.** It records the workspaces of each mesh involved
 and the agent tabs in them. The executor refuses ("the meshes changed… ask again") if those
@@ -264,6 +269,8 @@ an inferred identity. The ones that file requests, and `getRequestStatus`, are a
    tells its agent through `overlordStore.tellTab`, the board-notice path: idle, or typed into a
    busy Claude tab's empty box, never over a draft.
    - An agent that isn't up yet (a card answered right after a restart) is tried again for 10 min.
+     Up means it announced itself in this run: over ssh the connection alone counts as an agent, and
+     the text would go to a login prompt or the remote shell.
    - A restart is not reported this way: the agent is restarted instead.
 
 **A Hive's settings change** (`hive_settings`, docs/hive.md §3.4) is Rust-filed the same way from
