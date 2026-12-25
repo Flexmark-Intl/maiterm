@@ -3691,6 +3691,8 @@ async fn ws_event_loop(mut socket: WebSocket, s: ApiState, device: String) {
         .mailink_ws_count
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let _coverage = WsCoverageGuard(s.app.clone());
+    // And while someone is on the other end, their requests are answered at normal speed.
+    let _awake = crate::util::awake::Awake::hold("maiLink: a phone is connected");
 
     let mut last: HashMap<String, String> = HashMap::new();
     // Per-tab last-seen title. A rename doesn't move `state`/`prompt` (the attn_key), so it needs
