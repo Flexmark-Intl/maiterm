@@ -355,7 +355,8 @@ async function reconnectRound($: EngineInterface, to: Link): Promise<boolean> {
   // Unless the link dropped meanwhile: the repair goes on.
   if (!linkLost && returns === since && (ran || still.length === 0)) {
     repairing = false
-    leftOver = still
+    // Those not asked yet go first: one that hangs every time must not keep them from their turn.
+    leftOver = [...still.filter(s => !ranByName.has(s)), ...still.filter(s => ranByName.has(s))]
   }
   // For maiTerm's log.
   const query = `tab_id=${encodeURIComponent(to.tab)}&were=${encodeURIComponent(were.join(','))}&still=${encodeURIComponent(still.join(','))}`

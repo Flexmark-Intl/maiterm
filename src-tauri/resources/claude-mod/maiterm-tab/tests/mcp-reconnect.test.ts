@@ -216,7 +216,7 @@ test('the first server that hangs ends the round by name', async ($, on) => {
   expect(s.reports).toEqual(['were=maiterm,linear&still=maiterm,linear'])
 })
 
-test('a server that hung, and those behind it, are asked for after the next drop', async ($, on) => {
+test('a server that hangs every time is asked for last after the next drop', async ($, on) => {
   const { s, clock } = inMaitermTab(on)
   await $.session.start(start)
   await drop(s, clock, 60_000)
@@ -227,11 +227,12 @@ test('a server that hung, and those behind it, are asked for after the next drop
   s.giveUp()
   await clock.advance(60_000)
   expect(s.ran).toEqual(['mcp reconnect all', 'mcp reconnect maiterm'])
-  s.hangs = ''
   await drop(s, clock, 60_000)
   await clock.advance(ASKED_MS + 30_000)
-  expect(s.ran.slice(2)).toEqual(['mcp reconnect all', 'mcp reconnect maiterm', 'mcp reconnect linear'])
-  expect(s.reports[1]).toBe('were=maiterm,linear&still=')
+  expect(s.ran.slice(2)).toEqual(['mcp reconnect all', 'mcp reconnect linear', 'mcp reconnect maiterm'])
+  s.giveUp()
+  await clock.advance(60_000)
+  expect(s.reports[1]).toBe('were=linear,maiterm&still=maiterm')
 })
 
 test('a server that waited for a turn and lists its tools late is not taken for one that hangs', async ($, on) => {
