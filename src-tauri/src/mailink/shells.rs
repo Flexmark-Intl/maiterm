@@ -16,13 +16,14 @@
 //! * **The process table** is authoritative for LIVENESS. Claude Code spawns each background shell
 //!   as a DIRECT CHILD of the `claude` process:
 //!   `/bin/bash -c source …/shell-snapshots/… && eval '<command>' < /dev/null && pwd -P >| …`
-//!   so the tab's claude pid and its children's command lines answer "still alive?" — and give the pid
-//!   to kill, so Stop is a real signal rather than driving the TUI blind.
+//!   so the tab's claude pid and its children answer "still alive?" — and give the pid to kill, so
+//!   Stop is a real signal rather than driving the TUI blind.
 //!
-//! The join between them is the COMMAND TEXT: the transcript's `command`, quoted, is the whole of
-//! the process's `eval '…'` (`eval_word`). Identical concurrent commands are matched newest-first, so a
-//! duplicate can at worst attribute one live process to the wrong one of two identical entries —
-//! both of which are genuinely running, so the roster stays truthful.
+//! The join between them is the SHELL ID: Claude Code sends each background shell's output to
+//! `…/tasks/<shell id>.output`, which its process holds open as stdout. Never join on the command
+//! text: the agent's foreground commands are wrapped the same way and may mention it, the wrapper
+//! quotes some commands and not others, and two shells can run the same one. Each of those has
+//! pointed Stop at the wrong process or lost a running shell (reviews of f7b4e9b2 and 43efc3b4).
 //!
 //! Claude runtime only, and only for LOCAL tabs: an SSH tab's shells live on the remote host, out
 //! of reach of the local process table. Rather than show a roster whose Stop buttons can't work,
@@ -304,34 +305,20 @@ pub fn roster(session_id: &str, shell_pid: Option<u32>, exact: bool) -> Option<V
     }
     // No live agent (dormant tab) ⇒ no children ⇒ every "running" shell settles to ended, which is
     // correct: the shells were the agent's children and died with it.
-    let children = shell_pid.map(crate::pty::manager::agent_background_children).unwrap_or_default();
+    let children = shell_pid.map(crate::pty::manager::agent_background_shells).unwrap_or_default();
     settle_liveness(&mut shells, &children);
     Some(shells)
 }
 
 /// Settle each shell's liveness against the OS, and attach the pid Stop will signal.
 ///
-/// `children` is `(pid, command line)` for the direct children of the tab's `claude` process. A
-/// shell the transcript last saw running is confirmed by a live child whose `eval '…'` is exactly
-/// its command; unmatched ones DID exit — reported terminal with no `exitCode`, since nothing ever
-/// observed how they ended. Matched newest-first so identical concurrent commands each claim a
-/// distinct pid.
-///
-/// The whole command, never a part of it: the agent's FOREGROUND commands are children wrapped the
-/// same way, and `grep "npm run dev" log` must not be stopped in place of `npm run dev`.
+/// `children` is `(pid, shell id)` for the background shells of the tab's `claude` process. A shell
+/// the transcript last saw running and that isn't among them DID exit — reported terminal with no
+/// `exitCode`, since nothing ever observed how it ended.
 pub fn settle_liveness(shells: &mut [AgentShell], children: &[(u32, String)]) {
-    let mut taken: Vec<u32> = Vec::new();
-    for shell in shells.iter_mut().rev() {
-        if shell.status != ShellStatus::Running {
-            continue;
-        }
-        let word = eval_word(&shell.command);
-        let hit = children.iter().find(|(pid, cmd)| !taken.contains(pid) && cmd.contains(&word));
-        match hit {
-            Some((pid, _)) => {
-                taken.push(*pid);
-                shell.pid = Some(*pid);
-            }
+    for shell in shells.iter_mut().filter(|s| s.status == ShellStatus::Running) {
+        match children.iter().find(|(_, id)| *id == shell.id) {
+            Some((pid, _)) => shell.pid = Some(*pid),
             None => {
                 // Ended while nobody was watching. Status is terminal so the phone shows no Stop;
                 // exit_code stays None, which the contract defines as "outcome unobserved".
@@ -339,13 +326,6 @@ pub fn settle_liveness(shells: &mut [AgentShell], children: &[(u32, String)]) {
             }
         }
     }
-}
-
-/// `command` as Claude Code's wrapper holds it: `eval '<command>' < /dev/null && …`, each quote in
-/// it written `'"'"'`. The closing quote and space are part of the match: inside the command a
-/// quote is always followed by `"`, so nothing longer can contain this.
-fn eval_word(command: &str) -> String {
-    format!("eval '{}' ", command.replace('\'', r#"'"'"'"#))
 }
 
 #[cfg(test)]
@@ -455,11 +435,7 @@ mod tests {
             started_result("u2", "gone1", "2026-07-26T10:00:03Z"),
         ];
         let mut shells = shells_from_lines(&lines);
-        // Real shape of a Claude background child: the command inside `eval '…'`.
-        let children = vec![(
-            4242u32,
-            "/bin/bash -c source /Users/x/.claude/shell-snapshots/snapshot-bash-1.sh 2>/dev/null || true && eval 'npm run dev' < /dev/null && pwd -P >| /tmp/claude-1234-cwd".to_string(),
-        )];
+        let children = vec![(4242u32, "alive1".to_string()), (4243, "another1".to_string())];
         settle_liveness(&mut shells, &children);
 
         assert!(shells[0].status == ShellStatus::Running);
@@ -472,7 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn identical_commands_claim_distinct_pids() {
+    fn identical_commands_each_keep_their_own_pid() {
         let lines = vec![
             start("u1", "sleep 60", "A", "2026-07-26T10:00:00Z"),
             started_result("u1", "one", "2026-07-26T10:00:01Z"),
@@ -481,13 +457,13 @@ mod tests {
         ];
         let mut shells = shells_from_lines(&lines);
         let children = vec![
-            (11u32, "/bin/bash -c … eval 'sleep 60' < /dev/null".to_string()),
-            (22u32, "/bin/bash -c … eval 'sleep 60' < /dev/null".to_string()),
+            (22u32, "two".to_string()),
+            (11u32, "one".to_string()),
         ];
         settle_liveness(&mut shells, &children);
         let pids: Vec<Option<u32>> = shells.iter().map(|s| s.pid).collect();
         assert!(shells.iter().all(|s| s.status == ShellStatus::Running));
-        assert_ne!(pids[0], pids[1], "each entry must claim its own pid, not share one");
+        assert_eq!(pids, [Some(11), Some(22)], "Stop signals the one it was pressed on");
     }
 
     #[test]
@@ -516,36 +492,5 @@ mod tests {
         crate::mailink::transcript::compare_marked_on_disk(SHELL_TAIL_BYTES, LINE_MARKERS, |l| {
             shells_from_lines(l).iter().map(AgentShell::to_json).collect()
         });
-    }
-
-    /// Wrappers as read off live processes (Claude Code 2.1.358).
-    #[test]
-    fn only_the_whole_command_claims_a_process() {
-        let wrap = |escaped: &str| {
-            format!("/bin/zsh -c source '/Users/x/.claude/shell-snapshots/snapshot-zsh-1.sh' 2>/dev/null || true && eval '{escaped}' < /dev/null && pwd -P >| /tmp/claude-1a-cwd")
-        };
-        let settle = |command: &str, children: &[(u32, String)]| {
-            let lines =
-                vec![start("u1", command, "A", "2026-07-26T10:00:00Z"), started_result("u1", "one", "2026-07-26T10:00:01Z")];
-            let mut shells = shells_from_lines(&lines);
-            settle_liveness(&mut shells, children);
-            shells[0].pid
-        };
-        // The agent's own foreground commands that mention it, listed first.
-        let mentions = [
-            (9u32, wrap("npm run dev:check")),
-            (8, wrap(r#"grep '"'"'npm run dev'"'"' log"#)),
-            (7, wrap("sleep 1; npm run dev")),
-            (6, wrap(r#"npm run dev'"'"' '"'"'"#)),
-        ];
-        assert_eq!(settle("npm run dev", &mentions), None);
-        let with_it: Vec<_> = mentions.iter().cloned().chain([(5, wrap("npm run dev"))]).collect();
-        assert_eq!(settle("npm run dev", &with_it), Some(5));
-        // Quotes and newlines.
-        let quoted = [(4, wrap("sleep 40; echo '\"'\"'one two'\"'\"' \"three\"\ntrue"))];
-        assert_eq!(settle("sleep 40; echo 'one two' \"three\"\ntrue", &quoted), Some(4));
-        // A command that redirects its own stdin gets no `< /dev/null`.
-        let heredoc = [(3, "… eval 'cat <<E\nhi\nE' && pwd -P >| /tmp/claude-1a-cwd".to_string())];
-        assert_eq!(settle("cat <<E\nhi\nE", &heredoc), Some(3));
     }
 }

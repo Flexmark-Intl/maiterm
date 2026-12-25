@@ -2655,19 +2655,33 @@ pub fn pty_child_pid_of(state: &AppState, pty_id: &str) -> Option<u32> {
     state.pty_registry.read().get(pty_id).and_then(|h| h.child_pid)
 }
 
-/// Direct children of every `claude` process under `shell_pid` — i.e. that tab's background
-/// shells, since Claude Code spawns each `run_in_background` Bash as its own direct child.
-/// Returns `(pid, command line)`; empty when no agent is running.
+/// The background shells of every `claude` process under `shell_pid`, as `(pid, shell id)`: Claude
+/// Code spawns each `run_in_background` Bash as its own direct child, with its output going to
+/// `…/tasks/<shell id>.output`. Empty when no agent is running.
 ///
 /// Asks the kernel about this tab's own processes where it can, and reads the cached `ps` sweep
-/// only when it can't. Their command lines differ: argv is verbatim, where a `ps` line has its
-/// whitespace collapsed and its newlines escaped, so a multi-line command matches only the former.
-pub fn agent_background_children(shell_pid: u32) -> Vec<(u32, String)> {
+/// only when it can't.
+pub fn agent_background_shells(shell_pid: u32) -> Vec<(u32, String)> {
     background_children_by(shell_pid, direct_children)
         .or_else(|()| background_children_by(shell_pid, |pid| Ok(child_processes(pid))))
         .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(pid, _)| Some((pid, background_shell_id(pid)?)))
+        .collect()
 }
 
+/// Which background shell `pid` is, from the output file it holds open. Stderr goes to the same
+/// file, and answers for a command that sent its own stdout elsewhere.
+fn background_shell_id(pid: u32) -> Option<String> {
+    [1, 2].into_iter().find_map(|fd| {
+        let path = crate::util::proc_fd::path(pid, fd)?;
+        let in_tasks = path.parent()?.file_name()? == "tasks";
+        let id = path.file_name()?.to_str()?.strip_suffix(".output")?;
+        in_tasks.then(|| id.to_string())
+    })
+}
+
+/// `(pid, command line)` for the wrapped children of every agent under `shell_pid`.
 fn background_children_by(
     shell_pid: u32,
     children: impl Fn(u32) -> Result<Vec<(u32, String)>, ()>,
@@ -2736,11 +2750,7 @@ fn child_pids(parent_pid: u32) -> Result<Vec<u32>, ()> {
         let written = usize::try_from(written).map_err(|_| ())?;
         if written < size {
             pids.truncate(written / std::mem::size_of::<libc::pid_t>());
-            let mut pids: Vec<u32> = pids.into_iter().filter(|p| *p > 0).map(|p| p as u32).collect();
-            // The kernel lists newest first; `ps` order, so that of two processes running the
-            // same command the earlier one is found first either way.
-            pids.sort_unstable();
-            return Ok(pids);
+            return Ok(pids.into_iter().filter(|p| *p > 0).map(|p| p as u32).collect());
         }
         // Full, so there may be more.
         pids.resize(pids.len() * 2, 0);
@@ -4563,35 +4573,47 @@ mod fixed_size_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// A stand-in tab: a shell running a process whose argv0 is `claude`, which runs one
-    /// background shell wrapped as Claude Code wraps them, and one child that isn't.
-    #[cfg(target_os = "macos")]
+    /// A stand-in tab: a shell running a process whose argv0 is `claude`, with children wrapped as
+    /// Claude Code wraps them: two background shells running the same command, a foreground one
+    /// that writes elsewhere, and a child that isn't wrapped.
+    #[cfg(unix)]
     #[test]
-    fn a_background_shell_is_found_without_a_sweep_command_verbatim() {
+    fn background_shells_are_told_apart_by_their_output_files() {
         use std::os::unix::process::CommandExt;
-        let command = "sleep  30\ntrue";
+        let dir = std::env::temp_dir().join(format!("maiterm-shells-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("tasks")).unwrap();
+        let agent = r#"
+            w=': shell-snapshots/snapshot-bash-1.sh; eval sleep\ 30; true'
+            /bin/bash -c "$w" > tasks/bone11.output 2>&1 & echo $! > one
+            /bin/bash -c "$w" > tasks/btwo22.output 2>&1 & echo $! > two
+            /bin/bash -c "$w" > foreground 2>&1 &
+            /bin/sleep 30 > tasks/bother.output &
+            wait"#;
         let mut tab = std::process::Command::new("/bin/bash")
-            .args(["-c", "(exec -a claude /bin/bash -c '/bin/bash -c \"$1\" & /bin/sleep 30 & wait' claude \"$1\"); true", "tab"])
-            .arg(format!(": shell-snapshots/snapshot-bash-1.sh; eval '{command}'; true"))
+            .args(["-c", "(exec -a claude /bin/bash -c \"$1\"); true", "tab", agent])
+            .current_dir(&dir)
             .process_group(0)
             .spawn()
             .unwrap();
-        let mut found = Ok(Vec::new());
+        let mut found = Vec::new();
         for _ in 0..250 {
-            found = background_children_by(tab.id(), direct_children);
-            if found.as_ref().is_ok_and(|f| !f.is_empty()) {
+            found = agent_background_shells(tab.id());
+            if found.len() == 2 {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        let pid = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap().trim().parse::<u32>().unwrap();
+        let mut want = vec![(pid("one"), "bone11".to_string()), (pid("two"), "btwo22".to_string())];
         // Its own process group, so this reaches everything above and nothing else.
         unsafe { libc::killpg(tab.id() as libc::pid_t, libc::SIGKILL) };
         let _ = tab.wait();
-        let after = background_children_by(tab.id(), direct_children);
-        let found = found.unwrap();
-        assert_eq!(found.len(), 1, "the shell, and not the other child: {found:?}");
-        assert!(found[0].1.contains(command), "as it was typed: {found:?}");
-        assert_eq!(after, Ok(Vec::new()));
+        let after = agent_background_shells(tab.id());
+        let _ = std::fs::remove_dir_all(&dir);
+        found.sort();
+        want.sort();
+        assert_eq!(found, want);
+        assert_eq!(after, Vec::new());
     }
 
     /// Unreadable is not gone: the first falls back to the sweep, the second is left out.
