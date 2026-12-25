@@ -550,7 +550,9 @@ are the window's, on this contract.
   - "Approved, waiting for the Mac: signing in to ElevenLabs happens in a browser at the Mac. Its
     setup sheet is open there." (phone, anything else).
 
-  Phone-startable is `install::phone_startable`: `plan_for` succeeds without Homebrew's installer.
+  Phone-startable is `install::phone_startable`: `plan_for` succeeds without Homebrew's installer,
+  and the card said so (`args.starts_from_phone`): Homebrew arriving while a card waits doesn't
+  turn "it waits for you at the Mac" into an install.
   Those start through `install::start`, the same path as `hive_media_install`, in the Hive's
   window. Rust never adds an MCP server here: a remote MCP is added by the sheet, through the
   human's add path and `mcp_add`'s checks. A denial tells the coordinator.

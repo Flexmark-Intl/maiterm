@@ -315,6 +315,9 @@ A call may mix them. The parts the checkpoints hand her apply, and the rest goes
 `hive_settings` card only the human approves (`docs/agent-requests.md`), naming each change in
 maiTerm's words, with her reason quoted. Each half is first reduced to what actually differs from
 the record, so a card stores only what it shows and nothing applies unseen on a later approval.
+The run queue is replaced whole, so its card names every command added, removed or changed, with its
+extra write folders, environment, resources and services; a value that may be a secret shows only a
+short fingerprint, since cards reach the phone.
 Every check that needs the disk, a tool detection or a DNS lookup runs first. Then one pure function
 (`apply_all`) works the whole change out on a copy of the record and checks every limit on the
 combined result, and that copy is saved under one write lock. A change therefore applies whole or
@@ -4432,12 +4435,16 @@ several releases a day).
    the land is `awaiting_human`: no lock, no temporary worktree, no delivery hold, `tested` and
    `base_before` kept; its worker may be stopped, retired or report again, which withdraws the card.
    Every word on it is maiTerm's ("Land “Title” into main in web", the diff stat from the target to
-   each pin, the config files by repo, why it asks, the review standing) but the reason, which quotes
+   each pin, the config files by repo, why it asks, the review standing, each repo's land check
+   command or that it has none, and whether maiTerm pushes after) but the reason, which quotes
    the coordinator's summary. `decide` approves in Rust (`approval::on_approved`), never in a window:
    the land takes the human's say-so and, per repo, the config fingerprint on the card, then runs
    from where it stands, the locks taken again; Base unmoved means step 2 on the stored tested
    commit, Base moved means step 1 and the check again, and a config change that no longer matches
-   the approved fingerprint files a new card. **The fingerprint is each caught file's blob before
+   the approved fingerprint files a new card. The check and the push are stored with the card
+   (`args.terms`): if either setting changed while it waited, the approval lands nothing and a new
+   card asks again, for an undo too (compared when the human approves, not again during the land).
+   **The fingerprint is each caught file's blob before
    and after** (`config_rule::caught`), not a patch-id: it covers binary files and links, and errs
    toward asking. The integration mode merges exactly the pinned sha `--no-ff` into `hive/<slug>`'s
    tip in the temporary worktree ("Land <title> (<sha7>) [maiTerm <L>]"), checks it, and advances

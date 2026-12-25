@@ -651,6 +651,41 @@ mod tests {
         assert!(apply_shown(&mut moved, &c, By::Approved, &[], &g, None).is_ok(), "no card, nothing to compare");
     }
 
+    /// The run queue is replaced whole, so its card names every difference and none of its secrets.
+    #[test]
+    fn a_run_queue_card_says_all_it_replaces() {
+        use crate::hive::record::{HiveFolder, QueuedCommand, RunQueueSettings, KIND_GIT};
+        let cmd = |prefix: &str| QueuedCommand { folder: "web".into(), prefix: prefix.into(), ..Default::default() };
+        let queue = |commands: Vec<QueuedCommand>| RunQueueSettings { commands, ..Default::default() };
+        let mut h = hive();
+        h.folders = vec![HiveFolder { name: "web".into(), kind: KIND_GIT.into(), ..Default::default() }];
+        h.settings.run_queue = queue(vec![cmd("npm test"), cmd("npm run e2e")]);
+        let asked = QueuedCommand {
+            env: vec![("MODE".into(), "ci".into()), ("API_KEY".into(), "sk-1".into()), ("DB".into(), "postgres://me:pw@db/x".into())],
+            extra_write: vec!["~/cache".into()],
+            ..cmd("npm test")
+        };
+        let c = SettingsChange { run_queue: Some(queue(vec![asked.clone()])), ..Default::default() };
+        let g = Gathered::default();
+        let shown = apply_all(&mut h.clone(), &c, By::Approved, &[], &g).unwrap().lines;
+        assert_eq!(shown[0], "Run queue, removed: `npm run e2e` in web");
+        assert!(shown[1].starts_with("Run queue, changed: `npm test` in web \u{2192} `npm test` in web; may also write to ~/cache; sets MODE=ci, API_KEY=(hidden, #"), "{shown:?}");
+        assert!(!shown[1].contains("sk-1") && !shown[1].contains("pw@"), "{shown:?}");
+
+        // The human's own edits while it waited, a hidden value included, aren't overwritten.
+        let mut added = h.clone();
+        added.settings.run_queue.commands.push(cmd("npm run lint"));
+        assert!(apply_shown(&mut added, &c, By::Approved, &[], &g, Some(&shown)).is_err());
+        let with_key = |v: &str| Hive { settings: crate::hive::record::HiveSettings { run_queue: queue(vec![QueuedCommand { env: vec![("API_KEY".into(), v.into())], ..cmd("npm test") }]), ..h.settings.clone() }, ..h.clone() };
+        let shown = apply_all(&mut with_key("old"), &c, By::Approved, &[], &g).unwrap().lines;
+        assert!(apply_shown(&mut with_key("newer"), &c, By::Approved, &[], &g, Some(&shown)).is_err());
+        assert!(apply_shown(&mut with_key("old"), &c, By::Approved, &[], &g, Some(&shown)).is_ok());
+
+        // Only the order differs: still said.
+        let c = SettingsChange { run_queue: Some(queue(vec![cmd("npm run e2e"), cmd("npm test")])), ..Default::default() };
+        assert_eq!(apply_all(&mut h, &c, By::Approved, &[], &g).unwrap().lines, vec!["Run queue, new order: `npm run e2e` in web, `npm test` in web"]);
+    }
+
     /// A refused part leaves the whole record as it was: nothing applies by halves.
     #[test]
     fn a_change_applies_whole_or_not_at_all() {

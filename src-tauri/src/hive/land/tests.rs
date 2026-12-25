@@ -1543,6 +1543,41 @@ async fn landing_ask_files_the_card_before_step_1() {
     rig.assert_no_leftovers();
 }
 
+/// The card names the check and the push. Either changed while it waited: approving it lands
+/// nothing and asks on a new card, which then lands.
+#[tokio::test]
+async fn a_land_check_or_push_changed_while_the_card_waited_is_asked_again() {
+    let mut rig = Rig::with("terms", &["web"], |h| {
+        ask_landing(h);
+        h.folders[0].land_check = Some("test -f a.rs".into());
+    });
+    let w = rig.reported("asked", &["web"], "a.rs", "a\n");
+    rig.land(&w).await.unwrap();
+    let before = rig.main_tip("web");
+    let (req, first) = rig.last_card();
+    assert!(req.effects.iter().any(|e| e == "web: its land check runs on the merge before it lands: `test -f a.rs`."), "{:?}", req.effects);
+    assert!(req.effects.iter().any(|e| e == "Nothing is pushed."), "{:?}", req.effects);
+
+    rig.caller.hive.folders[0].land_check = None;
+    let v = approval::approved(&rig.ctx(), &rig.caller, &first, &opts()).await.answer().unwrap();
+    assert_eq!(v["state"], STATE_AWAITING_HUMAN, "{v}");
+    assert_eq!(rig.main_tip("web"), before, "it doesn't land untested on a card that promised a check");
+    assert!(rig.seen.lock().unwrap().settled.iter().any(|(i, ok, why)| *i == first.id && !*ok && why.contains("land check changed")));
+    assert!(rig.told().iter().any(|t| t.contains("but the land check changed while the card waited")), "{:?}", rig.told());
+    let (req, second) = rig.last_card();
+    assert!(second.id != first.id && req.effects.iter().any(|e| e.starts_with("web has no land check")), "{:?}", req.effects);
+    assert_eq!(approval::approved(&rig.ctx(), &rig.caller, &first, &opts()).await, driver::Outcome::Gone, "the old card is spent");
+
+    rig.caller.hive.push_after_land = true;
+    approval::approved(&rig.ctx(), &rig.caller, &second, &opts()).await.answer().unwrap();
+    assert_eq!(rig.main_tip("web"), before);
+    let (req, third) = rig.last_card();
+    assert!(req.effects.iter().any(|e| e == "maiTerm then pushes main in web to its remote."), "{:?}", req.effects);
+    let v = approval::approved(&rig.ctx(), &rig.caller, &third, &opts()).await.answer().unwrap();
+    assert_eq!(v["state"], STATE_LANDED, "{v}");
+    rig.assert_no_leftovers();
+}
+
 #[tokio::test]
 async fn integration_mode_merges_exactly_the_approved_sha_no_ff_though_the_branch_moved_on() {
     let rig = Rig::with("integration", &["web"], |h| {
@@ -1565,7 +1600,7 @@ async fn integration_mode_merges_exactly_the_approved_sha_no_ff_though_the_branc
     assert_eq!(req.args["why"], "integration");
     assert_eq!(req.summary, "Land “Title feat” into hive/ship in web");
     assert!(req.effects[0].contains("lands into hive/ship only with your approval"), "{:?}", req.effects);
-    assert!(req.effects[0].contains("web has no land check") && !req.effects[0].contains("runs its land check"), "never a check it doesn't have: {:?}", req.effects);
+    assert!(req.effects.iter().any(|e| e.starts_with("web has no land check")) && !req.effects.iter().any(|e| e.contains("its land check")), "never a check it doesn't have: {:?}", req.effects);
 
     // The worker commits on after the card.
     let wt = PathBuf::from(w.folders[0].worktree.clone().unwrap());
@@ -1709,7 +1744,7 @@ async fn integration_mode_logs_no_merge_commit_for_a_pin_the_branch_already_has_
     let a = rig.reported("first", &["api"], "a.rs", "a\n");
     rig.land(&a).await.unwrap();
     let (req, d) = rig.last_card();
-    assert!(req.effects[0].ends_with("--no-ff. api has no land check, so nothing tests the merge there before it lands."), "{:?}", req.effects);
+    assert!(req.effects.iter().any(|e| e == "api has no land check, so nothing tests the merge before it lands."), "{:?}", req.effects);
     assert_eq!(approval::approved(&rig.ctx(), &rig.caller, &d, &opts()).await.answer().unwrap()["state"], STATE_LANDED);
     let m_prev = ship("api");
 
@@ -1720,7 +1755,8 @@ async fn integration_mode_logs_no_merge_commit_for_a_pin_the_branch_already_has_
     assert_eq!(rig.tips(&b)["api"], m_prev.as_str());
     rig.land_with(&b, json!({}), checked()).await.unwrap();
     let (req, d) = rig.last_card();
-    assert!(req.effects[0].contains("api has no land check, so nothing tests the merge there before it lands. The land check runs first in web."), "{:?}", req.effects);
+    assert!(req.effects.iter().any(|e| e == "api has no land check, so nothing tests the merge before it lands."), "{:?}", req.effects);
+    assert!(req.effects.iter().any(|e| e == "web: its land check runs on the merge before it lands: `true`."), "{:?}", req.effects);
     assert!(req.effects.iter().any(|e| e.starts_with("api: no file changes")), "{:?}", req.effects);
     assert_eq!(approval::approved(&rig.ctx(), &rig.caller, &d, &checked()).await.answer().unwrap()["state"], STATE_LANDED);
     assert_eq!(ship("api"), m_prev, "nothing merged in api");
@@ -1869,7 +1905,7 @@ async fn a_done_hives_coordinator_undoes_nothing_and_the_human_still_can() {
 
 #[tokio::test]
 async fn under_landing_ask_the_coordinators_undo_of_config_files_a_card_and_the_humans_own_undo_goes_on_what_it_showed() {
-    let rig = Rig::with("undo-config", &["web"], ask_landing);
+    let mut rig = Rig::with("undo-config", &["web"], ask_landing);
     git(rig.repo("web"), &["checkout", "-q", "--detach"]);
     let w = rig.reported("hook", &["web"], ".claude/settings.json", "{}\n");
     assert_eq!(rig.land(&w).await.unwrap()["state"], STATE_AWAITING_HUMAN);
@@ -1891,6 +1927,13 @@ async fn under_landing_ask_the_coordinators_undo_of_config_files_a_card_and_the_
     // A restart files it again under its id.
     assert_eq!(undo::refile_in(&rig.ctx().window, &rig.caller), 1);
     assert_eq!(rig.last_card().0.keep.map(|k| k.0), Some(d.id.clone()));
+
+    // A push the card didn't name: asked again, nothing written.
+    rig.caller.hive.push_after_land = true;
+    let v = approval::approved(&rig.ctx(), &rig.caller, &d, &opts()).await.answer().unwrap();
+    assert_eq!((v["state"].as_str(), rig.main_tip("web")), (Some(STATE_AWAITING_HUMAN), before.clone()), "{v}");
+    let (req, d) = rig.last_card();
+    assert!(req.effects.iter().any(|e| e == "maiTerm then pushes main in web to its remote."), "{:?}", req.effects);
 
     let v = approval::approved(&rig.ctx(), &rig.caller, &d, &opts()).await.answer().unwrap();
     assert_eq!(v["state"], undo::STATE_DONE, "{v}");

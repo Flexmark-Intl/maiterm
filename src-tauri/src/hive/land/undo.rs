@@ -334,10 +334,6 @@ fn cleanup(hive: &Hive, paths: &HivePaths, u: &mut UndoState) {
     let _ = std::fs::remove_dir(paths.land_dir(&u.id));
 }
 
-fn has_check(hive: &Hive, folder: &str) -> Option<String> {
-    hive.folders.iter().find(|f| f.name == folder).and_then(|f| f.land_check.clone()).filter(|c| !c.trim().is_empty())
-}
-
 /// The land's worker as its record has it, or as the log line names it once the record is gone.
 fn worker_of(paths: &HivePaths, u: &UndoState) -> WorkerRecord {
     worker::task_dir(paths, &u.task_id).ok().and_then(|d| worker::read_worker(&d).ok()).unwrap_or_else(|| WorkerRecord {
@@ -433,7 +429,7 @@ pub(crate) async fn drive<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, id: 
         Err(e) => return refuse(ctx, caller, u, e).await,
     }
 
-    let check = has_check(&caller.hive, &u.folder);
+    let check = driver::land_check(&caller.hive, &u.folder);
     loop {
         let (rp, target) = (repo.clone(), u.target.clone());
         let tip_now = blocking(move || Ok(lg::branch_tip(&rp, &target))).await.unwrap_or(None);
@@ -633,7 +629,7 @@ async fn finish<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, mut u: UndoSta
         let repo = PathBuf::from(&driver::hive_folder(&hive, &x.folder)?.path);
         x.base_after = x.revert.clone();
         x.tree_landed = lg::tree_of(&repo, &format!("refs/heads/{}", x.target));
-        x.pushed = Some(if hive.push_after_land && !hive.is_integration() { lg::push(&repo, &x.target) } else { landlog::PUSHED_OFF.to_string() });
+        x.pushed = Some(if driver::pushes(&hive) { lg::push(&repo, &x.target) } else { landlog::PUSHED_OFF.to_string() });
         log_undo(&paths, &hive, &entry, &mut x);
         cleanup(&hive, &paths, &mut x);
         let mut notes = Vec::new();
@@ -781,11 +777,8 @@ pub(crate) fn card(hive: &Hive, workspace_id: &str, u: &UndoState, e: &LandLogEn
         format!("Reverts land {} ({stat}), which landed {} on {}.", u.undoes, &e.base_after[..e.base_after.len().min(10)], e.target),
         format!("Changes agent or execution config in {}: {}.", u.folder, driver::files_line(&u.config_hits)),
     ];
-    effects.push(if has_check(hive, &u.folder).is_some() {
-        "Its land check runs on the revert before it lands.".to_string()
-    } else {
-        format!("{} has no land check, so nothing tests the revert before it lands.", u.folder)
-    });
+    let (runs, terms) = undo_terms(hive, u);
+    effects.extend(runs);
     effects.push("Nothing is reset or rewritten: the land stays in the log and in git, with a commit on top that takes it back.".to_string());
     let args = json!({
         "hive_id": hive.id,
@@ -797,8 +790,14 @@ pub(crate) fn card(hive: &Hive, workspace_id: &str, u: &UndoState, e: &LandLogEn
         "undoes": u.undoes,
         "folder": u.folder,
         "config_fp": u.config_fp,
+        "terms": terms,
     });
     (summary, effects, args)
+}
+
+/// What approving it runs and pushes (`approval::terms`).
+fn undo_terms(hive: &Hive, u: &UndoState) -> (Vec<String>, Value) {
+    super::approval::terms(hive, &[(&u.folder, &u.target, false)], "revert")
 }
 
 async fn await_human<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, mut u: UndoState, e: &LandLogEntry) -> Outcome {
@@ -850,9 +849,11 @@ async fn await_human<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, mut u: Un
 
 /// The human approved the coordinator's undo: it goes on with their say-so, the target re-read
 /// (a moved target makes its revert again, and a config change other than the approved one asks
-/// again), and the request is settled here.
+/// again), and the request is settled here. A land check or push setting that changed while the
+/// card waited is asked again too: the card no longer says what would run.
 pub(crate) async fn approved<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d: &super::approval::Decision, opts: &Opts) -> Outcome {
     let id = d.args.get("undo_id").and_then(Value::as_str).unwrap_or_default().to_string();
+    let (hive, decision) = (caller.hive.clone(), d.clone());
     let (paths, i, rid, by, fp) = (caller.paths.clone(), id.clone(), d.id.clone(), d.by.clone(), d.args.get("config_fp").and_then(Value::as_str).map(str::to_string));
     let taken = blocking(move || {
         let _one = START.lock().unwrap_or_else(|e| e.into_inner());
@@ -860,15 +861,28 @@ pub(crate) async fn approved<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d
         if u.state != STATE_AWAITING_HUMAN || u.request.as_deref() != Some(rid.as_str()) {
             return Err(format!("the undo of {} isn't waiting on this card any more ({})", u.undoes, u.state));
         }
+        if let Some(changed) = super::approval::terms_changed(&decision, &undo_terms(&hive, &u).1) {
+            let entry = entry_of(&paths, &u)?;
+            return Ok(Err((u, entry, changed)));
+        }
         u.state = STATE_LOCKING.to_string();
         u.approved_by = Some(by);
         u.config_approved = fp;
         write(&paths, &mut u)?;
-        Ok(u)
+        Ok(Ok(u))
     })
     .await;
     let u = match taken {
-        Ok(u) => u,
+        Ok(Ok(u)) => u,
+        Ok(Err((u, entry, changed))) => {
+            ctx.window.settle_request(&d.id, false, changed.to_string());
+            let text = format!("The human approved undoing {}{}, but {changed}. Nothing has been written.", u.undoes, d.where_from());
+            let out = await_human(ctx, caller, u.clone(), &entry).await;
+            if matches!(out, Outcome::Awaiting(_)) {
+                tell(ctx, caller, &u, text).await;
+            }
+            return out;
+        }
         Err(e) => {
             ctx.window.settle_request(&d.id, false, e);
             return Outcome::Gone;
@@ -1142,7 +1156,7 @@ pub fn preview(hive: &Hive, paths: &HivePaths, name: &str) -> Result<UndoPreview
         tip: scratch.tip.clone().or_else(|| lg::branch_tip(&repo, &e.target)).unwrap_or_default(),
         config_files: if refusal.is_none() { scratch.config_hits.clone() } else { Vec::new() },
         config_fp: scratch.config_fp.clone().filter(|_| refusal.is_none()),
-        has_check: has_check(hive, &e.folder).is_some(),
+        has_check: driver::land_check(hive, &e.folder).is_some(),
         refusal,
     })
 }

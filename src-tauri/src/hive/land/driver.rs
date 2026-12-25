@@ -77,6 +77,16 @@ pub fn land_resource(folder: &str) -> String {
 /// The queue's checker: a job under the worker's sandbox profile, its cwd the temporary worktree.
 pub(crate) struct QueueChecker;
 
+/// A folder's land check, when it has one.
+pub(crate) fn land_check(hive: &Hive, folder: &str) -> Option<String> {
+    hive.folders.iter().find(|f| f.name == folder).and_then(|f| f.land_check.clone()).filter(|c| !c.trim().is_empty())
+}
+
+/// Whether maiTerm pushes a target it moved (§8.5): never in the integration mode.
+pub(crate) fn pushes(hive: &Hive) -> bool {
+    hive.push_after_land && !hive.is_integration()
+}
+
 /// The job a land check is (§6.8): `/bin/sh -c "<land_check>"` in the temporary worktree, needing
 /// `land:<folder>` and whatever the queued entry its check starts with needs.
 pub(crate) fn check_spec(req: &CheckRequest) -> crate::hive::queue::JobSpec {
@@ -377,8 +387,7 @@ type Stop = (String, Option<String>);
 /// Err; queued ones leave their repo `checking`.
 async fn start_checks(caller: &Caller, w: &WorkerRecord, land: &mut LandState, opts: &Opts) -> Result<(), Stop> {
     for r in land.repos.iter_mut().filter(|r| r.status == REPO_PENDING && r.tested.is_some()) {
-        let check = caller.hive.folders.iter().find(|f| f.name == r.folder).and_then(|f| f.land_check.clone()).filter(|c| !c.trim().is_empty());
-        let Some(check) = check else {
+        let Some(check) = land_check(&caller.hive, &r.folder) else {
             r.status = REPO_TESTED.to_string();
             continue;
         };
@@ -571,7 +580,7 @@ async fn advance_inner<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, w: &Wor
                         done.held_reason = None;
                         done.base_after = done.tested.clone();
                         done.tree_landed = lg::tree_of(&repo, &format!("refs/heads/{}", done.target));
-                        done.pushed = Some(if hive.push_after_land && !hive.is_integration() { lg::push(&repo, &done.target) } else { landlog::PUSHED_OFF.to_string() });
+                        done.pushed = Some(if pushes(&hive) { lg::push(&repo, &done.target) } else { landlog::PUSHED_OFF.to_string() });
                         log_repo(&paths, &hive, &rec, &id, &summary, &review, request, decision, &mut done);
                         Ok(done)
                     })

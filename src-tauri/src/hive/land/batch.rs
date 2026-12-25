@@ -26,7 +26,7 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 
-use super::driver::{self, CheckRequest, CheckStart, Opts, Outcome};
+use super::driver::{self, land_check, CheckRequest, CheckStart, Opts, Outcome};
 use super::git::{self as lg, Merged, Step2, Temp};
 use super::lock::{self, LockInfo, Taken};
 use super::{LandRepo, LandState, MAX_ATTEMPTS, REPO_ADVANCING, REPO_CHECKING, REPO_LANDED, REPO_PENDING};
@@ -100,10 +100,6 @@ fn next_seq() -> u64 {
             Err(c) => cur = c,
         }
     }
-}
-
-fn land_check(hive: &Hive, folder: &str) -> Option<String> {
-    hive.folders.iter().find(|f| f.name == folder).and_then(|f| f.land_check.clone()).filter(|c| !c.trim().is_empty())
 }
 
 /// Whether a land may wait in its repo's batch queue (§6.8): batching on, the land-to-Base mode on
@@ -838,7 +834,7 @@ async fn land_members<W: HiveWindow>(
         let tree_landed = lg::tree_of(&repo, &format!("refs/heads/{target}"));
         let now = lg::branch_tip(&repo, &target).unwrap_or_default();
         // Once per batch (§8.5).
-        let pushed = if hive.push_after_land && !hive.is_integration() { lg::push(&repo, &target) } else { super::log::PUSHED_OFF.to_string() };
+        let pushed = if driver::pushes(&hive) { lg::push(&repo, &target) } else { super::log::PUSHED_OFF.to_string() };
         let in_target: Vec<String> = merges.iter().filter(|(_, m)| lg::is_ancestor(&repo, m, &now)).map(|(t, _)| t.clone()).collect();
         Ok((tree_tested, tree_landed, pushed, in_target))
     })

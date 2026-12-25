@@ -22,7 +22,7 @@ use super::checkpoints;
 use super::deliver::one_line;
 use super::fuses::STATUS_PAUSED;
 use super::gallery::budget::{normalize_host, reaches_remote};
-use super::record::{Hive, HiveModel, STATUS_ACTIVE};
+use super::record::{Hive, HiveModel, QueuedCommand, RunQueueSettings, STATUS_ACTIVE};
 use super::rpc::HiveWindow;
 use super::tools::{Caller, Ctx};
 
@@ -439,13 +439,7 @@ pub fn check_core(hive: &Hive, c: &SettingsChange, by: By, remote_hosts: &[Strin
     if let Some(rq) = &c.run_queue {
         let rq = super::run::validate_run_queue(hive, rq)?;
         if rq != hive.settings.run_queue {
-            let cmds = |r: &super::record::RunQueueSettings| {
-                if r.commands.is_empty() { "none".to_string() } else { r.commands.iter().map(|q| format!("`{}` in {}", q.prefix, q.folder)).collect::<Vec<_>>().join(", ") }
-            };
-            let res = |r: &super::record::RunQueueSettings| {
-                if r.resources.is_empty() { "none".to_string() } else { r.resources.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ") }
-            };
-            lines.push(format!("Run queue: queued commands {} \u{2192} {}; resource limits {} \u{2192} {}", cmds(&hive.settings.run_queue), cmds(&rq), res(&hive.settings.run_queue), res(&rq)));
+            lines.extend(run_queue_lines(&hive.settings.run_queue, &rq));
             out.run_queue = Some(rq);
         }
     }
@@ -465,6 +459,66 @@ pub fn check_core(hive: &Hive, c: &SettingsChange, by: By, remote_hosts: &[Strin
     }
 
     Ok(Checked { change: out, lines })
+}
+
+/// A new run queue replaces the old one whole, so every difference is a line: a card that waited
+/// while the human edited the queue then reads differently, and doesn't apply (`apply_shown`).
+fn run_queue_lines(old: &RunQueueSettings, new: &RunQueueSettings) -> Vec<String> {
+    let find = |r: &RunQueueSettings, c: &QueuedCommand| r.commands.iter().find(|o| o.folder == c.folder && o.prefix == c.prefix).cloned();
+    let mut lines = Vec::new();
+    for c in &old.commands {
+        if find(new, c).is_none() {
+            lines.push(format!("Run queue, removed: {}", queued(c)));
+        }
+    }
+    for c in &new.commands {
+        match find(old, c) {
+            None => lines.push(format!("Run queue, added: {}", queued(c))),
+            Some(o) if o != *c => lines.push(format!("Run queue, changed: {} \u{2192} {}", queued(&o), queued(c))),
+            Some(_) => {}
+        }
+    }
+    let res = |r: &RunQueueSettings| if r.resources.is_empty() { "none".to_string() } else { r.resources.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ") };
+    if old.resources != new.resources {
+        lines.push(format!("Run queue, resource limits: {} \u{2192} {}", res(old), res(new)));
+    }
+    if lines.is_empty() && old != new {
+        lines.push(format!("Run queue, new order: {}", new.commands.iter().map(|c| format!("`{}` in {}", c.prefix, c.folder)).collect::<Vec<_>>().join(", ")));
+    }
+    lines
+}
+
+/// One queued command with all that its approval allows.
+fn queued(c: &QueuedCommand) -> String {
+    let mut s = format!("`{}` in {}", c.prefix, c.folder);
+    let mut add = |what: &str, items: Vec<String>| {
+        if !items.is_empty() {
+            s.push_str(&format!("; {what} {}", items.join(", ")));
+        }
+    };
+    add("may also write to", c.extra_write.clone());
+    add("sets", c.env.iter().map(|(k, v)| format!("{k}={}", env_shown(k, v))).collect());
+    add("holds", c.needs.clone());
+    add("uses services", c.services.clone());
+    s
+}
+
+/// An environment value for a card. Cards reach the phone and never carry a secret, so one that
+/// may be a secret (by its name, or a login in an address) shows as a short fingerprint, which
+/// still tells two values apart; so does the rest of a long one.
+fn env_shown(key: &str, value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mark = || Sha256::digest(value.as_bytes()).iter().take(2).map(|b| format!("{b:02x}")).collect::<String>();
+    let k = key.to_ascii_uppercase();
+    let named = ["KEY", "TOKEN", "SECRET", "PASS", "PWD", "CRED", "AUTH", "COOKIE"].iter().any(|w| k.contains(w));
+    let login = value.split_once("://").is_some_and(|(_, rest)| rest.contains('@'));
+    if named || login {
+        format!("(hidden, #{})", mark())
+    } else if value.chars().count() > 200 {
+        format!("{}\u{2026} (cut, #{})", value.chars().take(200).collect::<String>(), mark())
+    } else {
+        value.to_string()
+    }
 }
 
 /// A folder command as named: trimmed, `""` for none, one line no longer than the limit.

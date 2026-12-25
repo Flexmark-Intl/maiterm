@@ -65,27 +65,58 @@ pub(crate) struct Card {
     pub args: Value,
 }
 
-/// `checked` / `unchecked`: the repos to land with a land check and without one. A card in the
-/// integration mode is the human's only gate, so it never claims a check a folder doesn't have.
-fn why_line(why: &str, target: &str, checked: &[&str], unchecked: &[&str]) -> String {
+fn why_line(why: &str, target: &str) -> String {
     match why {
-        WHY_INTEGRATION => {
-            let mut s = format!("This Hive lands into {target} only with your approval. maiTerm merges exactly the commit its queen reviewed, --no-ff");
-            if unchecked.is_empty() {
-                s.push_str(", and runs its land check first.");
-            } else {
-                let has = if unchecked.len() == 1 { "has" } else { "have" };
-                s.push_str(&format!(". {} {has} no land check, so nothing tests the merge there before it lands.", unchecked.join(", ")));
-                if !checked.is_empty() {
-                    s.push_str(&format!(" The land check runs first in {}.", checked.join(", ")));
-                }
-            }
-            s
-        }
+        WHY_INTEGRATION => format!("This Hive lands into {target} only with your approval. maiTerm merges exactly the commit its queen reviewed, --no-ff."),
         WHY_ASK => "Your Landing checkpoint for this Hive is Ask me.".to_string(),
         _ => "It changes files that configure agents or run code on this machine, outside any sandbox: those always come to you."
             .to_string(),
     }
+}
+
+/// What a card's approval runs and sends besides the change itself: each repo's land check, and
+/// the push after. The lines say it; the value is stored with the card and compared at approval
+/// (`terms_changed`), since both are settings that can change while the card waits.
+/// `repos`: folder, target, and whether its check already passed. `what`: "merge" or "revert".
+pub(super) fn terms(hive: &Hive, repos: &[(&str, &str, bool)], what: &str) -> (Vec<String>, Value) {
+    let mut lines = Vec::new();
+    let mut checks = Map::new();
+    for (folder, target, passed) in repos {
+        let check = driver::land_check(hive, folder);
+        lines.push(match &check {
+            Some(c) if *passed => format!("{folder}: its land check passed on this {what}, and runs again if {target} has moved: `{c}`."),
+            Some(c) => format!("{folder}: its land check runs on the {what} before it lands: `{c}`."),
+            None => format!("{folder} has no land check, so nothing tests the {what} before it lands."),
+        });
+        checks.insert(folder.to_string(), json!(check));
+    }
+    let push = driver::pushes(hive);
+    lines.push(if push {
+        let what: Vec<String> = repos.iter().map(|(f, t, _)| format!("{t} in {f}")).collect();
+        format!("maiTerm then pushes {} to its remote.", what.join(" and "))
+    } else {
+        "Nothing is pushed.".to_string()
+    });
+    (lines, json!({ "checks": checks, "push": push }))
+}
+
+/// Why an approval isn't one of what would run now, for a card whose terms were `d`'s: asked again
+/// on a new card. None while they stand.
+pub(super) fn terms_changed(d: &Decision, now: &Value) -> Option<&'static str> {
+    let then = d.args.get("terms");
+    if then == Some(now) {
+        None
+    } else if then.and_then(|t| t.get("push")) != now.get("push") {
+        Some("whether maiTerm pushes after a land changed while the card waited, so a new card asks again")
+    } else {
+        Some("the land check changed while the card waited, so a new card asks again")
+    }
+}
+
+/// `terms` of what a land still has to land.
+fn land_terms(hive: &Hive, land: &LandState) -> (Vec<String>, Value) {
+    let repos: Vec<(&str, &str, bool)> = land.repos.iter().filter(|r| r.status != REPO_LANDED).map(|r| (r.folder.as_str(), r.target.as_str(), r.checked)).collect();
+    terms(hive, &repos, "merge")
 }
 
 /// The card for a land as it stands (its pins, its catch). Blocks on git, for the diff stats.
@@ -103,10 +134,7 @@ pub(crate) fn card(hive: &Hive, workspace_id: &str, w: &WorkerRecord, land: &Lan
     let into: Vec<String> = by_target.iter().map(|(t, fs)| format!("{t} in {}", fs.join(", "))).collect();
     let summary = format!("Land “{title}” into {}", into.join(" and "));
 
-    let has_check = |r: &LandRepo| hive.folders.iter().any(|f| f.name == r.folder && f.land_check.as_deref().is_some_and(|c| !c.trim().is_empty()));
-    let checked: Vec<&str> = unlanded.iter().filter(|r| has_check(r)).map(|r| r.folder.as_str()).collect();
-    let unchecked: Vec<&str> = unlanded.iter().filter(|r| !has_check(r)).map(|r| r.folder.as_str()).collect();
-    let mut effects = vec![why_line(why, &by_target.first().map(|(t, _)| t.clone()).unwrap_or_default(), &checked, &unchecked)];
+    let mut effects = vec![why_line(why, &by_target.first().map(|(t, _)| t.clone()).unwrap_or_default())];
     for r in &unlanded {
         let stat = driver::hive_folder(hive, &r.folder)
             .and_then(|hf| lg::shortstat(Path::new(&hf.path), &r.target, &r.pinned))
@@ -125,6 +153,8 @@ pub(crate) fn card(hive: &Hive, workspace_id: &str, w: &WorkerRecord, land: &Lan
         }
         .to_string(),
     );
+    let (runs, terms) = land_terms(hive, land);
+    effects.extend(runs);
     let landed: Vec<&str> = land.landed().iter().map(|r| r.folder.as_str()).collect();
     if !landed.is_empty() {
         effects.push(format!("Already landed: {}.", landed.join(", ")));
@@ -141,6 +171,7 @@ pub(crate) fn card(hive: &Hive, workspace_id: &str, w: &WorkerRecord, land: &Lan
         "land_id": land.id,
         "why": why,
         "repos": repos,
+        "terms": terms,
     });
     Card { summary, effects, args }
 }
@@ -343,6 +374,9 @@ pub(crate) async fn approved<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d
             return Outcome::Gone;
         }
     };
+    if let Some(out) = ask_again(ctx, caller, d, &dir).await {
+        return out;
+    }
     let decision = d.clone();
     let taken = blocking(move || {
         let mut why: Option<String> = None;
@@ -395,6 +429,34 @@ pub(crate) async fn approved<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d
         driver::tell_text(ctx, caller, &w, text).await;
     }
     out
+}
+
+/// An approval whose card no longer says what would run (`terms_changed`): this request fails with
+/// the reason, and the land goes to the human on a new card. None when the card still holds, or is
+/// stale (`approved` says why).
+async fn ask_again<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d: &Decision, dir: &Path) -> Option<Outcome> {
+    let dir = dir.to_path_buf();
+    let w = blocking(move || worker::read_worker(&dir)).await.ok()?;
+    if stale(&w, d).is_some() {
+        return None;
+    }
+    let land = w.land.clone()?;
+    let changed = terms_changed(d, &land_terms(&caller.hive, &land).1)?;
+    let why = match land.approval.as_deref() {
+        Some(WHY_INTEGRATION) => WHY_INTEGRATION,
+        Some(WHY_ASK) => WHY_ASK,
+        _ => WHY_CONFIG,
+    };
+    log::info!("hive {}: land {} asked again: {changed}", caller.hive.id, land.id);
+    card_closed(ctx, caller, &w, "asked again", changed).await;
+    ctx.window.settle_request(&d.id, false, changed.to_string());
+    let label = worker_label(&w);
+    let text = format!("⟦HIVE LAND · {}⟧ The human approved worker {label}'s land {}{}, but {changed}. This approval landed nothing.", one_line(&w.title, 120), land.id, d.where_from());
+    let out = await_human(ctx, caller, &w, land, why).await;
+    if matches!(out, Outcome::Awaiting(_)) {
+        driver::tell_text(ctx, caller, &w, text).await;
+    }
+    Some(out)
 }
 
 /// A card denied, or ended without an answer: the land ends as a refusal (its worker back in Reported with

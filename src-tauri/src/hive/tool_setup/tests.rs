@@ -334,7 +334,7 @@ async fn the_card_is_maiterms_words_and_the_agents_why_is_only_a_quoted_reason()
     // Nothing of the agent's anywhere but the reason, and the stored arguments are exactly these.
     assert!(!req.summary.contains("click") && req.effects.iter().all(|e| !e.contains("click")));
     let keys: Vec<&str> = req.args.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, vec!["capability", "hive_id", "hosts", "provider_id", "workspace_id"]);
+    assert_eq!(keys, vec!["capability", "hive_id", "hosts", "provider_id", "starts_from_phone", "workspace_id"]);
     assert_eq!(req.args["workspace_id"], rig.caller.workspace_id.as_str());
 }
 
@@ -427,7 +427,7 @@ fn a_hive_agents_add_mcp_server_for_a_media_provider_points_at_the_ask() {
 // ── Approval ──
 
 fn args_for(rig: &Rig, cap: &str, provider: &str) -> Value {
-    json!({ "hive_id": rig.caller.hive.id, "workspace_id": rig.caller.workspace_id, "capability": cap, "provider_id": provider, "hosts": [] })
+    json!({ "hive_id": rig.caller.hive.id, "workspace_id": rig.caller.workspace_id, "capability": cap, "provider_id": provider, "hosts": [], "starts_from_phone": true })
 }
 
 #[tokio::test]
@@ -469,6 +469,17 @@ async fn from_the_phone_only_a_brew_with_homebrew_or_a_plugin_starts_and_the_res
     let a = approved_in(&rig.ctx(), &rig.caller, &r, &here(false)).await;
     assert!(rig.win.st().installs.is_empty());
     assert_eq!(a.outcome, "Approved, waiting for the Mac: Homebrew\u{2019}s installer asks for your password at the Mac. Its setup sheet is open there.");
+    assert_eq!(a.payload.unwrap()["waiting_for_mac"], true);
+
+    // Homebrew came after the card, which said an approval waits for the Mac: it does.
+    let rig = Rig::new(&[]);
+    rig.win.st().install_ok = true;
+    let mut args = args_for(&rig, "finish", "homebrew-kit");
+    args["starts_from_phone"] = json!(false);
+    let r = rig.request(args, "phone");
+    let a = approved_in(&rig.ctx(), &rig.caller, &r, &here(true)).await;
+    assert!(rig.win.st().installs.is_empty());
+    assert_eq!(a.outcome, "Approved, waiting for the Mac, as its card said. Homebrew kit\u{2019}s setup sheet is open there.");
     assert_eq!(a.payload.unwrap()["waiting_for_mac"], true);
 
     // A sign-in waits for the Mac, and the coordinator hears so.

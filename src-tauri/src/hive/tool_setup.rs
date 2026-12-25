@@ -222,6 +222,8 @@ pub struct Card {
     pub effects: Vec<String>,
     /// The hosts the card names: approving it is the human's tick for them.
     pub hosts: Vec<String>,
+    /// Whether the card says an approval from the phone starts the install.
+    pub starts_from_phone: bool,
 }
 
 /// The card for an ask of `cap` in the Hive named `hive_name`, from its status `row`. Refused when
@@ -241,7 +243,8 @@ pub fn card(hive_name: &str, hive: &Hive, cap: &str, row: &MediaRow, here: &Here
         credits_line(p)
     );
     let mut effects = vec![what_setup_does(p, here)];
-    effects.push(if phone_startable(p, here) {
+    let starts_from_phone = phone_startable(p, here);
+    effects.push(if starts_from_phone {
         "Approved from maiLink, the install starts on the Mac at once.".to_string()
     } else {
         "Approved from maiLink, it waits for you at the Mac.".to_string()
@@ -269,7 +272,7 @@ pub fn card(hive_name: &str, hive: &Hive, cap: &str, row: &MediaRow, here: &Here
     if !others.is_empty() {
         effects.push(format!("Other ways to get {cap}: {}. Set one up in Hive settings \u{2192} Tools instead, then deny this.", others.join(", ")));
     }
-    Ok(Card { provider_id: p.id.clone(), summary, effects, hosts })
+    Ok(Card { provider_id: p.id.clone(), summary, effects, hosts, starts_from_phone })
 }
 
 /// `hiveRequestCapability`, with what it reads of this Mac given: the media status of the Hive's
@@ -304,6 +307,7 @@ pub(crate) async fn request_in<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller,
             "capability": cap,
             "provider_id": card.provider_id,
             "hosts": card.hosts,
+            "starts_from_phone": card.starts_from_phone,
         }),
         summary: card.summary,
         effects: card.effects,
@@ -624,7 +628,10 @@ pub(crate) async fn approved_in<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller
     }
     let by = r.decided_by.clone().unwrap_or_else(|| "desktop".to_string());
     let by_phone = by == "phone";
-    let install: Option<Result<InstallStarted, String>> = if by_phone && phone_startable(p, here) { Some(ctx.window.start_install(&p.id).await) } else { None };
+    // Only what the card said: Homebrew installed while it waited doesn't turn "it waits for you at
+    // the Mac" into an install.
+    let said = r.args.get("starts_from_phone").and_then(Value::as_bool).unwrap_or(false);
+    let install: Option<Result<InstallStarted, String>> = if by_phone && said && phone_startable(p, here) { Some(ctx.window.start_install(&p.id).await) } else { None };
     let started = install.as_ref().and_then(|i| i.as_ref().ok()).cloned();
     let waiting = by_phone && started.is_none();
     let payload = json!({
@@ -654,6 +661,9 @@ pub(crate) async fn approved_in<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller
         (true, _, Some(s)) => format!("Approved: {} is installing in a tab on the Mac (`{}`). {joins}", p.name, one_line(&s.command_shown, 200)),
         (true, Some(Err(e)), None) => {
             format!("Approved, waiting for the Mac: the install couldn\u{2019}t start from maiLink ({}). {}\u{2019}s setup sheet is open there.", one_line(e, 200), p.name)
+        }
+        (true, _, None) if phone_startable(p, here) => {
+            format!("Approved, waiting for the Mac, as its card said. {}\u{2019}s setup sheet is open there.", p.name)
         }
         (true, _, None) => format!("Approved, waiting for the Mac: {}. Its setup sheet is open there.", mac_reason(p, here)),
     };
