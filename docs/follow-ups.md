@@ -669,7 +669,7 @@ follow-up came back. Every change is now one atomic Rust operation (`add_tab_fol
    and a paste plus CR would submit the human's half-written prompt with the follow-up glued
    on. The parser finds Claude Code's box: the bottom-most `❯` line sitting directly under a
    horizontal rule, running to the rule below it, with **both the `❯` and the rules at column
-   0**. Claude indents every continuation line of a draft by two columns. Matching after a trim
+   0**. In a named session the rule above carries the name (`──── MCP server ─`). Claude indents every continuation line of a draft by two columns. Matching after a trim
    let a draft that itself contained `──` and `❯` (a pasted screen tail) pass for the box and
    read `empty`; review caught it. Dimmed placeholder text is blanked first
    (`screen_text_undimmed`). A box with text holds delivery; an empty one is safe whatever the
