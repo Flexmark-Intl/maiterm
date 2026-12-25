@@ -9,7 +9,7 @@
 //!
 //! While a card waits the land holds no lock and no temporary worktree (plan D4), and nothing is
 //! held from the worker (plan D5: the pinned shas protect the land). `tested` and `base_before`
-//! stay, so an approval with Base unmoved goes straight to step 2. On approval Rust carries the
+//! stay, so an approval with Base unmoved and the same land check goes straight to step 2. On approval Rust carries the
 //! land on from the arguments stored with the request and settles it; a denial puts
 //! the worker back in Reported, and the coordinator hears each as `⟦HIVE LAND⟧`. A land's
 //! card isn't saved with the other requests: `refile_pending` files every waiting land's card again at startup, under its id.

@@ -626,7 +626,7 @@ fn start_state(hive: &Hive, w: &WorkerRecord, a: &LandArgs, review: &str) -> Lan
         r.target = land_target(hive, &f.name);
         if r.status != REPO_LANDED {
             // A resumed repo starts its step 2 attempts again, and its tested commit is reused only
-            // while Base is where step 1 found it (`driver::prepare`).
+            // while Base is where step 1 found it and its land check is the one it passed (`driver::prepare`).
             r.attempts = 0;
             r.held_reason = None;
             r.job = None;
