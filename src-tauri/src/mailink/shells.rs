@@ -16,7 +16,7 @@
 //! * **The process table** is authoritative for LIVENESS. Claude Code spawns each background shell
 //!   as a DIRECT CHILD of the `claude` process:
 //!   `/bin/bash -c source …/shell-snapshots/… && eval '<command>' < /dev/null && pwd -P >| …`
-//!   so the tab's claude pid plus one cached `ps` sweep answers "still alive?" — and gives the pid
+//!   so the tab's claude pid and its children's command lines answer "still alive?" — and give the pid
 //!   to kill, so Stop is a real signal rather than driving the TUI blind.
 //!
 //! The join between them is the COMMAND TEXT: the transcript's `command` appears verbatim inside
@@ -282,6 +282,10 @@ fn tool_result_text(block: &Value) -> String {
 /// line would drop a RUNNING shell from the roster entirely.
 const SHELL_TAIL_BYTES: u64 = 32 * 1024 * 1024;
 
+/// What every line `shells_from_lines` reads contains: the background `Bash` call, a `KillShell`,
+/// the start sentence, a poll's `<task_id>`. A new kind of line there needs its marker here.
+const LINE_MARKERS: &[&str] = &["run_in_background", "KillShell", BG_ID_MARKER, "task_id"];
+
 /// The roster for a Claude session id: transcript reconstruction settled against the live process
 /// tree under `shell_pid`. `None` for a session with no locatable transcript.
 /// `exact`: re-derive from the transcript as it is NOW (see `memo_by_transcript`) — required
@@ -292,11 +296,11 @@ pub fn roster(session_id: &str, shell_pid: Option<u32>, exact: bool) -> Option<V
     // every call, since a shell exiting appends nothing.
     static FROM_TRANSCRIPT: super::transcript::FileMemo<Vec<AgentShell>> = std::sync::LazyLock::new(Default::default);
     let mut shells = super::transcript::memo_by_transcript(&FROM_TRANSCRIPT, session_id, exact, || {
-        let lines = super::transcript::claude_lines(session_id, SHELL_TAIL_BYTES)?;
+        let lines = super::transcript::claude_lines_marked(session_id, SHELL_TAIL_BYTES, LINE_MARKERS)?;
         Some(shells_from_lines(&lines))
     })?;
-    if shells.is_empty() {
-        return Some(shells);
+    if !shells.iter().any(|s| s.status == ShellStatus::Running) {
+        return Some(shells); // nothing left to settle
     }
     // No live agent (dormant tab) ⇒ no children ⇒ every "running" shell settles to ended, which is
     // correct: the shells were the agent's children and died with it.
@@ -475,5 +479,33 @@ mod tests {
         let pids: Vec<Option<u32>> = shells.iter().map(|s| s.pid).collect();
         assert!(shells.iter().all(|s| s.status == ShellStatus::Running));
         assert_ne!(pids[0], pids[1], "each entry must claim its own pid, not share one");
+    }
+
+    #[test]
+    fn the_line_markers_keep_every_line_the_roster_reads() {
+        let lines = vec![
+            start("u1", "npm run dev", "Dev server", "2026-07-26T10:00:00Z"),
+            started_result("u1", "aaa111", "2026-07-26T10:00:01Z"),
+            json!({ "type": "assistant", "message": { "content": [{ "type": "text", "text": "chat" }] } }),
+            start("u2", "sleep 900", "Waiter", "2026-07-26T10:00:02Z"),
+            started_result("u2", "bbb222", "2026-07-26T10:00:03Z"),
+            poll("aaa111", "completed", "0", "bye\n", "2026-07-26T10:01:00Z"),
+            json!({ "type": "assistant", "timestamp": "2026-07-26T10:03:00Z", "message": { "content": [
+                { "type": "tool_use", "id": "u9", "name": "KillShell", "input": { "shell_id": "bbb222" } } ] } }),
+        ];
+        let kept = crate::mailink::transcript::marked_for_test(&lines, LINE_MARKERS);
+        assert_eq!(kept.len(), lines.len() - 1, "only the chat line is skipped");
+        let json = |l: &[Value]| shells_from_lines(l).iter().map(AgentShell::to_json).collect::<Vec<_>>();
+        assert_eq!(json(&kept), json(&lines));
+    }
+
+    /// Every transcript on this machine gives the same roster through the markers as in full.
+    /// `MAILINK_TRANSCRIPTS=<projects dir> cargo test --release real_transcripts -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_transcripts_give_the_same_shells_through_the_markers() {
+        crate::mailink::transcript::compare_marked_on_disk(SHELL_TAIL_BYTES, LINE_MARKERS, |l| {
+            shells_from_lines(l).iter().map(AgentShell::to_json).collect()
+        });
     }
 }

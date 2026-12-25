@@ -395,6 +395,11 @@ fn tool_result_text(block: &Value) -> String {
 /// would drop a RUNNING entry from the roster entirely.
 const SUBAGENT_TAIL_BYTES: u64 = 32 * 1024 * 1024;
 
+/// What every line `subagents_from_lines` reads contains: the `Agent` call, its ack, a
+/// `SendMessage`, and the notification in each of its shapes. A new kind of line there needs its
+/// marker here. Claude only: `agy_subagents_from_lines` pairs by position, so it needs every line.
+const LINE_MARKERS: &[&str] = &["\"Agent\"", AGENT_ID_MARKER, "SendMessage", "task-notification"];
+
 /// Bytes of a sidecar scanned for the progress line. Only the end is ever wanted, and a sidecar
 /// runs to hundreds of KB.
 const SIDECAR_TAIL_BYTES: u64 = 64 * 1024;
@@ -444,7 +449,7 @@ pub fn roster_from_transcript_for(rt: AgentRuntime, session_id: &str) -> Option<
     static MEMO: super::transcript::FileMemo<Vec<Subagent>> = std::sync::LazyLock::new(Default::default);
     match rt {
         AgentRuntime::Claude => super::transcript::memo_by_transcript_for(&MEMO, rt, session_id, false, || {
-            let lines = super::transcript::claude_lines(session_id, SUBAGENT_TAIL_BYTES)?;
+            let lines = super::transcript::claude_lines_marked(session_id, SUBAGENT_TAIL_BYTES, LINE_MARKERS)?;
             Some(subagents_from_lines(&lines))
         }),
         AgentRuntime::Gemini => super::transcript::memo_by_transcript_for(&MEMO, rt, session_id, false, || {
@@ -1694,7 +1699,13 @@ mod tests {
         let after = agy_subagents_from_lines(&reopened);
         assert!(after[0].status == SubagentStatus::Running, "stale idle notice predating reopen is ignored");
     }
+
+    /// As `shells::real_transcripts_give_the_same_shells_through_the_markers`.
+    #[test]
+    #[ignore]
+    fn real_transcripts_give_the_same_delegations_through_the_markers() {
+        crate::mailink::transcript::compare_marked_on_disk(SUBAGENT_TAIL_BYTES, LINE_MARKERS, |l| {
+            subagents_from_lines(l).iter().map(Subagent::to_json).collect()
+        });
+    }
 }
-
-
-

@@ -451,6 +451,76 @@ pub(crate) fn claude_lines(session_id: &str, max_bytes: u64) -> Option<Vec<Value
     Some(body.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect())
 }
 
+/// `claude_lines`, parsing only the lines that contain one of `markers`. Parsing is what costs:
+/// 32 MiB of a busy session is thousands of tool results, of which a roster reads a few hundred
+/// lines, and each roster parsed all of it again whenever the transcript moved.
+///
+/// Matched against the raw JSON, so a marker must be text JSON never escapes (no quote inside a
+/// string, no newline). Keep markers loose: an extra line costs its parse, a missed one silently
+/// drops a row.
+pub(crate) fn claude_lines_marked(session_id: &str, max_bytes: u64, markers: &[&str]) -> Option<Vec<Value>> {
+    marked_lines(&locate_jsonl(session_id)?, max_bytes, markers)
+}
+
+fn marked_lines(path: &std::path::Path, max_bytes: u64, markers: &[&str]) -> Option<Vec<Value>> {
+    let (body, _) = read_tail_bytes(path, max_bytes)?;
+    let finders: Vec<_> = markers.iter().map(|m| memchr::memmem::Finder::new(m)).collect();
+    Some(
+        body.split(|b| *b == b'\n')
+            .filter(|l| finders.iter().any(|f| f.find(l).is_some()))
+            // Lossy as `read_tail` is, so a stray byte costs a character and not the line.
+            .filter_map(|l| serde_json::from_str::<Value>(&String::from_utf8_lossy(l)).ok())
+            .collect(),
+    )
+}
+
+/// `lines` as `marked_lines` would hand them on, for the rosters' own tests.
+#[cfg(test)]
+pub(crate) fn marked_for_test(lines: &[Value], markers: &[&str]) -> Vec<Value> {
+    let path = std::env::temp_dir().join(format!("maiterm-marked-{}.jsonl", uuid::Uuid::new_v4()));
+    let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    std::fs::write(&path, body).unwrap();
+    let kept = marked_lines(&path, u64::MAX, markers).unwrap();
+    let _ = std::fs::remove_file(&path);
+    kept
+}
+
+/// Derive a roster from every `*/*.jsonl` under `$MAILINK_TRANSCRIPTS` both ways and compare,
+/// printing what each way took on the files past 32 MiB.
+#[cfg(test)]
+pub(crate) fn compare_marked_on_disk(max: u64, markers: &[&str], derive: impl Fn(&[Value]) -> Vec<Value>) {
+    let root = PathBuf::from(std::env::var("MAILINK_TRANSCRIPTS").expect("set MAILINK_TRANSCRIPTS"));
+    let (mut files, mut rows) = (0, 0);
+    for dir in std::fs::read_dir(root).unwrap().flatten() {
+        for f in std::fs::read_dir(dir.path()).into_iter().flatten().flatten() {
+            let path = f.path();
+            if path.extension().is_none_or(|e| e != "jsonl") {
+                continue;
+            }
+            // A copy, so a session writing while this runs can't differ between the two reads.
+            let Some((bytes, _)) = read_tail_bytes(&path, max) else { continue };
+            let copy = std::env::temp_dir().join(format!("maiterm-marked-{}.jsonl", uuid::Uuid::new_v4()));
+            std::fs::write(&copy, &bytes).unwrap();
+            let t = std::time::Instant::now();
+            let body = read_tail(&copy, max).unwrap();
+            let full: Vec<Value> = body.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+            let want = derive(&full);
+            let ms_full = t.elapsed().as_millis();
+            let t = std::time::Instant::now();
+            let got = derive(&marked_lines(&copy, max, markers).unwrap());
+            let ms_marked = t.elapsed().as_millis();
+            let _ = std::fs::remove_file(&copy);
+            assert_eq!(got, want, "{}", path.display());
+            files += 1;
+            rows += want.len();
+            if bytes.len() as u64 >= max {
+                println!("{ms_full} ms in full, {ms_marked} ms marked, {} rows", want.len());
+            }
+        }
+    }
+    println!("{files} transcripts, {rows} rows, all the same");
+}
+
 /// Parsed transcript lines from the last `max_bytes` of an Antigravity (`agy`) session's JSONL,
 /// oldest first.
 pub(crate) fn agy_lines(session_id: &str, max_bytes: u64) -> Option<Vec<Value>> {
