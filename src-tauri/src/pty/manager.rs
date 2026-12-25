@@ -2657,16 +2657,28 @@ pub fn pty_child_pid_of(state: &AppState, pty_id: &str) -> Option<u32> {
 
 /// Direct children of every `claude` process under `shell_pid` — i.e. that tab's background
 /// shells, since Claude Code spawns each `run_in_background` Bash as its own direct child.
-/// Returns `(pid, command line)`; empty when no agent is running. Shares the cached `ps` sweep.
+/// Returns `(pid, command line)`; empty when no agent is running.
+///
+/// Asks the kernel about this tab's own processes where it can, and reads the cached `ps` sweep
+/// only when it can't. Their command lines differ: argv is verbatim, where a `ps` line has its
+/// whitespace collapsed and its newlines escaped, so a multi-line command matches only the former.
 pub fn agent_background_children(shell_pid: u32) -> Vec<(u32, String)> {
-    // Depth-limited walk: shell → (wrapper) → claude. Small and bounded; the snapshot is cached
-    // so the repeated child lookups cost nothing beyond a filter.
+    background_children_by(shell_pid, direct_children)
+        .or_else(|()| background_children_by(shell_pid, |pid| Ok(child_processes(pid))))
+        .unwrap_or_default()
+}
+
+fn background_children_by(
+    shell_pid: u32,
+    children: impl Fn(u32) -> Result<Vec<(u32, String)>, ()>,
+) -> Result<Vec<(u32, String)>, ()> {
+    // Depth-limited walk: shell → (wrapper) → claude. Small and bounded.
     let mut frontier = vec![shell_pid];
     let mut agents: Vec<u32> = Vec::new();
     for _ in 0..4 {
         let mut next = Vec::new();
         for pid in frontier.drain(..) {
-            for (child, cmd) in child_processes(pid) {
+            for (child, cmd) in children(pid)? {
                 if is_agent_command(&cmd) {
                     agents.push(child);
                 } else {
@@ -2679,11 +2691,66 @@ pub fn agent_background_children(shell_pid: u32) -> Vec<(u32, String)> {
         }
         frontier = next;
     }
-    agents
-        .into_iter()
-        .flat_map(child_processes)
-        .filter(|(_, cmd)| is_background_shell_command(cmd))
-        .collect()
+    let mut found = Vec::new();
+    for agent in agents {
+        found.extend(children(agent)?.into_iter().filter(|(_, cmd)| is_background_shell_command(cmd)));
+    }
+    Ok(found)
+}
+
+/// `child_processes`, asked of the kernel about this one parent instead of read out of a full
+/// `ps` sweep. `Err` when a live child's argv can't be read: leaving it out would report a
+/// running shell as ended.
+#[cfg(target_os = "macos")]
+fn direct_children(parent_pid: u32) -> Result<Vec<(u32, String)>, ()> {
+    let mut children = Vec::new();
+    for pid in child_pids(parent_pid)? {
+        match crate::util::proc_argv::argv(pid) {
+            Some(argv) => children.push((pid, argv.join(" "))),
+            None if process_gone(pid) => {}
+            None => return Err(()),
+        }
+    }
+    Ok(children)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn direct_children(_parent_pid: u32) -> Result<Vec<(u32, String)>, ()> {
+    Err(())
+}
+
+/// The pids whose parent is `parent_pid`, zombies included.
+#[cfg(target_os = "macos")]
+fn child_pids(parent_pid: u32) -> Result<Vec<u32>, ()> {
+    // `<sys/proc_info.h>`; not in the libc crate.
+    const PROC_PPID_ONLY: u32 = 6;
+    let mut pids = vec![0 as libc::pid_t; 256];
+    loop {
+        let size = std::mem::size_of_val(pids.as_slice());
+        // SAFETY: `pids` is `size` bytes long and the kernel writes at most `size` into it.
+        let written = unsafe {
+            libc::proc_listpids(PROC_PPID_ONLY, parent_pid, pids.as_mut_ptr().cast(), size as libc::c_int)
+        };
+        // Bytes, and 0 for an error too: a parent with no children and one that is gone both
+        // have nothing running under them.
+        let written = usize::try_from(written).map_err(|_| ())?;
+        if written < size {
+            pids.truncate(written / std::mem::size_of::<libc::pid_t>());
+            return Ok(pids.into_iter().filter(|p| *p > 0).map(|p| p as u32).collect());
+        }
+        // Full, so there may be more.
+        pids.resize(pids.len() * 2, 0);
+    }
+}
+
+/// Exited, whether or not its parent has collected it yet. A process that is only unreadable
+/// (one running as root, as `ps` and `sudo` do) is not gone.
+#[cfg(target_os = "macos")]
+fn process_gone(pid: u32) -> bool {
+    if bsd_info(pid).is_some() {
+        return !shell_pid_alive(pid);
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 /// Whether a child of `claude` is one of its BACKGROUND SHELLS rather than something else it
@@ -4490,5 +4557,74 @@ mod fixed_size_tests {
         let _ = parent.kill();
         let _ = parent.wait();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A stand-in tab: a shell running a process whose argv0 is `claude`, which runs one
+    /// background shell wrapped as Claude Code wraps them, and one child that isn't.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_background_shell_is_found_without_a_sweep_command_verbatim() {
+        use std::os::unix::process::CommandExt;
+        let command = "sleep  30\ntrue";
+        let mut tab = std::process::Command::new("/bin/bash")
+            .args(["-c", "(exec -a claude /bin/bash -c '/bin/bash -c \"$1\" & /bin/sleep 30 & wait' claude \"$1\"); true", "tab"])
+            .arg(format!(": shell-snapshots/snapshot-bash-1.sh; eval '{command}'; true"))
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut found = Ok(Vec::new());
+        for _ in 0..250 {
+            found = background_children_by(tab.id(), direct_children);
+            if found.as_ref().is_ok_and(|f| !f.is_empty()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // Its own process group, so this reaches everything above and nothing else.
+        unsafe { libc::killpg(tab.id() as libc::pid_t, libc::SIGKILL) };
+        let _ = tab.wait();
+        let after = background_children_by(tab.id(), direct_children);
+        let found = found.unwrap();
+        assert_eq!(found.len(), 1, "the shell, and not the other child: {found:?}");
+        assert!(found[0].1.contains(command), "as it was typed: {found:?}");
+        assert_eq!(after, Ok(Vec::new()));
+    }
+
+    /// Unreadable is not gone: the first falls back to the sweep, the second is left out.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_exited_child_is_gone_and_another_users_process_is_not() {
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let running = process_gone(child.id());
+        child.kill().unwrap();
+        let mut zombie = false;
+        for _ in 0..250 {
+            zombie = process_gone(child.id());
+            if zombie {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = child.wait();
+        assert!(!running && zombie);
+        assert!(process_gone(child.id()), "collected");
+        assert!(crate::util::proc_argv::argv(1).is_none() && !process_gone(1), "launchd runs as root");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn child_pids_lists_exactly_the_children() {
+        let mut kids: Vec<_> =
+            (0..3).map(|_| std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap()).collect();
+        let listed = child_pids(std::process::id()).unwrap();
+        let mut only = kids.iter().filter(|k| listed.contains(&k.id())).count();
+        // A child of a child is not listed, nor is a pid with no children anything but empty.
+        only += child_pids(kids[0].id()).unwrap().len();
+        for k in &mut kids {
+            let _ = k.kill();
+            let _ = k.wait();
+        }
+        assert_eq!(only, 3);
+        assert!(!listed.contains(&std::process::id()));
     }
 }

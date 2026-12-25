@@ -7422,7 +7422,7 @@ fn build_chat_detail(app: &AppState, tab_id: &str) -> Option<Value> {
     if !shells.is_empty() {
         detail["shells"] = json!(shells.iter().map(|s| s.to_json()).collect::<Vec<_>>());
     }
-    let ms_shells = ph.elapsed().as_millis(); // transcript scan + cached ps sweep
+    let ms_shells = ph.elapsed().as_millis(); // transcript scan + the agent's child processes
 
     // Delegations (the `Agent` tool). Overlord asks for a review on nearly every change, so this
     // is the most frequent minutes-long thing an agent does — and it reached the phone as one
