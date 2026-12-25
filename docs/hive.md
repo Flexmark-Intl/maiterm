@@ -316,8 +316,9 @@ A call may mix them. The parts the checkpoints hand her apply, and the rest goes
 maiTerm's words, with her reason quoted. Each half is first reduced to what actually differs from
 the record, so a card stores only what it shows and nothing applies unseen on a later approval.
 The run queue is replaced whole, so its card names every command added, removed or changed, with its
-extra write folders, environment, resources and services; a value that may be a secret shows only a
-short fingerprint, since cards reach the phone.
+extra write folders, environment, resources and services. Of the environment it shows the names, and
+a value only when it is a switch, a small number or a placeholder: any other is a short fingerprint,
+since cards reach the phone and the logs, and no rule about names finds every secret.
 Every check that needs the disk, a tool detection or a DNS lookup runs first. Then one pure function
 (`apply_all`) works the whole change out on a copy of the record and checks every limit on the
 combined result, and that copy is saved under one write lock. A change therefore applies whole or
@@ -4444,6 +4445,8 @@ several releases a day).
    the approved fingerprint files a new card. The check and the push are stored with the card
    (`args.terms`): if either setting changed while it waited, the approval lands nothing and a new
    card asks again, for an undo too (compared when the human approves, not again during the land).
+   A tested merge is reused only while the check it passed (`LandRepo.check_command`) is still the
+   folder's; otherwise step 1 and the new check run.
    **The fingerprint is each caught file's blob before
    and after** (`config_rule::caught`), not a patch-id: it covers binary files and links, and errs
    toward asking. The integration mode merges exactly the pinned sha `--no-ff` into `hive/<slug>`'s

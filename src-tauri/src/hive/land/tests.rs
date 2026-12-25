@@ -1563,7 +1563,7 @@ async fn a_land_check_or_push_changed_while_the_card_waited_is_asked_again() {
     assert_eq!(v["state"], STATE_AWAITING_HUMAN, "{v}");
     assert_eq!(rig.main_tip("web"), before, "it doesn't land untested on a card that promised a check");
     assert!(rig.seen.lock().unwrap().settled.iter().any(|(i, ok, why)| *i == first.id && !*ok && why.contains("land check changed")));
-    assert!(rig.told().iter().any(|t| t.contains("but the land check changed while the card waited")), "{:?}", rig.told());
+    assert!(rig.told().iter().any(|t| t.contains("nothing landed on that approval: the land check changed while the card waited, so a new card asks again")), "{:?}", rig.told());
     let (req, second) = rig.last_card();
     assert!(second.id != first.id && req.effects.iter().any(|e| e.starts_with("web has no land check")), "{:?}", req.effects);
     assert_eq!(approval::approved(&rig.ctx(), &rig.caller, &first, &opts()).await, driver::Outcome::Gone, "the old card is spent");
@@ -1576,6 +1576,58 @@ async fn a_land_check_or_push_changed_while_the_card_waited_is_asked_again() {
     let v = approval::approved(&rig.ctx(), &rig.caller, &third, &opts()).await.answer().unwrap();
     assert_eq!(v["state"], STATE_LANDED, "{v}");
     rig.assert_no_leftovers();
+}
+
+/// A land waiting with its merge already tested: once the folder's check is another command, that
+/// merge isn't tested any more. The new card says the check will run, and it does.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_tested_merge_is_checked_again_when_the_land_check_became_another_command() {
+    let mut rig = Rig::with("recheck", &["web"], |h| {
+        ask_landing(h);
+        h.folders[0].land_check = Some("test -f .envrc".into());
+    });
+    commit(rig.repo("web"), ".envrc", "export A=1\n\n\n\nexport END=1\n");
+    let w = rig.reported("hook", &["web"], ".envrc", "export A=2\n\n\n\nexport END=1\n");
+    rig.land(&w).await.unwrap();
+    // Base changes the same file under step 2: a config card, filed with the merge tested.
+    let checker = Arc::new(ShChecker::default());
+    let mut o = base_commits_once(rig.repo("web").to_path_buf(), "web", ".envrc", "export A=1\n\n\n\nexport END=2\n");
+    o.checker = checker.clone();
+    let (_, d) = rig.last_card();
+    assert!(matches!(approval::approved(&rig.ctx(), &rig.caller, &d, &o).await, driver::Outcome::Awaiting(_)));
+    let (req, d) = rig.last_card();
+    assert!(req.effects.iter().any(|e| e.starts_with("web: its land check passed on this merge")), "{:?}", req.effects);
+    let (ran, before) = (checker.runs(CHECK_LAND), rig.main_tip("web"));
+
+    rig.caller.hive.folders[0].land_check = Some("echo 'FAIL: new check'; exit 3".into());
+    let checked = Opts { checker: checker.clone(), ..opts() };
+    assert!(matches!(approval::approved(&rig.ctx(), &rig.caller, &d, &checked).await, driver::Outcome::Awaiting(_)));
+    let (req, d) = rig.last_card();
+    assert!(req.effects.iter().any(|e| e.starts_with("web: its land check runs on the merge before it lands: `echo")), "{:?}", req.effects);
+    assert_eq!(checker.runs(CHECK_LAND), ran, "nothing runs while it is asked");
+    let out = approval::approved(&rig.ctx(), &rig.caller, &d, &checked).await;
+    assert!(matches!(&out, driver::Outcome::Refused(e) if e.contains("FAIL: new check")), "{out:?}");
+    assert_eq!((checker.runs(CHECK_LAND), rig.main_tip("web")), (ran + 1, before), "the new check ran, and stopped it");
+    rig.assert_no_leftovers();
+}
+
+/// The target went while the card waited, so there is nothing to ask again: both hear that,
+/// not of a card that never comes.
+#[tokio::test]
+async fn an_approval_that_cant_be_asked_again_says_so() {
+    let mut rig = Rig::with("no-new-card", &["web"], ask_landing);
+    let w = rig.reported("asked", &["web"], "a.rs", "a\n");
+    rig.land(&w).await.unwrap();
+    let (_, d) = rig.last_card();
+    rig.caller.hive.push_after_land = true;
+    git(rig.repo("web"), &["checkout", "-q", "--detach"]);
+    git(rig.repo("web"), &["branch", "-q", "-D", "main"]);
+    assert!(matches!(approval::approved(&rig.ctx(), &rig.caller, &d, &opts()).await, driver::Outcome::Refused(_)));
+    let settled = rig.seen.lock().unwrap().settled.clone();
+    assert!(matches!(settled.as_slice(), [(i, false, why)] if *i == d.id && why.contains("couldn't be asked again") && !why.contains("new card")), "{settled:?}");
+    assert!(rig.told().iter().any(|t| t.contains("couldn't be asked again")), "{:?}", rig.told());
+    assert_eq!(rig.record(&w.task_id).phase, worker::PHASE_REPORTED);
 }
 
 #[tokio::test]

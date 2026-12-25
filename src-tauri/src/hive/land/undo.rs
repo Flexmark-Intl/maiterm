@@ -863,6 +863,9 @@ pub(crate) async fn approved<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d
         }
         if let Some(changed) = super::approval::terms_changed(&decision, &undo_terms(&hive, &u).1) {
             let entry = entry_of(&paths, &u)?;
+            // Off the old card while the new one is made.
+            u.state = STATE_LOCKING.to_string();
+            write(&paths, &mut u)?;
             return Ok(Err((u, entry, changed)));
         }
         u.state = STATE_LOCKING.to_string();
@@ -875,12 +878,10 @@ pub(crate) async fn approved<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d
     let u = match taken {
         Ok(Ok(u)) => u,
         Ok(Err((u, entry, changed))) => {
-            ctx.window.settle_request(&d.id, false, changed.to_string());
-            let text = format!("The human approved undoing {}{}, but {changed}. Nothing has been written.", u.undoes, d.where_from());
             let out = await_human(ctx, caller, u.clone(), &entry).await;
-            if matches!(out, Outcome::Awaiting(_)) {
-                tell(ctx, caller, &u, text).await;
-            }
+            let says = super::approval::again_line(&out, changed);
+            ctx.window.settle_request(&d.id, false, says.clone());
+            tell(ctx, caller, &u, format!("The human approved undoing {}{}, but nothing was written on that approval: {says}", u.undoes, d.where_from())).await;
             return out;
         }
         Err(e) => {

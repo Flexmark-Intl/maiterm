@@ -497,28 +497,26 @@ fn queued(c: &QueuedCommand) -> String {
         }
     };
     add("may also write to", c.extra_write.clone());
-    add("sets", c.env.iter().map(|(k, v)| format!("{k}={}", env_shown(k, v))).collect());
+    add("sets", c.env.iter().map(|(k, v)| format!("{k}={}", env_shown(v))).collect());
     add("holds", c.needs.clone());
     add("uses services", c.services.clone());
     s
 }
 
-/// An environment value for a card. Cards reach the phone and never carry a secret, so one that
-/// may be a secret (by its name, or a login in an address) shows as a short fingerprint, which
-/// still tells two values apart; so does the rest of a long one.
-fn env_shown(key: &str, value: &str) -> String {
+/// An environment value for a card. Cards reach the phone and the logs and never carry a secret,
+/// and no rule about names or shapes finds every secret (`GH_PAT`, a webhook address): only a
+/// switch, a small number or a bare placeholder is shown. Anything else is a short fingerprint,
+/// which still tells two values apart.
+fn env_shown(value: &str) -> String {
     use sha2::{Digest, Sha256};
-    let mark = || Sha256::digest(value.as_bytes()).iter().take(2).map(|b| format!("{b:02x}")).collect::<String>();
-    let k = key.to_ascii_uppercase();
-    let named = ["KEY", "TOKEN", "SECRET", "PASS", "PWD", "CRED", "AUTH", "COOKIE"].iter().any(|w| k.contains(w));
-    let login = value.split_once("://").is_some_and(|(_, rest)| rest.contains('@'));
-    if named || login {
-        format!("(hidden, #{})", mark())
-    } else if value.chars().count() > 200 {
-        format!("{}\u{2026} (cut, #{})", value.chars().take(200).collect::<String>(), mark())
-    } else {
-        value.to_string()
+    let switch = matches!(value.to_ascii_lowercase().as_str(), "" | "true" | "false" | "yes" | "no" | "on" | "off");
+    let number = value.len() <= 5 && value.chars().all(|c| c.is_ascii_digit());
+    let placeholder = matches!(crate::stack::placeholders::scan(value).as_slice(), [(range, _)] if *range == (0..value.len()));
+    if switch || number || placeholder {
+        return value.to_string();
     }
+    let mark: String = Sha256::digest(value.as_bytes()).iter().take(2).map(|b| format!("{b:02x}")).collect();
+    format!("(value not shown, #{mark})")
 }
 
 /// A folder command as named: trimmed, `""` for none, one line no longer than the limit.

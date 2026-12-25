@@ -334,6 +334,7 @@ fn step1(hive: &Hive, paths: &HivePaths, w: &WorkerRecord, land_id: &str, r: &mu
             r.tested = Some(sha);
             r.merged = merged;
             r.checked = false;
+            r.check_command = None;
             r.base_before = Some(base_sha.clone());
             r.status = REPO_PENDING.to_string();
         }
@@ -347,7 +348,7 @@ fn step1(hive: &Hive, paths: &HivePaths, w: &WorkerRecord, land_id: &str, r: &mu
 }
 
 /// Step 1 for every repo that needs it (or only `only`): pending ones, and tested ones whose
-/// Base moved since. The land comes back with what step 1 made even when it stops, so its
+/// Base moved since, or whose folder has a land check that isn't the one they passed. The land comes back with what step 1 made even when it stops, so its
 /// temporary worktrees are cleaned up.
 async fn prepare(caller: &Caller, w: &WorkerRecord, land: &mut LandState, only: Option<&str>) -> Result<(), String> {
     let (hive, paths, rec, mut l) = (caller.hive.clone(), caller.paths.clone(), w.clone(), land.clone());
@@ -363,7 +364,8 @@ async fn prepare(caller: &Caller, w: &WorkerRecord, land: &mut LandState, only: 
                 let unmoved = hive_folder(&hive, &r.folder)
                     .map(|hf| r.base_before.is_some() && lg::branch_tip(Path::new(&hf.path), &r.target) == r.base_before)
                     .unwrap_or(false);
-                if unmoved {
+                let check = land_check(&hive, &r.folder);
+                if unmoved && (check.is_none() || r.check_passed(check.as_deref())) {
                     continue;
                 }
             }
@@ -391,6 +393,7 @@ async fn start_checks(caller: &Caller, w: &WorkerRecord, land: &mut LandState, o
             r.status = REPO_TESTED.to_string();
             continue;
         };
+        r.check_command = Some(check.clone());
         let req = CheckRequest {
             caller: caller.clone(),
             worker: w.clone(),

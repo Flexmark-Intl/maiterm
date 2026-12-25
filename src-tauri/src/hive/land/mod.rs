@@ -139,6 +139,8 @@ pub struct LandRepo {
     /// Its land check passed on `tested`: the log says so, and a land that lands exactly that
     /// tree proves its target (§8.6, `log::fold`).
     pub checked: bool,
+    /// The command that check was: `tested` counts only while it is still the folder's check.
+    pub check_command: Option<String>,
     pub tree_tested: Option<String>,
     pub base_after: Option<String>,
     pub tree_landed: Option<String>,
@@ -171,6 +173,11 @@ pub struct LandRepo {
 }
 
 impl LandRepo {
+    /// The folder's land check, as it is now, passed on `tested`.
+    pub fn check_passed(&self, check: Option<&str>) -> bool {
+        self.checked && check.is_some() && self.check_command.as_deref() == check
+    }
+
     /// Its config change, as it stands, isn't one the human approved.
     pub fn config_unapproved(&self) -> bool {
         self.status != REPO_LANDED

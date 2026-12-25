@@ -661,7 +661,7 @@ mod tests {
         h.folders = vec![HiveFolder { name: "web".into(), kind: KIND_GIT.into(), ..Default::default() }];
         h.settings.run_queue = queue(vec![cmd("npm test"), cmd("npm run e2e")]);
         let asked = QueuedCommand {
-            env: vec![("MODE".into(), "ci".into()), ("API_KEY".into(), "sk-1".into()), ("DB".into(), "postgres://me:pw@db/x".into())],
+            env: vec![("CI".into(), "1".into()), ("ID".into(), "{instance}".into()), ("GH_PAT".into(), "sk-1".into()), ("DB".into(), "postgres://me:pw@db/x".into())],
             extra_write: vec!["~/cache".into()],
             ..cmd("npm test")
         };
@@ -669,7 +669,7 @@ mod tests {
         let g = Gathered::default();
         let shown = apply_all(&mut h.clone(), &c, By::Approved, &[], &g).unwrap().lines;
         assert_eq!(shown[0], "Run queue, removed: `npm run e2e` in web");
-        assert!(shown[1].starts_with("Run queue, changed: `npm test` in web \u{2192} `npm test` in web; may also write to ~/cache; sets MODE=ci, API_KEY=(hidden, #"), "{shown:?}");
+        assert!(shown[1].starts_with("Run queue, changed: `npm test` in web \u{2192} `npm test` in web; may also write to ~/cache; sets CI=1, ID={instance}, GH_PAT=(value not shown, #"), "{shown:?}");
         assert!(!shown[1].contains("sk-1") && !shown[1].contains("pw@"), "{shown:?}");
 
         // The human's own edits while it waited, a hidden value included, aren't overwritten.

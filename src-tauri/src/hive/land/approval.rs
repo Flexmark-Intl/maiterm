@@ -77,7 +77,7 @@ fn why_line(why: &str, target: &str) -> String {
 /// What a card's approval runs and sends besides the change itself: each repo's land check, and
 /// the push after. The lines say it; the value is stored with the card and compared at approval
 /// (`terms_changed`), since both are settings that can change while the card waits.
-/// `repos`: folder, target, and whether its check already passed. `what`: "merge" or "revert".
+/// `repos`: folder, target, and whether that very check already passed. `what`: "merge" or "revert".
 pub(super) fn terms(hive: &Hive, repos: &[(&str, &str, bool)], what: &str) -> (Vec<String>, Value) {
     let mut lines = Vec::new();
     let mut checks = Map::new();
@@ -100,22 +100,22 @@ pub(super) fn terms(hive: &Hive, repos: &[(&str, &str, bool)], what: &str) -> (V
     (lines, json!({ "checks": checks, "push": push }))
 }
 
-/// Why an approval isn't one of what would run now, for a card whose terms were `d`'s: asked again
-/// on a new card. None while they stand.
+/// What changed since a card whose terms were `d`'s, so that approving it isn't approving what
+/// would run now: asked again on a new card. None while they stand.
 pub(super) fn terms_changed(d: &Decision, now: &Value) -> Option<&'static str> {
     let then = d.args.get("terms");
     if then == Some(now) {
         None
     } else if then.and_then(|t| t.get("push")) != now.get("push") {
-        Some("whether maiTerm pushes after a land changed while the card waited, so a new card asks again")
+        Some("whether maiTerm pushes after a land changed")
     } else {
-        Some("the land check changed while the card waited, so a new card asks again")
+        Some("the land check changed")
     }
 }
 
 /// `terms` of what a land still has to land.
 fn land_terms(hive: &Hive, land: &LandState) -> (Vec<String>, Value) {
-    let repos: Vec<(&str, &str, bool)> = land.repos.iter().filter(|r| r.status != REPO_LANDED).map(|r| (r.folder.as_str(), r.target.as_str(), r.checked)).collect();
+    let repos: Vec<(&str, &str, bool)> = land.repos.iter().filter(|r| r.status != REPO_LANDED).map(|r| (r.folder.as_str(), r.target.as_str(), r.check_passed(driver::land_check(hive, &r.folder).as_deref()))).collect();
     terms(hive, &repos, "merge")
 }
 
@@ -374,16 +374,18 @@ pub(crate) async fn approved<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d
             return Outcome::Gone;
         }
     };
-    if let Some(out) = ask_again(ctx, caller, d, &dir).await {
-        return out;
-    }
-    let decision = d.clone();
+    let (decision, hive) = (d.clone(), caller.hive.clone());
     let taken = blocking(move || {
         let mut why: Option<String> = None;
+        let mut changed = None;
         let w = worker::update_worker(&dir, |cur| {
             why = stale(cur, &decision);
             let Some(l) = cur.land.as_mut().filter(|_| why.is_none()) else { return false };
             l.state = STATE_LOCKING.to_string();
+            changed = terms_changed(&decision, &land_terms(&hive, l).1);
+            if changed.is_some() {
+                return true;
+            }
             l.approved_by = Some(decision.by.clone());
             for r in l.repos.iter_mut() {
                 let fp = decision.args.get("repos").and_then(|m| m.get(&r.folder)).and_then(|v| v.get("config_fp")).and_then(Value::as_str);
@@ -395,18 +397,21 @@ pub(crate) async fn approved<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d
         })?;
         Ok(match why {
             Some(e) => Err(e),
-            None => Ok(w),
+            None => Ok((w, changed)),
         })
     })
     .await;
-    let w = match taken {
-        Ok(Ok(w)) => w,
+    let (w, changed) = match taken {
+        Ok(Ok(t)) => t,
         Ok(Err(e)) | Err(e) => {
             log::info!("hive {}: approved request {} not carried out: {e}", caller.hive.id, d.id);
             ctx.window.settle_request(&d.id, false, e);
             return Outcome::Gone;
         }
     };
+    if let (Some(changed), Some(land)) = (changed, w.land.clone()) {
+        return ask_again(ctx, caller, d, &w, land, changed).await;
+    }
     let label = worker_label(&w);
     let land_id = w.land.as_ref().map(|l| l.id.clone()).unwrap_or_default();
     log::info!("hive {}: land {land_id} of {label} approved by the human ({})", caller.hive.id, d.by);
@@ -431,32 +436,37 @@ pub(crate) async fn approved<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d
     out
 }
 
-/// An approval whose card no longer says what would run (`terms_changed`): this request fails with
-/// the reason, and the land goes to the human on a new card. None when the card still holds, or is
-/// stale (`approved` says why).
-async fn ask_again<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d: &Decision, dir: &Path) -> Option<Outcome> {
-    let dir = dir.to_path_buf();
-    let w = blocking(move || worker::read_worker(&dir)).await.ok()?;
-    if stale(&w, d).is_some() {
-        return None;
-    }
-    let land = w.land.clone()?;
-    let changed = terms_changed(d, &land_terms(&caller.hive, &land).1)?;
+/// An approval whose card no longer says what would run (`terms_changed`): the land goes to the
+/// human on a new card, and this request fails with the reason. `w` is the worker with its land
+/// already taken off the old card (`locking`), so nothing else moves it meanwhile.
+async fn ask_again<W: HiveWindow>(ctx: &Ctx<'_, W>, caller: &Caller, d: &Decision, w: &WorkerRecord, mut land: LandState, changed: &str) -> Outcome {
     let why = match land.approval.as_deref() {
         Some(WHY_INTEGRATION) => WHY_INTEGRATION,
         Some(WHY_ASK) => WHY_ASK,
         _ => WHY_CONFIG,
     };
-    log::info!("hive {}: land {} asked again: {changed}", caller.hive.id, land.id);
-    card_closed(ctx, caller, &w, "asked again", changed).await;
-    ctx.window.settle_request(&d.id, false, changed.to_string());
-    let label = worker_label(&w);
-    let text = format!("⟦HIVE LAND · {}⟧ The human approved worker {label}'s land {}{}, but {changed}. This approval landed nothing.", one_line(&w.title, 120), land.id, d.where_from());
-    let out = await_human(ctx, caller, &w, land, why).await;
-    if matches!(out, Outcome::Awaiting(_)) {
-        driver::tell_text(ctx, caller, &w, text).await;
+    let (label, land_id) = (worker_label(w), land.id.clone());
+    log::info!("hive {}: land {land_id} asked again: {changed}", caller.hive.id);
+    card_closed(ctx, caller, w, "asked again", changed).await;
+    // Closed with its own reason: `await_human` has nothing left to say of it.
+    land.card_decision = None;
+    let out = await_human(ctx, caller, w, land, why).await;
+    // Settled once it is known whether there is a new card.
+    let says = again_line(&out, changed);
+    ctx.window.settle_request(&d.id, false, says.clone());
+    let text = format!("⟦HIVE LAND · {}⟧ The human approved worker {label}'s land {land_id}{}, but nothing landed on that approval: {says}", one_line(&w.title, 120), d.where_from());
+    driver::tell_text(ctx, caller, w, text).await;
+    out
+}
+
+/// What became of an approval asked again: the change and its new card, or why there is none.
+pub(super) fn again_line(out: &Outcome, changed: &str) -> String {
+    match out {
+        Outcome::Awaiting(_) => format!("{changed} while the card waited, so a new card asks again."),
+        Outcome::Refused(e) => format!("{changed} while the card waited, and it couldn't be asked again. {e}"),
+        Outcome::Held(v) => format!("{changed} while the card waited, and it couldn't be asked again. {}", v.get("result").and_then(Value::as_str).unwrap_or_default()),
+        _ => format!("{changed} while the card waited."),
     }
-    Some(out)
 }
 
 /// A card denied, or ended without an answer: the land ends as a refusal (its worker back in Reported with
