@@ -437,12 +437,17 @@ function createWorkspacesStore() {
       // Self-heal: a pane whose active tab is strip-hidden (a service or Hive tab). Only state
       // written before service tabs left the strip can look like this (docs/stack.md §7), but
       // the result is a pane with nothing selected and an `activeTab` the human cannot see, so
-      // move to the first tab that IS in the strip.
+      // move to the first non-suspended tab that IS in the strip (matching Rust's
+      // `heal_pane_active_tab`).
+      const isPersistedSuspended = (t: Tab) =>
+        (t.tab_type === 'terminal' || !t.tab_type) && !!t.suspended_at;
       for (const ws of workspaces) {
         for (const pane of ws.panes) {
           const active = pane.tabs.find(t => t.id === pane.active_tab_id);
           if (!active || !isStripHidden(active)) continue;
-          const replacement = pane.tabs.find(t => !isStripHidden(t));
+          const replacement =
+            pane.tabs.find(t => !isStripHidden(t) && !isPersistedSuspended(t)) ??
+            pane.tabs.find(t => !isStripHidden(t));
           pane.active_tab_id = replacement?.id ?? null;
           // Through Rust either way: when there is no replacement, writing only the mirror
           // would leave the service tab persisted as active and the heal would run, and
@@ -762,7 +767,11 @@ function createWorkspacesStore() {
       ws.hive = null;
       for (const a of activeTabs) {
         const pane = ws.panes.find(p => p.id === a.pane_id);
-        if (pane) pane.active_tab_id = a.tab_id ?? null;
+        if (pane) {
+          const nextId = a.tab_id ?? null;
+          gatePaneIfTabSuspended(pane.id, pane.tabs, nextId);
+          pane.active_tab_id = nextId;
+        }
       }
     },
 
@@ -2431,8 +2440,8 @@ function createWorkspacesStore() {
         throw new Error("A tab can't be moved into a Hive");
       }
 
-      // Snapshot pre-move state so we can re-run the active-tab fallback with
-      // groupActiveTabs awareness (backend's tab_pos - 1 pick ignores suspension).
+      // Snapshot pre-move state so we can re-run the active-tab fallback with runtime
+      // liveness awareness (Rust only sees `suspended_at`, not un-restored tabs).
       const movedTabWasActive = sourcePane.active_tab_id === sourceTabId;
       const movedTabIndex = sourcePane.tabs.findIndex(t => t.id === sourceTabId);
 
@@ -2558,8 +2567,9 @@ function createWorkspacesStore() {
     },
 
     /** A tab has left `sourcePaneId` in Rust — to another workspace, or another window.
-     *  Refresh from Rust and fix what the backend's pick leaves wrong: the grouping-aware
-     *  active tab, and an emptied pane (removed, or given a fresh tab if it was the last). */
+     *  Refresh from Rust and fix what the backend's pick leaves wrong: runtime-liveness-aware
+     *  active tab (and resume gating), and an emptied pane (removed, or given a fresh tab if it
+     *  was the last). */
     async settleSourceAfterTabLeft(sourceWsId: string, sourcePaneId: string, movedTabWasActive: boolean, movedTabIndex: number) {
       const data = await commands.getWindowData();
 

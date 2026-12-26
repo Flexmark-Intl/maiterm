@@ -118,11 +118,15 @@ function createNavHistoryStore() {
       navigating = true;
       try {
         let target = walkIndex - 1;
-        while (target > 0 && !findTab(history[target])) {
+        while (target >= 0 && !findTab(history[target])) {
           target--;
         }
-        walkIndex = target;
-        await navigateToEntry(history[walkIndex]);
+        if (target >= 0) {
+          walkIndex = target;
+          await navigateToEntry(history[walkIndex]);
+        } else {
+          playBellSound();
+        }
       } finally {
         navigating = false;
       }

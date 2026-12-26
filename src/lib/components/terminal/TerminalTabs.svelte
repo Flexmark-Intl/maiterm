@@ -5,6 +5,7 @@
   import { activityStore } from '$lib/stores/activity.svelte';
   import { terminalsStore } from '$lib/stores/terminals.svelte';
   import { restoreQueue } from '$lib/stores/restoreQueue.svelte';
+  import { pendingResumePanes, resumePane } from '$lib/stores/resumeGate.svelte';
   import type { OscState } from '$lib/stores/terminals.svelte';
   import { modLabel, isModKey } from '$lib/utils/platform';
   import { preferencesStore } from '$lib/stores/preferences.svelte';
@@ -565,6 +566,12 @@
       await workspacesStore.setActivePane(workspaceId, pane.id);
     }
     await workspacesStore.setActiveTab(workspaceId, pane.id, tabId);
+    // An explicit click on a tab fulfills the resume overlay's "or click any tab to
+    // resume it" prompt. Release the gate AFTER `active_tab_id` points at `tabId` so
+    // only the clicked tab activates, never a previously gated tab.
+    if (pane.active_tab_id === tabId && pendingResumePanes.has(pane.id)) {
+      resumePane(pane.id);
+    }
     // A suspended terminal under active-grouping will be reordered into the
     // active group once its PTY registers; defer the scroll to the promotion
     // effect so it lands on the final slot rather than the suspended-group spot.

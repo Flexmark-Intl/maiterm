@@ -592,7 +592,12 @@ fn remove_except(dir: &Path, keep: &[PathBuf]) -> Vec<String> {
 fn heal(pane: &mut crate::state::Pane) -> PaneActive {
     let healthy = pane.active_tab_id.as_ref().and_then(|id| pane.tabs.iter().find(|t| &t.id == id)).is_some_and(|t| !t.is_strip_hidden());
     if !healthy {
-        pane.active_tab_id = pane.tabs.iter().find(|t| !t.is_strip_hidden()).map(|t| t.id.clone());
+        pane.active_tab_id = pane
+            .tabs
+            .iter()
+            .find(|t| !t.is_strip_hidden() && !t.is_suspended())
+            .or_else(|| pane.tabs.iter().find(|t| !t.is_strip_hidden()))
+            .map(|t| t.id.clone());
     }
     PaneActive { pane_id: pane.id.clone(), tab_id: pane.active_tab_id.clone() }
 }
