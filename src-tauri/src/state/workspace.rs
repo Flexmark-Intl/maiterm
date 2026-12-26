@@ -2778,6 +2778,12 @@ impl Tab {
         self.service_id.is_some()
     }
 
+    /// Terminal tab parked on disk (`suspend_tab`, `suspend_workspace`, `mark_tabs_suspended`,
+    /// or boot reconcile) rather than live. Non-terminal tabs are never suspended.
+    pub fn is_suspended(&self) -> bool {
+        matches!(self.tab_type, TabType::Terminal) && self.suspended_at.is_some()
+    }
+
     /// Drop the stack binding and the copy it named: a tab leaving its workspace takes the
     /// process with it but not the binding (docs/stack.md §5).
     pub fn unbind_service(&mut self) {

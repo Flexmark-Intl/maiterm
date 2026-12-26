@@ -25,6 +25,7 @@
   import { navHistoryStore } from '$lib/stores/navHistory.svelte';
   import { pendingResumePanes, resumePane } from '$lib/stores/resumeGate.svelte';
   import { restoreQueue } from '$lib/stores/restoreQueue.svelte';
+  import { isSuspendedForActivationGate } from '$lib/workspace/nextActiveTab';
   import Resizer from '$lib/components/Resizer.svelte';
   import Tooltip from '$lib/components/Tooltip.svelte';
   import IconButton from '$lib/components/ui/IconButton.svelte';
@@ -99,18 +100,18 @@
         const tabId = paneSnap.active_tab_id;
         if (!tabId) continue;
         const tab = paneSnap.tabs.find(t => t.id === tabId);
-        const isTerminal = tab && (tab.tab_type === 'terminal' || !tab.tab_type);
-        // Only treat as suspended if the tab previously had a PTY (pty_id set but no live instance).
-        // Brand-new tabs have pty_id === null and should activate immediately.
-        // A PTY still alive in Rust with no pane here yet (a tab that just arrived from another
-        // window) is not suspended: resuming it would spawn a second shell beside the live one.
-        const isSuspended = isTerminal && !!tab?.pty_id && !terminalsStore.get(tabId) && !activatedTabIds.has(tabId)
-          && !terminalsStore.canReattach(tab.pty_id)
-          // Waiting its turn in the restore: opening it just brings it forward.
-          && !restoreQueue.isQueued(tabId);
+        const isSuspended = isSuspendedForActivationGate(tab, {
+          hasInstance: !!terminalsStore.get(tabId),
+          isSpawning: terminalsStore.isSpawning(tabId),
+          isActivated: activatedTabIds.has(tabId),
+          canReattach: terminalsStore.canReattach(tab?.pty_id),
+          isQueued: restoreQueue.isQueued(tabId),
+        });
 
-        if (initialActivationDone && workspaceSwitched && isSuspended && !fullRestore) {
-          // Workspace switch landed on a suspended tab — show resume prompt
+        if (initialActivationDone && workspaceSwitched && isSuspended && (!fullRestore || !!tab?.suspended_at)) {
+          // Workspace switch landed on a suspended tab — show resume prompt.
+          // Explicitly suspended tabs (`suspended_at` set, not queued to wake) stay gated
+          // even under full-session restore so switching workspaces never wakes a parked tab.
           pendingResumePanes.add(paneSnap.id);
         } else if (pendingResumePanes.has(paneSnap.id) && isSuspended) {
           // Pane is pending resume and new active tab is also suspended — keep waiting

@@ -19,6 +19,7 @@ import { MESH_IDENTITY_VARS } from '$lib/stores/meshRouting';
 import { CLAUDE_RESUME_COMMAND } from '$lib/triggers/defaults';
 import { disableBridge } from '$lib/stores/sshMcpBridge.svelte';
 import { isServiceTab, isStripHidden } from '$lib/workspace/hiddenTabs';
+import { pickNextActiveTab as pickNextActiveTabPure, pickNextActiveTabWithHistory } from '$lib/workspace/nextActiveTab';
 import { tabInsertIndex } from '$lib/utils/tabInsertIndex';
 import { adoptInstalled, dispatchHiveOpenColumn, HIVE_NO_NEW_TABS, openTargetFor } from '$lib/hive/model';
 import { doneNotice } from '$lib/hive/finish';
@@ -111,39 +112,78 @@ function allTabNames(ws: Workspace): string[] {
   return ws.panes.flatMap(p => p.tabs.map(t => t.name));
 }
 
-/**
- * Pick the next active tab after closing/archiving a tab.
- * When groupActiveTabs is on, prefers non-suspended (live terminal) tabs.
- * Falls back to adjacent tab by index if no live tabs remain.
- */
+/** Whether a tab is currently a suspended terminal (no live, spawning, reattachable, or
+ *  restore-queued PTY). Non-terminal tabs (editor, diff, board) are never suspended. */
+function isTabSuspendedTerminal(tab: Tab): boolean {
+  const isTerminal = tab.tab_type === 'terminal' || !tab.tab_type;
+  if (!isTerminal) return false;
+  if (terminalsStore.get(tab.id) || terminalsStore.isSpawning(tab.id) || restoreQueue.isQueued(tab.id)) {
+    return false;
+  }
+  if (tab.pty_id && terminalsStore.canReattach(tab.pty_id)) {
+    return false;
+  }
+  return true;
+}
+
+/** Pick the next active tab after closing, archiving, or moving a tab out of a pane,
+ *  preferring non-suspended visible tabs over suspended ones. */
 function pickNextActiveTab(allTabs: Tab[], closedIndex: number): string | null {
-  // A strip-hidden tab (stack service or Hive) is never a pane's active tab (docs/stack.md §7,
-  // docs/hive.md §5). It is also the likeliest pick here, being live and adjacent, and choosing
-  // it would leave the strip with nothing selected and `activeTab` pointing at something the
-  // human cannot see.
-  const tabs = allTabs.filter(t => !isStripHidden(t));
-  if (tabs.length === 0) return null;
-  if (preferencesStore.groupActiveTabs) {
-    // Prefer live (non-suspended) terminal tabs, searching outward from closedIndex
-    const liveTabs = tabs.filter(t => {
-      const isTerminal = t.tab_type === 'terminal' || !t.tab_type;
-      return !isTerminal || terminalsStore.get(t.id);
-    });
-    if (liveTabs.length > 0) {
-      // Pick the live tab closest to the closed position
-      let best = liveTabs[0];
-      let bestDist = Infinity;
-      for (const t of liveTabs) {
-        const idx = tabs.indexOf(t);
-        const dist = Math.abs(idx - closedIndex);
-        if (dist < bestDist) { bestDist = dist; best = t; }
+  return pickNextActiveTabPure(allTabs, closedIndex, isTabSuspendedTerminal);
+}
+
+/** If a pane's newly selected active tab is a suspended terminal, gate the pane behind the
+ *  resume overlay so closing/archiving/moving a sibling never reactivates a parked tab. */
+function gatePaneIfTabSuspended(paneId: string, tabs: readonly Tab[], tabId: string | null) {
+  if (!tabId) {
+    pendingResumePanes.delete(paneId);
+    return;
+  }
+  const tab = tabs.find(t => t.id === tabId);
+  if (tab && isTabSuspendedTerminal(tab)) {
+    pendingResumePanes.add(paneId);
+  }
+}
+
+/** Pick and apply the next active tab after the active tab was removed (closed/archived). */
+function selectActiveTabAfterRemoval(
+  workspaceId: string,
+  pane: Pane,
+  removedTabId: string,
+  oldIndex: number,
+  navHistoryStore: {
+    peekBackForClose: (tabId: string, isValid?: (entry: { tabId: string }) => boolean) => { tabId: string } | null;
+    removeTab: (tabId: string, anchorTabId?: string) => void;
+    push: (entry: { workspaceId: string; paneId: string; tabId: string }) => void;
+  },
+) {
+  const { tabId: newActiveId, fromHistory } = pickNextActiveTabWithHistory(
+    pane.tabs,
+    oldIndex,
+    isTabSuspendedTerminal,
+    (isValidTabId) => navHistoryStore.peekBackForClose(removedTabId, e => isValidTabId(e.tabId))?.tabId ?? null,
+  );
+  gatePaneIfTabSuspended(pane.id, pane.tabs, newActiveId);
+  pane.active_tab_id = newActiveId;
+  if (newActiveId) {
+    // Keep Rust's active_tab_id aligned when nav history (or live-tab preference for
+    // un-restored tabs) picked a different tab than Rust's positional pick.
+    commands.setActiveTab(workspaceId, pane.id, newActiveId).catch(() => {});
+  }
+  if (fromHistory && newActiveId) {
+    // newActiveId is in nav history — pin walkIndex there so Cmd+[/]
+    // continues from this position instead of resetting to MRU front.
+    navHistoryStore.removeTab(removedTabId, newActiveId);
+  } else {
+    navHistoryStore.removeTab(removedTabId);
+    if (newActiveId) {
+      const nextTab = pane.tabs.find(t => t.id === newActiveId);
+      if (nextTab && !isTabSuspendedTerminal(nextTab)) {
+        // Fallback active tab was never visited — record it at MRU front.
+        navHistoryStore.push({ workspaceId, paneId: pane.id, tabId: newActiveId });
       }
-      return best.id;
     }
   }
-  // Default: adjacent tab by index
-  const newIndex = closedIndex > 0 ? closedIndex - 1 : 0;
-  return tabs[newIndex]?.id ?? null;
 }
 
 /** Record follow-ups lost with a tab that is going away for good (docs/follow-ups.md §3). */
@@ -1500,41 +1540,19 @@ function createWorkspacesStore() {
         }
       }
       await commands.deleteTab(workspaceId, paneId, tabId);
+      const { navHistoryStore } = await import('$lib/stores/navHistory.svelte');
       terminalsStore.clearPreserveOrderOnWake(tabId);
       const wsForDelete = workspaces.find(w => w.id === workspaceId);
       const paneForDelete = wsForDelete?.panes.find(p => p.id === paneId);
       if (paneForDelete) {
         const oldIndex = paneForDelete.tabs.findIndex(t => t.id === tabId);
-        paneForDelete.tabs.splice(oldIndex, 1);
+        if (oldIndex >= 0) paneForDelete.tabs.splice(oldIndex, 1);
         if (paneForDelete.active_tab_id === tabId) {
-          // Prefer nav history: go back to the tab you came from
-          const { navHistoryStore } = await import('$lib/stores/navHistory.svelte');
-          const prev = navHistoryStore.peekBackForClose(tabId, e => !!paneForDelete.tabs.find(t => t.id === e.tabId));
-          const newActiveId = prev ? prev.tabId : pickNextActiveTab(paneForDelete.tabs, oldIndex);
-          // If the next active tab is a suspended terminal, gate it behind resume prompt
-          if (newActiveId && newActiveId !== paneForDelete.active_tab_id) {
-            const nextTab = paneForDelete.tabs.find(t => t.id === newActiveId);
-            const isNextTerminal = nextTab && (nextTab.tab_type === 'terminal' || !nextTab.tab_type);
-            if (isNextTerminal && !terminalsStore.get(newActiveId) && !restoreQueue.isQueued(newActiveId)) {
-              pendingResumePanes.add(paneForDelete.id);
-            }
-          }
-          paneForDelete.active_tab_id = newActiveId;
-          if (prev && newActiveId) {
-            // newActiveId is in nav history — pin walkIndex there so Cmd+[/]
-            // continues from this position instead of resetting to MRU front.
-            navHistoryStore.removeTab(tabId, newActiveId);
-          } else {
-            navHistoryStore.removeTab(tabId);
-            if (newActiveId) {
-              // Fallback active tab was never visited — record it at MRU front.
-              navHistoryStore.push({ workspaceId, paneId, tabId: newActiveId });
-            }
-          }
+          selectActiveTabAfterRemoval(workspaceId, paneForDelete, tabId, oldIndex >= 0 ? oldIndex : 0, navHistoryStore);
           return;
         }
       }
-      import('$lib/stores/navHistory.svelte').then(m => m.navHistoryStore.removeTab(tabId));
+      navHistoryStore.removeTab(tabId);
     },
 
     /** Close a tab, and take its pane with it when nothing is left to show. The three
@@ -1618,9 +1636,11 @@ function createWorkspacesStore() {
       tab.restore_remote_cwd = remoteCwd;
       tab.suspended_at = new Date().toISOString();
 
-      // Show resume prompt in the pane, and destroy the TerminalPane component
-      // so it re-mounts (and re-spawns the PTY) when the user clicks Resume.
-      pendingResumePanes.add(paneId);
+      // Show resume prompt in the pane if this tab is active, and destroy the
+      // TerminalPane component so it re-mounts (and re-spawns the PTY) when resumed.
+      if (pane?.active_tab_id === tabId) {
+        pendingResumePanes.add(paneId);
+      }
       window.dispatchEvent(new CustomEvent<string[]>('deactivate-tabs', { detail: [tabId] }));
     },
 
@@ -1706,7 +1726,7 @@ function createWorkspacesStore() {
         await tasksStore.rehydrate();
         throw e;
       }
-      import('$lib/stores/navHistory.svelte').then(m => m.navHistoryStore.removeTab(tabId));
+      const { navHistoryStore } = await import('$lib/stores/navHistory.svelte');
 
       // Build the archived tab object for local state
       const archivedTab: Tab = {
@@ -1727,27 +1747,21 @@ function createWorkspacesStore() {
 
       // Update local state
       terminalsStore.clearPreserveOrderOnWake(tabId);
-      if (!ws) return;
+      if (!ws) {
+        navHistoryStore.removeTab(tabId);
+        return;
+      }
       ws.archived_tabs.push(archivedTab);
       const archivePane = ws.panes.find(p => p.id === paneId);
       if (archivePane) {
         const oldIndex = archivePane.tabs.findIndex(t => t.id === tabId);
-        archivePane.tabs.splice(oldIndex, 1);
+        if (oldIndex >= 0) archivePane.tabs.splice(oldIndex, 1);
         if (archivePane.active_tab_id === tabId) {
-          const { navHistoryStore } = await import('$lib/stores/navHistory.svelte');
-          const prev = navHistoryStore.peekBackForClose(tabId, e => !!archivePane.tabs.find(t => t.id === e.tabId));
-          const newActiveId = prev ? prev.tabId : pickNextActiveTab(archivePane.tabs, oldIndex);
-          archivePane.active_tab_id = newActiveId;
-          if (prev && newActiveId) {
-            navHistoryStore.removeTab(tabId, newActiveId);
-          } else {
-            navHistoryStore.removeTab(tabId);
-            if (newActiveId) {
-              navHistoryStore.push({ workspaceId, paneId, tabId: newActiveId });
-            }
-          }
+          selectActiveTabAfterRemoval(workspaceId, archivePane, tabId, oldIndex >= 0 ? oldIndex : 0, navHistoryStore);
+          return;
         }
       }
+      navHistoryStore.removeTab(tabId);
     },
 
     async restoreArchivedTab(workspaceId: string, tabId: string) {
@@ -1798,8 +1812,8 @@ function createWorkspacesStore() {
         : -1;
       const insertIdx = activeIdx >= 0 ? activeIdx + 1 : 0;
       pane.tabs.splice(insertIdx, 0, tab);
-      pane.active_tab_id = tab.id;
       terminalsStore.markSpawning(tab.id);
+      pane.active_tab_id = tab.id;
       // Restore picks this tab's placement (next to the active tab) on purpose;
       // mark it so the active-group promotion effect leaves it there instead of
       // treating it like a resumed-from-suspend tab and moving it to the end.
@@ -2449,7 +2463,9 @@ function createWorkspacesStore() {
             const [movedTab] = liveSourcePane.tabs.splice(idx, 1);
             movedTab.service_id = null;
             if (liveSourcePane.active_tab_id === sourceTabId) {
-              liveSourcePane.active_tab_id = pickNextActiveTab(liveSourcePane.tabs, idx);
+              const nextId = pickNextActiveTab(liveSourcePane.tabs, idx);
+              gatePaneIfTabSuspended(liveSourcePane.id, liveSourcePane.tabs, nextId);
+              liveSourcePane.active_tab_id = nextId;
             }
             liveTargetPane.tabs.push(movedTab);
             liveTargetPane.active_tab_id = movedTab.id;
@@ -2489,7 +2505,9 @@ function createWorkspacesStore() {
         if (idx >= 0) {
           sourcePane.tabs.splice(idx, 1);
           if (sourcePane.active_tab_id === tabId) {
-            sourcePane.active_tab_id = pickNextActiveTab(sourcePane.tabs, idx);
+            const nextId = pickNextActiveTab(sourcePane.tabs, idx);
+            gatePaneIfTabSuspended(sourcePane.id, sourcePane.tabs, nextId);
+            sourcePane.active_tab_id = nextId;
           }
         }
       }
@@ -2557,16 +2575,16 @@ function createWorkspacesStore() {
         }
       }
 
-      // If we moved the active tab, redo the active-tab pick using the same
-      // grouping-aware logic as deleteTab — backend just picks the adjacent
-      // tab in storage order, which ignores groupActiveTabs and lands on a
-      // suspended tab when a live one was the user's expectation.
+      // If we moved the active tab, redo the active-tab pick with runtime liveness
+      // awareness (Rust only sees `suspended_at`, not un-restored tabs) and gate the
+      // source pane if every remaining visible tab is suspended.
       if (movedTabWasActive && updatedSourcePane && updatedSourcePane.tabs.length > 0 && movedTabIndex >= 0) {
         const preferred = pickNextActiveTab(updatedSourcePane.tabs, movedTabIndex);
         if (preferred && preferred !== updatedSourcePane.active_tab_id) {
           updatedSourcePane.active_tab_id = preferred;
           await commands.setActiveTab(sourceWsId, sourcePaneId, preferred);
         }
+        gatePaneIfTabSuspended(updatedSourcePane.id, updatedSourcePane.tabs, updatedSourcePane.active_tab_id);
       }
 
       // If the source pane is now empty, handle cleanup
@@ -2612,8 +2630,8 @@ function createWorkspacesStore() {
 
       const data = await commands.getWindowData();
 
-      // Backend's active-tab fallback for the source pane ignores
-      // groupActiveTabs — redo the pick with grouping awareness.
+      // Redo the source pane's active-tab pick with runtime liveness awareness and
+      // gate it if only suspended tabs remain.
       const updatedWs = data.workspaces.find(w => w.id === workspaceId);
       const updatedSourcePane = updatedWs?.panes.find(p => p.id === sourcePaneId);
       if (movedTabWasActive && updatedSourcePane && updatedSourcePane.tabs.length > 0 && movedTabIndex >= 0) {
@@ -2622,6 +2640,7 @@ function createWorkspacesStore() {
           updatedSourcePane.active_tab_id = preferred;
           await commands.setActiveTab(workspaceId, sourcePaneId, preferred);
         }
+        gatePaneIfTabSuspended(updatedSourcePane.id, updatedSourcePane.tabs, updatedSourcePane.active_tab_id);
       }
 
       workspaces = data.workspaces;
@@ -2663,6 +2682,7 @@ function createWorkspacesStore() {
           updatedSourcePane.active_tab_id = preferred;
           await commands.setActiveTab(workspaceId, sourcePaneId, preferred);
         }
+        gatePaneIfTabSuspended(updatedSourcePane.id, updatedSourcePane.tabs, updatedSourcePane.active_tab_id);
       }
 
       workspaces = data.workspaces;

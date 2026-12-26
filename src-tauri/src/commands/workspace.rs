@@ -451,34 +451,39 @@ pub fn create_tab(
     Ok(tab)
 }
 
-/// Which tab a pane shows after the active one is closed or archived: the nearest tab to
-/// its left, skipping strip-hidden tabs (stack services and Hive tabs).
+/// Which tab a pane shows after the active one is closed, archived, or moved out: the nearest
+/// non-suspended visible tab to its left (then right), skipping strip-hidden tabs (stack
+/// services and Hive tabs). Falls back to the nearest suspended visible tab only when no
+/// non-suspended visible tabs remain.
 ///
 /// A strip-hidden tab is never a pane's active tab (docs/stack.md §7, docs/hive.md §5) — it
 /// is not in the strip, so selecting one leaves the strip with nothing selected and the pane
-/// blank. It is also the likeliest neighbour to land on, since services sit at the end of
-/// the tab list. The
-/// frontend enforces the same rule in `pickNextActiveTab`; this is the copy that survives
-/// a restart, because `active_tab_id` is persisted from here.
+/// blank. Preferring non-suspended tabs keeps closing a tab from jumping onto a tab the human
+/// parked. The frontend enforces the same rule in `pickNextActiveTab`; this is the copy that
+/// survives a restart, because `active_tab_id` is persisted from here.
 pub(crate) fn pick_active_after_close(tabs: &[crate::state::Tab], closed_index: usize) -> Option<String> {
     if tabs.is_empty() {
         return None;
     }
     // `tabs` is the list AFTER the removal, so the closed tab's left neighbour now sits at
-    // `closed_index - 1`. Prefer it, then keep walking left, then fall right — the same
-    // order as before service tabs existed, just skipping them.
+    // `closed_index - 1`. Walk left from `start`, then right from `start + 1`: first for a
+    // non-suspended visible tab, then any visible tab if all remaining tabs are suspended.
     let start = closed_index.saturating_sub(1).min(tabs.len() - 1);
-    for tab in tabs[..=start].iter().rev() {
-        if !tab.is_strip_hidden() {
-            return Some(tab.id.clone());
+    let find = |pred: fn(&crate::state::Tab) -> bool| -> Option<String> {
+        for tab in tabs[..=start].iter().rev() {
+            if pred(tab) {
+                return Some(tab.id.clone());
+            }
         }
-    }
-    for tab in &tabs[start + 1..] {
-        if !tab.is_strip_hidden() {
-            return Some(tab.id.clone());
+        for tab in &tabs[start + 1..] {
+            if pred(tab) {
+                return Some(tab.id.clone());
+            }
         }
-    }
-    None
+        None
+    };
+    find(|t| !t.is_strip_hidden() && !t.is_suspended())
+        .or_else(|| find(|t| !t.is_strip_hidden()))
 }
 
 /// Which tab a pane shows after deleting the active tab: if this delete is the tail of a tab
@@ -537,7 +542,8 @@ pub fn heal_pane_active_tab(
         pane.active_tab_id = pane
             .tabs
             .iter()
-            .find(|t| !t.is_strip_hidden())
+            .find(|t| !t.is_strip_hidden() && !t.is_suspended())
+            .or_else(|| pane.tabs.iter().find(|t| !t.is_strip_hidden()))
             .map(|t| t.id.clone());
         let active = pane.active_tab_id.clone();
         (app_data.clone(), active)
@@ -4802,6 +4808,34 @@ mod service_copy_binding_tests {
             super::pick_active_after_delete(&hidden_tabs, 1, Some(&hidden_rep.id)),
             Some(a.id.clone()),
             "strip-hidden replacement never becomes active"
+        );
+    }
+
+    #[test]
+    fn pick_active_after_close_prefers_non_suspended_tabs() {
+        let live_left = Tab::new("live-left".into());
+        let mut susp_mid = Tab::new("susp-mid".into());
+        susp_mid.suspended_at = Some("2026-12-26T16:40:00Z".into());
+        let live_right = Tab::new("live-right".into());
+        let mut susp_only_a = Tab::new("susp-a".into());
+        susp_only_a.suspended_at = Some("2026-12-26T16:40:00Z".into());
+        let mut susp_only_b = Tab::new("susp-b".into());
+        susp_only_b.suspended_at = Some("2026-12-26T16:41:00Z".into());
+
+        // Closing index 2 leaves [live_left, susp_mid, live_right]: skips susp_mid -> live_left.
+        assert_eq!(
+            super::pick_active_after_close(&[live_left.clone(), susp_mid.clone(), live_right.clone()], 2),
+            Some(live_left.id.clone()),
+        );
+        // Closing index 1 leaves [susp_mid, live_right]: skips susp_mid -> live_right.
+        assert_eq!(
+            super::pick_active_after_close(&[susp_mid.clone(), live_right.clone()], 1),
+            Some(live_right.id.clone()),
+        );
+        // Only suspended tabs remain: falls back to adjacent suspended tab.
+        assert_eq!(
+            super::pick_active_after_close(&[susp_only_a.clone(), susp_only_b.clone()], 2),
+            Some(susp_only_b.id.clone()),
         );
     }
 }
