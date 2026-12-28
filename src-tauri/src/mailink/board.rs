@@ -402,20 +402,36 @@ fn run_order(ws: &Workspace) -> Vec<&Task> {
     rows
 }
 
-/// The tasks assigned to one tab, in run order (v0.32; list order before). Empty when the tab
+/// Tab id → the id of the workspace it sits in, which is where its run order lives.
+fn home_workspaces(data: &AppData) -> HashMap<&str, &str> {
+    let mut home = HashMap::new();
+    for ws in data.windows.iter().flat_map(|w| &w.workspaces) {
+        for tab in ws.panes.iter().flat_map(|p| &p.tabs) {
+            home.insert(tab.id.as_str(), ws.id.as_str());
+        }
+    }
+    home
+}
+
+/// The tasks assigned to one tab, in run order (v0.32; list order before): its own workspace's
+/// rows, then any it left in another one. A tab moved before 2026-12-08 did not take its tasks
+/// along, and workspace order put those old rows above its current work (Darryl, 2026-12-27). They
+/// are kept, last, because one may hold a question the phone counts in `asks`. Empty when the tab
 /// owns none — the caller serializes that as `[]`, never omits it. Callers gate on designation
 /// first (see module doc).
 pub(crate) fn tasks_for_tab(app: &AppState, tab_id: &str) -> Vec<Value> {
     let designated = designated_set(app);
     let data = app.app_data.read();
     let titles = tab_titles(&data, &designated);
-    let mut out = Vec::new();
+    let home = home_workspaces(&data).get(tab_id).copied();
+    let (mut out, mut left_behind) = (Vec::new(), Vec::new());
     for win in &data.windows {
         let parked = parked_ids(win);
         let all_tasks = window_tasks(win);
         for ws in &win.workspaces {
+            let rows = if home == Some(ws.id.as_str()) { &mut out } else { &mut left_behind };
             for t in run_order(ws).into_iter().filter(|t| t.tab_id.as_deref() == Some(tab_id)) {
-                out.push(task_view(
+                rows.push(task_view(
                     t,
                     ws,
                     &data,
@@ -427,6 +443,7 @@ pub(crate) fn tasks_for_tab(app: &AppState, tab_id: &str) -> Vec<Value> {
             }
         }
     }
+    out.append(&mut left_behind);
     out
 }
 
@@ -444,6 +461,7 @@ pub(crate) fn tab_change_keys(app: &AppState) -> HashMap<String, u64> {
     let designated = designated_set(app);
     let data = app.app_data.read();
     let titles = tab_titles(&data, &designated);
+    let home = home_workspaces(&data);
     let mut hashers: HashMap<&str, std::collections::hash_map::DefaultHasher> = HashMap::new();
     for win in &data.windows {
         let parked = parked_ids(win);
@@ -454,6 +472,8 @@ pub(crate) fn tab_change_keys(app: &AppState) -> HashMap<String, u64> {
             for t in run_order(ws) {
                 let Some(tab) = t.tab_id.as_deref() else { continue };
                 let h = hashers.entry(tab).or_default();
+                // Moving the tab to another workspace changes which rows `tasks_for_tab` puts first.
+                (home.get(tab) == Some(&ws.id.as_str())).hash(h);
                 t.id.hash(h);
                 t.title.hash(h);
                 t.detail.hash(h);
@@ -1252,6 +1272,35 @@ mod tests {
         let k1 = tab_change_key(&app, &tab);
         app.app_data.write().windows[0].workspaces[0].tasks.iter_mut().find(|t| t.id == "t2").unwrap().reviewer = "human".into();
         assert_ne!(tab_change_key(&app, &tab), k1, "a reviewer change reaches the phone");
+    }
+
+    #[test]
+    fn rows_left_in_a_workspace_the_tab_moved_out_of_come_after_its_own() {
+        let (app, tab) = fixture();
+        let ids = |app: &AppState| -> Vec<String> {
+            tasks_for_tab(app, &tab).iter().map(|r| r["id"].as_str().unwrap().to_string()).collect()
+        };
+        let own = ids(&app);
+        {
+            // An earlier workspace still holds a row of this tab's, as a move before 2026-12-08 left it.
+            let mut data = app.app_data.write();
+            let mut old = Workspace::new("Old home".into());
+            old.tasks.push(task("old", "Left behind", Some(&tab), None));
+            data.windows[0].workspaces.insert(0, old);
+        }
+        let mut expected = own.clone();
+        expected.push("old".into());
+        assert_eq!(ids(&app), expected);
+
+        // The tab goes back there without its rows: the order turns round, so the key must move.
+        let k0 = tab_change_key(&app, &tab);
+        {
+            let mut data = app.app_data.write();
+            let panes = std::mem::take(&mut data.windows[0].workspaces[1].panes);
+            data.windows[0].workspaces[0].panes = panes;
+        }
+        assert_eq!(ids(&app).first().map(String::as_str), Some("old"));
+        assert_ne!(tab_change_key(&app, &tab), k0);
     }
 
     #[test]

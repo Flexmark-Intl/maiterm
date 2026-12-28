@@ -1035,6 +1035,8 @@ interface ChatDetail extends Chat {
                             // is this chat, in RUN ORDER (0.32; list order before): workstreams in
                             // the workspace's stored order, loose rows last, list order inside each
                             // — the order the agent works them and auto-continue walks (§13.6).
+                            // Rows left in a workspace the tab moved out of (moves before 2026-12-08
+                            // didn't take them along) come after its own workspace's, never first.
                             // The WS `tasks` frame uses the same order. ALWAYS present, `[]` when the tab owns
                             // none: a phone that sees no key is talking to a pre-v0.5 desktop, not
                             // an idle tab. Live updates ride the WS `tasks` event (full replace).
