@@ -128,7 +128,7 @@ pub fn subagents_from_lines(lines: &[Value]) -> Vec<Subagent> {
     // agentId -> when the parent last sent it a message (SendMessage), for the queued-notice guard.
     let mut messaged_at: HashMap<String, u64> = HashMap::new();
 
-    for v in lines {
+    for v in lines.iter().filter(|v| !super::transcript::is_request_copy(v)) {
         let ts = line_ts(v);
         let content = v.get("message").and_then(|m| m.get("content"));
 
@@ -1225,6 +1225,29 @@ mod tests {
         json!({ "type": "assistant", "timestamp": ts, "message": { "content": [
             { "type": "tool_use", "id": "u9", "name": "SendMessage",
               "input": { "to": to, "message": "Also check the 404 path." } } ] } })
+    }
+
+    /// The line Claude Code writes for a request it made: a copy of a message, with no timestamp.
+    fn request_copy(of: &Value) -> Value {
+        json!({ "type": "api-request-blob", "sessionId": "s", "hash": "h", "message": of["message"] })
+    }
+
+    #[test]
+    fn a_copy_of_an_old_message_does_not_restart_a_finished_agent() {
+        let resume = send_message("aaa111", "2026-10-13T16:34:51Z");
+        let lines = vec![
+            launch("u1", "Security review", "code-reviewer", "2026-10-13T16:27:40Z"),
+            ack("u1", "aaa111", "2026-10-13T16:27:41Z"),
+            notify("aaa111", "completed", "Two issues.", "2026-10-13T16:32:07Z"),
+            resume.clone(),
+            notify("aaa111", "completed", "Both fixed.", "2026-10-13T16:36:39Z"),
+            request_copy(&resume),
+        ];
+        let agents = subagents_from_lines(&lines);
+        assert_eq!(agents.len(), 1);
+        assert!(agents[0].status == SubagentStatus::Done);
+        assert_eq!(agents[0].last_line.as_deref(), Some("Both fixed."));
+        assert!(agents[0].started_at > 0 && agents[0].ended_at > Some(agents[0].started_at));
     }
 
     #[test]

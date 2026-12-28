@@ -105,7 +105,7 @@ pub fn shells_from_lines(lines: &[Value]) -> Vec<AgentShell> {
     let mut shells: Vec<AgentShell> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
 
-    for v in lines {
+    for v in lines.iter().filter(|v| !super::transcript::is_request_copy(v)) {
         let ts = v
             .get("timestamp")
             .and_then(|t| t.as_str())
@@ -392,6 +392,22 @@ mod tests {
         ];
         let shells = shells_from_lines(&lines);
         assert!(shells[0].status == ShellStatus::Killed, "an explicit kill is more specific");
+    }
+
+    #[test]
+    fn a_copy_of_an_old_poll_does_not_change_a_finished_shell() {
+        // `api-request-blob` lines repeat earlier messages with no timestamp (transcript.rs).
+        let old = poll("bkbod6zxj", "completed", "1", "still building\n", "2026-07-26T10:01:00Z");
+        let lines = vec![
+            start("u1", "npm run build", "Build", "2026-07-26T10:00:00Z"),
+            started_result("u1", "bkbod6zxj", "2026-07-26T10:00:01Z"),
+            poll("bkbod6zxj", "completed", "0", "built\n", "2026-07-26T10:02:00Z"),
+            json!({ "type": "api-request-blob", "hash": "h", "message": old["message"] }),
+        ];
+        let shells = shells_from_lines(&lines);
+        assert!(shells[0].status == ShellStatus::Completed);
+        assert_eq!(shells[0].tail.as_deref(), Some("built"));
+        assert!(shells[0].ended_at > Some(0));
     }
 
     #[test]

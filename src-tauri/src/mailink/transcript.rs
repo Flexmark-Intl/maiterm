@@ -451,6 +451,15 @@ pub(crate) fn claude_lines(session_id: &str, max_bytes: u64) -> Option<Vec<Value
     Some(body.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect())
 }
 
+/// Whether a line is Claude Code's own record of an API request (`api-request-blob`), which holds a
+/// COPY of earlier messages: same blocks, no timestamp, written long after the original. A reader
+/// that goes by a line's blocks rather than its `type` must skip these, or it takes an old event
+/// for a new one with no date (Darryl, 2026-12-27: a helper resumed and finished in October read
+/// as running from then on, because the copy of its `SendMessage` came after its last notice).
+pub(crate) fn is_request_copy(v: &Value) -> bool {
+    v.get("type").and_then(|t| t.as_str()) == Some("api-request-blob")
+}
+
 /// `claude_lines`, parsing only the lines that contain one of `markers`. Parsing is what costs:
 /// 32 MiB of a busy session is thousands of tool results, of which a roster reads a few hundred
 /// lines, and each roster parsed all of it again whenever the transcript moved.
