@@ -1,5 +1,48 @@
 # Changelog
 
+## v3.28.0
+
+Agents that are working when maiTerm quits or updates pick up where they left off, tabs come back in the background instead of behind a window, and approval cards wait for you as long as it takes, even across a restart.
+
+### Restarts
+
+- **Working agents carry on after a restart.** With the Overlord and follow-ups on, an agent that was in the middle of something when maiTerm quit or updated is told to continue once its session is back. The sidebar shows how many are resuming, with a **Stop**. Two settings beside the follow-up settings turn this off or make **Quit** ask first. It starts with the first restart after this update.
+- **Tabs are restored in the background.** You can use maiTerm right away while a progress line at the bottom of the sidebar counts tabs in. The workspace on screen comes first, and opening a tab that is still waiting starts it at once.
+
+### Approvals
+
+- **Requests from agents no longer expire.** A card waits until you answer it, survives a restart of maiTerm, and is checked again when you approve it.
+- **An agent can ask to replace a bridge.** The card names each bridge that would close, and approving it swaps them. An agent can close its own bridge without asking.
+- **Hive cards say more of what approving them does**: every command added, removed or changed, which check a merge must pass, and whether maiTerm pushes. If the check or the push setting changes while a card waits, you are asked again.
+- **A bare "blocked" report from an agent goes to the Overlord agent** instead of putting a card in front of you. Questions and decisions an agent asks you still do.
+- **A card that has just moved or appeared ignores a stray click**, so you don't approve something you haven't read.
+
+### Browser link
+
+- **Agents can close Chrome tabs.** Tabs an agent opened itself close at once. Any other tab, or one with unsaved changes, goes on a card for you to approve.
+- **An agent's new tabs open beside its other linked tabs**, in one group per window.
+- **A 1Password popup no longer locks the agent out of a page**, and typing works in fields that turn each entry into a chip.
+- Closing tabs needs the maiTerm Chrome extension 0.10.0 or later, and the 1Password fix needs 0.11.0. Chrome updates the extension by itself.
+
+### Agents
+
+- **Claude gets its MCP servers back after a dropped connection.** When an SSH connection was down long enough for Claude to give up on its servers, maiTerm now reconnects them for you.
+- **Antigravity says why an MCP server isn't available in a tab**, and no longer keeps an idle helper running for it.
+
+### maiLink
+
+- **Faster while your phone is connected**: chats open sooner, the chat list loads faster, and macOS no longer slows maiTerm down while you are away from the Mac.
+- **Tasks from a tab's own workspace come first** in its list.
+- **Background commands are matched to the right process**, so Stop ends the one you chose and a running one no longer shows as ended.
+
+### Fixes
+
+- Closing or moving a tab no longer wakes the suspended tab next to it.
+- Swiping sideways on the tab bar scrolls smoothly, and reloading a tab keeps the bar where it was.
+- **Run** on a card works in a Claude session that has a name, and when the input box is dimmed.
+- Two agents posting files to Mattermost at the same time no longer lose each other's attachments.
+- A tab not ready for its mesh shows the mesh icon in red.
+
 ## v3.27.0
 
 Agents can find the page you already have open in Chrome and ask to use it, and can attach files to a page for you. Browser links now survive a Chrome restart, closing Chrome's debugging bar pauses agents instead of cutting them off, and SSH agents stay connected to maiLink after maiTerm restarts.
