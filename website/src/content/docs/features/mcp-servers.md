@@ -23,7 +23,7 @@ maiTerm writes these entries into Claude Code's `~/.claude.json` (and every [man
 
 Claude Code and Antigravity on a host you've reached through the [SSH MCP bridge](/features/agents/#ssh-mcp-bridge) get the same servers. Each agent there reaches **your** maiTerm through your own tunnel, so it uses your sign-in, and on a host several people share, each person's agents use their own. A server you add reaches the hosts you're connected to straight away, and any other host the next time you connect to it.
 
-The remote side only ever adds. maiTerm never overwrites a server of your own with the same name there, and never deletes an entry, because on a shared account it can't tell whether a teammate still uses it. An entry for a server your maiTerm doesn't serve is simply empty: no tools, and no error.
+The remote side only ever adds. maiTerm never overwrites a server of your own with the same name there, and never deletes an entry, because on a shared account it can't tell whether a teammate still uses it. An entry for a server your maiTerm doesn't serve is simply empty in Claude Code: no tools, and no error. Antigravity lists it as failed in its `/mcp`, with the reason.
 
 ## Adding a server
 
@@ -50,7 +50,7 @@ Each server shows its state — **Connected** with a tool count, **Needs a sign-
 
 - **Sign in** / **Sign in again**, or **Replace token**.
 - **Refresh** reads the tool list again; **Tools** shows it.
-- **Workspaces** limits the server to the workspaces you tick, from a grid you can narrow with **Filter workspaces…**. With more than one window open, workspaces are grouped by window, and two with the same name are told apart by their window's name. None ticked means every workspace. An agent in any other workspace sees the server with no tools.
+- **Workspaces** limits the server to the workspaces you tick, from a grid you can narrow with **Filter workspaces…**. With more than one window open, workspaces are grouped by window, and two with the same name are told apart by their window's name. None ticked means every workspace. An agent in any other workspace sees the server with no tools; Antigravity lists it as failed in `/mcp`, saying it isn't enabled for this workspace. If you change that later, restart the server from `/mcp` there.
 - A switch to turn it off without removing it.
 - **Move to maiTerm**, when the same server is also installed directly in an agent (see below).
 - **Remove**. Agents stop seeing it in new sessions and maiTerm forgets the sign-in. The service itself isn't told, so revoke maiTerm's access there too if you want it gone.

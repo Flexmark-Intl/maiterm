@@ -16,6 +16,7 @@ The **maiTerm extension for Chrome** lets an agent work in **your** browser inst
 **Drive it**
 
 - click, type, press keys, and go to an address, back, forward or reload;
+- close the tabs it opened, and [ask to close others](#closing-tabs);
 - [upload files](#uploading-files) into the page's file field, upload button or drop zone;
 - take a screenshot;
 - run JavaScript in the page.
@@ -76,7 +77,7 @@ Sharing gives every eligible agent in that maiTerm workspace or window access to
 
 Chrome groups private tabs under names like **api/nova-agent** and shared tabs under names like **Workspace · api** or **Window · Work**. The toolbar badge shows the handle all agents use for the page. In maiTerm, each eligible tab gets a browser icon. Hover to see its pages or click to show one in Chrome. Use **Unlink for everyone** to end a shared link.
 
-When a link ends, however it ends, the tab leaves the group and goes back where it was. A tab already in a tab group of your own stays in your group, and one you've dragged somewhere else since stays where you put it. The extension's menu lists every linked tab, from whatever page you open it on, with a click to go to each.
+When a link ends, however it ends, the tab leaves the group and goes back where it was. A tab already in a tab group of your own stays in your group, and one you've dragged somewhere else since stays where you put it. An agent has one group per window: move one of its tabs into a window that already has its group, and the tab joins it (extension 0.10.1). The extension's menu lists every linked tab, from whatever page you open it on, with a click to go to each.
 
 Tell the agent what to look at: "the orders page won't load, find out why" is enough for it to read the failing request and its response. To end it, click the icon again and **Unlink**, or click **Unlink** beside it in **Preferences → Chrome extension → Linked tabs**, which lists every link.
 
@@ -111,7 +112,7 @@ Several tabs per agent and popups joining need maiTerm 3.12.0 or later. Purpose 
 
 An agent working on something you already have open doesn't have to stop and ask you to go and link it. With `browserFindTabs` it searches the titles and addresses of your open tabs (never incognito windows) and gets back up to 50 matches, each address without its query or fragment, which is where tokens usually live. Searching links nothing.
 
-With `browserRequestTabs` it then asks for the tabs it needs, or for a new tab opened at an address when none has the page, on one card in the [Loom's Decisions](/features/loom/#decisions) and on your phone through [maiLink](/features/mailink/): **Link these tabs?**, or **Open and link this tab?** for a new one. The card names each page by what the browser reports, with the agent's reason quoted. Approve it and the tabs are linked to that agent, like a link you made from the popup; a tab linked to another agent can't be asked for.
+With `browserRequestTabs` it then asks for the tabs it needs, or for a new tab opened at an address when none has the page, on one card in the [Loom's Decisions](/features/loom/#decisions) and on your phone through [maiLink](/features/mailink/): **Link these tabs?**, or **Open and link this tab?** for a new one. The card names each page by what the browser reports, with the agent's reason quoted. Approve it and the tabs are linked to that agent, like a link you made from the popup; a tab linked to another agent can't be asked for. A new tab opens in the background, in the window with the agent's other linked tabs and in their group.
 
 Two switches under **Agents may** in the popup turn this off: **Find my tabs and ask to link them** stops searching, and **Ask to open a new linked tab** stops requests for new tabs. Both are on by default. Finding tabs needs extension 0.7.0 or later.
 
@@ -127,20 +128,31 @@ Two switches under **Agents may** in the popup turn this off: **Find my tabs and
 
 maiTerm reads the files, never the extension, and an approved file is uploaded from the copy taken when you were asked, so changing it afterwards can't change what goes. An agent in an SSH tab uploads from its host, and always asks. Up to 20 files and 50 MB at a time. Uploading needs extension 0.4.0 or later.
 
+## Closing tabs
+
+An agent that opens tabs can clean up after itself. With `browserCloseTabs`:
+
+- **A tab it opened itself closes at once**: one you approved it opening, or one a page opened on its own click or key press. Type an address into that tab and it counts as yours from then on.
+- **Any other tab asks you first**: one you linked, or one it only found among your open tabs. One card covers them all, **Close this tab?** or **Close these tabs?**, naming each page. A tab showing another page by the time you approve stays open, and one linked to another agent can't be closed at all.
+- **Unsaved changes are never lost without the card saying so.** Even its own tab needs your approval if the page has some. An agent also can't navigate away from a page with unsaved changes, unless it opened that tab itself and says to discard them.
+
+Chrome's "Leave site?" dialog freezes the whole browser until someone answers it, so when something an agent does raises one, the extension answers it straight away, by staying on the page unless losing the changes was agreed. Closing tabs needs extension 0.10.0 or later.
+
 ## The tools
 
-Agents in an agent tab get these while the feature is on. Apart from finding and asking for tabs, every one acts on the caller's own linked tabs: the one it names with `tab` (**b1**, **s1**…), or the one it named last. An agent with no linked tab is told to find the page among your open tabs and ask for it, or to ask you to link one.
+Agents in an agent tab get these while the feature is on. Apart from finding, asking for and closing tabs, every one acts on the caller's own linked tabs: the one it names with `tab` (**b1**, **s1**…), or the one it named last. An agent with no linked tab is told to find the page among your open tabs and ask for it, or to ask you to link one.
 
 | Tool | What it does |
 |------|-------------|
 | `browserStatus` | This agent's linked tabs, each with its scope, handle, title and address, what you said it's for, which one opened it, and which is current |
 | `browserFindTabs` | Search your open tabs (never incognito) by words in their title or address: up to 50, each address without its query or fragment, and whether it's already linked. Links nothing |
 | `browserRequestTabs` | Ask you to link tabs it found, and/or a new tab at an address, on one card you approve |
+| `browserCloseTabs` | Close tabs: ones it opened at once, any other, or one with unsaved changes, on one card you approve — [above](#closing-tabs) |
 | `browserConsole` | Console messages, uncaught exceptions with their source, and the browser's warnings since the link — or only errors |
 | `browserNetwork` | Requests since the link: method, address, status, failure, size and time; failed ones only, or one request's response body |
 | `browserSnapshot` | The page as an accessibility tree, each element it can act on numbered for the tools below |
 | `browserClick` | Click an element from the snapshot, with real mouse events |
-| `browserType` | Type into an element, or the focused one |
+| `browserType` | Type into an element, or the focused one. Short text goes in key by key, so fields that turn each entry into a chip take it |
 | `browserPressKey` | Press a key or a combination: Enter, Tab, Escape, arrows, Shift+Tab, Cmd/Ctrl+A and so on |
 | `browserWaitFor` | Wait until text appears or disappears, or the address changes, and return the moment it does |
 | `browserNavigate` | Go to an address, or back, forward or reload, and wait for the page. With several tabs linked, the agent must say which |

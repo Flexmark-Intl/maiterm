@@ -70,7 +70,7 @@ Promoting and demoting agents this way never reflows or respawns a terminal — 
 
 Right-click a workspace in the sidebar and choose **Enable mesh** to turn it into a mesh; on a mesh workspace the same item reads **Disable mesh**. There's no setup step: agents connect to maiTerm on their own as they start (see [acting as the right tab](/features/agents/#acting-as-the-right-tab)), including after a restart, so every named agent tab joins as soon as its agent is up.
 
-A tab that isn't ready to join says so itself. In a mesh workspace, an agent tab that can't be reached shows an amber icon on the tab, with the reason on hover:
+A tab that isn't ready to join says so itself. In a mesh workspace, an agent tab that can't be reached shows the mesh icon in red on the tab, with the reason on hover:
 
 - **Needs a name** — the agent is running, but a mesh agent needs a role name to be addressable. Double-click the tab to name it.
 - **Not registered** — the tab had an agent, but none has connected to maiTerm, even after giving it time to start. Open the tab to see what's holding it up, or close it.

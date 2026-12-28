@@ -89,7 +89,7 @@ With Overlord enabled, a **♔ Overlord** row appears above the workspace list i
 
 **A directive nobody will answer can be let go.** A tab that owes an answer is out of reach — no rule fires at it and the supervisor can't drive it — until it replies or the 15 minutes run out. When you can see no reply is coming, **Release** stops the wait at once: it sits beside *awaiting reply* in the agent's chat header in the [Loom](/features/loom/), and on the unanswered-directive card in Triage. A reply that turns up afterwards is not collected, and the unanswered-directive card goes with the directive it described. A wait a rule is running as one of its own steps isn't yours to release — that sequence ends on its own timeout.
 
-**A blocked card withdraws itself** when the tab it's about reports that it isn't blocked any more, rather than sitting on the deck until someone dismisses a problem that already went away.
+**A tab reporting that it's blocked doesn't put a card on your deck.** Agents are told to ask you through a question on their task, which you see already, so a second card would only repeat it. The report goes to the supervisor agent, if you run one, and is withdrawn when the tab says it isn't blocked any more. An agent that asks for you outright still gets a card.
 
 **Scan tabs** in the command bar reads every running agent tab and populates the board from it (safe to repeat — nothing is typed into anything).
 

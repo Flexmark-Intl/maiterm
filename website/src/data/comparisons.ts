@@ -148,7 +148,7 @@ export const COMPARISONS: Comparison[] = [
     verdict:
       'These two overlap more than either does with anything else, and since maiTerm 2.4 they overlap on your dev stack too — nine processes, duplicate ports and rebuilding the same layout every morning are a problem both of them now answer. They come at it from opposite ends. Solo has you declare the processes once, in a file that commits with the repository. maiTerm reads what the project already declares — `package.json` scripts, a Procfile, a compose file, a justfile — and offers that back as a checklist, so setting a project up is a few ticks, or one instruction to an agent. Solo’s way is the better one when the processes are not written down anywhere yet; maiTerm’s avoids keeping a second copy of something the repo already says. The two now meet in the middle: maiTerm can save a workspace’s stack to a `maiterm.yml` to commit, and it imports a `solo.yml` as readily as its own file, so a project already set up for Solo is a few ticks from running in maiTerm too. Past that the question is what else is watching, and if the pain is the agents themselves — a dozen sessions, one about to hit a compaction wall, one stuck at a permission prompt, three of them on remote hosts — that is what maiTerm is built around.',
     theirEdge:
-      'Solo supervises processes; maiTerm runs them in terminal tabs. That difference keeps mattering at the edges — quit maiTerm and its stack goes with it, to come back as definitions waiting to be started, where Solo can reattach to something already running, and it handles orphaned processes itself. Solo also supports more agent CLIs out of the box, has prompt templates and git-worktree linking, and has a considerably larger community around it. And its `solo.yml` is the live definition the whole team runs from, where maiTerm’s `maiterm.yml` is a snapshot you save and a teammate imports: change the file and a maiTerm workspace does not follow until someone imports it again.',
+      'Solo supervises processes; maiTerm runs them in terminal tabs. That difference keeps mattering at the edges — quit maiTerm and its stack stops with it, to be started afresh the next time it opens, where Solo can reattach to something already running, and it handles orphaned processes itself. Solo also supports more agent CLIs out of the box, has prompt templates and git-worktree linking, and has a considerably larger community around it. And its `solo.yml` is the live definition the whole team runs from, where maiTerm’s `maiterm.yml` is a snapshot you save and a teammate imports: change the file and a maiTerm workspace does not follow until someone imports it again.',
     rows: [
       {
         dimension: 'The agent CLIs',
@@ -201,7 +201,7 @@ export const COMPARISONS: Comparison[] = [
       {
         dimension: 'When the app restarts',
         maiterm:
-          'Tabs, layout and scrollback come back. Services come back as definitions, stopped, for you to start again — a service is a tab, and a tab does not outlive the app.',
+          'Tabs, layout, scrollback and agent sessions come back, and the services that were running are started again — as new processes, because a service is a tab, and a tab does not outlive the app. With Overlord on, agents that were busy when you quit or updated are told to carry on.',
         theirs:
           'Can reattach to a process that is still running, so a restart of the UI need not be a restart of your stack.',
       },

@@ -26,15 +26,19 @@ From a terminal tab running an agent, press `Cmd+Shift+L` — or **right-click t
 The picker offers two modes:
 
 - **Fork into new pane** *(default for agents that support it)* — maiTerm forks the chosen session into a split pane right beside your current one. The fork inherits the target session's full context but runs as an isolated peer, so reaching out to it never disturbs the original. You end up with both sides of the bridge side by side, ready to interact with each. Claude Code sessions fork through Claude's own session fork; Codex sessions fork through `codex fork`, which is new in v2.2.0 and lightly travelled — try it before you depend on it. A runtime with no fork of its own isn't offered as a fork target.
-- **Connect existing tab** — link two already-running agent tabs directly, with no fork and no new pane. This works for any pairing, including across runtimes (Claude Code ↔ Codex). It's idempotent: re-selecting your current partner repairs a broken link in place, and it won't hijack a tab that's already bridged to someone else.
+- **Connect existing tab** — link two already-running agent tabs directly, with no fork and no new pane. This works for any pairing, including across runtimes (Claude Code ↔ Codex). It's idempotent: re-selecting your current partner repairs a broken link in place. A tab already bridged to someone else can be picked too, and its row says what that costs: *Bridged with …. Connecting closes that bridge.*
+
+A tab holds one bridge at a time, so if yours has one already, the picker says that connecting or forking closes it. A tab in a live bridge isn't offered for forking.
 
 There's also an optional **purpose** field. Describe the peer for your own agent — what it's an expert on, how it should be used — and that context is handed to your agent so it knows what the bridge is for instead of firing off questions blindly.
 
 ### An agent can ask for one
 
-An agent can ask for a bridge too, with the `bridgeWith` tool — to connect with another agent's tab in the same window, or to fork it into a new tab beside itself — and for its bridge to close, with `disconnectBridge`. Neither happens on the agent's say-so. Like a [mesh](/features/mesh-workspace/) change, each only files a request: a card in the [Loom's Decisions](/features/loom/#decisions) and in maiLink on your paired device, in maiTerm's own words, and nothing happens until you click **Approve**. maiLink has no bridge picker, so this is also how you set up a bridge while you're away from the desk: tell an agent to bridge itself, and approve its card.
+An agent can ask for a bridge too, with the `bridgeWith` tool — to connect with another agent's tab in the same window, or to fork it into a new tab beside itself. It doesn't happen on the agent's say-so. Like a [mesh](/features/mesh-workspace/) change, it only files a request: a card in the [Loom's Decisions](/features/loom/#decisions) and in maiLink on your paired device, in maiTerm's own words, and nothing happens until you click **Approve**. maiLink has no bridge picker, so this is also how you set up a bridge while you're away from the desk: tell an agent to bridge itself, and approve its card.
 
-The picker's rules hold: a tab already bridged with a third agent is neither connected to nor forked, and if the asking agent has a bridge already, the card says it closes. When the agent to be forked is over SSH, the copy runs on that host, and the card says so and shows the ssh command it will run through. See [what agents can change, and what they ask](/features/agents/#organising-tabs-meshes-and-maiterm).
+If either side has a bridge already, the new one replaces it: the card names each bridge that closes, and approving it swaps them. As in the picker, a tab in a live bridge isn't forked. If the bridges have changed by the time you approve, nothing is done and the agent has to ask again. When the agent to be forked is over SSH, the copy runs on that host, and the card says so and shows the ssh command it will run through. See [what agents can change, and what they ask](/features/agents/#organising-tabs-meshes-and-maiterm).
+
+An agent can close its own bridge at once with `disconnectBridge`, because that only takes away who can message whom. Its partner is told, if it's running. A message still queued at that moment may not arrive.
 
 ## How the agents talk
 
@@ -61,7 +65,7 @@ Each message says how to answer it, so an agent never has to work this out: a br
 
 ## Bridges survive restarts
 
-A bridge is durable. The pairing is saved on both tabs, so it survives quitting and reopening maiTerm. On the next launch the bridge is rebuilt automatically, and because an agent can pick up a fresh session id when it auto-resumes, maiTerm re-binds the pair instead of dropping the link. If one side ends its session, the bridge is suspended rather than torn down — when that agent resumes, it reconnects. Only an explicit disconnect or closing the tab removes a bridge for good.
+A bridge is durable. The pairing is saved on both tabs, so it survives quitting and reopening maiTerm. On the next launch the bridge is rebuilt automatically, and because an agent can pick up a fresh session id when it auto-resumes, maiTerm re-binds the pair instead of dropping the link. If one side ends its session, the bridge is suspended rather than torn down — when that agent resumes, it reconnects. Only an explicit disconnect, a new bridge that replaces it or closing the tab removes a bridge for good.
 
 An agent's claim to its own tab comes back with it: a tab names itself on every request its agent makes, so a restarted or resumed session is bound without anyone typing anything. Addressing a peer speaks under your tab's name into someone else's session, so it's one of the few tools that needs a *stated* identity rather than a deduced one — if `sendToBridgedAgent` ever refuses on those grounds (a shell that inherited another tab's environment, say), run `/maiterm init` in that session once and retry. See [acting as the right tab](/features/agents/#acting-as-the-right-tab).
 

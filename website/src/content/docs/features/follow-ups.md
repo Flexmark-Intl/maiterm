@@ -83,6 +83,22 @@ It arrives framed as `⟦FOLLOW-UP⟧`, saying when it was scheduled and for whe
 
 A suspended or archived tab holds its follow-ups — an archived one delivers them once it's restored. A follow-up that can't be delivered before it expires is kept on the list as **expired** rather than dropped silently, so an agent that set one and never heard back is distinguishable from one that never set it.
 
+## Working agents carry on after a restart
+
+Quit maiTerm or install an update while agents are working, and [auto-resume](/features/agents/#auto-resume) brings each session back, but at an empty prompt: whatever the agent was in the middle of waits for you to notice. So while follow-ups are on, maiTerm leaves one of its own on every tab whose agent is working as it quits, and delivers it once that session is back. It tells the agent to carry on where it left off and to check whether its last step finished before repeating it.
+
+- **Working** means in the middle of a turn, or stopped at a permission prompt or a question. A Claude Code agent whose turn was over but which still had a subagent or a background command running counts too, and the note names what stopped with it.
+- **Nothing is approved for you.** An agent that was waiting on a prompt is told the prompt is gone and wasn't answered, so it asks again if it still needs to.
+- **A few at a time.** The foot of the sidebar shows how many are left, **Resuming 4 working agents**, with a **Stop** that leaves the rest alone.
+- **An agent that started the restart itself** is told the restart is done, so it doesn't run it again.
+
+It covers quitting and updating, not a crash or a force-quit, where maiTerm gets no chance to leave the note. A note that can't be delivered within 12 hours is dropped. A [Hive](/features/hive/)'s workers are told like any agent; its Queen gets a summary of where things stand instead.
+
+Two switches in **Preferences → Overlord**, live while follow-ups are on:
+
+- **Resume working agents after a restart** — on by default.
+- **Ask to resume agents on quit** — off by default. Quitting from the menu or with the keyboard while agents have unfinished work then asks first: **Quit and resume**, **Quit, don't resume** or **Cancel**. Quitting from the Dock and installing an update never ask; they always resume.
+
 ## Seeing and managing them
 
 A tab holding follow-ups shows a **clock badge** beside its name: dim while they wait, accent once one is due and waiting for the agent, yellow when a watch script is waiting for you, faded while follow-ups are off. Hover it for what's next.

@@ -180,8 +180,10 @@ const DEFAULT_SHOT = 'overlord';
 
 const EVERYTHING = [
   {
+    // v3.28.0: background restore (stores/restoreQueue.svelte.ts). The carry-on note is a follow-up
+    // (src-tauri/src/restart_resume.rs): Overlord AND follow-ups on, quits and updates only, never a crash.
     title: 'Restart without losing anything',
-    body: 'Reboot the machine and every tab comes back as it was — scrollback, layout, SSH sessions, agent sessions — each resumed agent reconnected to its tab with nothing typed by anyone, and the dev servers you left running started again.',
+    body: 'Reboot the machine and every tab comes back as it was — scrollback, layout, SSH sessions, agent sessions — each resumed agent reconnected to its tab with nothing typed by anyone, and the dev servers you left running started again. It happens in the background, so you can start working at once. With Overlord on, agents that were busy when you quit or updated are <a href="/features/follow-ups/#working-agents-carry-on-after-a-restart">told to carry on</a>.',
   },
   {
     title: 'Know what is in every tab',
@@ -590,11 +592,12 @@ const EVERYTHING = [
       the page.
 
       Every claim here is backed by features/chrome-extension.md and checked against
-      src-tauri/src/browser_link/ (tools.rs: the fourteen browser* tools; OWN_TAB_ONLY_TOOLS) and
+      src-tauri/src/browser_link/ (tools.rs: the fifteen browser* tools; OWN_TAB_ONLY_TOOLS) and
       chrome-extension/ (driver.js: chrome.debugger, focus emulation at attach, so a background
       tab takes clicks and keys):
       - Only the human links: from the extension popup, or by approving an agent's
         browserRequestTabs card (find.rs; browserFindTabs searches, never incognito, links nothing).
+      - browserCloseTabs (close.rs, v3.28.0): its own tabs at once, any other or unsaved ones on a card.
       - browserUpload (upload.rs): project/scratch files go at once, anything else is a card.
       - Closing Chrome's debugging bar PAUSES (Resume in the popup); it doesn't end links (v3.27.0).
       - Tools are listed only while Preferences -> Chrome extension is on.
@@ -632,7 +635,8 @@ const EVERYTHING = [
           <h3>Only the tabs you link</h3>
           <p>
             An agent can search your open tabs and ask, but nothing is linked until you approve
-            it, and a file from outside its project waits for your approval too. Each agent works
+            it, and a file from outside its project waits for your approval too. So does closing a tab it
+            didn't open itself. Each agent works
             only the tabs linked or shared with it, and the popups they open for it. Close Chrome's
             debugging bar and every agent pauses until you resume.
           </p>
@@ -727,8 +731,8 @@ const EVERYTHING = [
       and checked against src/lib/stores/agentRequests.svelte.ts + src-tauri/src/agent_requests.rs:
       - getMeshLayout / moveTab / moveWorkspace act at once, EXCEPT a move that changes a
         tab's mesh (or breaks a link), which files a request — "around" is the honest verb.
-      - bridgeWith / disconnectBridge (v3.6.0) are requests too: a 1:1 bridge changes who can
-        message whom. Extends this band rather than taking the release slot.
+      - bridgeWith (v3.6.0) is a request too: a 1:1 bridge changes who can message whom.
+        disconnectBridge acts at once since v3.28.0 (the caller's own bridge only).
       - createTab is ALWAYS a request, mesh or not. It can start Antigravity ("gemini") too; this page
         names no runtimes there, so it needn't track the list.
       - comms_post (v3.15.0): startCommsThread, a one-off postCommsReply, and the first post in
@@ -737,7 +741,8 @@ const EVERYTHING = [
         at once (claude_code/server.rs handle_post_comms_reply / handle_start_comms_thread).
       - Approval is only the card (Loom Decisions) or a PAIRED phone (authorize_human refuses
         the dev token). AskUserQuestion and Claude's permission dialog are not approval.
-      - Pending requests lapse after 30 min (PENDING_TTL_MS). */}
+      - Pending requests have no deadline (v3.28.0) and are saved across a restart, except a restart
+        or reload request (agent_requests.rs NOT_SAVED). */}
   <section class="ln-band" id="requests">
     <div class="ln-inner">
       <p class="ln-eyebrow">Agents that ask first</p>
@@ -765,7 +770,8 @@ const EVERYTHING = [
           <p>
             Making or linking a mesh, bridging two agents, a new agent tab on this machine or an
             SSH host, a reload, a restart, a Mattermost post nobody asked it for: each
-            waits in the Loom's Decisions and in maiLink on your paired device, and lapses if nobody answers.
+            waits in the Loom's Decisions and in maiLink on your paired device, for as long as it
+            takes you to get to it.
           </p>
         </div>
         <div class="ln-card">
@@ -1401,6 +1407,11 @@ const EVERYTHING = [
         log? The agent writes the check as a short script, and maiTerm runs it on a schedule
         <strong>without waking the agent</strong>, so nothing is spent while nothing has
         changed. The prompt arrives when the check passes, carrying what it found.
+      </p>
+      {/* v3.28.0, src-tauri/src/restart_resume.rs: quits and updates only, never a crash. */}
+      <p class="ln-lead">
+        And when you quit or update maiTerm with agents in the middle of something, each one is
+        <strong>told to carry on</strong> once its session is back.
       </p>
 
       <div class="ln-cards">
