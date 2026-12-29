@@ -1,5 +1,21 @@
 # Changelog
 
+## v3.28.1
+
+Agent bridges now reach agents in your other windows, and on a Mac, terminals no longer lose access to your local network after maiTerm updates itself.
+
+### Agent bridges
+
+- **Bridge to an agent in another window.** The Agent Bridge picker lists this window's agents first, then each other window's under its name. You can connect to one or fork it, and an agent can ask for the same. Hover the ⇄ on a tab to see which window its partner is in.
+- **Moving a tab to another window keeps its bridge.** Before, the move closed it.
+- **A message that can't be delivered to another window is withdrawn**, and the agent that sent it is told, so it never arrives late.
+- **Archiving a tab closes its bridge**, like closing the tab does, and its partner is told. Restoring the tab doesn't bring the bridge back.
+
+### Fixes
+
+- **macOS: terminals keep access to your local network after an update.** After updating from inside the app, devices on your network could answer "No route to host" until you quit and reopened maiTerm. The restart into this version is still done by the version you have now, so if you see that error after this update, quit and reopen maiTerm once. Later updates restart the new way.
+- maiLink no longer shows an agent's finished helpers as running again.
+
 ## v3.28.0
 
 Agents that are working when maiTerm quits or updates pick up where they left off, tabs come back in the background instead of behind a window, and approval cards wait for you as long as it takes, even across a restart.
