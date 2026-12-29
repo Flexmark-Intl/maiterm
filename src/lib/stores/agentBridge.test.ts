@@ -219,21 +219,11 @@ describe('a partner in another window', () => {
     }
   });
 
-  it('is dropped while archived and comes back when restored, without a word to the agent', async () => {
-    remote.partners = {};
-    changed({ kind: 'stale', tab_id: 'a' });
-    await vi.waitFor(() => expect(bridge.isBridgedToLivePartner('a')).toBe(false));
-    remote.partners = { a: { bridge: record, partner: x } };
-    changed({ kind: 'stale', tab_id: 'a' });
-    await vi.waitFor(() => expect(bridge.isBridgedToLivePartner('a')).toBe(true));
-    expect(deliver).not.toHaveBeenCalled();
-    remote.partners = {};
-  });
-
   it('is called by its current name once re-read', async () => {
     remote.partners = { a: { bridge: record, partner: { ...x, name: 'Renamed' } } };
     await bridge.refreshPartner('a');
     expect(bridge.remoteName('x')).toBe('Renamed');
+    expect(bridge.getPartnerLabel('a')).toBe('Renamed · Elsewhere');
     expect(bridge.matchesPartner('a', 'renamed')).toBe(true);
     remote.partners = {};
   });

@@ -3335,7 +3335,6 @@ pub fn archive_tab(
     let label = window.label().to_string();
     let data_clone = {
         let mut app_data = state.app_data.write();
-        let partner_elsewhere = crate::agent_bridge::stale_partner(&app_data, &tab_id, &label);
         let win = app_data.window_mut(&label).ok_or("Window not found")?;
         let workspace = win.workspaces.iter_mut()
             .find(|w| w.id == workspace_id)
@@ -3397,7 +3396,8 @@ pub fn archive_tab(
             }
         }
 
-        crate::agent_bridge::publish_all(tauri::Manager::app_handle(&window), partner_elsewhere);
+        let unbridged = crate::agent_bridge::release(&mut app_data, std::slice::from_ref(&tab_id));
+        crate::agent_bridge::publish_all(tauri::Manager::app_handle(&window), unbridged);
         app_data.clone()
     };
     save_state(&data_clone)
@@ -3447,7 +3447,6 @@ pub fn restore_archived_tab(
         // concurrent write into.
         tab.archived_tasks = returning_tasks;
 
-        crate::agent_bridge::publish_all(tauri::Manager::app_handle(&window), crate::agent_bridge::stale_partner(&app_data, &tab_id, &label));
         (app_data.clone(), tab)
     };
     save_state(&data_clone)?;
@@ -3469,8 +3468,6 @@ pub fn delete_archived_tab(
             .find(|w| w.id == workspace_id)
             .ok_or("Workspace not found")?;
         workspace.archived_tabs.retain(|t| t.id != tab_id);
-        let unbridged = crate::agent_bridge::release(&mut app_data, std::slice::from_ref(&tab_id));
-        crate::agent_bridge::publish_all(tauri::Manager::app_handle(&window), unbridged);
         app_data.clone()
     };
     // Clean up scrollback from SQLite

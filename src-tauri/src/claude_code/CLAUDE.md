@@ -352,10 +352,10 @@ persisted).
 - `src/lib/components/AgentBridgePicker.svelte` — session picker modal (mode toggle + purpose textarea)
 - `claudeCode.svelte.ts` → `handleSendToBridgedAgent` / `handleGetBridgedAgent` dispatch
 - `src-tauri/src/agent_bridge.rs` — **the only writer of the pairing** (`Tab.agent_bridge` on both
-  tabs, one write under the lock): connect, disconnect, reload remap, release on close, and the
+  tabs, one write under the lock): connect, disconnect, reload remap, release on close or archive, and the
   hand-over of messages between windows. The store's map is a memory of it, changed by what those
   commands answer (`applyChange`) or `agent-bridge-changed`, and re-read with `sync` when the two
-  may differ (a refused connect, a reload, a restore from the archive)
+  may differ (a refused connect, a reload, a partner in another window)
 
 **A partner may be in another window** (docs/cross-window-bridge.md): the RECIPIENT's window types
 the message through its own queue, and a message its window doesn't take within 15 s is withdrawn

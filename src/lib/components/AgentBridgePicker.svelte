@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { workspacesStore } from '$lib/stores/workspaces.svelte';
   import { terminalsStore } from '$lib/stores/terminals.svelte';
   import { claudeStateStore } from '$lib/stores/agentState.svelte';
@@ -183,7 +184,8 @@
       filter = '';
       elsewhere = [];
       void readElsewhere();
-      if (callerTabId) void agentBridgeStore.refreshPartner(callerTabId);
+      // Untracked: it reads the tab lists, and any tab change would then wipe what was typed here.
+      untrack(() => { if (callerTabId) void agentBridgeStore.refreshPartner(callerTabId); });
     }
   });
 

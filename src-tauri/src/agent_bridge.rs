@@ -6,13 +6,13 @@
 //! tabs' bridges (`agentBridge.svelte.ts`), and learns of changes from what these functions return:
 //! the calling window from the command's result, the others from `agent-bridge-changed`.
 //!
-//! A pairing counts only while both ends are in some window's panes and name each other. An
-//! archived tab is gone for this purpose; its record stays on it, so restoring it brings the bridge
-//! back if its partner still names it. So every WRITE reaches archived tabs too: one left naming a
-//! tab that has since been paired with another would come back bridged one way.
+//! A pairing counts only while both ends are in some window's panes and name each other. Leaving the
+//! panes for good, the archive included, closes it (`release`): an archived tab that kept a sleeping
+//! bridge was tried, and its partner could be paired with another meanwhile, or not know.
 //!
 //! A window's memory can still fall behind (it was reloading, or missed an event). It re-reads these
-//! records with `bridge_state` when a connect is refused and when a tab changes id or comes back.
+//! records with `bridge_state` when a connect is refused, when a tab changes id, and before it relies on a
+//! partner in another window.
 
 use crate::state::{AgentBridge, AppData, AppState, Tab};
 use parking_lot::Mutex;
@@ -60,8 +60,6 @@ pub enum BridgeChange {
     Closed { tab_id: String, partner_tab_id: String },
     /// Still bridged with the same agent, whose tab has a new id (a reload) or a new window.
     PartnerMoved { tab_id: String, old_partner_tab_id: String, partner: BridgePartner },
-    /// Its partner in another window went into the archive or came back: read `bridge_state` again.
-    Stale { tab_id: String },
 }
 
 /// A change and the window it is for.
@@ -252,32 +250,20 @@ pub(crate) fn moved(data: &AppData, tab_ids: &[String]) -> Vec<Addressed> {
     tab_ids.iter().filter_map(|id| partner_moved(data, id, id)).collect()
 }
 
-/// For the window of `tab_id`'s partner, when that isn't `label`: `tab_id` is about to be archived,
-/// or was just restored. The record stays, but whether it counts has changed.
-pub(crate) fn stale_partner(data: &AppData, tab_id: &str, label: &str) -> Option<Addressed> {
-    let partner = live_partner(data, tab_id)?;
-    let window = describe(data, &partner)?.window_label;
-    (window != label).then_some(Addressed { window, change: BridgeChange::Stale { tab_id: partner } })
-}
-
-/// These tabs are gone for good (closed, or with their workspace or window): close every bridge
-/// into them.
+/// These tabs have left the panes for good (closed, archived, or gone with their pane, workspace or
+/// window): close their bridges, both ends.
 pub(crate) fn release(data: &mut AppData, gone: &[String]) -> Vec<Addressed> {
     let gone: HashSet<&str> = gone.iter().map(String::as_str).collect();
-    clear_ends(data, |_, partner| gone.contains(partner))
+    clear_ends(data, |tab, partner| gone.contains(tab) || gone.contains(partner))
 }
 
 /// Clear every pairing that isn't one: the partner is in no window, or doesn't name this tab back,
-/// or is the tab itself. Run where state arrives whole (load, import), before any window reads it.
+/// or is the tab itself, or it is on an archived tab (kept there by older builds). Run where state
+/// arrives whole (load, import), before any window reads it.
 pub(crate) fn sanitize(data: &mut AppData) -> usize {
-    let orphans: Vec<String> = data
-        .windows
-        .iter()
-        .flat_map(|w| &w.workspaces)
-        .flat_map(|ws| &ws.panes)
-        .flat_map(|p| &p.tabs)
-        .filter(|t| t.agent_bridge.is_some() && live_partner(data, &t.id).is_none())
-        .map(|t| t.id.clone())
+    let orphans: Vec<String> = all_tabs(data)
+        .filter(|(_, t)| t.agent_bridge.is_some() && live_partner(data, &t.id).is_none())
+        .map(|(_, t)| t.id.clone())
         .collect();
     for id in &orphans {
         if let Some(t) = find_mut(data, id) {
@@ -613,7 +599,7 @@ mod tests {
             .map(|a| match &a.change {
                 BridgeChange::Connected { tab_id, .. } => (a.window.clone(), tab_id.clone(), false),
                 BridgeChange::Closed { tab_id, .. } => (a.window.clone(), tab_id.clone(), true),
-                BridgeChange::PartnerMoved { tab_id, .. } | BridgeChange::Stale { tab_id } => (a.window.clone(), tab_id.clone(), false),
+                BridgeChange::PartnerMoved { tab_id, .. } => (a.window.clone(), tab_id.clone(), false),
             })
             .collect()
     }
@@ -719,40 +705,24 @@ mod tests {
     }
 
     #[test]
-    fn an_archived_end_never_comes_back_bridged_one_way() {
-        let mut d = data();
-        connect(&mut d, &req("a", "b", (None, None))).unwrap();
-        archive(&mut d, "a");
-        let out = connect(&mut d, &req("b", "c", (None, None))).unwrap();
-        assert_eq!(told(&out)[0], ("main".to_string(), "a".to_string(), true), "its window forgets it too");
-        restore(&mut d);
-        assert_eq!(pairs(&d), owned(&[("b", "c"), ("c", "b")]));
-    }
-
-    #[test]
-    fn archiving_and_restoring_an_end_is_told_to_a_partner_in_another_window_only() {
+    fn archiving_a_tab_closes_its_bridge_for_good() {
         let mut d = data();
         connect(&mut d, &req("a", "x", (None, None))).unwrap();
-        connect(&mut d, &req("b", "c", (None, None))).unwrap();
-        let leaving = stale_partner(&d, "a", "main").expect("x's window must hear of it");
-        assert_eq!(told(&[leaving]), [("other".to_string(), "x".to_string(), false)]);
-        assert!(stale_partner(&d, "b", "main").is_none(), "its own window sees the tab go");
         archive(&mut d, "a");
-        assert!(live_partner(&d, "x").is_none());
+        let out = release(&mut d, &["a".to_string()]);
+        assert!(told(&out).contains(&("other".to_string(), "x".to_string(), true)), "its partner's window hears of it");
         restore(&mut d);
-        assert!(stale_partner(&d, "a", "main").is_some());
+        assert!(pairs(&d).is_empty());
     }
 
     #[test]
-    fn an_archived_end_follows_its_partners_reload() {
+    fn a_bridge_an_older_build_left_on_an_archived_tab_is_cleared_at_load() {
         let mut d = data();
         connect(&mut d, &req("a", "b", (None, None))).unwrap();
-        archive(&mut d, "b");
-        let record = find_mut(&mut d, "a").unwrap().agent_bridge.take();
-        find_mut(&mut d, "c").unwrap().agent_bridge = record;
-        remap(&mut d, "a", "c");
+        archive(&mut d, "a");
+        assert_eq!(sanitize(&mut d), 2);
         restore(&mut d);
-        assert_eq!(live_partner(&d, "b").as_deref(), Some("c"));
+        assert!(pairs(&d).is_empty());
     }
 
     #[test]

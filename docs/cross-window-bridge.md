@@ -59,18 +59,21 @@ writer, each change one write under the state lock, both ends together:
 The calling window gets what changed for its tabs as the command's answer; the others get
 `agent-bridge-changed`. Same-window bridges use the same commands, so there is one path to keep right.
 
-**A window's map is a memory and can fall behind** (the other end closed while a tab was reloading;
-an archived tab came back). The first review found four ways, all with one cause: nothing brought the
+**A window's map is a memory and can fall behind** (for one, the other end
+closed while a tab was reloading). The first review found four ways, all with one cause: nothing brought the
 two back together, and a connect compared the stale memory with the record, so every retry was refused.
-So `sync` re-reads the record after a refused connect, a reload and a restore from the archive. Writes
-reach archived tabs too, or one would come back bridged one way. A failed save is logged, never
+So `sync` re-reads the record after a refused connect and a reload. A failed save is logged, never
 reported as "nothing was done".
 
-**What a window knows about a partner elsewhere is only what it was last told.** Archiving and restoring
-one end tells the other's window (`Stale`), closing by any path does (`release`: a tab, a split pane, an
-archived tab, a workspace, a window), but a rename doesn't. So whatever names the partner or relies on
+**What a window knows about a partner elsewhere is only what it was last told.** Every way a tab leaves
+the panes for good closes its bridge and tells the other end (`release`: a tab, a split pane, a
+workspace, a window, the archive), but a rename tells nobody. So whatever names the partner or relies on
 it (a card, the picker, a send, `getBridgedAgent`) calls `refreshPartner` first. A new way for a tab to
-leave or return needs one of the two hooks.
+leave needs the `release` hook.
+
+**Archiving closes the bridge** (2026-12-29). An archived tab used to keep it asleep until the next
+restart. Five review findings came from that one rule: a partner paired with another meanwhile, a window
+not told, a closed bridge coming back on restore. It has no agent, so it is closed like any other.
 
 Known and left: disconnecting a tab in the moment it is itself being reloaded is undone by the reload.
 The bridge shows again and can be closed again.
@@ -149,6 +152,7 @@ on each side, an end moved out, a window closed, archived ends, a message withdr
 late. Live, with two real agents: bridge through the picker and through an approved `bridgeWith`, a
 question and its answer, a tab reload, a window reload, each end moved to the other window and back,
 a disconnect, a fork across windows, and a window frozen for 20 s (the sender told at 15 s, nothing
-typed when it thawed, the retry delivered once).
+typed when it thawed, the retry delivered once), a bridged tab's workspace moved there and back, one end
+archived and restored, and the window holding one end closed.
 
-Not tried live: ssh agents, closing a window that holds one end, a workspace with a bridged tab moved.
+Not tried live: ssh agents.

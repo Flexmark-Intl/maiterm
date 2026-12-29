@@ -41,8 +41,7 @@ export interface BridgePartner {
 export type BridgeChange =
   | { kind: 'connected'; tab_id: string; bridge: AgentBridge; partner: BridgePartner; fresh: boolean; replaced: string | null }
   | { kind: 'closed'; tab_id: string; partner_tab_id: string }
-  | { kind: 'partner_moved'; tab_id: string; old_partner_tab_id: string; partner: BridgePartner }
-  | { kind: 'stale'; tab_id: string };
+  | { kind: 'partner_moved'; tab_id: string; old_partner_tab_id: string; partner: BridgePartner };
 
 /** An agent tab as Rust knows it, for a window that doesn't hold it. */
 export interface BridgeCandidate {

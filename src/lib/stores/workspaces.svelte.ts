@@ -1823,7 +1823,6 @@ function createWorkspacesStore() {
       pane.tabs.splice(insertIdx, 0, tab);
       terminalsStore.markSpawning(tab.id);
       pane.active_tab_id = tab.id;
-      import('$lib/stores/agentBridge.svelte').then(m => m.agentBridgeStore.handleTabRestored(tab.id)).catch(() => {});
       // Restore picks this tab's placement (next to the active tab) on purpose;
       // mark it so the active-group promotion effect leaves it there instead of
       // treating it like a resumed-from-suspend tab and moving it to the end.

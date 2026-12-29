@@ -118,7 +118,7 @@ function createAgentBridgeStore() {
   // Both tabs of a bridge get an entry pointing at each other (symmetric).
   const bridges = new Map<string, BridgeEntry>();
   // Partners that are in other windows, by tab id.
-  const remotes = new Map<string, BridgePartner & { cwd?: string | null }>();
+  const remotes = new Map<string, BridgePartner>();
   // Forked partners awaiting init → opener-into-caller (keyed by fork tab id).
   const pendingOpeners = new Map<string, { callerTabId: string }>();
   function setPendingOpener(tabId: string, opener: { callerTabId: string }) {
@@ -171,7 +171,12 @@ function createAgentBridgeStore() {
    *  it: a tab that is moving out is still listed when its partner hears of the move. */
   function placePartner(p: BridgePartner) {
     if (p.window_label === getCurrentWindow().label) remotes.delete(p.tab_id);
-    else remotes.set(p.tab_id, { ...p, cwd: remotes.get(p.tab_id)?.cwd });
+    else remotes.set(p.tab_id, p);
+    // Renamed since: the label is in the same form it was given (`Name · Workspace`, or the name).
+    for (const b of bridges.values()) {
+      if (b.partnerTabId !== p.tab_id || tabExists(p.tab_id)) continue;
+      b.partnerLabel = b.partnerLabel.includes(' · ') ? `${p.name} · ${p.workspace_name}` : roleName(p.name);
+    }
   }
 
   /** Clean display name for identity envelopes (same helper as the mesh — one label per agent). */
@@ -216,7 +221,7 @@ function createAgentBridgeStore() {
 
   function getCwd(tabId: string): string | null {
     const osc = terminalsStore.getOsc(tabId);
-    return osc?.cwd ?? osc?.promptCwd ?? cwdHint.get(tabId) ?? remotes.get(tabId)?.cwd ?? null;
+    return osc?.cwd ?? osc?.promptCwd ?? cwdHint.get(tabId) ?? null;
   }
 
   /** Rust's pairing commands, one at a time and in the order they were asked for: a disconnect that
@@ -446,10 +451,6 @@ function createAgentBridgeStore() {
   /** Bring this window's memory of one of its tabs in line with what Rust did to its bridge, and
    *  tell the agent. A fork and its caller are introduced by the handshake instead (primeFork). */
   function applyChange(c: BridgeChange, opts: { purpose?: string; fork?: boolean } = {}) {
-    if (c.kind === 'stale') {
-      void sync([c.tab_id]);
-      return;
-    }
     const had = bridges.get(c.tab_id);
     if (c.kind === 'closed') {
       if (had?.partnerTabId !== c.partner_tab_id) return;
@@ -895,7 +896,7 @@ function createAgentBridgeStore() {
       // Rust closes the bridges this replaces and says who to tell. The same two again (e.g. a
       // failed auto-reconnect) reconnect in place, without re-introducing an ongoing conversation.
       // Known before the pairing is taken in: the opener says where the peer works.
-      if (remote) remotes.set(targetTabId, { ...remote.tab, cwd: remote.cwd });
+      if (remote?.cwd) cwdHint.set(targetTabId, remote.cwd);
       const refused = await connect({
         caller_tab_id: callerTabId,
         target_tab_id: targetTabId,
@@ -907,10 +908,7 @@ function createAgentBridgeStore() {
         target_session_id: targetSession,
         fork: false,
       }, purpose);
-      if (refused) {
-        if (bridges.get(callerTabId)?.partnerTabId !== targetTabId) remotes.delete(targetTabId);
-        return { ok: false, error: refused };
-      }
+      if (refused) return { ok: false, error: refused };
       logInfo(`agentBridge: ${callerPartner === targetTabId ? 'repaired existing bridge' : 'bridged existing'} ${callerTabId.slice(0, 8)} ⇄ ${targetTabId.slice(0, 8)} (no fork)`);
       return { ok: true, partnerTabId: targetTabId, partnerLabel: targetLabel };
     },
@@ -1136,11 +1134,6 @@ function createAgentBridgeStore() {
     async refreshPartner(tabId: string) {
       const partner = bridges.get(tabId)?.partnerTabId;
       if (partner && !tabExists(partner)) await sync([tabId]);
-    },
-
-    /** A tab came back from the archive: so may its bridge. */
-    handleTabRestored(tabId: string) {
-      void sync([tabId]);
     },
 
     destroy() {
