@@ -8,6 +8,7 @@
   the same two guards. `answerBlocker` refuses it meanwhile anyway, the phone's answer included.
 -->
 <script lang="ts">
+  import { agentBridgeStore } from '$lib/stores/agentBridge.svelte';
   import { overlordStore } from '$lib/stores/overlord.svelte';
   import { hivePrompts } from '$lib/stores/hivePrompts.svelte';
   import { coordinatorHolds, withCoordinatorText } from '$lib/hive/model';
@@ -179,7 +180,13 @@
    *  one, else the asker's own. */
   const runIn = $derived(b ? runInTarget(task) : null);
   const runTabId = $derived(runIn ? runIn.tabId : (task.tab_id ?? null));
-  const runInName = $derived(runIn ? tabDisplayName(runIn.tabId) : null);
+  // A bridge partner that moved to another window isn't in this window's tabs: the bridge knows its name.
+  const runInName = $derived.by(() => {
+    if (!runIn) return null;
+    const away = !!task.tab_id && agentBridgeStore.getPartnerTabId(task.tab_id) === runIn.tabId
+      && !agentBridgeStore.isBridgedInWindow(task.tab_id);
+    return (away && agentBridgeStore.getPartnerLabel(task.tab_id!)) || tabDisplayName(runIn.tabId);
+  });
   /** That tab's ssh host, when it has one: the card says where the command will run. */
   let runInHost = $state<string | null>(null);
   $effect(() => {
@@ -395,7 +402,7 @@
         <!-- maiTerm's words, from the tab itself: the agent only named it. -->
         <div class="runin">For <b>{runInName}</b>{#if runInHost} on <b>{runInHost}</b>{/if}: Run runs it in that tab, not the asking agent’s</div>
       {:else if runIn}
-        <div class="runin stale">For <b>{runInName}</b>, which is no longer a tab the asking agent can reach, so there is no Run. Ask the agent where it should run now.</div>
+        <div class="runin stale">For <b>{runInName}</b>. There is no Run: it works only in a tab of this window that the asking agent can message, and that one no longer is. Ask the agent where it should run now.</div>
       {/if}
       <div class="cmdrow">
         <code class="cmd">{b.command}</code>
