@@ -27,7 +27,7 @@ import type {
 // every command below that saves a tab's cwd (docs/relocate.md §4).
 import { savedCwd } from '$lib/stores/relocateFallback';
 import { parseWordSpans, quoteWord, splitWords, type WordSpan } from '$lib/utils/shellWords';
-import type { AgentBridge, AgentRequest, AppData, BotChannel, OverlordLedgerEntry, CommsMonitorChannel, DiffContext, DuplicateWorkspaceResult, EditorFileInfo, FollowUp, ClaudeSetupReport, MailinkDevice, MailinkPairingPayload, MeshTopic, MoveTargetWindow, Pane, Preferences, ScrollInfo, SearchResult, Service, ShellInfo, SplitDirection, Tab, Task, Workstream, FrameMeta, WatchStatus, WindowData, Workspace, WorkspaceNote } from './types';
+import type { AgentRequest, AppData, BotChannel, BridgeChange, BridgeConnectRequest, OverlordLedgerEntry, CommsMonitorChannel, DiffContext, DuplicateWorkspaceResult, EditorFileInfo, FollowUp, ClaudeSetupReport, MailinkDevice, MailinkPairingPayload, MeshTopic, MoveTargetWindow, Pane, Preferences, ScrollInfo, SearchResult, Service, ShellInfo, SplitDirection, Tab, Task, Workstream, FrameMeta, WatchStatus, WindowData, Workspace, WorkspaceNote } from './types';
 
 // Terminal commands
 export async function spawnTerminal(ptyId: string, tabId: string, cols: number, rows: number, cwd?: string | null): Promise<void> {
@@ -1554,13 +1554,19 @@ export async function setTabAutoResumeEnabled(
   return invoke('set_tab_auto_resume_enabled', { workspaceId, paneId, tabId, enabled });
 }
 
-export async function setTabAgentBridge(
-  workspaceId: string,
-  paneId: string,
-  tabId: string,
-  bridge: AgentBridge | null,
-): Promise<void> {
-  return invoke('set_tab_agent_bridge', { workspaceId, paneId, tabId, bridge });
+/** Pair two tabs, both ends in one write (src-tauri/src/agent_bridge.rs). Returns what changed for
+ *  this window's own tabs; other windows are told by event. */
+export async function bridgeConnect(request: BridgeConnectRequest): Promise<BridgeChange[]> {
+  return invoke('bridge_connect', { request });
+}
+
+export async function bridgeDisconnect(tabId: string, partnerTabId: string): Promise<void> {
+  return invoke('bridge_disconnect', { tabId, partnerTabId });
+}
+
+/** Save one end's turn count and its partner's session id. Never changes the pairing. */
+export async function bridgeNote(tabId: string, partnerTabId: string, turn: number, partnerSessionId: string | null): Promise<void> {
+  return invoke('bridge_note', { tabId, partnerTabId, turn, partnerSessionId });
 }
 
 // Workspace note commands

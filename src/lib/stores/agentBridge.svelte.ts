@@ -1,6 +1,6 @@
 import { countedListen as listen } from '$lib/utils/listenCounter';
 import * as commands from '$lib/tauri/commands';
-import type { AgentBridge } from '$lib/tauri/types';
+import type { AgentBridge, BridgeChange, BridgeConnectRequest } from '$lib/tauri/types';
 import { workspacesStore } from '$lib/stores/workspaces.svelte';
 import { terminalsStore } from '$lib/stores/terminals.svelte';
 import { claudeStateStore } from '$lib/stores/agentState.svelte';
@@ -67,6 +67,10 @@ export interface ForkTarget {
  * session; if its session id drifted (it resumed) the bridge re-binds rather than
  * breaking, and a closed tab tears the bridge down cleanly.
  *
+ * Rust owns the PAIRING (src-tauri/src/agent_bridge.rs): both ends are written there in one go.
+ * `bridges` here is this window's memory of its own tabs' ends, changed by what those commands
+ * answer (`applyChange`).
+ *
  * A bridge is independent of the Mesh: either end may also be a member of a mesh
  * workspace. The two share ONE delivery mailbox (agentDeliveryLive.ts) so their pastes
  * can't interleave on a shared PTY, and the send tool routes by what the caller asked for
@@ -78,6 +82,9 @@ const FORK_BOOT_POLL_MS = 500;       // poll interval while waiting for the fork
 const FORK_BOOT_TIMEOUT_MS = 15_000; // cap on waiting for the fork to boot before priming anyway
 const FORK_SETTLE_MS = 1500;         // extra settle after the fork registers, so its TUI accepts input
 const FORK_INIT_TIMEOUT_MS = 25_000; // if the fork never re-inits on this instance, tell the caller
+
+/** `bridge_connect`'s refusal code (agent_bridge.rs). */
+const PARTNERS_CHANGED = 'bridge_partners_changed';
 
 type BridgeRole = 'caller' | 'fork' | 'peer';
 
@@ -139,6 +146,12 @@ function createAgentBridgeStore() {
     return resolveTab(tabId) !== null;
   }
 
+  /** The tab this one is bridged with, unless that tab is closed: a bridge to a closed tab is dead. */
+  function livePartner(tabId: string): string | null {
+    const partner = bridges.get(tabId)?.partnerTabId;
+    return partner && tabExists(partner) ? partner : null;
+  }
+
   /** Clean display name for identity envelopes (same helper as the mesh — one label per agent). */
   function label(tabId: string): string {
     const loc = resolveTab(tabId);
@@ -184,26 +197,23 @@ function createAgentBridgeStore() {
     return osc?.cwd ?? osc?.promptCwd ?? cwdHint.get(tabId) ?? null;
   }
 
-  /** Persist this tab's bridge to the backend (or clear it if the in-memory entry is
-   *  gone), so the pairing survives an app restart and can be rehydrated. The live
-   *  routing stays in memory; only the durable pairing is written here. */
-  async function persistBridge(tabId: string) {
-    const loc = resolveTab(tabId);
-    if (!loc) return; // tab gone — nothing to persist to
-    const bridge = bridges.get(tabId);
-    const payload = bridge
-      ? {
-          partner_tab_id: bridge.partnerTabId,
-          partner_label: bridge.partnerLabel,
-          partner_session_id: bridge.partnerSessionId ?? null,
-          role: bridge.role,
-          turn: bridge.turn,
-        }
-      : null;
+  /** Rust's pairing commands, one at a time and in the order they were asked for: a disconnect that
+   *  nobody awaits must land before the connect that follows it. */
+  let pairing: Promise<unknown> = Promise.resolve();
+  function inOrder<T>(op: () => Promise<T>): Promise<T> {
+    const next = pairing.then(op);
+    pairing = next.catch(() => {});
+    return next;
+  }
+
+  /** Save this end's turn count and its partner's session id, so they survive a restart. */
+  async function saveNote(tabId: string) {
+    const b = bridges.get(tabId);
+    if (!b) return;
     try {
-      await commands.setTabAgentBridge(loc.ws.id, loc.pane.id, tabId, payload);
+      await commands.bridgeNote(tabId, b.partnerTabId, b.turn, b.partnerSessionId ?? null);
     } catch (e) {
-      logError(`agentBridge: failed to persist bridge for tab ${tabId.slice(0, 8)}: ${e}`);
+      logError(`agentBridge: failed to save bridge state for tab ${tabId.slice(0, 8)}: ${e}`);
     }
   }
 
@@ -339,7 +349,7 @@ function createAgentBridgeStore() {
         const callerBridge = bridges.get(po.callerTabId);
         if (callerBridge && liveSid && !liveSid.startsWith('mcp-')) {
           callerBridge.partnerSessionId = liveSid;
-          void persistBridge(po.callerTabId);
+          void saveNote(po.callerTabId);
         }
         deliveryCtl.markReady(forkTabId);
         if (tabExists(po.callerTabId)) void deliveryCtl.deliver(po.callerTabId, buildOpener(po.callerTabId, forkTabId));
@@ -366,6 +376,65 @@ function createAgentBridgeStore() {
     clearPendingOpener(tabId);
     mcpInitTabs.delete(tabId);
     cwdHint.delete(tabId);
+  }
+
+  const CLOSED_NOTICE = '⟦AGENT-BRIDGE⟧ The agent you were bridged with has disconnected. The bridge is closed. If your last message to it was queued, it may not have arrived.';
+
+  function entryFrom(b: AgentBridge): BridgeEntry {
+    return {
+      partnerTabId: b.partner_tab_id,
+      partnerLabel: b.partner_label,
+      turn: b.turn ?? 0,
+      partnerSessionId: b.partner_session_id ?? undefined,
+      role: b.role === 'fork' || b.role === 'peer' ? b.role : 'caller',
+    };
+  }
+
+  /** Bring this window's memory of one of its tabs in line with what Rust did to its bridge, and
+   *  tell the agent. A fork and its caller are introduced by the handshake instead (primeFork). */
+  function applyChange(c: BridgeChange, opts: { purpose?: string; fork?: boolean } = {}) {
+    const had = bridges.get(c.tab_id);
+    if (c.kind === 'closed') {
+      if (had?.partnerTabId !== c.partner_tab_id) return;
+      // Through the queue, like any peer message: an agent can close its bridge at any moment, and
+      // the partner may be at a permission dialog or hold its human's draft.
+      cleanup(c.tab_id, tabExists(c.tab_id) ? CLOSED_NOTICE : undefined);
+      bump();
+      return;
+    }
+    if (!tabExists(c.tab_id)) return;
+    // Bridged with another until now: what that one still had queued for it goes with it.
+    if (had && had.partnerTabId !== c.bridge.partner_tab_id) cleanup(c.tab_id);
+    if (!opts.fork) clearPendingOpener(c.tab_id);
+    const entry = entryFrom(c.bridge);
+    if (entry.role === 'caller') entry.purpose = opts.purpose?.trim() || undefined;
+    bridges.set(c.tab_id, entry);
+    if (entry.role === 'fork') deliveryCtl.claim(c.tab_id, OWNER, false); // ready when its initSession lands
+    else deliveryCtl.markReadyOrCreate(c.tab_id, OWNER);
+    const cwd = getCwd(c.tab_id);
+    if (cwd) cwdHint.set(c.tab_id, cwd);
+    bump();
+    if (!c.fresh || opts.fork) return;
+    if (entry.role === 'caller') {
+      void deliveryCtl.deliver(c.tab_id, buildOpener(c.tab_id, entry.partnerTabId, false));
+      return;
+    }
+    const replaced = c.replaced
+      ? ` This replaces your bridge with "${oneLine(roleName(c.replaced), 120)}", which is closed: a message you send over the bridge now reaches the new agent.`
+      : '';
+    void deliveryCtl.deliver(c.tab_id, buildExistingBridgeNotice(entry.partnerTabId, c.tab_id, entry.partnerLabel) + replaced);
+  }
+
+  /** Pair two tabs in Rust and take in the result. Refused, nothing has changed. */
+  async function connect(request: BridgeConnectRequest, purpose?: string): Promise<string | null> {
+    try {
+      const changes = await inOrder(() => commands.bridgeConnect(request));
+      for (const c of changes) applyChange(c, { purpose, fork: request.fork });
+      return null;
+    } catch (e) {
+      if (String(e).includes(PARTNERS_CHANGED)) return 'The bridges changed meanwhile: one of the tabs was just bridged or disconnected. Nothing was done.';
+      return String(e);
+    }
   }
 
   return {
@@ -395,8 +464,7 @@ function createAgentBridgeStore() {
      *  bridge to a closed tab would hide the survivor from the picker forever. */
     isBridgedToLivePartner(tabId: string): boolean {
       void version;
-      const partner = bridges.get(tabId)?.partnerTabId;
-      return !!partner && tabExists(partner);
+      return livePartner(tabId) !== null;
     },
 
     /** A tab is being closed — tear down any bridge it was part of so the surviving
@@ -429,7 +497,7 @@ function createAgentBridgeStore() {
      *  reload — otherwise the partner is orphaned (it keeps showing a ⇄ to a tab that
      *  no longer exists, while the reloaded tab shows none: the asymmetric-icon bug).
      *  No-op if the old tab wasn't bridged. Call once the new tab is in workspace state
-     *  (so the persist resolves it) and the old one has been deleted. */
+     *  and the old one has been deleted. */
     remapTab(oldTabId: string, newTabId: string) {
       if (oldTabId === newTabId) return;
       mcpInitTabs.delete(oldTabId);
@@ -464,12 +532,10 @@ function createAgentBridgeStore() {
       const ch = cwdHint.get(oldTabId);
       if (ch !== undefined) { cwdHint.delete(oldTabId); cwdHint.set(newTabId, ch); }
 
-      bump();
-      // Persist the new reciprocal pairing. The old tab's record dies with the deleted
-      // tab; the partner's stale partnerSessionId self-heals when the reloaded agent
+      // Only memory: Rust moved the record and repointed the partner when the reload carried the
+      // tab's state over. The partner's stale partnerSessionId self-heals when the reloaded agent
       // re-inits (Case 2) or on the partner's next send.
-      void persistBridge(newTabId);
-      void persistBridge(partnerId);
+      bump();
       logInfo(`agentBridge: remapped bridge ${oldTabId.slice(0, 8)} → ${newTabId.slice(0, 8)} (tab reloaded)`);
     },
 
@@ -600,23 +666,27 @@ function createAgentBridgeStore() {
       const callerLabel = `${label(callerTabId)}`;
       const callerSessionId = claudeStateStore.getState(callerTabId)?.sessionId;
 
-      bridges.set(callerTabId, { partnerTabId, partnerLabel, turn: 0, role: 'caller', purpose: purpose?.trim() || undefined });
-      // The fork's entry knows the caller's session id up front; the caller learns
-      // the fork's session id when the fork initializes (see init() handler).
-      bridges.set(partnerTabId, { partnerTabId: callerTabId, partnerLabel: callerLabel, turn: 0, partnerSessionId: callerSessionId, role: 'fork' });
-      // Caller is a live, established agent → ready now. The forked partner becomes
-      // ready when its initSession lands.
-      deliveryCtl.claim(callerTabId, OWNER, true);
-      deliveryCtl.claim(partnerTabId, OWNER, false);
       if (target.cwd) cwdHint.set(partnerTabId, target.cwd);
-      const callerCwd = getCwd(callerTabId);
-      if (callerCwd) cwdHint.set(callerTabId, callerCwd);
-      // The opener fires when the fork actually initializes; primeFork forces that init.
+      // The opener fires when the fork actually initializes; primeFork forces that init. Set
+      // before the pairing, so nothing takes the booting fork for an agent that can be written to.
       setPendingOpener(partnerTabId, { callerTabId });
-      bump();
-      // Persist both sides so the bridge survives a restart (rehydrate rebuilds it).
-      void persistBridge(callerTabId);
-      void persistBridge(partnerTabId);
+      const refused = await connect({
+        caller_tab_id: callerTabId,
+        target_tab_id: partnerTabId,
+        expected_caller_partner: null,
+        expected_target_partner: null,
+        caller_label: callerLabel,
+        target_label: partnerLabel,
+        // The fork's end knows the caller's session id up front; the caller learns the fork's
+        // when the fork initializes (see init() handler).
+        caller_session_id: callerSessionId ?? null,
+        target_session_id: null,
+        fork: true,
+      }, purpose);
+      if (refused) {
+        clearPendingOpener(partnerTabId);
+        return { ok: false, error: `The fork was opened but not bridged: ${refused}` };
+      }
       void primeFork(partnerTabId);
 
       logInfo(`agentBridge: bridged ${callerTabId.slice(0, 8)} ⇄ ${partnerTabId.slice(0, 8)} (fork of ${target.sessionId.slice(0, 8)})`);
@@ -650,48 +720,28 @@ function createAgentBridgeStore() {
       const targetLabel = `${targetLoc.tab.name} · ${targetLoc.ws.name}`;
 
       // Don't hijack a bridge the target already has with a DIFFERENT, still-live agent.
-      // A bridge to a closed tab (ghost) doesn't count — it gets overwritten below.
-      const targetPartner = bridges.get(targetTabId)?.partnerTabId;
-      let replaced = '';
-      if (targetPartner && targetPartner !== callerTabId && tabExists(targetPartner)) {
-        if (!replace) return { ok: false, error: `"${targetLabel}" is already bridged to another agent. Disconnect it there first.` };
-        replaced = ` This replaces your bridge with "${oneLine(label(targetPartner), 120)}", which is closed: a message you send over the bridge now reaches the new agent.`;
-        this.disconnect(targetTabId);
+      // A bridge to a closed tab (ghost) doesn't count — it gets overwritten.
+      const callerPartner = livePartner(callerTabId);
+      const targetPartner = livePartner(targetTabId);
+      if (targetPartner && targetPartner !== callerTabId && !replace) {
+        return { ok: false, error: `"${targetLabel}" is already bridged to another agent. Disconnect it there first.` };
       }
-      // Abandon any stale bridge the caller has with a DIFFERENT agent (notify it).
-      const callerPartner = bridges.get(callerTabId)?.partnerTabId;
-      if (callerPartner && callerPartner !== targetTabId) this.disconnect(callerTabId);
 
-      // Repairing an existing caller<->target pair (e.g. a failed auto-reconnect) →
-      // reconnect in place without re-introducing an ongoing conversation. Otherwise
-      // it's a fresh bridge → run the full intro flow.
-      const repairing = bridges.get(callerTabId)?.partnerTabId === targetTabId;
-      const callerTurn = bridges.get(callerTabId)?.turn ?? 0;
-      const targetTurn = bridges.get(targetTabId)?.turn ?? 0;
-
-      // Symmetric bridge between two established agents — both ready, both trust
-      // claudeState immediately, each records the other's live session id.
-      clearPendingOpener(callerTabId);
-      clearPendingOpener(targetTabId);
-      bridges.set(callerTabId, { partnerTabId: targetTabId, partnerLabel: targetLabel, turn: callerTurn, partnerSessionId: targetState.sessionId, role: 'caller', purpose: purpose?.trim() || undefined });
-      bridges.set(targetTabId, { partnerTabId: callerTabId, partnerLabel: callerLabel, turn: targetTurn, partnerSessionId: callerState?.sessionId, role: 'peer' });
-      deliveryCtl.markReadyOrCreate(callerTabId, OWNER);
-      deliveryCtl.markReadyOrCreate(targetTabId, OWNER);
-      const callerCwd = getCwd(callerTabId); if (callerCwd) cwdHint.set(callerTabId, callerCwd);
-      const targetCwd = getCwd(targetTabId); if (targetCwd) cwdHint.set(targetTabId, targetCwd);
-
-      bump();
-      void persistBridge(callerTabId);
-      void persistBridge(targetTabId);
-
-      if (repairing) {
-        logInfo(`agentBridge: repaired existing bridge ${callerTabId.slice(0, 8)} ⇄ ${targetTabId.slice(0, 8)}`);
-      } else {
-        // Prime the target (it didn't initiate) and have the caller introduce itself.
-        void deliveryCtl.deliver(targetTabId, buildExistingBridgeNotice(callerTabId, targetTabId, callerLabel) + replaced);
-        void deliveryCtl.deliver(callerTabId, buildOpener(callerTabId, targetTabId, false));
-        logInfo(`agentBridge: bridged existing ${callerTabId.slice(0, 8)} ⇄ ${targetTabId.slice(0, 8)} (no fork)`);
-      }
+      // Rust closes the bridges this replaces and says who to tell. The same two again (e.g. a
+      // failed auto-reconnect) reconnect in place, without re-introducing an ongoing conversation.
+      const refused = await connect({
+        caller_tab_id: callerTabId,
+        target_tab_id: targetTabId,
+        expected_caller_partner: callerPartner,
+        expected_target_partner: targetPartner,
+        caller_label: callerLabel,
+        target_label: targetLabel,
+        caller_session_id: callerState?.sessionId ?? null,
+        target_session_id: targetState.sessionId,
+        fork: false,
+      }, purpose);
+      if (refused) return { ok: false, error: refused };
+      logInfo(`agentBridge: ${callerPartner === targetTabId ? 'repaired existing bridge' : 'bridged existing'} ${callerTabId.slice(0, 8)} ⇄ ${targetTabId.slice(0, 8)} (no fork)`);
       return { ok: true, partnerTabId: targetTabId, partnerLabel: targetLabel };
     },
 
@@ -719,12 +769,11 @@ function createAgentBridgeStore() {
       // the partner has no live session it's dormant/resuming: deliver() will queue.
       const recipState = claudeStateStore.getState(recipient);
       if (recipState && bridge.partnerSessionId && recipState.sessionId !== bridge.partnerSessionId) {
-        bridge.partnerSessionId = recipState.sessionId;
-        void persistBridge(senderTabId);
+        bridge.partnerSessionId = recipState.sessionId; // saved with the turn below
         logInfo(`agentBridge: re-bound ${senderTabId.slice(0, 8)}'s partner to resumed session ${recipState.sessionId.slice(0, 8)}`);
       }
       bridge.turn += 1;
-      void persistBridge(senderTabId); // keep the turn counter durable
+      void saveNote(senderTabId); // keep the turn counter durable
       const text = buildEnvelope(senderTabId, recipient, message, bridge.turn);
       const status = await deliveryCtl.deliver(recipient, text);
       const recipName = isCoordinator(senderTabId) ? oneLine(bridge.partnerLabel, 120) : bridge.partnerLabel;
@@ -751,16 +800,11 @@ function createAgentBridgeStore() {
       const bridge = bridges.get(tabId);
       if (!bridge) return;
       const partner = bridge.partnerTabId;
-      const notice = '⟦AGENT-BRIDGE⟧ The agent you were bridged with has disconnected. The bridge is closed. If your last message to it was queued, it may not have arrived.';
       cleanup(tabId);
-      // Through the queue, like any peer message: an agent can close its bridge at any moment, and
-      // the partner may be at a permission dialog or hold its human's draft.
-      cleanup(partner, tabExists(partner) ? notice : undefined);
+      applyChange({ kind: 'closed', tab_id: partner, partner_tab_id: tabId });
       bump();
-      // Clear the durable pairing on both tabs (persistBridge writes null when the
-      // in-memory entry is gone). For a closed tab resolveTab fails and it's skipped.
-      void persistBridge(tabId);
-      void persistBridge(partner);
+      inOrder(() => commands.bridgeDisconnect(tabId, partner)).catch((e) =>
+        logError(`agentBridge: failed to save the disconnect of ${tabId.slice(0, 8)}: ${e}`));
       logInfo(`agentBridge: disconnected ${tabId.slice(0, 8)} ⇄ ${partner.slice(0, 8)}`);
     },
 
@@ -822,7 +866,7 @@ function createAgentBridgeStore() {
           if (e.payload.source === 'hook') return;
           clearPendingOpener(tab_id);
           const callerBridge = bridges.get(po.callerTabId);
-          if (callerBridge && session_id) { callerBridge.partnerSessionId = session_id; void persistBridge(po.callerTabId); }
+          if (callerBridge && session_id) { callerBridge.partnerSessionId = session_id; void saveNote(po.callerTabId); }
           deliveryCtl.markReady(tab_id);
           if (tabExists(po.callerTabId)) void deliveryCtl.deliver(po.callerTabId, buildOpener(po.callerTabId, tab_id));
           logInfo(`agentBridge: fork ${tab_id.slice(0, 8)} initialized → opener to caller ${po.callerTabId.slice(0, 8)}`);
@@ -837,7 +881,7 @@ function createAgentBridgeStore() {
           const partner = bridges.get(bridge.partnerTabId);
           if (partner && session_id && partner.partnerSessionId !== session_id) {
             partner.partnerSessionId = session_id;
-            void persistBridge(bridge.partnerTabId);
+            void saveNote(bridge.partnerTabId);
           }
           deliveryCtl.markReadyOrCreate(tab_id, OWNER);
           bump();
@@ -860,10 +904,9 @@ function createAgentBridgeStore() {
       unlisteners.push(u3);
     },
 
-    /** Rebuild in-memory bridges from persisted agent_bridge fields. Call once after
-     *  workspaces load. Only restores a pair when both tabs exist and reciprocally
-     *  reference each other; orphans are cleared. Last-known session ids are refreshed
-     *  as each agent re-inits (Case 2 above). */
+    /** Rebuild in-memory bridges from the saved agent_bridge fields, once workspaces load and after
+     *  tabs move in. Builds memory only: Rust has already cleared the pairings that aren't one
+     *  (`sanitize`). Session ids are refreshed as each agent re-inits (Case 2 above). */
     rehydrate() {
       const persisted = new Map<string, AgentBridge>();
       for (const ws of workspacesStore.workspaces)
@@ -874,25 +917,8 @@ function createAgentBridgeStore() {
       let restored = 0;
       for (const [tabId, al] of persisted) {
         if (bridges.has(tabId)) continue; // already live this session
-        // A bridge must point at a DIFFERENT tab. A self-reference is corrupt data —
-        // never restore it (it would make the agent its own bridged peer).
-        if (al.partner_tab_id === tabId) {
-          void persistBridge(tabId); // clear the bad entry
-          continue;
-        }
-        const partnerAl = persisted.get(al.partner_tab_id);
-        // Require a reciprocal pairing (both tabs present, pointing at each other).
-        if (!partnerAl || partnerAl.partner_tab_id !== tabId) {
-          void persistBridge(tabId); // orphan → clear (no in-memory entry → writes null)
-          continue;
-        }
-        bridges.set(tabId, {
-          partnerTabId: al.partner_tab_id,
-          partnerLabel: al.partner_label,
-          turn: al.turn ?? 0,
-          partnerSessionId: al.partner_session_id ?? undefined,
-          role: al.role === 'fork' || al.role === 'peer' ? al.role : 'caller',
-        });
+        if (persisted.get(al.partner_tab_id)?.partner_tab_id !== tabId || al.partner_tab_id === tabId) continue;
+        bridges.set(tabId, entryFrom(al));
         // Deliverable only once this tab's Claude is live. On a cold restart it isn't
         // up yet → ready=false; the init handler flips it on resume. If already live
         // (e.g. webview reload), start ready.

@@ -668,6 +668,11 @@ pub fn migrate_app_data(data: &mut AppData) {
     // Legacy `mesh_group` -> explicit pairwise `mesh_links` (docs/mesh-workspace.md §17).
     migrate_mesh_groups(data);
 
+    let orphans = crate::agent_bridge::sanitize(data);
+    if orphans > 0 {
+        log::info!("Cleared {orphans} agent bridge(s) whose partner is gone");
+    }
+
     let direction = match data.layout.as_ref() {
         Some(Layout::Vertical) => SplitDirection::Vertical,
         _ => SplitDirection::Horizontal,

@@ -2260,31 +2260,6 @@ pub fn set_tab_auto_resume_enabled(
     Ok(())
 }
 
-/// Persist (or clear) the Agent Bridge pairing on a tab. The frontend keeps the live
-/// routing in memory and writes the durable pairing here so it survives restart.
-#[tauri::command]
-pub fn set_tab_agent_bridge(
-    window: tauri::Window,
-    state: State<'_, Arc<AppState>>,
-    workspace_id: String,
-    pane_id: String,
-    tab_id: String,
-    bridge: Option<crate::state::AgentBridge>,
-) -> Result<(), String> {
-    let label = window.label().to_string();
-    let mut app_data = state.app_data.write();
-    let win = app_data.window_mut(&label).ok_or("Window not found")?;
-    if let Some(workspace) = win.workspaces.iter_mut().find(|w| w.id == workspace_id) {
-        if let Some(pane) = workspace.panes.iter_mut().find(|p| p.id == pane_id) {
-            if let Some(tab) = pane.tabs.iter_mut().find(|t| t.id == tab_id) {
-                tab.agent_bridge = bridge;
-            }
-        }
-    }
-    save_state(&app_data)?;
-    Ok(())
-}
-
 #[tauri::command]
 pub fn reorder_workspaces(
     window: tauri::Window,
@@ -3082,6 +3057,8 @@ fn release_moved_claims(orig: &mut crate::state::Tab) {
     // Two tabs auto-continuing one queue would each be handed the next task.
     orig.auto_continue = false;
     orig.stop_after = None;
+    // Its partner is pointed at the replacement in the same write (agent_bridge::remap).
+    orig.agent_bridge = None;
 }
 
 fn carry_tab_record(src: crate::state::Tab, replacement: &crate::state::Tab) -> crate::state::Tab {
@@ -3186,6 +3163,9 @@ pub fn carry_tab_state_on_reload(
     if let Some(win) = app_data.window_mut(&label) {
         remap_ledger_tab(&mut win.overlord_ledger, &from_tab_id, &to_tab_id);
     }
+
+    // Its bridge partner, in whatever window, names the new id from this write on.
+    crate::agent_bridge::remap(&mut app_data, &from_tab_id, &to_tab_id);
 
     let data_clone = app_data.clone();
     drop(app_data);
@@ -3855,6 +3835,7 @@ pub fn import_state_selective(
             }
             // A missing tab or pane above is pushed back as a straight clone, follow-ups and all.
             app_data.settle_follow_ups_after_import(&follow_ups_before);
+            crate::agent_bridge::sanitize(&mut app_data);
             if config.import_preferences {
                 app_data.preferences = imported.preferences;
             }
@@ -3880,6 +3861,7 @@ pub fn import_state_selective(
             // The replaced workspace's tabs are gone — logged as dropped — but a tab moved to
             // another workspace since the backup survives next to its restored copy.
             app_data.settle_follow_ups_after_import(&follow_ups_before);
+            crate::agent_bridge::sanitize(&mut app_data);
             if config.import_preferences {
                 app_data.preferences = imported.preferences;
             }
@@ -3910,6 +3892,7 @@ pub fn import_state(app: tauri::AppHandle, state: State<'_, Arc<AppState>>, path
         *app_data = imported;
         // Nothing survives a full replace to be duplicated, but what it drops is still logged.
         app_data.settle_follow_ups_after_import(&follow_ups_before);
+        crate::agent_bridge::sanitize(&mut app_data);
     }
     let data_clone = state.app_data.read().clone();
     save_state(&data_clone)?;

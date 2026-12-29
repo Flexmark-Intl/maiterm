@@ -22,9 +22,37 @@ export interface AgentBridge {
   partner_tab_id: string;
   partner_label: string;
   partner_session_id?: string | null;
-  /** "caller" | "fork" */
+  /** "caller" | "fork" | "peer" */
   role: string;
   turn: number;
+}
+
+/** The other end of a bridge, as a window that may not hold that tab shows it. */
+export interface BridgePartner {
+  tab_id: string;
+  name: string;
+  workspace_name: string;
+  window_label: string;
+  window_name: string;
+}
+
+/** What happened to one tab's bridge, for the window that holds the tab
+ *  (src-tauri/src/agent_bridge.rs). */
+export type BridgeChange =
+  | { kind: 'connected'; tab_id: string; bridge: AgentBridge; partner: BridgePartner; fresh: boolean; replaced: string | null }
+  | { kind: 'closed'; tab_id: string; partner_tab_id: string };
+
+export interface BridgeConnectRequest {
+  caller_tab_id: string;
+  target_tab_id: string;
+  /** Each side's live partner as the human was shown it; anything else refuses the connect. */
+  expected_caller_partner: string | null;
+  expected_target_partner: string | null;
+  caller_label: string;
+  target_label: string;
+  caller_session_id: string | null;
+  target_session_id: string | null;
+  fork: boolean;
 }
 
 /** When a follow-up comes due (docs/follow-ups.md §3). A string `kind` in Rust too — never an
