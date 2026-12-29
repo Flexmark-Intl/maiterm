@@ -32,8 +32,8 @@ pub enum Outcome {
 
 /// How long a launch waits for the lock before concluding another instance is running.
 ///
-/// A relaunch (`restart()`, the updater, `restartMaiterm`) spawns the new process BEFORE the
-/// old one exits (tauri's `process::restart`), so the newcomer routinely finds the lock still
+/// Off macOS, a relaunch (the updater, `restartMaiterm`) spawns the new process BEFORE the
+/// old one exits (tauri's `process::restart`; macOS opens it afterwards, reopen.rs), so the newcomer routinely finds the lock still
 /// held for the old one's shutdown. Waiting is free: nothing has been touched yet. A launch
 /// that opens share files is usually a human double-clicking one, which should reach the
 /// running instance quickly, so it waits less. Never zero, though: a relaunch reuses the

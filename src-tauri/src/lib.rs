@@ -23,6 +23,7 @@ mod terminal;
 mod util;
 mod watch;
 mod relocate;
+mod reopen;
 mod restart_resume;
 mod windows_setup;
 
@@ -384,7 +385,6 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_process::init())
         .plugin({
             let mut ws = tauri_plugin_window_state::Builder::new()
                 .with_state_flags(tauri_plugin_window_state::StateFlags::all())
@@ -1083,6 +1083,7 @@ pub fn run() {
             commands::workspace::reorder_workspaces,
             commands::workspace::duplicate_workspace,
             commands::workspace::exit_app,
+            reopen::restart_app,
             commands::workspace::begin_shutdown,
             commands::workspace::quit_app,
             commands::workspace::sync_state,

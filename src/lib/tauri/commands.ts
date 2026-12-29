@@ -1057,6 +1057,12 @@ export async function beginShutdown(): Promise<void> {
   return invoke('begin_shutdown');
 }
 
+/** End this process and start maiTerm again (on macOS, opened by macOS: src-tauri/src/reopen.rs).
+ *  Flush first. Resolves before the exit. */
+export async function restartApp(): Promise<void> {
+  return invoke('restart_app');
+}
+
 /** Quit, with the human's answer to "Ask to resume agents on quit". */
 export async function quitApp(resumeAgents: boolean): Promise<void> {
   return invoke('quit_app', { resumeAgents });

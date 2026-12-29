@@ -1,6 +1,5 @@
 import { check, type DownloadEvent, type Update } from '@tauri-apps/plugin-updater';
 import { isWindows } from '$lib/utils/platform';
-import { relaunch } from '@tauri-apps/plugin-process';
 import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
 import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event';
@@ -397,7 +396,7 @@ function createUpdaterStore() {
   }
 
   /**
-   * Mirror the shutdown save path before an update ends the process: relaunch() (and the
+   * Mirror the shutdown save path before an update ends the process: restartApp() (and the
    * Windows installer) exit without firing onCloseRequested/quit-requested, so without this
    * recently-changed state (tab names, scrollback, geometry) is lost across the update.
    * Bounded by RESTART_FLUSH_TIMEOUT_MS — a hung save must not strand the update.
@@ -449,7 +448,7 @@ function createUpdaterStore() {
     await flushBeforeExit();
     logInfo('Update: relaunching');
     try {
-      await relaunch();
+      await commands.restartApp();
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       logError(`Relaunch failed: ${msg}`);

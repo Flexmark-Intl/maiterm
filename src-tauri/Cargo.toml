@@ -78,7 +78,6 @@ alacritty_terminal = "0.25"
 rusqlite = { version = "0.31", features = ["bundled"] }
 ignore = "0.4"
 tauri-plugin-updater = "2"
-tauri-plugin-process = "2"
 # Native defaults for Windows, Linux, macOS development and login Keychain migration.
 keyring = "4"
 mail-parser = { version = "0.11", features = ["full_encoding"] }
