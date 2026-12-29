@@ -1901,6 +1901,7 @@ function createClaudeCodeStore() {
     const loc = resolveActiveTab(args.tabId);
     if ('error' in loc) return loc;
     const tabId = loc.tab.id;
+    await agentBridgeStore.refreshPartner(tabId);
     const bridged = agentBridgeStore.isBridgedToLivePartner(tabId);
     const inMesh = agentMeshStore.isMeshTab(tabId);
     const recipient = args.recipient?.trim() ?? '';
@@ -1927,6 +1928,7 @@ function createClaudeCodeStore() {
   async function handleGetBridgedAgent(args: { tabId?: string }) {
     const loc = resolveActiveTab(args.tabId);
     if ('error' in loc) return loc;
+    await agentBridgeStore.refreshPartner(loc.tab.id);
     const bridge = await agentBridgeStore.getBridgeInfo(loc.tab.id);
     if (!agentMeshStore.isMeshTab(loc.tab.id)) return bridge;
     const mesh = agentMeshStore.listPeers(loc.tab.id);

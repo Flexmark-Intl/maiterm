@@ -66,6 +66,15 @@ So `sync` re-reads the record after a refused connect, a reload and a restore fr
 reach archived tabs too, or one would come back bridged one way. A failed save is logged, never
 reported as "nothing was done".
 
+**What a window knows about a partner elsewhere is only what it was last told.** Archiving and restoring
+one end tells the other's window (`Stale`), closing by any path does (`release`: a tab, a split pane, an
+archived tab, a workspace, a window), but a rename doesn't. So whatever names the partner or relies on
+it (a card, the picker, a send, `getBridgedAgent`) calls `refreshPartner` first. A new way for a tab to
+leave or return needs one of the two hooks.
+
+Known and left: disconnecting a tab in the moment it is itself being reloaded is undone by the reload.
+The bridge shows again and can be closed again.
+
 - **Load:** a pairing is an orphan only if the partner exists in NO window. Rust answers that.
 - **Moving a tab or workspace** keeps its bridge, and what was still queued for it goes along. The
   partner hears of the move while the tab is still listed in the window it is leaving, so where a

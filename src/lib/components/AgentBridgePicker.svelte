@@ -39,9 +39,16 @@
     windowLabel: string;
   }
 
-  /** Agents running in the other windows. Rust is asked once each time the picker opens, never
-   *  while it is closed. */
+  /** Agents running in the other windows. Rust is asked when the picker opens and after a refusal,
+   *  never while it is closed. */
   let elsewhere = $state<BridgeCandidate[]>([]);
+  async function readElsewhere() {
+    try {
+      elsewhere = await commands.bridgeCandidates();
+    } catch (e) {
+      logError(`AgentBridgePicker: other windows: ${e}`);
+    }
+  }
 
   let selectedIndex = $state(0);
   let busy = $state(false);
@@ -175,7 +182,8 @@
       purpose = '';
       filter = '';
       elsewhere = [];
-      commands.bridgeCandidates().then((found) => { elsewhere = found; }).catch((e) => logError(`AgentBridgePicker: other windows: ${e}`));
+      void readElsewhere();
+      if (callerTabId) void agentBridgeStore.refreshPartner(callerTabId);
     }
   });
 
@@ -206,7 +214,7 @@
           // Another window's row was read when the picker opened: only the bridge it showed may close.
           c.window ? (elsewhere.find((x) => x.tab.tab_id === c.tabId)?.bridged_with?.tab_id ?? null) : undefined,
         );
-        if (!res.ok) { errorMsg = res.error; busy = false; return; }
+        if (!res.ok) { errorMsg = res.error; busy = false; void readElsewhere(); return; } // its row may be out of date
         onclose();
         return;
       }

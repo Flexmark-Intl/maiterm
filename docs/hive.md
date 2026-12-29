@@ -957,7 +957,7 @@ agreement.
   (`agentRequests.svelte.ts`) allow `bridge_connect` with a coordinator at one end and a live tab
   with no `hive_role` at the other, whichever end asks. Two kinds stay refused: a fork, because it
   would start a tab beside a Hive agent, and any bridge with a worker at either end. The partner
-  must be in the same window, like every bridge.
+  must be in the same window, unlike other bridges (docs/cross-window-bridge.md §7).
 - **The human approves it** on the agent-request card, like any bridge (docs/agent-requests.md).
   The coordinator asks with `bridgeWith`, since its tab isn't in the strip or the picker. Its card
   appears in the Hive's Needs you.

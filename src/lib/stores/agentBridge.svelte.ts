@@ -446,6 +446,10 @@ function createAgentBridgeStore() {
   /** Bring this window's memory of one of its tabs in line with what Rust did to its bridge, and
    *  tell the agent. A fork and its caller are introduced by the handshake instead (primeFork). */
   function applyChange(c: BridgeChange, opts: { purpose?: string; fork?: boolean } = {}) {
+    if (c.kind === 'stale') {
+      void sync([c.tab_id]);
+      return;
+    }
     const had = bridges.get(c.tab_id);
     if (c.kind === 'closed') {
       if (had?.partnerTabId !== c.partner_tab_id) return;
@@ -890,6 +894,8 @@ function createAgentBridgeStore() {
 
       // Rust closes the bridges this replaces and says who to tell. The same two again (e.g. a
       // failed auto-reconnect) reconnect in place, without re-introducing an ongoing conversation.
+      // Known before the pairing is taken in: the opener says where the peer works.
+      if (remote) remotes.set(targetTabId, { ...remote.tab, cwd: remote.cwd });
       const refused = await connect({
         caller_tab_id: callerTabId,
         target_tab_id: targetTabId,
@@ -901,9 +907,10 @@ function createAgentBridgeStore() {
         target_session_id: targetSession,
         fork: false,
       }, purpose);
-      if (refused) return { ok: false, error: refused };
-      const placed = remotes.get(targetTabId);
-      if (placed && remote) placed.cwd = remote.cwd;
+      if (refused) {
+        if (bridges.get(callerTabId)?.partnerTabId !== targetTabId) remotes.delete(targetTabId);
+        return { ok: false, error: refused };
+      }
       logInfo(`agentBridge: ${callerPartner === targetTabId ? 'repaired existing bridge' : 'bridged existing'} ${callerTabId.slice(0, 8)} ⇄ ${targetTabId.slice(0, 8)} (no fork)`);
       return { ok: true, partnerTabId: targetTabId, partnerLabel: targetLabel };
     },
@@ -1100,6 +1107,7 @@ function createAgentBridgeStore() {
             if (tab.agent_bridge) persisted.set(tab.id, tab.agent_bridge);
 
       let restored = 0;
+      const built: string[] = [];
       const elsewhere: string[] = [];
       for (const [tabId, al] of persisted) {
         if (bridges.has(tabId)) continue; // already live this session
@@ -1109,6 +1117,7 @@ function createAgentBridgeStore() {
         else if (persisted.get(partner)?.partner_tab_id !== tabId) continue;
         bridges.set(tabId, entryFrom(al));
         openSlot(tabId);
+        built.push(tabId);
         restored++;
       }
       if (restored) { bump(); logInfo(`agentBridge: rehydrated ${restored} bridged tab(s) from saved state`); }
@@ -1118,7 +1127,15 @@ function createAgentBridgeStore() {
         const b = bridges.get(id)!;
         remotes.set(b.partnerTabId, { tab_id: b.partnerTabId, name: b.partnerLabel.split(' · ')[0], workspace_name: '', window_label: '', window_name: '' });
       }
-      if (elsewhere.length) void sync(elsewhere);
+      // All of them: these records were read before the tabs were mounted, and may be old by now.
+      if (built.length) void sync(built);
+    },
+
+    /** Before saying who a tab is bridged with, or relying on it: a partner in another window can
+     *  have been renamed, archived or closed without this window seeing it. */
+    async refreshPartner(tabId: string) {
+      const partner = bridges.get(tabId)?.partnerTabId;
+      if (partner && !tabExists(partner)) await sync([tabId]);
     },
 
     /** A tab came back from the archive: so may its bridge. */

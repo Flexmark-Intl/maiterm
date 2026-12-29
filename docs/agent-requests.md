@@ -50,8 +50,8 @@ maiLink has no bridge picker: on the phone the human tells an agent to bridge it
 the card. The rules:
 - **The caller is always one end.** Its own tab, a STATED identity (both tools are on
   `OWN_TAB_ONLY_TOOLS`), so the card's "asked by" is a side of the bridge.
-- **One window.** The bridge store resolves tabs in its own window, so the other tab must be in
-  the caller's; the tool says so rather than filing a card that cannot be carried out.
+- **Any window** (docs/cross-window-bridge.md). The other tab may be in another window; the card then
+  names that window. A Hive's coordinator is the exception: its partner must be in its own.
 - **The picker's rules, enforced when filed.** The other tab needs a running agent session. A tab
   in a live bridge is not forked. Only a runtime that can
   fork (`supportsFork`: Claude, Codex) is forked.

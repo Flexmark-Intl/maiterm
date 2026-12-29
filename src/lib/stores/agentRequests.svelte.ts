@@ -427,6 +427,7 @@ async function bridgeEnd(tabId: string): Promise<BridgeEnd | { error: string }> 
   const here = locateTab(tabId);
   if (here) {
     if ((here.tab.tab_type ?? 'terminal') !== 'terminal' || isServiceTab(here.tab)) return { error: `“${here.tab.name}” is not an agent tab.` };
+    await agentBridgeStore.refreshPartner(tabId);
     const partner = livePartner(tabId);
     return {
       id: tabId, name: here.tab.name, wsId: here.ws.id, wsName: here.ws.name, window: null,
@@ -472,6 +473,7 @@ async function bridgeWith(a: { tabId?: string; with_tab_id?: string; fork?: bool
   if ('error' in them) return them;
   if (!them.live) return { error: `“${them.name}” has no running agent session right now.` };
   const fork = a.fork === true;
+  await agentBridgeStore.refreshPartner(me.tab.id);
   const mine = livePartner(me.tab.id);
   const theirs = them.partner?.id ?? null;
   if (!fork && mine === them.id) {
@@ -529,6 +531,8 @@ async function disconnectBridge(a: { tabId?: string }): Promise<ToolResult> {
   if (!a.tabId) return { error: 'No tab identity: run /maiterm init.' };
   if (!locateTab(a.tabId)) return { error: 'Your tab is not in this window.' };
   if (!agentBridgeStore.isBridged(a.tabId)) return { unchanged: true, note: 'You are not bridged with any agent.' };
+  await agentBridgeStore.refreshPartner(a.tabId);
+  if (!agentBridgeStore.isBridged(a.tabId)) return { disconnected: true, note: 'Your bridge was to a tab that is gone; it is closed.' };
   const partner = livePartner(a.tabId);
   const name = partner && tabName(partner); // before: a partner in another window is forgotten with the bridge
   agentBridgeStore.disconnect(a.tabId);
@@ -880,6 +884,7 @@ async function execute(r: AgentRequest): Promise<string> {
       const target = await bridgeEnd(them);
       if ('error' in target) throw new Error('the other tab is gone');
       const shown = (r.args.target_partner as string | null) ?? null;
+      await agentBridgeStore.refreshPartner(me);
       // The card named each side's bridge that closes, or said none does.
       if (livePartner(me) !== ((r.args.caller_partner as string | null) ?? null)) throw new Error(BRIDGE_CHANGED);
       if ((target.partner?.id ?? null) !== shown) throw new Error(BRIDGE_CHANGED);

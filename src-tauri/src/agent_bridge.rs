@@ -60,6 +60,8 @@ pub enum BridgeChange {
     Closed { tab_id: String, partner_tab_id: String },
     /// Still bridged with the same agent, whose tab has a new id (a reload) or a new window.
     PartnerMoved { tab_id: String, old_partner_tab_id: String, partner: BridgePartner },
+    /// Its partner in another window went into the archive or came back: read `bridge_state` again.
+    Stale { tab_id: String },
 }
 
 /// A change and the window it is for.
@@ -248,6 +250,14 @@ fn partner_moved(data: &AppData, tab_id: &str, old_id: &str) -> Option<Addressed
 /// These tabs went to another window and keep their bridges.
 pub(crate) fn moved(data: &AppData, tab_ids: &[String]) -> Vec<Addressed> {
     tab_ids.iter().filter_map(|id| partner_moved(data, id, id)).collect()
+}
+
+/// For the window of `tab_id`'s partner, when that isn't `label`: `tab_id` is about to be archived,
+/// or was just restored. The record stays, but whether it counts has changed.
+pub(crate) fn stale_partner(data: &AppData, tab_id: &str, label: &str) -> Option<Addressed> {
+    let partner = live_partner(data, tab_id)?;
+    let window = describe(data, &partner)?.window_label;
+    (window != label).then_some(Addressed { window, change: BridgeChange::Stale { tab_id: partner } })
 }
 
 /// These tabs are gone for good (closed, or with their workspace or window): close every bridge
@@ -603,7 +613,7 @@ mod tests {
             .map(|a| match &a.change {
                 BridgeChange::Connected { tab_id, .. } => (a.window.clone(), tab_id.clone(), false),
                 BridgeChange::Closed { tab_id, .. } => (a.window.clone(), tab_id.clone(), true),
-                BridgeChange::PartnerMoved { tab_id, .. } => (a.window.clone(), tab_id.clone(), false),
+                BridgeChange::PartnerMoved { tab_id, .. } | BridgeChange::Stale { tab_id } => (a.window.clone(), tab_id.clone(), false),
             })
             .collect()
     }
@@ -717,6 +727,20 @@ mod tests {
         assert_eq!(told(&out)[0], ("main".to_string(), "a".to_string(), true), "its window forgets it too");
         restore(&mut d);
         assert_eq!(pairs(&d), owned(&[("b", "c"), ("c", "b")]));
+    }
+
+    #[test]
+    fn archiving_and_restoring_an_end_is_told_to_a_partner_in_another_window_only() {
+        let mut d = data();
+        connect(&mut d, &req("a", "x", (None, None))).unwrap();
+        connect(&mut d, &req("b", "c", (None, None))).unwrap();
+        let leaving = stale_partner(&d, "a", "main").expect("x's window must hear of it");
+        assert_eq!(told(&[leaving]), [("other".to_string(), "x".to_string(), false)]);
+        assert!(stale_partner(&d, "b", "main").is_none(), "its own window sees the tab go");
+        archive(&mut d, "a");
+        assert!(live_partner(&d, "x").is_none());
+        restore(&mut d);
+        assert!(stale_partner(&d, "a", "main").is_some());
     }
 
     #[test]
