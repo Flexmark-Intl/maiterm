@@ -1,7 +1,7 @@
 # Bridges across windows
 
 Designed 2026-12-26, built 2026-12-29 (all of §8), tried live in the dev app with an agent in each of
-two windows. Not in a release yet. Darryl: "I like to keep them separate, but sometimes a
+two windows. Released in v3.28.1. Darryl: "I like to keep them separate, but sometimes a
 bridge to another window would be nice to achieve."
 
 **Goal:** a 1:1 Agent Bridge between two running agents in different windows. Windows stay

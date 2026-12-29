@@ -91,7 +91,7 @@ Workspace menu "Move to Window ›" and tab menu "Move to › window › workspa
 
 - **Moved-in PTYs use `markMovedIn`/`canReattach`, not the reload set** (the load-time seed is every live PTY in the app). A lost-ssh badge that moves in is `adopt`ed: the target window's store takes over its reconnect.
 - **The target mounts EVERY moved live tab** (`activate-tab`), not just the visible one: an unmounted tab with a `pty_id` and no instance reads as suspended, and resuming it would spawn a second shell beside the live one. `+page`'s suspended test excludes `canReattach` PTYs for the same reason.
-- An agent bridge whose partner stays behind is disconnected (a window's `rehydrate` clears a pairing it can't see both halves of). Diff and board tabs, dirty editors and the Overlord workspace don't move.
+- An agent bridge stays connected when only one end moves (docs/cross-window-bridge.md), except a Hive coordinator's and a fork's still being introduced, which close. Diff and board tabs, dirty editors and the Overlord workspace don't move.
 
 ## SSH drop recovery
 
