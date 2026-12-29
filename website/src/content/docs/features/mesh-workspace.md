@@ -93,7 +93,7 @@ To change or remove links, use **Link mesh with ›** in the sidebar menu and cl
 
 Meshes you linked in an earlier version keep working as before: every pair in an old linked group becomes a link of its own.
 
-A link only spans one window. Duplicating a workspace doesn't carry its link, since the copy beside its source would put every role on the mesh twice.
+A link only spans one window; to connect two agents in different windows, use an [Agent Bridge](/features/agent-bridge/#across-windows). Duplicating a workspace doesn't carry its link, since the copy beside its source would put every role on the mesh twice.
 
 ## When an agent wants to change the mesh
 

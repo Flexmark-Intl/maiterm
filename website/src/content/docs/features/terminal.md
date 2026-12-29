@@ -86,7 +86,7 @@ Duplicate a tab and get *everything*: scrollback history, CWD, SSH session, the 
 
 ## Archive and Restore
 
-Done with a session but not ready to lose it? Archive the tab. It disappears from your tab bar but preserves everything — scrollback, notes, trigger state. Restore it later and resume right where you left off.
+Done with a session but not ready to lose it? Archive the tab. It disappears from your tab bar but preserves everything — scrollback, notes, trigger state. Restore it later and resume right where you left off. What doesn't come back is an [agent bridge](/features/agent-bridge/): archiving closes it, and the other agent is told.
 
 Agent tabs can be archived, restored, renamed, or closed from your phone too — see [maiLink](/features/mailink/#managing-tabs-and-workspaces-from-the-phone).
 

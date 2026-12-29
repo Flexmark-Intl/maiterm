@@ -167,7 +167,7 @@ Both agents connect to the same MCP server and can call the same tools.
 | Tool | Description |
 |------|-------------|
 | `sendToBridgedAgent` | Send a message to the peer agent this tab is bridged with — async, the reply arrives as a new prompt turn |
-| `getBridgedAgent` | Report whether this tab is bridged and, if so, the partner's label and working directory |
+| `getBridgedAgent` | Report whether this tab is bridged and, if so, the partner's label and working directory, and its window when that's another one |
 
 An agent can also ask for a bridge itself with `bridgeWith` — a request you approve, like a mesh change — and close its own at once with `disconnectBridge`; see [Organising tabs, meshes and maiTerm](#organising-tabs-meshes-and-maiterm). See [Agent Bridge](/features/agent-bridge/) for the full feature.
 
@@ -225,7 +225,7 @@ An agent's way to pick work back up later without you having to remember it — 
 | `setMesh` | Make a workspace a Mesh Workspace, or stop it being one — **asks you** |
 | `linkMeshes` / `unlinkMesh` | Link two workspaces directly so their agents can message each other (pairwise: a link doesn't reach a linked workspace's other links), or remove a link — **asks you** |
 | `createTab` | Open a new Claude Code, Codex or Antigravity tab in a workspace, in a local folder or in a folder on an SSH host, optionally named — **asks you** |
-| `bridgeWith` | Bridge this agent 1:1 with another agent's tab in the same window, or fork that agent into a new tab and bridge with the copy — **asks you**, and replaces a bridge either side already has |
+| `bridgeWith` | Bridge this agent 1:1 with another agent's tab, in this window or another, or fork that agent into a new tab and bridge with the copy — **asks you**, and replaces a bridge either side already has |
 | `disconnectBridge` | Close this agent's own [Agent Bridge](/features/agent-bridge/), at once |
 | `reloadTab` | Reload a terminal tab as `Cmd+Shift+R` does — its own tab at once (only if it will come back), another agent's tab **asks you** |
 | `reloadWindow` | Reload a maiTerm window, as Reload Current Window does — **asks you** |

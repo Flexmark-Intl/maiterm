@@ -49,7 +49,7 @@ Agents can do this too, with `moveTab` and `moveWorkspace`. A move that would ch
 
 The terminals keep running through the move: an agent mid-turn carries on, a dev server stays up, an SSH session stays connected and keeps its MCP bridge. A workspace takes its [stack](/features/stack/) services and its [tasks](/features/tasks/) with it, and a tab takes the tasks assigned to it, with their workstreams, whether it moves to another workspace or another window.
 
-A few things stay put. Only terminal and editor tabs can cross to another window — diff and board tabs can't — and an editor with unsaved changes has to be saved first. The [Overlord](/features/overlord/) workspace belongs to its window. An [agent bridge](/features/agent-bridge/) whose partner stays behind in the other window is disconnected.
+A few things stay put. Only terminal and editor tabs can cross to another window — diff and board tabs can't — and an editor with unsaved changes has to be saved first. The [Overlord](/features/overlord/) workspace belongs to its window. An [agent bridge](/features/agent-bridge/#across-windows) isn't one of them: it stays connected when only one of its two agents moves, unless one is a [Hive](/features/hive/)'s Queen or a fork that is still starting.
 
 ### Moving a project folder
 
