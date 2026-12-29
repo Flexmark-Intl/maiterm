@@ -347,4 +347,17 @@ describe('agentDelivery — tryDeliverNow (follow-ups: inject now or not at all)
     expect(h.textsFor('rebridged')).toEqual(['closed', 'hello again']);
     expect(h.ctl.has('meshed') && h.ctl.has('rebridged')).toBe(true);
   });
+
+  it('keeps a message that reached a reloaded tab before its queue was carried over', async () => {
+    const h = makeHarness();
+    h.ctl.claim('old', 'bridge', false);
+    await h.ctl.deliver('old', 'm1');
+    h.ctl.claim('new', 'bridge', false);
+    await h.ctl.deliver('new', 'm2');
+    h.ctl.remap('old', 'new');
+    h.live.add('new');
+    h.ctl.markReady('new');
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(h.textsFor('new')).toEqual(['m1', 'm2']);
+  });
 });

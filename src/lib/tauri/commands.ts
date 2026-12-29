@@ -27,7 +27,7 @@ import type {
 // every command below that saves a tab's cwd (docs/relocate.md §4).
 import { savedCwd } from '$lib/stores/relocateFallback';
 import { parseWordSpans, quoteWord, splitWords, type WordSpan } from '$lib/utils/shellWords';
-import type { AgentRequest, AppData, BotChannel, BridgeChange, BridgeConnectRequest, OverlordLedgerEntry, CommsMonitorChannel, DiffContext, DuplicateWorkspaceResult, EditorFileInfo, FollowUp, ClaudeSetupReport, MailinkDevice, MailinkPairingPayload, MeshTopic, MoveTargetWindow, Pane, Preferences, ScrollInfo, SearchResult, Service, ShellInfo, SplitDirection, Tab, Task, Workstream, FrameMeta, WatchStatus, WindowData, Workspace, WorkspaceNote } from './types';
+import type { AgentBridge, AgentRequest, AppData, BotChannel, BridgeCandidate, BridgeChange, BridgeConnectRequest, BridgeMail, BridgePartner, OverlordLedgerEntry, CommsMonitorChannel, DiffContext, DuplicateWorkspaceResult, EditorFileInfo, FollowUp, ClaudeSetupReport, MailinkDevice, MailinkPairingPayload, MeshTopic, MoveTargetWindow, Pane, Preferences, ScrollInfo, SearchResult, Service, ShellInfo, SplitDirection, Tab, Task, Workstream, FrameMeta, WatchStatus, WindowData, Workspace, WorkspaceNote } from './types';
 
 // Terminal commands
 export async function spawnTerminal(ptyId: string, tabId: string, cols: number, rows: number, cwd?: string | null): Promise<void> {
@@ -1560,8 +1560,33 @@ export async function bridgeConnect(request: BridgeConnectRequest): Promise<Brid
   return invoke('bridge_connect', { request });
 }
 
-export async function bridgeDisconnect(tabId: string, partnerTabId: string): Promise<void> {
-  return invoke('bridge_disconnect', { tabId, partnerTabId });
+export async function bridgeDisconnect(tabId: string): Promise<void> {
+  return invoke('bridge_disconnect', { tabId });
+}
+
+/** The bridges of these tabs and of their partners, as they really are. A tab left out has none. */
+export async function bridgeState(tabIds: string[]): Promise<Record<string, { bridge: AgentBridge; partner: BridgePartner }>> {
+  return invoke('bridge_state', { tabIds });
+}
+
+/** The agents running in the other windows; or that one tab, wherever and whatever it is. */
+export async function bridgeCandidates(tabId?: string): Promise<BridgeCandidate[]> {
+  return invoke('bridge_candidates', { tabId: tabId ?? null });
+}
+
+/** Hand a message to the partner's window (src-tauri/src/agent_bridge.rs `bridge_send`). */
+export async function bridgeSend(tabId: string, message: string, turn: number, cwd: string | null): Promise<{ status: 'delivered' | 'queued' | 'offline' | 'unclaimed' | 'gone' | 'failed' }> {
+  return invoke('bridge_send', { tabId, message, turn, cwd });
+}
+
+/** Take a message this window was told about. null: withdrawn meanwhile. */
+export async function bridgeClaim(messageId: string): Promise<BridgeMail | null> {
+  return invoke('bridge_claim', { messageId });
+}
+
+/** `forkTarget`, read by the window that holds the tab. */
+export async function bridgeForkTarget(tabId: string): Promise<import('$lib/stores/agentBridge.svelte').ForkTarget | { error: string }> {
+  return invoke('bridge_fork_target', { tabId });
 }
 
 /** Save one end's turn count and its partner's session id. Never changes the pairing. */

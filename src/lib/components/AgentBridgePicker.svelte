@@ -6,6 +6,8 @@
   import { getAdapter } from '$lib/agents/adapter';
   import type { AgentRuntime } from '$lib/agents/types';
   import { getDescriptor } from '$lib/agents/descriptor';
+  import * as commands from '$lib/tauri/commands';
+  import type { BridgeCandidate } from '$lib/tauri/types';
   import { error as logError } from '@tauri-apps/plugin-log';
 
   interface Props {
@@ -32,7 +34,14 @@
     runtimeLabel: string;
     /** The third agent it is bridged with; connecting closes that bridge. */
     bridgedWith: string | null;
+    /** The window it is in, when that is not this one. */
+    window: string | null;
+    windowLabel: string;
   }
+
+  /** Agents running in the other windows. Rust is asked once each time the picker opens, never
+   *  while it is closed. */
+  let elsewhere = $state<BridgeCandidate[]>([]);
 
   let selectedIndex = $state(0);
   let busy = $state(false);
@@ -95,23 +104,48 @@
             lastActivity: cs.updatedAt,
             runtimeLabel: getDescriptor(runtime).displayName,
             bridgedWith,
+            window: null,
+            windowLabel: '',
           });
         }
+      }
+    }
+    // Other windows' agents. A Hive's coordinator is only bridged within its window.
+    if (!callerRole) {
+      for (const c of elsewhere) {
+        const own = c.bridged_with?.tab_id === callerTabId;
+        if (mode === 'fork' && (c.bridged_with || !getAdapter(c.runtime).supportsFork)) continue;
+        out.push({
+          tabId: c.tab.tab_id,
+          runtime: c.runtime,
+          sessionId: c.session_id ?? '',
+          tabName: c.tab.name,
+          workspaceName: c.tab.workspace_name,
+          cwd: c.cwd,
+          state: c.state ?? 'idle',
+          lastActivity: Date.now() - (c.idle_ms ?? Number.MAX_SAFE_INTEGER / 2),
+          runtimeLabel: getDescriptor(c.runtime).displayName,
+          bridgedWith: c.bridged_with && !own ? c.bridged_with.name : null,
+          window: c.tab.window_name,
+          windowLabel: c.tab.window_label,
+        });
       }
     }
     return out;
   });
 
-  // What the list actually renders: most-recently-active first, narrowed by the filter.
+  // What the list actually renders: this window's agents first, then each other window's under its
+  // name, most-recently-active first within each, narrowed by the filter.
   const visibleCandidates = $derived.by((): Candidate[] => {
     const q = filter.trim().toLowerCase();
     const list = q
       ? candidates.filter((c) =>
           c.tabName.toLowerCase().includes(q) ||
           c.workspaceName.toLowerCase().includes(q) ||
+          (c.window?.toLowerCase().includes(q) ?? false) ||
           (c.cwd?.toLowerCase().includes(q) ?? false))
       : candidates.slice();
-    list.sort((a, b) => b.lastActivity - a.lastActivity);
+    list.sort((a, b) => a.windowLabel.localeCompare(b.windowLabel) || b.lastActivity - a.lastActivity);
     return list;
   });
 
@@ -140,6 +174,8 @@
       mode = 'existing';
       purpose = '';
       filter = '';
+      elsewhere = [];
+      commands.bridgeCandidates().then((found) => { elsewhere = found; }).catch((e) => logError(`AgentBridgePicker: other windows: ${e}`));
     }
   });
 
@@ -165,7 +201,11 @@
     try {
       // Connect directly to the existing tab — no fork, no new pane.
       if (mode === 'existing') {
-        const res = await agentBridgeStore.bridgeExistingTab(callerTabId, c.tabId, purpose, !!c.bridgedWith);
+        const res = await agentBridgeStore.bridgeExistingTab(
+          callerTabId, c.tabId, purpose, !!c.bridgedWith,
+          // Another window's row was read when the picker opened: only the bridge it showed may close.
+          c.window ? (elsewhere.find((x) => x.tab.tab_id === c.tabId)?.bridged_with?.tab_id ?? null) : undefined,
+        );
         if (!res.ok) { errorMsg = res.error; busy = false; return; }
         onclose();
         return;
@@ -321,6 +361,9 @@
           <div class="status">No agents match “{filter}”.</div>
         {:else}
           {#each visibleCandidates as c, i (c.tabId)}
+            {#if c.window && c.windowLabel !== visibleCandidates[i - 1]?.windowLabel}
+              <div class="window-heading">In another window: {c.window}</div>
+            {/if}
             <button
               class="result-item"
               class:selected={i === selectedIndex}
@@ -606,6 +649,13 @@
     padding: 8px 14px 0;
     font-size: 0.8rem;
     color: var(--yellow, var(--fg-dim));
+    overflow-wrap: anywhere;
+  }
+
+  .window-heading {
+    padding: 10px 14px 4px;
+    font-size: 11px;
+    color: var(--fg-dim);
     overflow-wrap: anywhere;
   }
 

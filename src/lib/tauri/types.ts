@@ -40,7 +40,32 @@ export interface BridgePartner {
  *  (src-tauri/src/agent_bridge.rs). */
 export type BridgeChange =
   | { kind: 'connected'; tab_id: string; bridge: AgentBridge; partner: BridgePartner; fresh: boolean; replaced: string | null }
-  | { kind: 'closed'; tab_id: string; partner_tab_id: string };
+  | { kind: 'closed'; tab_id: string; partner_tab_id: string }
+  | { kind: 'partner_moved'; tab_id: string; old_partner_tab_id: string; partner: BridgePartner };
+
+/** An agent tab as Rust knows it, for a window that doesn't hold it. */
+export interface BridgeCandidate {
+  tab: BridgePartner;
+  runtime: AgentRuntime;
+  cwd: string | null;
+  /** null: no agent is running in it. */
+  state: 'active' | 'idle' | 'permission' | null;
+  session_id: string | null;
+  idle_ms: number | null;
+  /** A service, a Hive's agent or not a terminal: never bridged across windows. */
+  excluded: boolean;
+  bridged_with: BridgePartner | null;
+}
+
+/** A message from a partner in another window. */
+export interface BridgeMail {
+  recipient_tab_id: string;
+  bridge: AgentBridge;
+  sender: BridgePartner;
+  sender_cwd: string | null;
+  message: string;
+  turn: number;
+}
 
 export interface BridgeConnectRequest {
   caller_tab_id: string;

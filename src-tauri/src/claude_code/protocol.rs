@@ -1292,12 +1292,12 @@ pub fn tool_list_response(gates: ToolGates) -> Value {
         },
         {
             "name": "bridgeWith",
-            "description": format!("Bridge yourself 1:1 with another agent's tab in this window, so the two of you can message each other directly with sendToBridgedAgent (the same bridge the human makes with the Agent Bridge picker). By default it connects you to that agent as it is. With `fork: true` it instead copies that agent's conversation into a new tab beside you and bridges you with the copy, leaving the original untouched (Claude and Codex only). A bridge you or that agent already has is closed when the human approves (the card says so), so nobody has to disconnect first; an agent in a bridge cannot be forked. Naming the agent you are already bridged with reconnects that bridge at once, with no approval. Use the tab id from listWorkspaces.{AWAITS}"),
+            "description": format!("Bridge yourself 1:1 with another agent's tab, in this window or another, so the two of you can message each other directly with sendToBridgedAgent (the same bridge the human makes with the Agent Bridge picker). By default it connects you to that agent as it is. With `fork: true` it instead copies that agent's conversation into a new tab beside you and bridges you with the copy, leaving the original untouched (Claude and Codex only). A bridge you or that agent already has is closed when the human approves (the card says so), so nobody has to disconnect first; an agent in a bridge cannot be forked. Naming the agent you are already bridged with reconnects that bridge at once, with no approval. Use the tab id from listWorkspaces (pass it a windowId from listWindows for another window's tabs).{AWAITS}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tabId": { "type": "string", "description": "Your own tab (auto-injected). Not the agent to bridge with." },
-                    "with_tab_id": { "type": "string", "description": "The other agent's tab (same window)" },
+                    "with_tab_id": { "type": "string", "description": "The other agent's tab, in any window" },
                     "fork": { "type": "boolean", "description": "true: bridge with a fresh copy of its conversation in a new tab, not the agent itself (default false)" },
                     "reason": { "type": "string", "description": "One line: why, shown to the human" }
                 },

@@ -223,6 +223,8 @@ pub fn delete_workspace(
                 ws.mesh_links.retain(|id| id != &workspace_id);
             }
         }
+        let unbridged = crate::agent_bridge::release(&mut app_data, &tab_ids);
+        crate::agent_bridge::publish_all(tauri::Manager::app_handle(&window), unbridged);
         let win = app_data.window_mut(&label).ok_or("Window not found")?;
         if win.active_workspace_id.as_ref() == Some(&workspace_id) {
             // Activate adjacent: prefer previous, fall back to next
@@ -590,6 +592,9 @@ pub fn delete_tab(
                 }
             }
         }
+        // A reload's original has handed its bridge over by now (carry_tab_state_on_reload).
+        let unbridged = crate::agent_bridge::release(&mut app_data, std::slice::from_ref(&tab_id));
+        crate::agent_bridge::publish_all(tauri::Manager::app_handle(&window), unbridged);
         app_data.clone()
     };
     // Clean up scrollback from SQLite
@@ -3165,7 +3170,7 @@ pub fn carry_tab_state_on_reload(
     }
 
     // Its bridge partner, in whatever window, names the new id from this write on.
-    crate::agent_bridge::remap(&mut app_data, &from_tab_id, &to_tab_id);
+    let bridge_moved = crate::agent_bridge::remap(&mut app_data, &from_tab_id, &to_tab_id);
 
     let data_clone = app_data.clone();
     drop(app_data);
@@ -3183,6 +3188,8 @@ pub fn carry_tab_state_on_reload(
             crate::hive::rpc::emit_workers_changed(tauri::Manager::app_handle(&window), &label, &workspace_id);
         }
     }
+    // A partner in this window is repointed by the store's `remapTab`, once the new tab is in it.
+    crate::agent_bridge::publish_all(tauri::Manager::app_handle(&window), bridge_moved.filter(|m| m.window != label));
     // The Chrome tab linked to it goes with it (docs/browser-link.md §1.5).
     crate::browser_link::remap_tab(tauri::Manager::app_handle(&window), &from_tab_id, &to_tab_id);
     // So do its requests still waiting for the human (docs/agent-requests.md §2), before the

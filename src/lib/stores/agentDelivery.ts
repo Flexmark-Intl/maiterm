@@ -268,6 +268,11 @@ export function createDeliveryController(deps: DeliveryDeps, opts: DeliveryContr
       return delivery.get(tabId)?.owners.has(owner) ?? false;
     },
 
+    /** Hand over what is still queued for a tab that is leaving this window. */
+    takeQueue(tabId: string): string[] {
+      return delivery.get(tabId)?.queue.splice(0) ?? [];
+    },
+
     /** Carry a tab's queue (and owners) to a new id (tab reload mints a new id). Forces
      *  not-ready so nothing injects into a booting shell until the new id re-inits.
      *  Idempotent: the bridge and the mesh both call it for one reload, and the second
@@ -279,7 +284,15 @@ export function createDeliveryController(deps: DeliveryDeps, opts: DeliveryContr
       if (d.busyTimer) { clearTimeout(d.busyTimer); d.busyTimer = undefined; }
       d.ready = false;
       d.busy = false;
+      // A message from another window can reach the new id before this runs.
+      const early = delivery.get(newId);
+      if (early) {
+        d.queue.push(...early.queue);
+        for (const o of early.owners) d.owners.add(o);
+        drop(newId);
+      }
       delivery.set(newId, d);
+      if (d.queue.length) ensureDrainPump();
     },
 
     /** ready=true, release any cooldown, flush. No-op if the tab has no delivery entry

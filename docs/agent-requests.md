@@ -15,7 +15,7 @@ and "for organization and read operations it doesn't require the prompt".
 | `linkMeshes` | never: a request |
 | `unlinkMesh` | never: a request |
 | `createTab` (a new agent tab in a workspace, in a local folder or over ssh on a host) | never: a request |
-| `bridgeWith` (a 1:1 Agent Bridge with another tab in the caller's window; `fork: true` bridges with a copy of its conversation in a new tab) | never: a request, except naming its current partner, which reconnects that bridge at once |
+| `bridgeWith` (a 1:1 Agent Bridge with another tab, in any window; `fork: true` bridges with a copy of its conversation in a new tab) | never: a request, except naming its current partner, which reconnects that bridge at once |
 | `disconnectBridge` | yes: the caller's own bridge only |
 | `restartMaiterm` (`update: true` installs the update first) | never: a request |
 | `reloadTab` (a terminal tab restarted as Cmd+Shift+R does, under a new tab id) | the caller's OWN tab at once (refused without auto-resume); another tab never: a request |

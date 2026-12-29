@@ -237,7 +237,7 @@ function createClaudeCodeStore() {
           result = await handleSendToBridgedAgent(args as { tabId?: string; message: string; recipient?: string; topic?: string });
           break;
         case 'getBridgedAgent':
-          result = handleGetBridgedAgent(args as { tabId?: string });
+          result = await handleGetBridgedAgent(args as { tabId?: string });
           break;
         case 'listBridgedPeers':
           result = handleListBridgedPeers(args as { tabId?: string });
@@ -1853,6 +1853,9 @@ function createClaudeCodeStore() {
     const mesh = agentMeshStore.resolvePeer(callerTabId, name);
     if (mesh?.ok) return { ok: true, tabId: mesh.tabId };
     if (agentBridgeStore.isBridgedToLivePartner(callerTabId) && agentBridgeStore.matchesPartner(callerTabId, name)) {
+      if (!agentBridgeStore.isBridgedInWindow(callerTabId)) {
+        return { ok: false, detail: `blocker.run_in: "${name}" is in another maiTerm window, and a card can only run its command in a tab of its own window. Ask that agent over the bridge to put the command on a card of its own.` };
+      }
       const partner = agentBridgeStore.getPartnerTabId(callerTabId);
       if (partner) return { ok: true, tabId: partner };
     }
@@ -1921,10 +1924,10 @@ function createClaudeCodeStore() {
    *  partner tab is gone still reports `bridged: true` (with `available: false`), but a bare
    *  send from a mesh tab then goes to the mesh — say so, or the agent talks to the wrong
    *  peer believing it reached its partner. */
-  function handleGetBridgedAgent(args: { tabId?: string }) {
+  async function handleGetBridgedAgent(args: { tabId?: string }) {
     const loc = resolveActiveTab(args.tabId);
     if ('error' in loc) return loc;
-    const bridge = agentBridgeStore.getBridgeInfo(loc.tab.id);
+    const bridge = await agentBridgeStore.getBridgeInfo(loc.tab.id);
     if (!agentMeshStore.isMeshTab(loc.tab.id)) return bridge;
     const mesh = agentMeshStore.listPeers(loc.tab.id);
     if (!bridge.bridged) return { ...mesh, bridged: false };

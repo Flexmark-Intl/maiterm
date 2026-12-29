@@ -1,6 +1,7 @@
 import { countedListen as listen } from '$lib/utils/listenCounter';
 import * as commands from '$lib/tauri/commands';
-import type { AgentBridge, BridgeChange, BridgeConnectRequest } from '$lib/tauri/types';
+import type { AgentBridge, BridgeCandidate, BridgeChange, BridgeConnectRequest, BridgePartner } from '$lib/tauri/types';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { workspacesStore } from '$lib/stores/workspaces.svelte';
 import { terminalsStore } from '$lib/stores/terminals.svelte';
 import { claudeStateStore } from '$lib/stores/agentState.svelte';
@@ -69,7 +70,12 @@ export interface ForkTarget {
  *
  * Rust owns the PAIRING (src-tauri/src/agent_bridge.rs): both ends are written there in one go.
  * `bridges` here is this window's memory of its own tabs' ends, changed by what those commands
- * answer (`applyChange`).
+ * answer (`applyChange`) and by `agent-bridge-changed` when another window did it.
+ *
+ * The partner may be in ANOTHER window (docs/cross-window-bridge.md). Then this window has no
+ * tab, terminal or trustworthy session state for it, only what Rust says (`remotes`), and a
+ * message goes through Rust to the partner's window, which types it through its own queue.
+ * Never give a tab of another window a delivery slot here: it has no terminal to write to.
  *
  * A bridge is independent of the Mesh: either end may also be a member of a mesh
  * workspace. The two share ONE delivery mailbox (agentDeliveryLive.ts) so their pastes
@@ -111,6 +117,8 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 function createAgentBridgeStore() {
   // Both tabs of a bridge get an entry pointing at each other (symmetric).
   const bridges = new Map<string, BridgeEntry>();
+  // Partners that are in other windows, by tab id.
+  const remotes = new Map<string, BridgePartner & { cwd?: string | null }>();
   // Forked partners awaiting init → opener-into-caller (keyed by fork tab id).
   const pendingOpeners = new Map<string, { callerTabId: string }>();
   function setPendingOpener(tabId: string, opener: { callerTabId: string }) {
@@ -146,17 +154,31 @@ function createAgentBridgeStore() {
     return resolveTab(tabId) !== null;
   }
 
-  /** The tab this one is bridged with, unless that tab is closed: a bridge to a closed tab is dead. */
+  /** The tab this one is bridged with, in whatever window, unless that tab is closed: a bridge to a
+   *  closed tab is dead. */
   function livePartner(tabId: string): string | null {
     const partner = bridges.get(tabId)?.partnerTabId;
-    return partner && tabExists(partner) ? partner : null;
+    return partner && (tabExists(partner) || remotes.has(partner)) ? partner : null;
+  }
+
+  /** This tab's partner, if it is in another window. */
+  function remotePartner(tabId: string) {
+    const partner = bridges.get(tabId)?.partnerTabId;
+    return partner && !tabExists(partner) ? remotes.get(partner) : undefined;
+  }
+
+  /** Record where a partner is, by the window Rust says holds it. Not by whether this window lists
+   *  it: a tab that is moving out is still listed when its partner hears of the move. */
+  function placePartner(p: BridgePartner) {
+    if (p.window_label === getCurrentWindow().label) remotes.delete(p.tab_id);
+    else remotes.set(p.tab_id, { ...p, cwd: remotes.get(p.tab_id)?.cwd });
   }
 
   /** Clean display name for identity envelopes (same helper as the mesh — one label per agent). */
   function label(tabId: string): string {
     const loc = resolveTab(tabId);
-    if (!loc) return 'unknown agent';
-    return roleName(loc.tab.name);
+    const name = loc?.tab.name ?? remotes.get(tabId)?.name;
+    return name ? roleName(name) : 'unknown agent';
   }
 
   /** A Hive's coordinator: the one Hive agent a bridge reaches, and only from outside every Hive
@@ -194,7 +216,7 @@ function createAgentBridgeStore() {
 
   function getCwd(tabId: string): string | null {
     const osc = terminalsStore.getOsc(tabId);
-    return osc?.cwd ?? osc?.promptCwd ?? cwdHint.get(tabId) ?? null;
+    return osc?.cwd ?? osc?.promptCwd ?? cwdHint.get(tabId) ?? remotes.get(tabId)?.cwd ?? null;
   }
 
   /** Rust's pairing commands, one at a time and in the order they were asked for: a disconnect that
@@ -244,9 +266,10 @@ function createAgentBridgeStore() {
       : `Reply with the sendToBridgedAgent tool with NO recipient and NO topic — this is your 1:1 bridge, not your mesh.`;
   }
 
-  function buildEnvelope(senderTabId: string, recipientTabId: string, message: string, turn: number): string {
-    const name = label(senderTabId);
-    const cwd = getCwd(senderTabId);
+  /** `from`: the sender as its own window describes it, when that isn't this one. */
+  function buildEnvelope(senderTabId: string, recipientTabId: string, message: string, turn: number, from?: { name: string; cwd: string | null }): string {
+    const name = from ? roleName(from.name) : label(senderTabId);
+    const cwd = from ? from.cwd : getCwd(senderTabId);
     const where = cwd ? `, working in ${cwd}` : '';
     // A Hive's coordinator holds its human's access and supervises sandboxed workers, so its
     // partner's words are quoted the way a worker's report is: no frame or maiTerm line of their own.
@@ -274,7 +297,7 @@ function createAgentBridgeStore() {
     const where = cwd ? ` (working in ${cwd})` : '';
     const what = forked
       ? `a peer AI agent forked with the FULL context of that session`
-      : `a peer AI agent running in another tab`;
+      : `a peer AI agent running in another ${tabExists(partnerTabId) ? 'tab' : 'window'}`;
     const purpose = bridge?.purpose?.trim();
     const ctx = (purpose ? ` Your human operator describes it as: "${purpose}".` : '') + (isCoordinator(partnerTabId) ? coordinatorContext(partnerTabId) : '');
     const meshNote = !agentMeshStore.isMeshTab(callerTabId)
@@ -372,6 +395,8 @@ function createAgentBridgeStore() {
   function cleanup(tabId: string, lastWord?: string) {
     if (lastWord) deliveryCtl.retire(tabId, OWNER, lastWord);
     else deliveryCtl.release(tabId, OWNER);
+    const partner = bridges.get(tabId)?.partnerTabId;
+    if (partner) remotes.delete(partner);
     bridges.delete(tabId);
     clearPendingOpener(tabId);
     mcpInitTabs.delete(tabId);
@@ -390,6 +415,34 @@ function createAgentBridgeStore() {
     };
   }
 
+  /** Deliverable only once the tab's agent is live; until then (a cold restart) messages queue, and
+   *  the init handler flips it ready. */
+  function openSlot(tabId: string) {
+    if (claudeStateStore.getState(tabId) && !pendingOpeners.has(tabId)) deliveryCtl.markReadyOrCreate(tabId, OWNER);
+    else deliveryCtl.claim(tabId, OWNER, false);
+  }
+
+  /** Another window's agent wrote to one of ours: take the message from Rust and type it here,
+   *  through this tab's own queue. Not ours (still loading, or the tab just left): not taken, so
+   *  the sender is told it did not arrive. */
+  async function receiveMail(messageId: string, recipientTabId: string) {
+    if (!tabExists(recipientTabId)) return { status: 'unclaimed' };
+    const mail = await commands.bridgeClaim(messageId);
+    if (!mail) return { status: 'unclaimed' };
+    const tabId = mail.recipient_tab_id;
+    if (bridges.get(tabId)?.partnerTabId !== mail.sender.tab_id) {
+      // This window missed the pairing being made; Rust has it.
+      if (bridges.has(tabId)) cleanup(tabId);
+      bridges.set(tabId, entryFrom(mail.bridge));
+      openSlot(tabId);
+    }
+    placePartner(mail.sender);
+    const from = { name: mail.sender.name, cwd: mail.sender_cwd ?? null };
+    const status = await deliveryCtl.deliver(tabId, buildEnvelope(mail.sender.tab_id, tabId, mail.message, mail.turn, from));
+    bump();
+    return { status: status === 'queued' && !claudeStateStore.getState(tabId) ? 'offline' : status };
+  }
+
   /** Bring this window's memory of one of its tabs in line with what Rust did to its bridge, and
    *  tell the agent. A fork and its caller are introduced by the handshake instead (primeFork). */
   function applyChange(c: BridgeChange, opts: { purpose?: string; fork?: boolean } = {}) {
@@ -402,6 +455,14 @@ function createAgentBridgeStore() {
       bump();
       return;
     }
+    if (c.kind === 'partner_moved') {
+      if (had?.partnerTabId !== c.old_partner_tab_id) return;
+      had.partnerTabId = c.partner.tab_id;
+      if (c.partner.tab_id !== c.old_partner_tab_id) remotes.delete(c.old_partner_tab_id);
+      placePartner(c.partner);
+      bump();
+      return;
+    }
     if (!tabExists(c.tab_id)) return;
     // Bridged with another until now: what that one still had queued for it goes with it.
     if (had && had.partnerTabId !== c.bridge.partner_tab_id) cleanup(c.tab_id);
@@ -409,8 +470,9 @@ function createAgentBridgeStore() {
     const entry = entryFrom(c.bridge);
     if (entry.role === 'caller') entry.purpose = opts.purpose?.trim() || undefined;
     bridges.set(c.tab_id, entry);
+    placePartner(c.partner);
     if (entry.role === 'fork') deliveryCtl.claim(c.tab_id, OWNER, false); // ready when its initSession lands
-    else deliveryCtl.markReadyOrCreate(c.tab_id, OWNER);
+    else openSlot(c.tab_id);
     const cwd = getCwd(c.tab_id);
     if (cwd) cwdHint.set(c.tab_id, cwd);
     bump();
@@ -425,6 +487,47 @@ function createAgentBridgeStore() {
     void deliveryCtl.deliver(c.tab_id, buildExistingBridgeNotice(entry.partnerTabId, c.tab_id, entry.partnerLabel) + replaced);
   }
 
+  /** Bring this window's memory of these tabs, and of their partners in it, in line with the saved
+   *  pairings. Silent: it corrects what this window believes, nobody's bridge changes. */
+  async function sync(asked: string[]) {
+    // The partner a tab is only believed to have is as likely to be wrong.
+    const believed = asked.map((id) => bridges.get(id)?.partnerTabId).filter((p): p is string => !!p && tabExists(p));
+    const tabIds = [...asked, ...believed];
+    let state: Awaited<ReturnType<typeof commands.bridgeState>>;
+    try {
+      state = await inOrder(() => commands.bridgeState(tabIds));
+    } catch (e) {
+      logError(`agentBridge: could not re-read bridges: ${e}`);
+      return;
+    }
+    for (const id of new Set([...tabIds, ...Object.keys(state)])) {
+      const had = bridges.get(id);
+      const now = tabExists(id) ? state[id] : undefined;
+      if (had && had.partnerTabId !== now?.bridge.partner_tab_id) cleanup(id);
+      if (!now) continue;
+      if (!bridges.has(id)) {
+        bridges.set(id, entryFrom(now.bridge));
+        openSlot(id);
+      }
+      placePartner(now.partner);
+    }
+    bump();
+  }
+
+  /** What a sender is told became of its message. */
+  function sent(status: string, recipName: string, offline: boolean) {
+    if (status === 'delivered') {
+      return { ok: true, delivered: true, recipient: recipName, note: `Delivered to ${recipName}. Their reply will arrive as a new prompt — finish your turn now.` };
+    }
+    if (status === 'queued' || status === 'offline') {
+      const note = offline
+        ? `${recipName} is currently offline (its session isn't running). Your message is queued and will be delivered when it resumes.`
+        : `${recipName} is busy; your message is queued and will be delivered when they're free.`;
+      return { ok: true, delivered: false, queued: true, recipient: recipName, note };
+    }
+    return { ok: false, error: 'Delivery failed (could not write to the bridged terminal).' };
+  }
+
   /** Pair two tabs in Rust and take in the result. Refused, nothing has changed. */
   async function connect(request: BridgeConnectRequest, purpose?: string): Promise<string | null> {
     try {
@@ -432,7 +535,11 @@ function createAgentBridgeStore() {
       for (const c of changes) applyChange(c, { purpose, fork: request.fork });
       return null;
     } catch (e) {
-      if (String(e).includes(PARTNERS_CHANGED)) return 'The bridges changed meanwhile: one of the tabs was just bridged or disconnected. Nothing was done.';
+      if (String(e).includes(PARTNERS_CHANGED)) {
+        // What this window believed is out of date, so asking again would be refused again.
+        await sync([request.caller_tab_id, request.target_tab_id]);
+        return 'The bridges changed meanwhile: one of the tabs was just bridged or disconnected. Nothing was done; look again and retry.';
+      }
       return String(e);
     }
   }
@@ -480,15 +587,27 @@ function createAgentBridgeStore() {
       }
     },
 
-    /** A bridged pair is leaving for another window TOGETHER (its workspace moved). Drop it
-     *  here WITHOUT `disconnect`, which would clear the durable pairing the other window's
-     *  `rehydrate` restores it from. A pair split across windows is not this: that one
-     *  `handleTabClosed`s, since `rehydrate` clears a pairing whose partner it can't see. */
-    forgetMovedTab(tabId: string) {
-      mcpInitTabs.delete(tabId);
-      if (!bridges.has(tabId) && !pendingOpeners.has(tabId)) return;
+    /** A tab is leaving for another window, alone or with its partner. Its bridge goes with it:
+     *  drop it here WITHOUT `disconnect`, and the other window's `rehydrate` restores it from the
+     *  saved pairing. Returns the messages still queued for it, for that window to deliver.
+     *  `withPartner` false closes the bridge instead where it can't span windows: a fork still
+     *  being introduced, or a Hive's coordinator (docs/cross-window-bridge.md §7). */
+    releaseMovedTab(tabId: string, withPartner: boolean): string[] {
+      const partner = bridges.get(tabId)?.partnerTabId;
+      const pair = partner ? [tabId, partner] : [tabId];
+      if (!partner || (!withPartner && pair.some((t) => pendingOpeners.has(t) || isCoordinator(t)))) {
+        this.handleTabClosed(tabId);
+        return [];
+      }
+      const queued = deliveryCtl.takeQueue(tabId);
       cleanup(tabId);
       bump();
+      return queued;
+    },
+
+    /** The other half, once `rehydrate` has run: what was queued for a tab that moved in. */
+    adoptQueue(tabId: string, queued: string[]) {
+      for (const text of queued) void deliveryCtl.deliver(tabId, text);
     },
 
     /** A tab's id changed under us: reload (Cmd+Shift+R) mints a NEW id for the same
@@ -500,6 +619,8 @@ function createAgentBridgeStore() {
      *  and the old one has been deleted. */
     remapTab(oldTabId: string, newTabId: string) {
       if (oldTabId === newTabId) return;
+      // Last, so whatever happened to the bridge while the tab was reloading is taken in.
+      queueMicrotask(() => void sync([newTabId]));
       mcpInitTabs.delete(oldTabId);
       const bridge = bridges.get(oldTabId);
       if (!bridge) return;
@@ -509,7 +630,7 @@ function createAgentBridgeStore() {
       bridges.delete(oldTabId);
       bridges.set(newTabId, bridge);
       const partner = bridges.get(partnerId);
-      if (partner) partner.partnerTabId = newTabId;
+      if (partner) partner.partnerTabId = newTabId; // in another window, Rust has told it
 
       // Carry delivery state across, but the reloaded tab isn't live until its Claude
       // re-inits — force not-ready so nothing injects into a booting shell; the
@@ -539,6 +660,24 @@ function createAgentBridgeStore() {
       logInfo(`agentBridge: remapped bridge ${oldTabId.slice(0, 8)} → ${newTabId.slice(0, 8)} (tab reloaded)`);
     },
 
+    /** Bridged, and the partner's tab is in THIS window: for what acts through its terminal. */
+    isBridgedInWindow(tabId: string): boolean {
+      void version;
+      const partner = livePartner(tabId);
+      return !!partner && tabExists(partner);
+    },
+
+    /** The name of the window the partner is in, when it isn't this one. */
+    getPartnerWindow(tabId: string): string | null {
+      void version;
+      return remotePartner(tabId)?.window_name || null;
+    },
+
+    /** A partner's tab name, for a tab this window doesn't hold. */
+    remoteName(tabId: string): string | null {
+      return remotes.get(tabId)?.name ?? null;
+    },
+
     getPartnerLabel(tabId: string): string | null {
       void version;
       return bridges.get(tabId)?.partnerLabel ?? null;
@@ -559,9 +698,22 @@ function createAgentBridgeStore() {
     },
 
     /** For the getBridgedAgent MCP tool. */
-    getBridgeInfo(tabId: string) {
+    async getBridgeInfo(tabId: string) {
       const bridge = bridges.get(tabId);
       if (!bridge) return { bridged: false };
+      if (!tabExists(bridge.partnerTabId)) {
+        const [c] = await commands.bridgeCandidates(bridge.partnerTabId).catch(() => [] as BridgeCandidate[]);
+        return {
+          bridged: true,
+          partner: {
+            tabId: bridge.partnerTabId,
+            label: bridge.partnerLabel,
+            cwd: c?.cwd ?? null,
+            available: !!c,
+            ...(c ? { window: c.tab.window_name, note: 'It is in another window. Messages reach it the same way.' } : {}),
+          },
+        };
+      }
       // A coordinator reads its partner's name and folder escaped here too, as Rust's Hive tools
       // quote worker text in their results.
       const shown = isCoordinator(tabId)
@@ -586,7 +738,9 @@ function createAgentBridgeStore() {
      */
     async forkTarget(tabId: string): Promise<ForkTarget | { error: string }> {
       const loc = resolveTab(tabId);
-      if (!loc) return { error: 'Tab not found.' };
+      // Another window's tab: that window reads it, since where its agent runs is read off its
+      // terminal. The fork itself opens here, beside the caller.
+      if (!loc) return commands.bridgeForkTarget(tabId);
       const cs = claudeStateStore.getState(tabId);
       if (!cs) return { error: `"${loc.tab.name}" has no running agent session to fork.` };
       const runtime = workspacesStore.getTabRuntime(tabId);
@@ -705,24 +859,31 @@ function createAgentBridgeStore() {
       targetTabId: string,
       purpose?: string,
       replace = false,
+      /** The target's partner the human was shown, when that is older than this call. */
+      shownTargetPartner?: string | null,
     ): Promise<{ ok: true; partnerTabId: string; partnerLabel: string } | { ok: false; error: string }> {
       if (callerTabId === targetTabId) return { ok: false, error: 'Cannot bridge a tab to itself.' };
       const callerLoc = resolveTab(callerTabId);
-      const targetLoc = resolveTab(targetTabId);
       if (!callerLoc) return { ok: false, error: 'Caller tab not found.' };
-      if (!targetLoc) return { ok: false, error: 'Target tab not found.' };
+      const targetLoc = resolveTab(targetTabId);
+      let remote: BridgeCandidate | undefined;
+      if (!targetLoc) {
+        [remote] = await commands.bridgeCandidates(targetTabId);
+        if (!remote) return { ok: false, error: 'Target tab not found.' };
+        if (remote.excluded || callerLoc.tab.hive_role) return { ok: false, error: 'Only ordinary agent tabs are bridged across windows.' };
+      }
 
-      const targetState = claudeStateStore.getState(targetTabId);
-      if (!targetState) return { ok: false, error: 'The target tab has no running Claude session.' };
+      const targetSession = remote ? remote.session_id : claudeStateStore.getState(targetTabId)?.sessionId;
+      if (!targetSession) return { ok: false, error: 'The target tab has no running agent session.' };
       const callerState = claudeStateStore.getState(callerTabId);
 
       const callerLabel = label(callerTabId);
-      const targetLabel = `${targetLoc.tab.name} · ${targetLoc.ws.name}`;
+      const targetLabel = remote ? `${remote.tab.name} · ${remote.tab.workspace_name}` : `${targetLoc!.tab.name} · ${targetLoc!.ws.name}`;
 
       // Don't hijack a bridge the target already has with a DIFFERENT, still-live agent.
       // A bridge to a closed tab (ghost) doesn't count — it gets overwritten.
       const callerPartner = livePartner(callerTabId);
-      const targetPartner = livePartner(targetTabId);
+      const targetPartner = shownTargetPartner !== undefined ? shownTargetPartner : remote ? (remote.bridged_with?.tab_id ?? null) : livePartner(targetTabId);
       if (targetPartner && targetPartner !== callerTabId && !replace) {
         return { ok: false, error: `"${targetLabel}" is already bridged to another agent. Disconnect it there first.` };
       }
@@ -737,10 +898,12 @@ function createAgentBridgeStore() {
         caller_label: callerLabel,
         target_label: targetLabel,
         caller_session_id: callerState?.sessionId ?? null,
-        target_session_id: targetState.sessionId,
+        target_session_id: targetSession,
         fork: false,
       }, purpose);
       if (refused) return { ok: false, error: refused };
+      const placed = remotes.get(targetTabId);
+      if (placed && remote) placed.cwd = remote.cwd;
       logInfo(`agentBridge: ${callerPartner === targetTabId ? 'repaired existing bridge' : 'bridged existing'} ${callerTabId.slice(0, 8)} ⇄ ${targetTabId.slice(0, 8)} (no fork)`);
       return { ok: true, partnerTabId: targetTabId, partnerLabel: targetLabel };
     },
@@ -757,12 +920,25 @@ function createAgentBridgeStore() {
         // sender's own terminal. Surface it rather than acting on bad routing.
         return { ok: false, error: 'Bridge routing error: this tab appears bridged to itself. Ask the human to reconnect the bridge.' };
       }
-      if (!tabExists(recipient)) {
-        this.disconnect(senderTabId);
-        return { ok: false, error: 'The bridged agent is no longer available (its tab was closed). Bridge closed.' };
-      }
       if (!message || !message.trim()) {
         return { ok: false, error: 'Message is empty.' };
+      }
+      const recipName = isCoordinator(senderTabId) ? oneLine(bridge.partnerLabel, 120) : bridge.partnerLabel;
+      if (!tabExists(recipient)) {
+        // Not in this window: Rust knows whether it is in another, and hands the message to it.
+        const turn = bridge.turn + 1;
+        const { status } = await commands.bridgeSend(senderTabId, message, turn, getCwd(senderTabId));
+        if (status === 'gone') {
+          this.disconnect(senderTabId);
+          return { ok: false, error: 'The bridged agent is no longer available (its tab was closed). Bridge closed.' };
+        }
+        if (status === 'unclaimed') {
+          return { ok: false, error: `NOT delivered: the maiTerm window ${recipName} is in did not respond (it may be loading or asleep). The message was withdrawn and will not arrive later, so it is safe to send it again.` };
+        }
+        const cur = bridges.get(senderTabId);
+        if (cur) cur.turn = Math.max(cur.turn, turn);
+        void saveNote(senderTabId);
+        return sent(status, recipName, status === 'offline');
       }
       // The persisted bridge is authoritative, so a session-id change means the partner
       // RESUMED (not "a stranger") — re-bind to its new id rather than breaking. If
@@ -776,18 +952,7 @@ function createAgentBridgeStore() {
       void saveNote(senderTabId); // keep the turn counter durable
       const text = buildEnvelope(senderTabId, recipient, message, bridge.turn);
       const status = await deliveryCtl.deliver(recipient, text);
-      const recipName = isCoordinator(senderTabId) ? oneLine(bridge.partnerLabel, 120) : bridge.partnerLabel;
-      if (status === 'delivered') {
-        return { ok: true, delivered: true, recipient: recipName, note: `Delivered to ${recipName}. Their reply will arrive as a new prompt — finish your turn now.` };
-      }
-      if (status === 'queued') {
-        const offline = !claudeStateStore.getState(recipient);
-        const note = offline
-          ? `${recipName} is currently offline (its session isn't running). Your message is queued and will be delivered when it resumes.`
-          : `${recipName} is busy; your message is queued and will be delivered when they're free.`;
-        return { ok: true, delivered: false, queued: true, recipient: recipName, note };
-      }
-      return { ok: false, error: 'Delivery failed (could not write to the bridged terminal).' };
+      return sent(status, recipName, !claudeStateStore.getState(recipient));
     },
 
     /** Break the bridge from either side and notify the survivor. This is a permanent
@@ -803,7 +968,7 @@ function createAgentBridgeStore() {
       cleanup(tabId);
       applyChange({ kind: 'closed', tab_id: partner, partner_tab_id: tabId });
       bump();
-      inOrder(() => commands.bridgeDisconnect(tabId, partner)).catch((e) =>
+      inOrder(() => commands.bridgeDisconnect(tabId)).catch((e) =>
         logError(`agentBridge: failed to save the disconnect of ${tabId.slice(0, 8)}: ${e}`));
       logInfo(`agentBridge: disconnected ${tabId.slice(0, 8)} ⇄ ${partner.slice(0, 8)}`);
     },
@@ -828,6 +993,26 @@ function createAgentBridgeStore() {
           logInfo(`agentBridge: ${tabId.slice(0, 8)} session ended → bridge dormant (awaiting resume)`);
         }),
       );
+
+      const here = { target: getCurrentWindow().label };
+      // Another window bridged, closed or moved something of ours.
+      unlisteners.push(await listen<BridgeChange>('agent-bridge-changed', (e) => applyChange(e.payload), here));
+      // What Rust asks of the window that holds a tab (src-tauri/src/agent_bridge.rs).
+      unlisteners.push(await listen<{ request_id: string; verb: string; args: { message_id: string; tab_id: string } }>('agent-bridge-request', async (e) => {
+        const { request_id, verb, args } = e.payload;
+        let answer: unknown;
+        try {
+          if (verb === 'deliver') answer = await receiveMail(args.message_id, args.tab_id);
+          else if (verb !== 'forkTarget') answer = { error: `Unknown bridge request: ${verb}` };
+          // Unloaded, its terminal can't say where the agent runs, and "here" would be a guess.
+          else if (!tabExists(args.tab_id) || !terminalsStore.get(args.tab_id)) answer = { error: `“${label(args.tab_id)}” is not loaded in its window yet, so where its agent runs cannot be read. Open its tab once, then try again.` };
+          else answer = await this.forkTarget(args.tab_id);
+        } catch (err) {
+          logError(`agentBridge: ${verb} for another window failed: ${err}`);
+          answer = { error: String(err) };
+        }
+        await commands.claudeCodeRespond(request_id, answer).catch((err) => logError(`agentBridge: could not answer ${verb}: ${err}`));
+      }, here));
 
       // Track tabs whose agent connected to THIS instance's MCP server (`source: 'mcp_init'`, or
       // `agent-mcp-init` if a hook registered the session before `MCP initialize` landed).
@@ -915,19 +1100,30 @@ function createAgentBridgeStore() {
             if (tab.agent_bridge) persisted.set(tab.id, tab.agent_bridge);
 
       let restored = 0;
+      const elsewhere: string[] = [];
       for (const [tabId, al] of persisted) {
         if (bridges.has(tabId)) continue; // already live this session
-        if (persisted.get(al.partner_tab_id)?.partner_tab_id !== tabId || al.partner_tab_id === tabId) continue;
+        const partner = al.partner_tab_id;
+        if (partner === tabId) continue;
+        if (!tabExists(partner)) elsewhere.push(tabId);
+        else if (persisted.get(partner)?.partner_tab_id !== tabId) continue;
         bridges.set(tabId, entryFrom(al));
-        // Deliverable only once this tab's Claude is live. On a cold restart it isn't
-        // up yet → ready=false; the init handler flips it on resume. If already live
-        // (e.g. webview reload), start ready.
-        const live = !!claudeStateStore.getState(tabId);
-        if (live && !pendingOpeners.has(tabId)) deliveryCtl.markReadyOrCreate(tabId, OWNER);
-        else deliveryCtl.claim(tabId, OWNER, false);
+        openSlot(tabId);
         restored++;
       }
-      if (restored) { bump(); logInfo(`agentBridge: rehydrated ${restored / 2} bridge(s) from persisted state`); }
+      if (restored) { bump(); logInfo(`agentBridge: rehydrated ${restored} bridged tab(s) from saved state`); }
+      // Partners in other windows: taken as bridged meanwhile, so a message sent in between isn't
+      // turned away, and dropped if Rust knows of no such pair.
+      for (const id of elsewhere) {
+        const b = bridges.get(id)!;
+        remotes.set(b.partnerTabId, { tab_id: b.partnerTabId, name: b.partnerLabel.split(' · ')[0], workspace_name: '', window_label: '', window_name: '' });
+      }
+      if (elsewhere.length) void sync(elsewhere);
+    },
+
+    /** A tab came back from the archive: so may its bridge. */
+    handleTabRestored(tabId: string) {
+      void sync([tabId]);
     },
 
     destroy() {
@@ -935,6 +1131,7 @@ function createAgentBridgeStore() {
       unlisteners.length = 0;
       // The shared delivery controller is torn down once by +layout, not per store.
       bridges.clear();
+      remotes.clear();
       pendingOpeners.clear();
       mcpInitTabs.clear();
       clearDeliveryHandshakes();

@@ -18,8 +18,7 @@
  *
  * Deliberately NOT carried: the Overlord engine's per-tab memory (escalations, drives) —
  * each window's engine supervises its own tabs and learns a newcomer the way it learns any
- * tab. An agent bridge whose two tabs end up in different windows is disconnected, since
- * a window's `rehydrate` clears a pairing whose partner it cannot see.
+ * tab. An agent bridge is kept wherever its two tabs end up (docs/cross-window-bridge.md).
  */
 import { emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -52,6 +51,7 @@ interface MoveInPayload {
   /** A tab's lost-ssh badge lives only in webview memory. */
   disconnects: Record<string, DisconnectInfo>;
   queued: RestoreItem[];
+  bridgeMail: Record<string, string[]>;
   stackRows: Array<[string, ServiceRuntime]>;
   /** A moved tab is followed (target window focused, tab shown) only if the human was
    *  looking at it when it moved. */
@@ -63,6 +63,8 @@ interface Released {
   disconnects: Record<string, DisconnectInfo>;
   /** Tabs that were waiting their turn in this window's restore: the other window takes over. */
   queued: RestoreItem[];
+  /** Bridge and mesh messages still queued for a bridged tab. */
+  bridgeMail: Record<string, string[]>;
 }
 
 const isTerminal = (t: Tab) => t.tab_type === 'terminal' || !t.tab_type;
@@ -83,7 +85,7 @@ function refuse(body: string, quiet = false): string {
 /** Everything the source webview must let go of for these tabs, taken BEFORE they leave
  *  its workspace list (their panes unmount on that update). */
 function releaseTabs(tabs: Tab[], movingIds: Set<string>): Released {
-  const out: Released = { bridges: {}, disconnects: {}, queued: restoreQueue.release(tabs.map((t) => t.id)) };
+  const out: Released = { bridges: {}, disconnects: {}, bridgeMail: {}, queued: restoreQueue.release(tabs.map((t) => t.id)) };
   for (const tab of tabs) {
     const inst = terminalsStore.get(tab.id);
     if (inst) terminalsStore.preservePty(inst.ptyId);
@@ -91,9 +93,8 @@ function releaseTabs(tabs: Tab[], movingIds: Set<string>): Released {
     if (handoff) out.bridges[tab.id] = handoff;
     const lost = sshDisconnectStore.getInfo(tab.id);
     if (lost) out.disconnects[tab.id] = lost;
-    const partner = agentBridgeStore.getBridgeInfo(tab.id).partner?.tabId;
-    if (partner && movingIds.has(partner)) agentBridgeStore.forgetMovedTab(tab.id);
-    else agentBridgeStore.handleTabClosed(tab.id);
+    const mail = agentBridgeStore.releaseMovedTab(tab.id, movingIds.has(agentBridgeStore.getPartnerTabId(tab.id) ?? ''));
+    if (mail.length) out.bridgeMail[tab.id] = mail;
     agentMeshStore.handleTabClosed(tab.id);
   }
   return out;
@@ -295,6 +296,7 @@ async function receiveMove(payload: MoveInPayload) {
   stackStore.adoptRuntime(payload.stackRows);
 
   agentBridgeStore.rehydrate();
+  for (const [tabId, mail] of Object.entries(payload.bridgeMail)) agentBridgeStore.adoptQueue(tabId, mail);
   agentMeshStore.rehydrate();
 
   if (payload.kind === 'tab' && !payload.follow) return;

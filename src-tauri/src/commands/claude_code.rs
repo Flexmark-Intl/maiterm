@@ -44,10 +44,14 @@ pub fn get_live_agent_sessions(
     state: State<'_, Arc<AppState>>,
     tab_ids: Vec<String>,
 ) -> Vec<LiveAgentSession> {
+    live_sessions(&state, tab_ids)
+}
+
+pub(crate) fn live_sessions(state: &AppState, tab_ids: Vec<String>) -> Vec<LiveAgentSession> {
     use crate::state::app_state::AgentSessionState as S;
     let mut out = Vec::new();
     for tab_id in tab_ids {
-        let Some(sid) = crate::mailink::current_session_id(&state, &tab_id) else { continue };
+        let Some(sid) = crate::mailink::current_session_id(state, &tab_id) else { continue };
         let sessions = state.agent_sessions.read();
         let Some(s) = sessions.get(&sid) else { continue };
         let page_state = match s.state {

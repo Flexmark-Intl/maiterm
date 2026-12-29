@@ -351,8 +351,16 @@ persisted).
   `setSplitContext({ fireAutoResume: true })`)
 - `src/lib/components/AgentBridgePicker.svelte` — session picker modal (mode toggle + purpose textarea)
 - `claudeCode.svelte.ts` → `handleSendToBridgedAgent` / `handleGetBridgedAgent` dispatch
-- Persistence: `Tab.agent_bridge` (Rust `AgentBridge` struct) via the `set_tab_agent_bridge`
-  command — durable pairing written both sides
+- `src-tauri/src/agent_bridge.rs` — **the only writer of the pairing** (`Tab.agent_bridge` on both
+  tabs, one write under the lock): connect, disconnect, reload remap, release on close, and the
+  hand-over of messages between windows. The store's map is a memory of it, changed by what those
+  commands answer (`applyChange`) or `agent-bridge-changed`, and re-read with `sync` when the two
+  may differ (a refused connect, a reload, a restore from the archive)
+
+**A partner may be in another window** (docs/cross-window-bridge.md): the RECIPIENT's window types
+the message through its own queue, and a message its window doesn't take within 15 s is withdrawn
+and the sender told so. Never give another window's tab a delivery slot here. "Is it live"
+(`isBridgedToLivePartner`) and "can this window act on it" (`isBridgedInWindow`) are two questions.
 
 **Design decisions (v1):** async-only (no blocking RPC); fork-only (the fork *is* the
 target, isolated); loop control = framing + human Esc (no circuit breaker); identity is
@@ -373,8 +381,8 @@ Messages to a busy/dormant tab queue and flush on its next `Stop`/re-init.
 
 **Persistence & resume (hardening):** the pairing is persisted on both tabs (`Tab.agent_bridge`),
 so a bridge survives an app restart. On load, `rehydrate()` rebuilds the in-memory registry
-for any pair where both tabs still exist and reciprocally reference each other (orphans
-cleared). `session-end` only **suspends** the in-memory bridge (keeps the durable pairing) —
+for any pair that references each other, in whatever windows (Rust's `sanitize` has cleared the
+orphans at load). `session-end` only **suspends** the in-memory bridge (keeps the durable pairing) —
 the agent may auto-resume and re-bind; only an explicit disconnect or a closed tab tears it
 down. Because `claude --resume` can mint a new session id, the recorded `partner_session_id`
 is refreshed when a partner re-inits (`claude-init-session`), and a send-time id mismatch

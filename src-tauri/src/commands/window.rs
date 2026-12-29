@@ -268,6 +268,8 @@ pub fn close_window(window: tauri::Window, state: State<'_, Arc<AppState>>) -> R
                 }
             }
         }
+        let unbridged = crate::agent_bridge::release(&mut app_data, &orphan_ids);
+        crate::agent_bridge::publish_all(window.app_handle(), unbridged);
         (app_data.clone(), orphan_ids)
     };
     let _ = state.scrollback_db.delete_many(&orphan_ids);
@@ -389,7 +391,9 @@ pub fn move_workspace_to_window(
 
         let target = app_data.window_mut(&target_label).ok_or("Target window not found")?;
         target.active_workspace_id = Some(ws.id.clone());
+        let tab_ids: Vec<String> = ws.panes.iter().flat_map(|p| p.tabs.iter().map(|t| t.id.clone())).collect();
         target.workspaces.push(ws);
+        crate::agent_bridge::publish_all(window.app_handle(), crate::agent_bridge::moved(&app_data, &tab_ids));
         (app_data.clone(), source_updated)
     };
     save_state(&data_clone)?;
@@ -481,6 +485,7 @@ pub fn move_tab_to_window(
             moved_ids: moved_id_list,
             updated: source_updated,
         });
+        crate::agent_bridge::publish_all(window.app_handle(), crate::agent_bridge::moved(&app_data, std::slice::from_ref(&tab_id)));
         (app_data.clone(), source_sync, target_update)
     };
     save_state(&data_clone)?;
@@ -1016,6 +1021,8 @@ pub fn reset_window(window: tauri::Window, state: State<'_, Arc<AppState>>) -> R
         log_follow_ups_dropped(&win.workspaces, "removed when its window was reset");
         win.workspaces.clear();
         win.active_workspace_id = None;
+        let unbridged = crate::agent_bridge::release(&mut app_data, &orphan_ids);
+        crate::agent_bridge::publish_all(window.app_handle(), unbridged);
         (app_data.clone(), orphan_ids)
     };
     let _ = state.scrollback_db.delete_many(&orphan_ids);

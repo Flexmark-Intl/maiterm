@@ -18,11 +18,12 @@ import type { Task } from '$lib/tauri/types';
 
 export type RunInTarget = { ok: true; tabId: string } | { ok: false; tabId: string } | null;
 
-/** Whether `target` is a tab `asker` can message: a mesh peer, or its live bridge partner. */
+/** Whether `target` is a tab `asker` can message AND this window can act on: a mesh peer, or its live
+ *  bridge partner here. A partner in another window isn't: Run works through this window's terminals. */
 export function isPeerOf(asker: string, target: string): boolean {
   if (asker === target) return false;
   if (agentMeshStore.areMeshPeers(asker, target)) return true;
-  return agentBridgeStore.isBridgedToLivePartner(asker) && agentBridgeStore.getPartnerTabId(asker) === target;
+  return agentBridgeStore.isBridgedInWindow(asker) && agentBridgeStore.getPartnerTabId(asker) === target;
 }
 
 /** null: the command is for the asker's own tab. `ok: false`: it names a tab that is no
