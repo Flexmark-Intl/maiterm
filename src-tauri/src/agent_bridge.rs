@@ -443,8 +443,6 @@ pub fn bridge_candidates(window: tauri::Window, state: State<'_, Arc<AppState>>,
 #[derive(Debug, Clone, Serialize)]
 pub struct BridgeMail {
     pub recipient_tab_id: String,
-    /// The recipient's own end, for a window that missed the pairing being made.
-    pub bridge: AgentBridge,
     pub sender: BridgePartner,
     pub sender_cwd: Option<String>,
     pub message: String,
@@ -462,7 +460,6 @@ fn address(data: &AppData, sender: &str, message: String, turn: u32, sender_cwd:
     let recipient = live_partner(data, sender)?;
     Some(BridgeMail {
         window: describe(data, &recipient)?.window_label,
-        bridge: find(data, &recipient)?.agent_bridge.clone()?,
         sender: describe(data, sender)?,
         recipient_tab_id: recipient,
         sender_cwd,
@@ -471,13 +468,17 @@ fn address(data: &AppData, sender: &str, message: String, turn: u32, sender_cwd:
     })
 }
 
-/// Take a posted message, once, and only for the window it is addressed to.
-fn claim(id: &str, window: &str) -> Option<BridgeMail> {
-    let mut mail = MAIL.lock();
-    if mail.get(id)?.window != window {
-        return None;
-    }
-    mail.remove(id)
+/// Take a posted message, once, and only for the window it is addressed to. One whose bridge has
+/// closed since it was posted is dropped: it would come from an agent the recipient was told is gone.
+fn claim(data: &AppData, id: &str, window: &str) -> Option<BridgeMail> {
+    let taken = {
+        let mut mail = MAIL.lock();
+        if mail.get(id)?.window != window {
+            return None;
+        }
+        mail.remove(id)?
+    };
+    (live_partner(data, &taken.recipient_tab_id).as_deref() == Some(taken.sender.tab_id.as_str())).then_some(taken)
 }
 
 /// Hand a message to the partner's window, which types it through its own queue. Answers `status`:
@@ -518,10 +519,11 @@ pub async fn bridge_send(
     Ok(json!({ "status": status }))
 }
 
-/// The recipient's window takes a message it was told about. None: withdrawn, or not its to take.
+/// The recipient's window takes a message it was told about. None: withdrawn, not its to take, or
+/// the two are no longer bridged.
 #[tauri::command]
-pub fn bridge_claim(window: tauri::Window, message_id: String) -> Option<BridgeMail> {
-    claim(&message_id, window.label())
+pub fn bridge_claim(window: tauri::Window, state: State<'_, Arc<AppState>>, message_id: String) -> Option<BridgeMail> {
+    claim(&state.app_data.read(), &message_id, window.label())
 }
 
 /// What a fork of an agent in another window starts from, read by the window that holds it: its
@@ -768,16 +770,19 @@ mod tests {
         connect(&mut d, &req("a", "x", (None, None))).unwrap();
         let mail = address(&d, "a", "hello".into(), 3, None).unwrap();
         assert_eq!((mail.window.as_str(), mail.recipient_tab_id.as_str(), mail.sender.name.as_str()), ("other", "x", "Agent a"));
-        assert_eq!(mail.bridge.partner_tab_id, "a");
         MAIL.lock().insert("m-taken".into(), mail.clone());
-        assert!(claim("m-taken", "main").is_none(), "not this window's");
-        assert_eq!(claim("m-taken", "other").unwrap().message, "hello");
-        assert!(claim("m-taken", "other").is_none(), "never typed twice");
+        assert!(claim(&d, "m-taken", "main").is_none(), "not this window's");
+        assert_eq!(claim(&d, "m-taken", "other").unwrap().message, "hello");
+        assert!(claim(&d, "m-taken", "other").is_none(), "never typed twice");
         // The sender gave up first: a window that wakes later finds nothing to type.
-        MAIL.lock().insert("m-late".into(), mail);
+        MAIL.lock().insert("m-late".into(), mail.clone());
         assert!(MAIL.lock().remove("m-late").is_some());
-        assert!(claim("m-late", "other").is_none());
+        assert!(claim(&d, "m-late", "other").is_none());
+        // Closed while the recipient's window was too busy to take it.
+        MAIL.lock().insert("m-closed".into(), mail);
         disconnect(&mut d, "a");
+        assert!(claim(&d, "m-closed", "other").is_none(), "typed for a bridge that closed");
+        assert!(!MAIL.lock().contains_key("m-closed"));
         assert!(address(&d, "a", "hello".into(), 4, None).is_none(), "not bridged any more");
     }
 }

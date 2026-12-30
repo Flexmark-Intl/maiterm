@@ -165,7 +165,7 @@ describe('a partner in another window', () => {
   });
 
   it('has its message typed here once, framed with the sender as its own window describes it', async () => {
-    remote.mail = { recipient_tab_id: 'a', bridge: record, sender: x, sender_cwd: '/x', message: 'hello', turn: 4 };
+    remote.mail = { recipient_tab_id: 'a', sender: x, sender_cwd: '/x', message: 'hello', turn: 4 };
     await post({ message_id: 'm', tab_id: 'a' });
     expect(deliver).toHaveBeenCalledTimes(1);
     expect(deliver.mock.calls[0][1]).toMatch(/Message from "Agent X", working in \/x[\s\S]*turn 4[\s\S]*hello/);
@@ -217,6 +217,37 @@ describe('a partner in another window', () => {
     } finally {
       tabs.splice(1, 0, left);
     }
+  });
+
+  it('counts as live while its tab is on its way into this window', () => {
+    changed({ kind: 'partner_moved', tab_id: 'a', old_partner_tab_id: 'x', partner: { ...x, window_label: 'main' } });
+    expect(bridge.isBridgedToLivePartner('a')).toBe(true);
+    expect(bridge.isBridgedInWindow('a')).toBe(false); // not until it is listed
+    tabs.push({ id: 'x', name: 'Agent X', tab_type: 'terminal' });
+    try {
+      expect(bridge.isBridgedInWindow('a')).toBe(true);
+    } finally {
+      tabs.pop();
+    }
+  });
+
+  it('has no message typed here from a bridge that is not the saved one', async () => {
+    const mail = { recipient_tab_id: 'a', sender: x, sender_cwd: null, message: 'late', turn: 4 };
+    // Closed while the claim was on its way back.
+    changed({ kind: 'closed', tab_id: 'a', partner_tab_id: 'x' });
+    deliver.mockClear();
+    remote.mail = mail;
+    await post({ message_id: 'm', tab_id: 'a' });
+    expect(deliver).not.toHaveBeenCalled();
+    expect(bridge.isBridged('a')).toBe(false);
+    // Paired, and this window missed it.
+    remote.partners = { a: { bridge: record, partner: x } };
+    remote.mail = mail;
+    await post({ message_id: 'm', tab_id: 'a' });
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(bridge.getPartnerTabId('a')).toBe('x');
+    expect(remote.answered).toEqual([{ status: 'unclaimed' }, { status: 'delivered' }]);
+    remote.partners = {};
   });
 
   it('is called by its current name once re-read', async () => {

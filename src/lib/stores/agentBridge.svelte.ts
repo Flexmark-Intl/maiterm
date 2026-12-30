@@ -168,9 +168,11 @@ function createAgentBridgeStore() {
   }
 
   /** Record where a partner is, by the window Rust says holds it. Not by whether this window lists
-   *  it: a tab that is moving out is still listed when its partner hears of the move. */
+   *  it: a tab that is moving out is still listed when its partner hears of the move, and one
+   *  moving in isn't listed yet. That one stays known here, or its bridge would read as dead and a
+   *  mesh member's reply to it would go to the mesh; once listed, its tab is what counts. */
   function placePartner(p: BridgePartner) {
-    if (p.window_label === getCurrentWindow().label) remotes.delete(p.tab_id);
+    if (p.window_label === getCurrentWindow().label && tabExists(p.tab_id)) remotes.delete(p.tab_id);
     else remotes.set(p.tab_id, p);
     // Renamed since: the label is in the same form it was given (`Name · Workspace`, or the name).
     for (const b of bridges.values()) {
@@ -436,10 +438,10 @@ function createAgentBridgeStore() {
     if (!mail) return { status: 'unclaimed' };
     const tabId = mail.recipient_tab_id;
     if (bridges.get(tabId)?.partnerTabId !== mail.sender.tab_id) {
-      // This window missed the pairing being made; Rust has it.
-      if (bridges.has(tabId)) cleanup(tabId);
-      bridges.set(tabId, entryFrom(mail.bridge));
-      openSlot(tabId);
+      // This window missed the pairing being made, or the bridge closed while the claim was on its
+      // way back: Rust knows which.
+      await sync([tabId]);
+      if (bridges.get(tabId)?.partnerTabId !== mail.sender.tab_id) return { status: 'unclaimed' };
     }
     placePartner(mail.sender);
     const from = { name: mail.sender.name, cwd: mail.sender_cwd ?? null };

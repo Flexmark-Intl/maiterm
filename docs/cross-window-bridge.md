@@ -108,7 +108,8 @@ Rules:
 - **A slow window must not cause doubles.** Rust keeps the message under an id, and the recipient's
   window must claim that id before queuing it. After 15 s unclaimed, Rust withdraws it, and the
   sender is told plainly that it was NOT delivered and can send again. A claimed message is never
-  withdrawn.
+  withdrawn. A claim is refused if the two are no longer bridged, so a message can't arrive from an
+  agent its recipient was already told has gone.
 - **Its own event** (`agent-bridge-request`), never `claude-code-tool`, which any agent can reach by naming a tool.
 - As today, a queued message is lost if maiTerm quits.
 

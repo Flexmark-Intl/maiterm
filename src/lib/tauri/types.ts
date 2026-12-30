@@ -60,7 +60,6 @@ export interface BridgeCandidate {
 /** A message from a partner in another window. */
 export interface BridgeMail {
   recipient_tab_id: string;
-  bridge: AgentBridge;
   sender: BridgePartner;
   sender_cwd: string | null;
   message: string;
