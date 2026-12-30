@@ -3,7 +3,7 @@ import { terminalsStore } from '$lib/stores/terminals.svelte';
 import { workspacesStore } from '$lib/stores/workspaces.svelte';
 import { activityStore } from '$lib/stores/activity.svelte';
 import { writeTerminal, setTabTriggerVariables, getPtyInfo, getPtyForegroundJob, cleanSshCommand, buildSshCommand, getRemoteBridgeEnv, shellEscapePath, countSessionIdClaimants } from '$lib/tauri/commands';
-import { mayResumeOverSsh } from '$lib/utils/leftoverAgent';
+import { resumeOverSsh } from '$lib/utils/leftoverAgent';
 import { remoteAccountExport, bindRemoteAccountWhenUp } from '$lib/utils/remoteAccountToken';
 import { stripAnsi } from '$lib/utils/ansi';
 import { pasteSettleMs } from '$lib/utils/agentPrompt';
@@ -499,33 +499,38 @@ export async function replayAutoResume(tabId: string) {
 
   try {
     if (sshCmd) {
-      // Asked before anything is typed, as ssh and the resume go out together. Only with the local
-      // shell at its prompt: otherwise the tab may be on the host already, and what the check
-      // would end there is the agent running in it.
-      if (cmd && (await getPtyForegroundJob(instance.ptyId).catch(() => null))?.shell_at_prompt === true
-        && !(await mayResumeOverSsh(tabId, tab.name, sshCmd, cmd))) return;
-      // SSH replay: build full ssh command, then append auto-resume command if any
-      // Baked without asking for a correction later, and that is deliberate: the ssh command
-      // and the agent's resume command go out as ONE payload below, so the remote end is a
-      // running agent within seconds and there is no shell left to correct. See enableBridge.
-      // The account fragment matters most on this path: ssh and the agent's resume command go
-      // out together, so the agent starts seconds later and reads its identity out of the
-      // environment this one line sets. There is no later injection that could correct it.
-      const ssh = buildSshCommand(
-        sshCmd,
-        remoteCwd,
-        tabId,
-        await getRemoteBridgeEnv(sshCmd),
-        await remoteAccountExport(tabId, sshCmd),
-      );
-      let payload = ssh + '\n';
-      if (cmd) {
-        payload += interpolateShell(tabId, cmd, true) + '\n';
+      const replay = async () => {
+        // SSH replay: build full ssh command, then append auto-resume command if any
+        // Baked without asking for a correction later, and that is deliberate: the ssh command
+        // and the agent's resume command go out as ONE payload below, so the remote end is a
+        // running agent within seconds and there is no shell left to correct. See enableBridge.
+        // The account fragment matters most on this path: ssh and the agent's resume command go
+        // out together, so the agent starts seconds later and reads its identity out of the
+        // environment this one line sets. There is no later injection that could correct it.
+        const ssh = buildSshCommand(
+          sshCmd,
+          remoteCwd,
+          tabId,
+          await getRemoteBridgeEnv(sshCmd),
+          await remoteAccountExport(tabId, sshCmd),
+        );
+        let payload = ssh + '\n';
+        if (cmd) {
+          payload += interpolateShell(tabId, cmd, true) + '\n';
+        }
+        const bytes = Array.from(new TextEncoder().encode(payload));
+        await writeTerminal(instance.ptyId, bytes);
+        // Nothing else on this path waits for the ssh, so bind the handoff here (maiLink §14).
+        void bindRemoteAccountWhenUp(tabId, instance.ptyId);
+      };
+      // A leftover agent is ended before anything is typed, as ssh and the resume go out together.
+      // Only with the local shell at its prompt: otherwise the tab may be on the host already, and
+      // what would be ended there is the agent running in it.
+      if (cmd && (await getPtyForegroundJob(instance.ptyId).catch(() => null))?.shell_at_prompt === true) {
+        await resumeOverSsh({ tabId, ptyId: instance.ptyId, sshCommand: sshCmd, onHost: false, type: replay });
+      } else {
+        await replay();
       }
-      const bytes = Array.from(new TextEncoder().encode(payload));
-      await writeTerminal(instance.ptyId, bytes);
-      // Nothing else on this path waits for the ssh, so bind the handoff here (maiLink §14).
-      void bindRemoteAccountWhenUp(tabId, instance.ptyId);
     } else if (cmd) {
       // Local replay: cd to CWD if configured, then run command
       let payload = '';

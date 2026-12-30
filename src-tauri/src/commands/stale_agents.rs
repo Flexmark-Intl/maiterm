@@ -24,8 +24,9 @@ const BUDGET_SECS: u64 = 25;
 
 /// Ends them politely (Claude saves its session on TERM), then not, and says only what it has seen
 /// to be true: `none`, `ended`, `kept` (one in tmux is running), `stuck` or `unsupported`. No
-/// single quotes: it is sent inside a pair.
-const SCRIPT: &str = r#"[ -r "$P/self/environ" ] || { echo unsupported; exit 0; }
+/// single quotes: it is sent inside a pair. The answer is marked, as a login may print a greeting.
+const SCRIPT: &str = r#"say() { echo "maiterm-leftover:$1"; }
+[ -r "$P/self/environ" ] || { say unsupported; exit 0; }
 scan() {
   old=; kept=
   for d in "$P"/[0-9]*; do
@@ -48,7 +49,7 @@ while [ -n "$old" ] && [ $n -lt 10 ]; do
   scan
   [ $n -eq 7 ] && [ -n "$old" ] && kill -KILL $old 2>/dev/null
 done
-if [ -n "$old" ]; then echo stuck; elif [ -n "$kept" ]; then echo kept; elif [ -n "$found" ]; then echo ended; else echo none; fi
+if [ -n "$old" ]; then say stuck; elif [ -n "$kept" ]; then say kept; elif [ -n "$found" ]; then say ended; else say none; fi
 "#;
 
 fn script(tab_id: &str, proc_dir: &str) -> String {
@@ -61,7 +62,7 @@ fn script(tab_id: &str, proc_dir: &str) -> String {
 pub enum Leftover {
     /// None is left: resume.
     Clear,
-    /// One runs in tmux, screen or zellij: a plain resume would be a second.
+    /// One runs in tmux, screen or zellij, where the human put it to stay.
     Kept,
     /// The host didn't answer, or one wouldn't end. Not a yes: ask again.
     Unsure,
@@ -69,8 +70,12 @@ pub enum Leftover {
     Unreachable,
 }
 
+fn said(output: &str) -> Option<&str> {
+    output.lines().rev().find_map(|l| l.trim().strip_prefix("maiterm-leftover:"))
+}
+
 fn verdict(answer: Option<&str>, bridged_before: bool) -> Leftover {
-    match answer.map(str::trim) {
+    match answer {
         Some("none" | "ended" | "unsupported") => Leftover::Clear,
         Some("kept") => Leftover::Kept,
         // Silence from a host that has answered before is trouble, not a host without a login.
@@ -94,9 +99,9 @@ pub async fn end_leftover_agent(
     let bridged_before = state.ssh_bridged_hosts.read().contains(&key);
     let remote = format!("sh -c '{}'", script(&tab_id, "/proc"));
     let answer = ssh_capture(mux_client_args(&key), &ssh_args, &[&remote], BUDGET_SECS).await.map(|(_, out)| out);
-    let found = verdict(answer.as_deref(), bridged_before);
-    let said = answer.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("no answer");
-    log::info!("SSH resume: tab {tab_id} on {}: earlier agent {said} → {found:?}", crate::watch::host_label(&key));
+    let answer = answer.as_deref().and_then(said);
+    let found = verdict(answer, bridged_before);
+    log::info!("SSH resume: tab {tab_id} on {}: earlier agent {} → {found:?}", crate::watch::host_label(&key), answer.unwrap_or("no answer"));
     Ok(found)
 }
 
@@ -161,7 +166,7 @@ mod tests {
         let remote = format!("sh -c '{}'", script("tab-1", dir.to_str().unwrap()));
         let out = Command::new("/bin/sh").args(["-c", &remote]).output().unwrap();
         assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8(out.stdout).unwrap().trim().to_string()
+        said(&String::from_utf8(out.stdout).unwrap()).unwrap().to_string()
     }
 
     const MINE: &str = "MAITERM_TAB_ID=tab-1";
@@ -208,11 +213,13 @@ mod tests {
 
     #[test]
     fn only_a_plain_answer_clears_a_resume() {
-        for clear in ["none\n", "ended", "unsupported"] {
+        assert_eq!(said("Welcome!\n\nmaiterm-leftover:none\r\nbye\n"), Some("none"));
+        assert_eq!(said("Welcome! none\n"), None);
+        for clear in ["none", "ended", "unsupported"] {
             assert_eq!(verdict(Some(clear), true), Leftover::Clear);
         }
         assert_eq!(verdict(Some("kept"), true), Leftover::Kept);
-        for unsure in [None, Some(""), Some("stuck"), Some("Welcome!\nnone")] {
+        for unsure in [None, Some("stuck"), Some("?")] {
             assert_eq!(verdict(unsure, true), Leftover::Unsure);
         }
         assert_eq!(verdict(Some("stuck"), false), Leftover::Unsure);
