@@ -117,6 +117,8 @@ struct Inbox {
     /// Claude dropped a submitted prompt, and drops every one until a prompt is typed (the next
     /// `UserPromptSubmit`): until then prompts are typed, or held for a draft, not offered.
     dropping: bool,
+    /// MCP servers whose tools changed, for the agent to list again (`request_relist`).
+    relist: std::collections::BTreeSet<String>,
     wake: Arc<Notify>,
     /// Woken on every ack and `started` report, for the `deliver` calls waiting on them.
     reports: Arc<Notify>,
@@ -132,6 +134,7 @@ impl Inbox {
             prompts: 0,
             results: VecDeque::new(),
             dropping: false,
+            relist: Default::default(),
             wake: Arc::new(Notify::new()),
             reports: Arc::new(Notify::new()),
         }
@@ -162,6 +165,8 @@ impl Drop for PollGuard<'_> {
 pub enum Polled {
     /// A prompt to ack, then submit.
     Offer { id: String, text: String },
+    /// MCP servers to reconnect by name, so Claude reads their changed tool lists.
+    Relist(Vec<String>),
     /// Nothing yet: poll again.
     Empty,
 }
@@ -276,6 +281,17 @@ impl ModInbox {
     pub fn is_live(&self, tab_id: &str) -> bool {
         let now = self.now();
         self.tabs.lock().get(tab_id).is_some_and(|i| i.is_live(now))
+    }
+
+    /// Server `id`'s tools changed, and this tab's agent holds no stream that would tell it
+    /// (docs/mcp-proxy.md §4.4). Nothing without a mod listening: the agent then hears with its
+    /// next call to the server.
+    pub fn request_relist(&self, tab_id: &str, id: &str) {
+        let now = self.now();
+        if let Some(inbox) = self.tabs.lock().get_mut(tab_id).filter(|i| i.is_live(now)) {
+            inbox.relist.insert(id.to_string());
+            inbox.wake.notify_one();
+        }
     }
 
     /// One poll round for a tab: the oldest queued offer (handing it out), else waits up to `wait`
@@ -542,9 +558,12 @@ fn same_text(text: &str) -> String {
 }
 
 /// The oldest offer still waiting for a poll, handed out. One handed out but never acked (its
-/// reply lost) stays where it is until `deliver` retracts it.
+/// reply lost) stays where it is until `deliver` retracts it. With none, the servers to list again.
 fn hand_out(inbox: &mut Inbox) -> Option<Polled> {
-    let o = inbox.offers.iter_mut().find(|o| o.stage == Stage::Queued)?;
+    let Some(o) = inbox.offers.iter_mut().find(|o| o.stage == Stage::Queued) else {
+        let servers: Vec<String> = std::mem::take(&mut inbox.relist).into_iter().collect();
+        return (!servers.is_empty()).then_some(Polled::Relist(servers));
+    };
     o.stage = Stage::Handed;
     Some(Polled::Offer { id: o.id.clone(), text: o.text.clone() })
 }
@@ -756,6 +775,25 @@ mod tests {
         assert_eq!(a.await.unwrap(), Handover::Pending);
         assert_eq!(b.await.unwrap(), Handover::Pending);
         assert_eq!(inbox.poll("tab", Duration::from_millis(1)).await, Polled::Empty);
+    }
+
+    #[tokio::test]
+    async fn changed_servers_reach_a_listening_mod_once() {
+        use futures_util::FutureExt;
+        let inbox = Arc::new(ModInbox::default());
+        inbox.request_relist("tab", "fal");
+        assert_eq!(inbox.poll("tab", Duration::from_millis(1)).await, Polled::Empty, "no mod was listening");
+        for id in ["yesbox", "fal", "fal"] {
+            inbox.request_relist("tab", id);
+        }
+        assert_eq!(inbox.poll("tab", Duration::from_millis(1)).await, Polled::Relist(vec!["fal".into(), "yesbox".into()]));
+        // Uses up the wake-up those left behind.
+        assert_eq!(inbox.poll("tab", MAX_WAIT).await, Polled::Empty);
+        // A parked poll is woken for it.
+        let mut parked = std::pin::pin!(inbox.poll("tab", MAX_WAIT));
+        assert!(parked.as_mut().now_or_never().is_none());
+        inbox.request_relist("tab", "fal");
+        assert_eq!(parked.await, Polled::Relist(vec!["fal".into()]));
     }
 
     // The tests below step a delivery by hand (`now_or_never`) and send the mod's reports

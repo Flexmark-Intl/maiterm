@@ -194,6 +194,9 @@ struct Live {
     watcher: Option<tokio::task::JoinHandle<()>>,
     down: HashMap<String, Arc<DownSession>>,
     streams: Vec<mpsc::UnboundedSender<String>>,
+    /// Tabs whose agent has no stream here (`without_stream`), and whether the list has changed
+    /// since it last read it.
+    streamless: HashMap<String, bool>,
     /// The credential, read from the keychain once rather than on every call.
     cred: Option<(String, secrets::Cred)>,
     /// A rotated grant awaiting persistence. Never serve this from the cache.
@@ -664,12 +667,23 @@ fn stdio_status(server: &ProxyServer, e: &stdio::StartErr) -> Status {
     }
 }
 
+pub const LIST_CHANGED: &str = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
+
+/// Tell every agent on `id` that its tools changed: on its stream, or, for one without
+/// (`without_stream`), through its tab's mod now and with the answer to its next call here.
 fn announce_list_changed(id: &str) {
-    let note = json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }).to_string();
+    let mut streamless = Vec::new();
     if let Some(l) = LIVE.lock().get_mut(id) {
-        l.streams.retain(|tx| tx.send(note.clone()).is_ok());
+        l.streams.retain(|tx| tx.send(LIST_CHANGED.to_string()).is_ok());
+        for (tab, changed) in l.streamless.iter_mut() {
+            *changed = true;
+            streamless.push(tab.clone());
+        }
     }
-    if let Some((app, _)) = APP.get() {
+    if let Some((app, state)) = APP.get() {
+        for tab in streamless {
+            state.mod_inbox.request_relist(&tab, id);
+        }
         let _ = app.emit("mcp-proxy-changed", json!({ "id": id }));
     }
 }
@@ -803,11 +817,13 @@ pub struct DownReply {
     pub body: Option<String>,
     /// Set on `initialize`: the `Mcp-Session-Id` the client echoes from then on.
     pub session_id: Option<String>,
+    /// The agent is to be told, ahead of this answer, that the tool list changed.
+    pub list_changed: bool,
 }
 
 impl DownReply {
     fn json(v: Value) -> Self {
-        Self { status: 200, body: Some(v.to_string()), session_id: None }
+        Self { status: 200, body: Some(v.to_string()), session_id: None, list_changed: false }
     }
     fn result(id: Value, result: Value) -> Self {
         Self::json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
@@ -820,7 +836,7 @@ impl DownReply {
         Self::json(json!({ "jsonrpc": "2.0", "id": id, "error": err }))
     }
     fn status(status: u16) -> Self {
-        Self { status, body: None, session_id: None }
+        Self { status, body: None, session_id: None, list_changed: false }
     }
 }
 
@@ -880,6 +896,23 @@ fn down_session(id: &str, sid: Option<&str>) -> Arc<DownSession> {
 /// `path`: the `/mcp/x/<path>` segment, an entry name (`id_from_path`). `helper`: a stdio helper
 /// is asking (`HELPER_HEADER`).
 pub async fn downstream_post(path: &str, sid: Option<&str>, tab: Option<&str>, helper: bool, body: &str) -> DownReply {
+    let method = serde_json::from_str::<Value>(body).ok().and_then(|m| Some(m.get("method")?.as_str()?.to_string()));
+    // Before the answer is made: a change that lands while it is made is then told next time,
+    // rather than taken for read.
+    let changed = matches!(method.as_deref(), Some("tools/list" | "tools/call")) && take_changed(path, tab);
+    let mut reply = answer_post(path, sid, tab, helper, body).await;
+    reply.list_changed = changed && method.as_deref() == Some("tools/call") && reply.body.is_some();
+    reply
+}
+
+/// Has the list changed since this tab's agent, which has no stream, last read it? Asked once.
+fn take_changed(path: &str, tab: Option<&str>) -> bool {
+    let (Some(id), Some(tab)) = (id_from_path(path), tab) else { return false };
+    let mut live = LIVE.lock();
+    live.get_mut(&*id).and_then(|l| l.streamless.get_mut(tab)).is_some_and(std::mem::take)
+}
+
+async fn answer_post(path: &str, sid: Option<&str>, tab: Option<&str>, helper: bool, body: &str) -> DownReply {
     let Some(server) = id_from_path(path).and_then(get) else {
         if valid_id(path).is_err() {
             return DownReply::status(404);
@@ -1215,6 +1248,15 @@ pub fn downstream_stream(path: &str) -> Option<mpsc::UnboundedReceiver<String>> 
     let (tx, rx) = mpsc::unbounded_channel();
     LIVE.lock().entry(id.to_string()).or_default().streams.push(tx);
     Some(rx)
+}
+
+/// This tab's agent asked for a stream and is to do without: on an ssh host each would hold a
+/// connection in the one ssh all the host's agents share, and macOS's ssh ends at about 1,000
+/// (docs/mcp-proxy.md §4.4). False for a server that isn't served here.
+pub fn without_stream(path: &str, tab: &str) -> bool {
+    let Some(server) = id_from_path(path).and_then(get) else { return false };
+    LIVE.lock().entry(server.id).or_default().streamless.entry(tab.to_string()).or_insert(false);
+    true
 }
 
 /// The client ended its session (`DELETE`): give back its upstream session.
@@ -2018,5 +2060,51 @@ mod tests {
         assert!(a.same_as(&b));
         let c = Catalog { tools: vec![json!({ "name": "b" })], ..a.clone() };
         assert!(!a.same_as(&c));
+    }
+}
+
+#[cfg(test)]
+mod streamless_tests {
+    use super::entries::entry_name;
+    use super::*;
+
+    /// Switched off, so a call is answered here rather than sent anywhere.
+    fn served(name: &str) -> (String, String) {
+        let id = format!("{name}{}", uuid::Uuid::new_v4().simple());
+        insert_for_test(ProxyServer {
+            id: id.clone(), url: "http://127.0.0.1:9/".into(), auth: AUTH_NONE.into(), enabled: false,
+            workspaces: vec![], catalog: None, oauth: None, added_at: 1, added_by: "test".into(),
+            transport: String::new(), stdio: None,
+        });
+        let path = entry_name(&id);
+        (id, path)
+    }
+
+    async fn told(path: &str, tab: &str, method: &str) -> bool {
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": { "name": "x" } }).to_string();
+        let reply = downstream_post(path, Some("s"), Some(tab), false, &body).await;
+        assert_eq!(reply.status, 200);
+        reply.list_changed
+    }
+
+    #[tokio::test]
+    async fn an_agent_without_a_stream_hears_of_a_change_with_its_next_call_once() {
+        let (id, path) = served("quiet");
+        assert!(without_stream(&path, "a") && without_stream(&path, "b"));
+        assert!(!told(&path, "a", "tools/call").await, "nothing changed yet");
+        announce_list_changed(&id);
+        // Asking for a stream again (a reconnect) doesn't lose the change.
+        assert!(without_stream(&path, "a"));
+        assert!(told(&path, "a", "tools/call").await);
+        assert!(!told(&path, "a", "tools/call").await, "told once");
+        // Reading the list is as good as being told.
+        assert!(!told(&path, "b", "tools/list").await);
+        assert!(!told(&path, "b", "tools/call").await);
+        // One that has a stream hears it there.
+        let mut rx = downstream_stream(&path).unwrap();
+        announce_list_changed(&id);
+        assert_eq!(rx.try_recv().unwrap(), LIST_CHANGED);
+        assert!(!told(&path, "streaming", "tools/call").await);
+        assert!(!without_stream(&entry_name("nobody"), "a"), "not served here");
     }
 }

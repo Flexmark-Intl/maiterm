@@ -9,12 +9,15 @@ const ALL = ['Bash', 'mcp__maiterm__listTasks', 'mcp__maiterm__openFile', 'mcp__
 // after the command has returned. `refuse` is Claude after an Esc; `hold`, a turn that is running. `byName` is
 // a server connected without its tools: only a reconnect that names it brings them back. `hangs` is
 // one whose reconnect ends when the test calls `giveUp`, and fails.
-function inMaitermTab(on: On) {
+// `relist` is what the next poll is told to list again. The default tab's own delay (`spreadOf`)
+// is 0 ms.
+function inMaitermTab(on: On, tab = 'tab-11338') {
   const s = {
     up: true, polls: 0, tools: ALL, refuse: false, hold: undefined as Promise<void> | undefined,
     byName: false, hangs: '', giveUp: () => {}, ran: [] as string[], reports: [] as string[],
+    relist: undefined as unknown,
   }
-  mock.env(on, { MAITERM_TAB_ID: 'tab-1', MAITERM_PORT: '1', MAITERM_AUTH: 'x' })
+  mock.env(on, { MAITERM_TAB_ID: tab, MAITERM_PORT: '1', MAITERM_AUTH: 'x' })
   const clock = mock.clock(on)
   on('env.set', () => ({ value: undefined }))
   on('session.version', () => ({ value: { version: '2.1.354' } }))
@@ -37,6 +40,11 @@ function inMaitermTab(on: On) {
     const reply = (status: number, text = '') => ({ value: { status, text, headers: {}, ok: status < 300 } }) as never
     const report = /\/hooks\/mcp-reconnect\?.*(were=.*)/.exec(url)
     if (report) s.reports.push(decodeURIComponent(report[1] ?? ''))
+    if (url.includes('/hooks/inbox') && s.relist) {
+      const text = JSON.stringify({ relist: s.relist })
+      s.relist = undefined
+      return reply(200, text)
+    }
     if (url.includes('/hooks/inbox')) s.polls++
     // Not a parked poll: answered 503 the loop waits 5 s, so the mocked clock doesn't spin on it.
     return reply(url.includes('/hooks/inbox') && s.polls % 2 === 0 ? 503 : 204)
@@ -60,6 +68,8 @@ async function drop(s: { up: boolean; polls: number }, clock: Clock, ms: number)
 // Up to 5 s for the next answered poll (10 when it hits the 503), then 20 s: the command has been
 // asked for, and its outcome, 10 s later, is not in.
 const ASKED_MS = 27_000
+// After a second drop soon after the first: the wait has doubled.
+const ASKED_AGAIN_MS = ASKED_MS + 20_000
 
 test('servers Claude gave up on are reconnected once the link is back, and maiTerm is told', async ($, on) => {
   const { s, clock } = inMaitermTab(on)
@@ -149,7 +159,7 @@ test('a command that ran is not repeated for a server that stays away, until the
   expect(s.reports).toEqual(['were=linear&still=linear'])
   await drop(s, clock, 60_000)
   s.tools = []
-  await clock.advance(ASKED_MS)
+  await clock.advance(ASKED_AGAIN_MS)
   expect(s.ran.length).toBe(3)
 })
 
@@ -167,7 +177,7 @@ test('a command that ran while the link was down again does not end the repair',
   s.hold = undefined
   await clock.advance(1_000)
   s.up = true
-  await clock.advance(ASKED_MS + 5_000)
+  await clock.advance(ASKED_AGAIN_MS + 5_000)
   expect(s.ran.filter(c => c === 'mcp reconnect all').length).toBe(2)
 })
 
@@ -325,4 +335,52 @@ test('a server first seen after a drop at startup counts for the next one', asyn
   await clock.advance(ASKED_MS + 25_000)
   expect(s.ran[0]).toBe('mcp reconnect all')
   expect(s.reports).toEqual(['were=linear&still=linear'])
+})
+
+test('a link that keeps dropping is met with longer and longer waits', async ($, on) => {
+  const { s, clock } = inMaitermTab(on)
+  await $.session.start(start)
+  s.byName = true
+  const waits: number[] = []
+  for (let n = 0; n < 4; n++) {
+    s.tools = ALL
+    await clock.advance(20_000)
+    await drop(s, clock, 6_000)
+    s.tools = ['mcp__maiterm__listTasks']
+    const before = s.ran.length
+    let waited = 0
+    while (s.ran.length === before && waited < 400_000) {
+      await clock.advance(5_000)
+      waited += 5_000
+    }
+    waits.push(waited)
+    // This round's own end.
+    await clock.advance(25_000)
+  }
+  // 20, 40, 80 and 160 s, each up to 10 s after the link came back.
+  for (const [n, base] of [20_000, 40_000, 80_000, 160_000].entries()) {
+    expect(waits[n]! >= base && waits[n]! <= base + 15_000).toBe(true)
+  }
+})
+
+test('tabs whose links return together do not reconnect together', async ($, on) => {
+  // This one's own delay is 14.3 s.
+  const { s, clock } = inMaitermTab(on, 'late-tab-0')
+  await $.session.start(start)
+  await drop(s, clock, 60_000)
+  s.tools = ['Bash']
+  await clock.advance(ASKED_MS)
+  const early = s.ran.length
+  await clock.advance(20_000)
+  expect(early).toBe(0)
+  expect(s.ran[0]).toBe('mcp reconnect all')
+})
+
+test('a server whose tools changed is reconnected by name, once, and nothing else is run', async ($, on) => {
+  const { s, clock } = inMaitermTab(on)
+  await $.session.start(start)
+  await clock.advance(20)
+  s.relist = ['linear', 'all', 'x; rm', 7]
+  await clock.advance(20_000)
+  expect(s.ran).toEqual(['mcp reconnect linear'])
 })

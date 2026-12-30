@@ -557,6 +557,11 @@ alone. The log says `[mcp-reconnect]`, with a warning when tools are still missi
   Claude draws "Reconnecting N…" over the input box, and keys typed there are lost (a draft already
   in the box is not): a moment when the servers answer, ~30 s when one accepts and hangs, at most
   twice per drop (under `all`, then by name). Known and accepted.
+- **Each recent round doubles the wait before the next** (2026-12-30: 20 s, 40, 80… to 5 min; a round
+  counts for 10 min), and each tab adds its own fixed delay of up to 20 s. Without that a link that
+  kept dropping got a full round per return: 1,730 commands from 61 sessions in 20 minutes.
+- **It also re-lists a server whose tools changed**, when the inbox poll answers `{"relist":[…]}`: a
+  remote Claude gets no stream per proxied server (docs/mcp-proxy.md §4.4).
 - **`$.mcp.call` is not the way**, though its doc says it dials a server that is down: it does so
   only for one configured without headers (2.1.354), and all of maiTerm's have them.
 - Not covered: the round by name for a server whose configured name has dots, spaces or colons (the

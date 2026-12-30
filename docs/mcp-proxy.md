@@ -257,6 +257,31 @@ SSE keepalives. The observed counts fit 11 proxy subscriptions per process,
 one primary maiTerm SSE stream and one inbox poll. The sample measured byte
 counts, not request paths. It did not capture the reported mass-resume peak.
 
+#### No stream per server for a remote Claude (2026-12-30)
+
+macOS's `/usr/bin/ssh` ends itself ("poll: Invalid argument", exit 255) once it
+holds a file descriptor numbered 1,024, whatever the open-file limit is. At 13
+connections per agent that is about 75 agents on one host. On 2026-12-30, 61
+sessions had two or three processes each after an ssh drop: the tunnel died
+within seconds of every login, and each death made every agent redial.
+
+So `GET /mcp/x/<id>` answers 405 to a Claude (`claude-code/` user agent) in a tab
+bridged over ssh (`AppState.ssh_bridged_tabs`, which outlives a drop because the
+agents redial before their tabs have rejoined the new tunnel). An idle agent
+then holds about two connections: its `/sse` and its inbox poll. Tested with
+Claude 2.1.358 and 11 servers: 0 idle connections instead of 11, every server
+connected, also when an open stream drops and is then refused.
+
+It hears of a changed tool list (§4.2) in two other ways:
+- **Through the tab's mod, at once:** the inbox poll answers `{"relist":[…]}` and
+  the mod runs `/mcp reconnect <id>`. This also reaches an agent that has no
+  tools from the server yet, and so would never call it.
+- **With its next call:** the answer to a `tools/call` comes as an event stream
+  with `notifications/tools/list_changed` ahead of it, and Claude re-lists. This
+  covers an agent without the mod, and one in the middle of a turn.
+
+Local agents, Codex and Antigravity keep their streams.
+
 #### Opt-in HTTP/2 for remote Claude
 
 After connecting with a build that includes the relay, run

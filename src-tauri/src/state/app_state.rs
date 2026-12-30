@@ -321,6 +321,11 @@ pub struct AppState {
     pub mcp_shutdown: parking_lot::Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     // SSH MCP tunnels: keyed by ssh_words::bridge_key (route including identity and port)
     pub ssh_tunnels: RwLock<HashMap<String, SshTunnel>>,
+    // Tabs bridged over ssh, until detached. Unlike `SshTunnel::tab_ids` it survives a drop: a
+    // new tunnel gets its tabs back one at a time, while their agents all redial at once.
+    pub ssh_bridged_tabs: RwLock<std::collections::HashSet<String>>,
+    // Hosts (`bridge_key`) a tunnel has come up to since launch: maiTerm can log in there itself.
+    pub ssh_bridged_hosts: RwLock<std::collections::HashSet<String>>,
     // Per-host single-flight locks for tunnel establishment: an app restart re-bridges
     // many tabs at once, often to the same server — serialize same-host starts so the
     // first caller spawns the tunnel and the rest reuse it. Remember a recent failure
@@ -424,6 +429,8 @@ impl AppState {
             ide_notify_tx: parking_lot::Mutex::new(None),
             mcp_shutdown: parking_lot::Mutex::new(None),
             ssh_tunnels: RwLock::new(HashMap::new()),
+            ssh_bridged_tabs: RwLock::new(std::collections::HashSet::new()),
+            ssh_bridged_hosts: RwLock::new(std::collections::HashSet::new()),
             ssh_tunnel_start_locks: parking_lot::Mutex::new(HashMap::new()),
             remote_file_watchers: RwLock::new(HashMap::new()),
             remote_mirrors: RwLock::new(HashMap::new()),

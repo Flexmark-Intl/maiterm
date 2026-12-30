@@ -175,12 +175,13 @@ function startInbox($: EngineInterface, to: Link): void {
     if (r.status === 200 || r.status === 204) await linkAnswered($, to).catch(() => {})
     if (r.status === 204) return again(1)
     if (r.status !== 200) return again(5000)
-    let offer: { id?: string; text?: string }
+    let offer: { id?: string; text?: string; relist?: unknown }
     try {
       offer = JSON.parse(r.text)
     } catch {
       return again(1)
     }
+    if (Array.isArray(offer.relist)) relistServers($, to, offer.relist)
     if (offer.id && typeof offer.text === 'string') {
       try {
         const id = offer.id
@@ -237,10 +238,20 @@ async function ensureInbox($: EngineInterface, to: Link): Promise<void> {
 // down, Claude draws a panel over the input box and what the human types there is lost, ~30 s of it
 // for a server that hangs. That can happen twice, under `all` and by name; then the round by name
 // ends. Whatever is still missing at the end is kept for the next drop.
+//
+// A link that keeps dropping must not be met with a round per return: 61 sessions ran 1,730 of
+// these commands in 20 minutes that way, on a host that was already struggling (2026-12-30). So
+// each recent round doubles the wait before the next, and every tab waits a little longer than
+// its neighbours, whose links all came back in the same second.
 
 // Longer than Claude's longest wait between two tries (~16 s): by then a server that is still
 // missing has been given up on.
 const RETRIES_SPENT_MS = 20_000
+// The most the wait grows to, and how long a round counts as recent.
+const LONGEST_WAIT_MS = 300_000
+const RECENT_MS = 600_000
+// The tabs of a host spread their rounds over this.
+const SPREAD_MS = 20_000
 // The command returns before the session lists the tools it brought back.
 const TOOLS_LISTED_MS = 10_000
 // A reconnect by name takes well under a second when the server answers.
@@ -263,6 +274,15 @@ let ranAll = false
 let ranByName = new Set<string>()
 // Still missing when the last repair ended.
 let leftOver: string[] = []
+// Rounds that ran something in the last RECENT_MS.
+let recentRounds = 0
+
+// This tab's own place in SPREAD_MS: fixed, so a tab's timing can be read off a log.
+function spreadOf(tab: string): number {
+  let h = 0
+  for (let i = 0; i < tab.length; i++) h = (h * 31 + tab.charCodeAt(i)) >>> 0
+  return h % SPREAD_MS
+}
 
 async function serversWithTools($: EngineInterface): Promise<string[]> {
   const names = (await $.tool.list()).map(t => /^mcp__(.+?)__/.exec(t.name)?.[1])
@@ -283,10 +303,25 @@ async function linkAnswered($: EngineInterface, to: Link): Promise<void> {
   ranByName = new Set()
   const mine = {}
   settling = mine
-  $.clock.after(RETRIES_SPENT_MS, () => {
+  const wait = Math.min(RETRIES_SPENT_MS * 2 ** recentRounds, LONGEST_WAIT_MS) + spreadOf(to.tab)
+  $.clock.after(wait, () => {
     if (settling !== mine) return
     settling = undefined
     void reconnectServers($, to).catch(() => {})
+  })
+}
+
+// A server's tools changed. On an ssh host maiTerm keeps no stream open per server to say so
+// (each is a connection in the one ssh all the host's agents share), and says it here instead: a
+// reconnect by name reads the list again.
+function relistServers($: EngineInterface, to: Link, servers: unknown[]): void {
+  const names = servers.filter((s): s is string => typeof s === 'string' && /^[\w.-]+$/.test(s) && s !== 'all')
+  if (names.length === 0) return
+  $.clock.after(spreadOf(to.tab) + 1, () => {
+    void (async () => {
+      // A lost link brings every list back anew once it is repaired.
+      for (const name of names) if (!linkLost && !repairing) await runReconnect($, name)
+    })().catch(() => {})
   })
 }
 
@@ -327,6 +362,8 @@ async function reconnectRound($: EngineInterface, to: Link): Promise<boolean> {
     if (!linkLost && !settling) repairing = false
     return false
   }
+  recentRounds++
+  $.clock.after(RECENT_MS, () => { recentRounds-- })
   let ran = true
   if (!ranAll) {
     ran = await runReconnect($, 'all')

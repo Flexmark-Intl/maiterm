@@ -354,7 +354,7 @@ fn probe_argv(ssh_args: &str) -> Vec<String> {
 }
 
 /// One short ssh command on its own connection or over a socket, with its stdout.
-async fn ssh_capture(prefix: Vec<String>, ssh_args: &str, tail: &[&str], secs: u64) -> Option<(bool, String)> {
+pub(crate) async fn ssh_capture(prefix: Vec<String>, ssh_args: &str, tail: &[&str], secs: u64) -> Option<(bool, String)> {
     let args = ssh_argv(prefix, ssh_args, tail.iter().copied());
     let child = tokio::process::Command::new(crate::util::proc::program("ssh"))
         .args(&args)
@@ -794,6 +794,7 @@ fn join_tunnel(state: &AppState, key: &str, tab: &str, master_alive: bool) -> Op
         return None;
     }
     tunnel.tab_ids.insert(tab.to_string());
+    state.ssh_bridged_tabs.write().insert(tab.to_string());
     log::info!("SSH forward mode=reuse {} master={} live={} tabs={}",
         forward_label(key), tunnel.pid, tunnel.remote_port, tunnel.tab_ids.len());
     Some(SshTunnelInfo { tunnel_id: key.into(), remote_port: tunnel.remote_port, host_key: key.into() })
@@ -814,8 +815,51 @@ fn install_tunnel(
     entry.pid = pid;
     entry.remote_port = port;
     entry.ssh_args = ssh_args;
+    state.ssh_bridged_tabs.write().insert(caller.clone());
+    state.ssh_bridged_hosts.write().insert(key.to_string());
     entry.tab_ids.insert(caller);
     rejoin
+}
+
+/// A tunnel that ends sooner than this never settled.
+const TUNNEL_SETTLED: std::time::Duration = std::time::Duration::from_secs(60);
+/// Waits before the next login after one, two… tunnels in a row that never settled.
+const FLAP_WAITS_SECS: &[u64] = &[3, 8, 20, 40, 60];
+
+/// A route whose tunnels keep dying young: how many in a row, and when it may log in again.
+///
+/// Every tab of a host asks for the tunnel, so without this the next tab in line logged in again
+/// the second one died: 11 logins in one minute on 2026-12-30, each met by every agent on the
+/// host redialling at once, which is what had killed the last one.
+#[derive(Clone, Copy)]
+struct Flapping {
+    in_a_row: usize,
+    until: std::time::Instant,
+}
+
+fn flapping() -> &'static parking_lot::Mutex<std::collections::HashMap<String, Flapping>> {
+    static FLAPPING: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashMap<String, Flapping>>> =
+        std::sync::OnceLock::new();
+    FLAPPING.get_or_init(Default::default)
+}
+
+/// A route's tunnel ended by itself after `lived`. The wait it earned, if any.
+fn note_tunnel_lifetime(key: &str, lived: std::time::Duration) -> Option<std::time::Duration> {
+    let mut map = flapping().lock();
+    if lived >= TUNNEL_SETTLED {
+        map.remove(key);
+        return None;
+    }
+    let in_a_row = map.get(key).map_or(0, |f| f.in_a_row) + 1;
+    let wait = std::time::Duration::from_secs(FLAP_WAITS_SECS[(in_a_row - 1).min(FLAP_WAITS_SECS.len() - 1)]);
+    map.insert(key.to_string(), Flapping { in_a_row, until: std::time::Instant::now() + wait });
+    Some(wait)
+}
+
+/// How long until this route may log in again.
+fn flap_wait(key: &str) -> Option<std::time::Duration> {
+    let until = flapping().lock().get(key)?.until;
+    until.checked_duration_since(std::time::Instant::now()).filter(|d| !d.is_zero())
 }
 
 /// Only the exiting master owns its entry. A replacement may have already
@@ -860,16 +904,24 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<SshTunnelInfo, String>>,
 {
-    let mut failed = route_gate(state, host_key).await;
-    if let Some(info) = join_tunnel(state, host_key, tab_id, false) {
-        return Ok(info);
-    }
-    let has_entry = state.ssh_tunnels.read().contains_key(host_key);
-    if has_entry && cm_master_alive(host_key, ssh_args).await {
-        if let Some(info) = join_tunnel(state, host_key, tab_id, true) {
+    let mut failed = loop {
+        let gate = route_gate(state, host_key).await;
+        if let Some(info) = join_tunnel(state, host_key, tab_id, false) {
             return Ok(info);
         }
-    }
+        let has_entry = state.ssh_tunnels.read().contains_key(host_key);
+        if has_entry && cm_master_alive(host_key, ssh_args).await {
+            if let Some(info) = join_tunnel(state, host_key, tab_id, true) {
+                return Ok(info);
+            }
+        }
+        // Waited out rather than refused: a refusal would leave a reconnected tab without its
+        // agent. Without the gate, which a closing tab and the exit monitor need; whoever gets it
+        // first afterwards logs in, and the rest join.
+        let Some(wait) = flap_wait(host_key) else { break gate };
+        drop(gate);
+        tokio::time::sleep(wait).await;
+    };
     // Shorter than the frontend's first scheduled retry. A burst of waiters
     // shares a failed port walk just as it shares a successful connection.
     if failed.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(3)) {
@@ -913,7 +965,7 @@ async fn establish_tunnel(
     // no tabs on it, has nothing to strand and keeps the old fail-fast behaviour.
     let reclaim_port = lost_port.filter(|_| stranded_tabs > 0);
 
-    let mut established: Option<(tokio::process::Child, u16)> = None;
+    let mut established: Option<(tokio::process::Child, u16, LastWords)> = None;
     let mut plan: std::collections::VecDeque<(Option<u16>, u64)> =
         port_attempt_plan(preferred, reclaim_port).into();
     // Once per connect: an eviction check that answered will answer the same a second time.
@@ -953,7 +1005,7 @@ async fn establish_tunnel(
         // goes on to bind its remote port with no entry in `ssh_tunnels` to reach it by. That
         // is the same orphan this file's startup sweep exists to clean up, except created
         // fresh, and the frontend's retry loop can mint another on the next term-title event.
-        let outcome = match await_forward_result(stdout, stderr, listen).await {
+        let (outcome, last_words) = match await_forward_result(stdout, stderr, listen).await {
             Ok(outcome) => outcome,
             Err(e) => {
                 let _ = child.kill().await;
@@ -962,7 +1014,7 @@ async fn establish_tunnel(
         };
         match outcome {
             ForwardOutcome::Ready(port) => {
-                established = Some((child, port));
+                established = Some((child, port, last_words));
                 break;
             }
             ForwardOutcome::PortTaken => {
@@ -989,7 +1041,7 @@ async fn establish_tunnel(
         }
     }
 
-    let (mut child, remote_port) =
+    let (mut child, remote_port, last_words) =
         established.ok_or_else(|| "SSH tunnel: no remote port could be bound".to_string())?;
     let pid = child.id().ok_or("Failed to get SSH tunnel PID")?;
     record_remote_port(&host_key, remote_port);
@@ -1041,12 +1093,19 @@ async fn establish_tunnel(
     let state_clone = state.clone();
     let hk = host_key.clone();
     let app_clone = app.clone();
+    let up_since = std::time::Instant::now();
     tokio::spawn(async move {
         let status = child.wait().await;
+        let lived = up_since.elapsed();
         let exit_ok = status.map(|s| s.success()).unwrap_or(false);
         let _gate = route_gate(&state_clone, &hk).await;
         let Some(tunnel) = take_exited(&state_clone, &hk, pid) else { return };
-        log::info!("SSH forward mode=exit {} master={pid} clean={exit_ok}", forward_label(&hk));
+        let wait = note_tunnel_lifetime(&hk, lived).map_or(0, |w| w.as_secs());
+        log::info!("SSH forward mode=exit {} master={pid} clean={exit_ok} lived_secs={} next_login_wait_secs={wait}", forward_label(&hk), lived.as_secs());
+        let said = last_words.collect().await;
+        if !said.is_empty() {
+            log::warn!("SSH tunnel: ssh to {} ended saying: {}", crate::watch::host_label(&hk), said.join(" | "));
+        }
         cleanup_cm_socket(&hk);
         forget_setup_runs(&hk);
         if !tunnel.tab_ids.is_empty() {
@@ -1073,6 +1132,7 @@ pub async fn detach_ssh_tunnel(
 ) -> Result<(), String> {
     let host_key = bridge_key(&host_key);
     let _gate = route_gate(&state, &host_key).await;
+    state.ssh_bridged_tabs.write().remove(&tab_id);
     let should_kill = {
         let mut tunnels = state.ssh_tunnels.write();
         if let Some(tunnel) = tunnels.get_mut(&host_key) {
@@ -2173,6 +2233,44 @@ fn classify_forward_line(line: &str, requested: Option<u16>) -> Option<ForwardOu
     None
 }
 
+/// A running tunnel's output, read for as long as it lives: the only place ssh says why it ended
+/// ("poll: Invalid argument", past the 1,024 descriptors macOS's ssh can hold).
+struct LastWords(tokio::task::JoinHandle<Vec<String>>);
+
+impl LastWords {
+    const KEPT: usize = 5;
+
+    fn listen<R>(mut stderr: tokio::io::Lines<R>) -> Self
+    where
+        R: tokio::io::AsyncBufRead + Unpin + Send + 'static,
+    {
+        Self(tokio::spawn(async move {
+            let mut kept = std::collections::VecDeque::new();
+            while let Ok(Some(line)) = stderr.next_line().await {
+                let line = line.trim();
+                // `-v` narrates every connection the tunnel carries.
+                if line.is_empty() || line.starts_with("debug") || line.starts_with("Transferred:") || line.starts_with("Bytes per second:") {
+                    continue;
+                }
+                kept.push_back(line.chars().take(300).collect::<String>());
+                if kept.len() > Self::KEPT {
+                    kept.pop_front();
+                }
+            }
+            kept.into()
+        }))
+    }
+
+    /// What it said last. ssh has exited, so its output ends; the deadline is for a pipe some
+    /// child of it still holds.
+    async fn collect(self) -> Vec<String> {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), self.0).await {
+            Ok(Ok(lines)) => lines,
+            _ => Vec::new(),
+        }
+    }
+}
+
 /// Wait for the reverse forwarding to be reported. Reads both stdout and stderr
 /// concurrently — direct connections report on stderr, but ControlMaster-multiplexed
 /// connections use stdout. Times out after 15 seconds.
@@ -2180,7 +2278,7 @@ async fn await_forward_result(
     stdout: tokio::process::ChildStdout,
     stderr: tokio::process::ChildStderr,
     requested: Option<u16>,
-) -> Result<ForwardOutcome, String> {
+) -> Result<(ForwardOutcome, LastWords), String> {
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     let mut stdout_lines = BufReader::new(stdout).lines();
@@ -2189,7 +2287,7 @@ async fn await_forward_result(
     let try_parse_port = |line: &str| classify_forward_line(line, requested);
 
     let timeout = tokio::time::Duration::from_secs(15);
-    match tokio::time::timeout(timeout, async {
+    let outcome = match tokio::time::timeout(timeout, async {
         let mut stdout_done = false;
         let mut stderr_done = false;
         loop {
@@ -2226,7 +2324,8 @@ async fn await_forward_result(
     }).await {
         Ok(result) => result,
         Err(_) => Err("Timeout waiting for SSH tunnel port allocation (15s)".to_string()),
-    }
+    }?;
+    Ok((outcome, LastWords::listen(stderr_lines)))
 }
 
 /// Check if a tunnel process is alive (used by diagnostics).
@@ -2297,6 +2396,61 @@ mod tests {
         assert!(take_exited(&state, "user@fixture", std::process::id() + 1).is_none());
         let live = take_exited(&state, "user@fixture", std::process::id()).unwrap();
         assert_eq!(live.tab_ids.len(), 60);
+    }
+
+    #[test]
+    fn tunnels_that_die_young_wait_longer_each_time() {
+        let secs = |s| std::time::Duration::from_secs(s);
+        let key = "flap@fixture";
+        assert_eq!(flap_wait(key), None);
+        let waits: Vec<_> = (0..7).map(|_| note_tunnel_lifetime(key, secs(3)).unwrap().as_secs()).collect();
+        assert_eq!(waits, [3, 8, 20, 40, 60, 60, 60]);
+        assert!(flap_wait(key).unwrap() > secs(50));
+        assert_eq!(flap_wait("other@fixture"), None);
+        // One that settled ends the count.
+        assert_eq!(note_tunnel_lifetime(key, secs(61)), None);
+        assert_eq!(flap_wait(key), None);
+        assert_eq!(note_tunnel_lifetime(key, secs(3)), Some(secs(3)));
+    }
+
+    #[tokio::test]
+    async fn a_burst_after_an_early_death_waits_and_shares_one_login() {
+        let state = Arc::new(AppState::new());
+        let key = "young@fixture";
+        let started = std::time::Instant::now();
+        flapping().lock().insert(key.into(), Flapping { in_a_row: 1, until: started + std::time::Duration::from_millis(300) });
+        let starts = Arc::new(AtomicUsize::new(0));
+        let tasks: Vec<_> = (0..20).map(|n| {
+            let (state, starts) = (state.clone(), starts.clone());
+            tokio::spawn(async move {
+                let tab = n.to_string();
+                start_or_join(&state, key, key, &tab, || async {
+                    assert!(started.elapsed() >= std::time::Duration::from_millis(300));
+                    starts.fetch_add(1, Ordering::SeqCst);
+                    install_tunnel(&state, key, key.into(), tab.clone(), std::process::id(), 28711);
+                    Ok(join_tunnel(&state, key, &tab, false).unwrap())
+                }).await.unwrap();
+            })
+        }).collect();
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(state.ssh_bridged_tabs.read().len(), 20);
+        // A drop takes the tunnel, and not the knowledge of whose agents came over it.
+        take_exited(&state, key, std::process::id()).unwrap();
+        assert_eq!(state.ssh_bridged_tabs.read().len(), 20);
+    }
+
+    #[tokio::test]
+    async fn what_ssh_said_last_is_kept() {
+        use tokio::io::AsyncBufReadExt;
+        let said = "debug1: channel 7: new\r\npoll: Invalid argument\n\nTransferred: sent 1, received 2 bytes, in 3 seconds\ndebug1: Exit status -1\n";
+        let words = LastWords::listen(tokio::io::BufReader::new(said.as_bytes()).lines());
+        assert_eq!(words.collect().await, ["poll: Invalid argument"]);
+        let many: String = (0..9).map(|n| format!("line {n}\n")).collect();
+        let words = LastWords::listen(tokio::io::BufReader::new(std::io::Cursor::new(many)).lines());
+        assert_eq!(words.collect().await, ["line 4", "line 5", "line 6", "line 7", "line 8"]);
     }
 
     #[test]

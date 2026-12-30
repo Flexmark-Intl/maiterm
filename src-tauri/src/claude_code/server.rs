@@ -3592,15 +3592,34 @@ async fn proxy_post_handler(
         builder = builder.header("mcp-session-id", sid);
     }
     match reply.body {
+        Some(json) if reply.list_changed => builder
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .body(Body::from(format!("event: message\ndata: {}\n\nevent: message\ndata: {json}\n\n", crate::mcp_proxy::LIST_CHANGED)))
+            .unwrap(),
         Some(json) => builder.header(header::CONTENT_TYPE, "application/json").body(Body::from(json)).unwrap(),
         None => builder.body(Body::empty()).unwrap(),
     }
+}
+
+/// The tab of a Claude agent on an ssh host, whose proxied servers get no stream each
+/// (docs/mcp-proxy.md §4.4). Only Claude: it works without one, and learns of a change the other
+/// two ways `announce_list_changed` tells it.
+fn streamless_tab(srv: &ServerState, headers: &HeaderMap) -> Option<String> {
+    let claude = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).is_some_and(|ua| ua.starts_with("claude-code/"));
+    let tab = declared_tab_id(headers)?;
+    (claude && srv.state.ssh_bridged_tabs.read().contains(&tab)).then_some(tab)
 }
 
 /// GET /mcp/x/{id}: the stream a proxied server's tool-list changes reach the agent on.
 async fn proxy_get_handler(State(srv): State<ServerState>, Path(id): Path<String>, headers: HeaderMap) -> Response {
     if extract_auth(&headers).as_deref() != Some(srv.expected_auth.as_str()) {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if let Some(tab) = streamless_tab(&srv, &headers) {
+        if crate::mcp_proxy::without_stream(&id, &tab) {
+            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+        }
     }
     let Some(rx) = crate::mcp_proxy::downstream_stream(&id) else {
         // A name this maiTerm doesn't serve answers as an empty server (`not_served`), which
@@ -5998,6 +6017,7 @@ async fn mod_inbox_handler(
         .unwrap_or(super::mod_inbox::MAX_WAIT);
     match srv.state.mod_inbox.poll(tab_id, wait).await {
         super::mod_inbox::Polled::Offer { id, text } => axum::Json(serde_json::json!({ "id": id, "text": text })).into_response(),
+        super::mod_inbox::Polled::Relist(servers) => axum::Json(serde_json::json!({ "relist": servers })).into_response(),
         super::mod_inbox::Polled::Empty => StatusCode::NO_CONTENT.into_response(),
     }
 }
