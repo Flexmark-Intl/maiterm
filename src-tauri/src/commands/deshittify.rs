@@ -938,6 +938,9 @@ path=${{path%.}}
 path=${{path%"$nl"}}
 case "$path" in *"$nl"*) exit 0 ;; esac
 case "$path" in /*) ;; *) exit 0 ;; esac
+# cd -P takes "link/.." physically where Claude Code drops it as text, so with a dot
+# segment the file checked here might not be the file written.
+case "$path/" in */../*|*/./*) exit 0 ;; esac
 shared=$(shared_root "$path")
 in_memory_dir "$path" "$cfg" "$HOME/.claude" "$shared" || exit 0
 
@@ -3206,6 +3209,16 @@ mod tests {
         ] {
             assert!(!memory_hook_allows(&home, Some(&new), &write_req(&p)), "approved {}", p.display());
         }
+
+        // `l/..` is else/ on disk but repo/ as text, where the note is a link out.
+        fs::create_dir_all(home.join("else/d")).unwrap();
+        fs::create_dir_all(home.join("else/a")).unwrap();
+        fs::create_dir_all(home.join("repo/a/projects/-repo/memory")).unwrap();
+        std::os::unix::fs::symlink(home.join("else/d"), home.join("repo/l")).unwrap();
+        std::os::unix::fs::symlink(&projects, home.join("else/a/projects")).unwrap();
+        std::os::unix::fs::symlink(home.join(".zshrc"), home.join("repo/a/projects/-repo/memory/note.md")).unwrap();
+        let dotted = home.join("repo/l/../a/projects/-repo/memory/note.md");
+        assert!(!memory_hook_allows(&home, Some(&new), &write_req(&dotted)), "judged a different file from the one named");
 
         // Bash there is refused, as through the agent's own account.
         let bash = |command: String| {
