@@ -11,6 +11,7 @@ pub mod relocate;
 pub mod scheduler;
 pub mod ssh_tunnel;
 pub mod stack;
+pub mod stale_agents;
 pub mod system;
 pub mod tasks;
 pub mod terminal;

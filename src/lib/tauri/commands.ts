@@ -2600,6 +2600,11 @@ export interface MaitermSkillScripts {
   mcp_proxy: { set: Record<string, unknown> };
 }
 
+/** End what is left of a tab's agent on its ssh host (commands/stale_agents.rs). */
+export async function endLeftoverAgent(sshCommand: string, tabId: string): Promise<'clear' | 'kept' | 'unsure' | 'unreachable'> {
+  return invoke('end_leftover_agent', { sshArgs: sshArgsOf(sshCommand), tabId });
+}
+
 export async function startSshTunnel(sshArgs: string, hostKey: string, tabId: string, localPort: number): Promise<SshTunnelInfo> {
   return invoke('start_ssh_tunnel', { sshArgs, hostKey, tabId, localPort });
 }

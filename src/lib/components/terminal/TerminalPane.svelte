@@ -46,6 +46,7 @@
   import { openFileFromTerminal } from '$lib/utils/openFile';
   import { enableBridge, disableBridge, hasBridge, getBridgeInfo, getBridgeStatus, buildUserSetupScript, isInteractiveSshSession, isRemoteShellForeground, waitForCodexDefaults } from '$lib/stores/sshMcpBridge.svelte';
   import { claudeStateStore, resumeCommandFor } from '$lib/stores/agentState.svelte';
+  import { mayResumeOverSsh } from '$lib/utils/leftoverAgent';
   import { hiveLaunchLine } from '$lib/hive/launch';
   import { fitAndSyncAllowed, wheelScrollsSlot, HIVE_PTY_COLS, HIVE_PTY_ROWS } from '$lib/hive/fixedSize';
   import { sshDisconnectStore, dropInfo, parseSshHost, replaySsh } from '$lib/stores/sshDisconnect.svelte';
@@ -1095,6 +1096,7 @@
             if (splitCtx?.launchCommand) {
               await typeLaunch(splitCtx);
             } else if ((autoResumeEnabled ?? true) && autoResumeCommand) {
+              if (!(await mayResumeOverSsh(tabId, getCurrentTab()?.name ?? 'This tab', ctx.sshCommand!, autoResumeCommand)) || destroyed) return;
               try {
                 const bytes = Array.from(new TextEncoder().encode(interpolateShell(tabId, autoResumeCommand, true) + '\n'));
                 await writeTerminal(ptyId, bytes);

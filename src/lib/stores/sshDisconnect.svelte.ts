@@ -25,6 +25,7 @@ import { enableBridge, isInteractiveSshSession, waitForCodexDefaults } from '$li
 import { interpolateShell } from '$lib/stores/triggers.svelte';
 import { interpolateShellWith } from '$lib/triggers/shellInterpolate';
 import { beginRemoteAccount, type RemoteAccountHandoff } from '$lib/utils/remoteAccountToken';
+import { mayResumeOverSsh } from '$lib/utils/leftoverAgent';
 import { dispatch } from '$lib/stores/notificationDispatch';
 import { isStripHidden } from '$lib/workspace/hiddenTabs';
 
@@ -229,6 +230,10 @@ async function replaySshOnce(tabId: string, o: Parameters<typeof replaySsh>[1]):
   const bridged = await enableBridge(tabId, sshCommand, ptyId, false, bakedPort).catch(() => false);
   if (bridged && o.resume && workspacesStore.getTabRuntime(tabId) === 'codex') await waitForCodexDefaults(tabId);
   if (gone()) return true;
+  const resumeCmd = o.resume ? (tab.auto_resume_command ?? tab.auto_resume_remembered_command ?? null) : null;
+  if (resumeCmd && (bridged || !o.unattended)) {
+    if (!(await mayResumeOverSsh(tabId, tab.name, sshCommand, resumeCmd)) || gone()) return true;
+  }
   if (o.unattended) {
     const fg = await commands.getPtyForegroundJob(ptyId).catch(() => null);
     if (!bridged || fg?.shell_at_prompt !== false) {
@@ -236,7 +241,6 @@ async function replaySshOnce(tabId: string, o: Parameters<typeof replaySsh>[1]):
       return true;
     }
   }
-  const resumeCmd = o.resume ? (tab.auto_resume_command ?? tab.auto_resume_remembered_command ?? null) : null;
   if (!resumeCmd) return true;
   // A mounted pane has the tab's live variables; an unmounted one has only what was saved.
   const text = terminalsStore.get(tabId)
