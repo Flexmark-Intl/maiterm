@@ -879,7 +879,9 @@ function bridgeRefusal(): Promise<string | null> {
 }
 
 /** In-flight enableBridge attempts, keyed by tab. */
-const inFlightBridges = new Map<string, Promise<boolean>>();
+const inFlightBridges = new Map<string, { epoch: number; attempt: Promise<boolean> }>();
+/** Tabs whose bridge was disabled, until they are bridged again. Not one moved to another window. */
+const tornDown = new Set<string>();
 
 /** Bumped on every teardown so an in-flight setup can tell it was superseded. */
 const bridgeEpoch = new Map<string, number>();
@@ -907,12 +909,16 @@ const bridgeEpoch = new Map<string, number>();
  *   baked the tab id into their remote command, so there is nothing to type.
  */
 export function enableBridge(tabId: string, sshArgs: string, ptyId?: string, freshSsh = false, bakedPort?: number): Promise<boolean> {
+  // One torn down since it started ends in nothing, up to a minute from now (a tunnel that keeps
+  // dying waits before its next login): the caller has a new ssh, and needs an attempt of its own.
+  const epoch = bridgeEpoch.get(tabId) ?? 0;
   const inflight = inFlightBridges.get(tabId);
-  if (inflight) return inflight;
+  if (inflight?.epoch === epoch) return inflight.attempt;
+  tornDown.delete(tabId);
   const attempt = enableBridgeInner(tabId, sshArgs, ptyId, freshSsh, bakedPort).finally(() => {
-    inFlightBridges.delete(tabId);
+    if (inFlightBridges.get(tabId)?.attempt === attempt) inFlightBridges.delete(tabId);
   });
-  inFlightBridges.set(tabId, attempt);
+  inFlightBridges.set(tabId, { epoch, attempt });
   return attempt;
 }
 
@@ -987,6 +993,14 @@ async function enableBridgeInner(tabId: string, sshArgs: string, ptyId?: string,
     // Start or join existing tunnel
     const tunnelInfo = await commands.startSshTunnel(sshArgs, hostKey, tabId, localPort);
     logInfo(`SSH MCP bridge: tunnel to ${hostKey} on remote port ${tunnelInfo.remote_port}`);
+    // Torn down while the tunnel was coming up. That teardown's detach may have run before the
+    // tab was on the tunnel, which would then never be let go.
+    if ((bridgeEpoch.get(tabId) ?? 0) !== epoch) {
+      logInfo("SSH MCP bridge: tab " + tabId + " was let go while its tunnel came up");
+      await account?.abandon('its ssh session ended while the bridge was coming up');
+      if (tornDown.has(tabId)) await commands.detachSshTunnel(hostKey, tabId).catch(() => {});
+      return false;
+    }
 
     // Set trigger variables so auto-resume commands can interpolate them.
     // %maitermTabId, %maitermPort for individual values, %maitermExport for the full export command.
@@ -1201,6 +1215,8 @@ async function enableBridgeInner(tabId: string, sshArgs: string, ptyId?: string,
     // host and the session quietly runs as whatever login it already had (§6.1). The "MCP Bridge
     // Failed" toast below says nothing about identity, which is why abandon() speaks for itself.
     void account?.abandon('maiTerm could not finish setting the session up (' + errMsg + ')');
+    // Not this attempt's to report on any more: the tab was let go, or has a newer one.
+    if ((bridgeEpoch.get(tabId) ?? 0) !== epoch) return false;
 
     bridgeStates = new Map(bridgeStates.set(tabId, {
       hostKey,
@@ -1227,6 +1243,7 @@ export async function disableBridge(tabId: string): Promise<void> {
   // Bump first and unconditionally: a setup may be in flight with no state to read
   // yet, and it must still see that a teardown happened.
   bridgeEpoch.set(tabId, (bridgeEpoch.get(tabId) ?? 0) + 1);
+  tornDown.add(tabId);
 
   const bridge = bridgeStates.get(tabId);
   if (!bridge) return;

@@ -420,6 +420,8 @@ export function buildSshCommand(
   tabId?: string | null,
   bridge?: { port: number; auth: string; codex?: boolean } | null,
   accountExport?: string | null,
+  /** This ssh's own `MAITERM_LOGIN` (`newLogin`, utils/leftoverAgent.ts). */
+  login?: string | null,
 ): string {
   if (!sshCmd) return '';
   // The user's own ssh program when the stored command kept one (cleanSshCommand), else `ssh`.
@@ -429,6 +431,7 @@ export function buildSshCommand(
   // Tab ids are UUIDs; anything else is not ours to interpolate into a shell command.
   const exports: string[] = [];
   if (tabId && /^[A-Za-z0-9-]+$/.test(tabId)) exports.push(`MAITERM_TAB_ID=${tabId}`);
+  if (exports.length && login && /^[A-Za-z0-9-]+$/.test(login)) exports.push(`MAITERM_LOGIN=${login}`);
   // Same rule for the token: it reaches a remote shell, so anything that isn't plainly
   // safe to paste into one is dropped rather than quoted around.
   if (bridge && bridge.port > 0 && /^[A-Za-z0-9._-]+$/.test(bridge.auth)) {
@@ -439,21 +442,21 @@ export function buildSshCommand(
   // from a validated tab id and nothing else, so a quote here means something is wrong upstream
   // and the right answer is to send no token, not to send a repaired one.
   if (accountExport && !accountExport.includes("'")) prelude += `${accountExport}; `;
-  const login = bridge?.codex && exports.includes(REMOTE_CLAUDE_MOD_ENV) && exports[0]?.startsWith('MAITERM_TAB_ID=')
+  const loginShell = bridge?.codex && exports.includes(REMOTE_CLAUDE_MOD_ENV) && exports[0]?.startsWith('MAITERM_TAB_ID=')
     ? remoteCodexLogin()
     : 'exec $SHELL -l';
   if (!remoteCwd) {
     if (!prelude) {
       return `${program} -o ControlMaster=no ${rest}`;
     }
-    return `${program} -t -o ControlMaster=no ${rest} '${prelude}${login}'`;
+    return `${program} -t -o ControlMaster=no ${rest} '${prelude}${loginShell}'`;
   }
   // `shellEscapePath` quotes for the REMOTE shell, but the line is typed into the local one,
   // inside its own single quotes. A plain path passes through both unharmed; one with a space,
   // a quote or a `$` must be escaped again for the local shell, or it splits there (and the
   // remote `cd` fails, ending the session) or expands on this computer.
   const cdPath = SAFE_REMOTE_PATH.test(remoteCwd) ? shellEscapePath(remoteCwd) : shellEscapePath(remoteCwd).replace(/'/g, "'\\''");
-  return `${program} -t -o ControlMaster=no ${rest} '${prelude}cd ${cdPath} && ${login}'`;
+  return `${program} -t -o ControlMaster=no ${rest} '${prelude}cd ${cdPath} && ${loginShell}'`;
 }
 
 export function normalizeSshInput(input: string): string {
@@ -2600,9 +2603,10 @@ export interface MaitermSkillScripts {
   mcp_proxy: { set: Record<string, unknown> };
 }
 
-/** End what is left of a tab's agent on its ssh host (commands/stale_agents.rs). */
-export async function endLeftoverAgent(sshCommand: string, tabId: string): Promise<'clear' | 'kept' | 'unsure' | 'unreachable'> {
-  return invoke('end_leftover_agent', { sshArgs: sshArgsOf(sshCommand), tabId });
+/** End what is left of a tab's agent on its ssh host, except the one in its current `login` there
+ *  (commands/stale_agents.rs). */
+export async function endLeftoverAgent(sshCommand: string, tabId: string, login: string | null): Promise<'clear' | 'kept' | 'unsure' | 'unreachable'> {
+  return invoke('end_leftover_agent', { sshArgs: sshArgsOf(sshCommand), tabId, login });
 }
 
 export async function startSshTunnel(sshArgs: string, hostKey: string, tabId: string, localPort: number): Promise<SshTunnelInfo> {

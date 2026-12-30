@@ -10,12 +10,16 @@
 //! own. One in tmux, screen or zellij is meant to outlive its connection and is never touched. One
 //! without a terminal is a job some agent started, not the tab's agent.
 //!
+//! And never the one in the tab's CURRENT login, which the human may have started themselves while
+//! the host was being asked: every ssh maiTerm types exports a `MAITERM_LOGIN` of its own, and an
+//! agent carrying the current one is left alone.
+//!
 //! Only a host with `/proc` can be asked (Linux). A tab reloaded after the drop has a new id, so
 //! its old agent isn't recognised: it goes when the host notices the dead connection.
 
 use std::sync::Arc;
 
-use super::ssh_tunnel::{mux_client_args, ssh_capture};
+use super::ssh_tunnel::{host_permit, mux_client_args, ssh_script};
 use crate::state::AppState;
 use crate::util::ssh_words::bridge_key;
 
@@ -23,8 +27,9 @@ use crate::util::ssh_words::bridge_key;
 const BUDGET_SECS: u64 = 25;
 
 /// Ends them politely (Claude saves its session on TERM), then not, and says only what it has seen
-/// to be true: `none`, `ended`, `kept` (one in tmux is running), `stuck` or `unsupported`. No
-/// single quotes: it is sent inside a pair. The answer is marked, as a login may print a greeting.
+/// to be true: `none`, `ended`, `kept` (one in tmux is running), `stuck` or `unsupported`; `late`
+/// is a host so slow that what it found may no longer be what is there. The answer is marked, as a
+/// login may print a greeting. Sent to `sh -s`, so a csh or fish login shell never reads it.
 const SCRIPT: &str = r#"say() { echo "maiterm-leftover:$1"; }
 [ -r "$P/self/environ" ] || { say unsupported; exit 0; }
 scan() {
@@ -36,12 +41,17 @@ scan() {
     e=$(tr "\000" "\n" 2>/dev/null < "$d/environ")
     printf "%s\n" "$e" | grep -qxF "MAITERM_TAB_ID=$T" || continue
     case "$(readlink "$d/fd/0")" in /dev/pts/*) ;; *) continue ;; esac
+    if [ -n "$L" ] && printf "%s\n" "$e" | grep -qxF "MAITERM_LOGIN=$L"; then continue; fi
     if printf "%s\n" "$e" | grep -qE "^(TMUX|STY|ZELLIJ)="; then kept=1; else old="$old ${d##*/}"; fi
   done
 }
+t0=$(date +%s)
 scan
 found=$old
-[ -n "$old" ] && kill -TERM $old 2>/dev/null
+if [ -n "$old" ]; then
+  [ $(($(date +%s) - t0)) -lt 30 ] || { say late; exit 0; }
+  kill -TERM $old 2>/dev/null
+fi
 n=0
 while [ -n "$old" ] && [ $n -lt 10 ]; do
   sleep 1
@@ -52,8 +62,8 @@ done
 if [ -n "$old" ]; then say stuck; elif [ -n "$kept" ]; then say kept; elif [ -n "$found" ]; then say ended; else say none; fi
 "#;
 
-fn script(tab_id: &str, proc_dir: &str) -> String {
-    format!("P={proc_dir} T={tab_id}\n{SCRIPT}")
+fn script(tab_id: &str, login: &str, proc_dir: &str) -> String {
+    format!("P={proc_dir}\nT={tab_id}\nL={login}\n{SCRIPT}")
 }
 
 /// What a tab's resume is to do.
@@ -80,25 +90,29 @@ fn verdict(answer: Option<&str>, bridged_before: bool) -> Leftover {
         Some("kept") => Leftover::Kept,
         // Silence from a host that has answered before is trouble, not a host without a login.
         _ if bridged_before => Leftover::Unsure,
-        Some("stuck") => Leftover::Unsure,
+        Some("stuck" | "late") => Leftover::Unsure,
         _ => Leftover::Unreachable,
     }
 }
 
-/// End what is left of this tab's agent on the host `ssh_args` reaches.
+/// End what is left of this tab's agent on the host `ssh_args` reaches. `login`: the tab's current
+/// `MAITERM_LOGIN` there, whose agent stays; None when the tab isn't on the host.
 #[tauri::command]
 pub async fn end_leftover_agent(
     state: tauri::State<'_, Arc<AppState>>,
     ssh_args: String,
     tab_id: String,
+    login: Option<String>,
 ) -> Result<Leftover, String> {
-    if tab_id.is_empty() || !tab_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+    let login = login.unwrap_or_default();
+    let plain = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if tab_id.is_empty() || !plain(&tab_id) || !plain(&login) {
         return Err("not a tab id".into());
     }
     let key = bridge_key(&ssh_args);
     let bridged_before = state.ssh_bridged_hosts.read().contains(&key);
-    let remote = format!("sh -c '{}'", script(&tab_id, "/proc"));
-    let answer = ssh_capture(mux_client_args(&key), &ssh_args, &[&remote], BUDGET_SECS).await.map(|(_, out)| out);
+    let _permit = host_permit(&ssh_args).await;
+    let answer = ssh_script(mux_client_args(&key), &ssh_args, script(&tab_id, &login, "/proc"), BUDGET_SECS).await;
     let answer = answer.as_deref().and_then(said);
     let found = verdict(answer, bridged_before);
     log::info!("SSH resume: tab {tab_id} on {}: earlier agent {} → {found:?}", crate::watch::host_label(&key), answer.unwrap_or("no answer"));
@@ -161,10 +175,15 @@ mod tests {
         ProcDir(dir)
     }
 
-    /// As a login shell on the host gets it.
     fn run(dir: &Path) -> String {
-        let remote = format!("sh -c '{}'", script("tab-1", dir.to_str().unwrap()));
-        let out = Command::new("/bin/sh").args(["-c", &remote]).output().unwrap();
+        run_from(dir, "")
+    }
+
+    fn run_from(dir: &Path, login: &str) -> String {
+        use std::io::Write;
+        let mut sh = Command::new("/bin/sh").arg("-s").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        sh.stdin.take().unwrap().write_all(script("tab-1", login, dir.to_str().unwrap()).as_bytes()).unwrap();
+        let out = sh.wait_with_output().unwrap();
         assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
         said(&String::from_utf8(out.stdout).unwrap()).unwrap().to_string()
     }
@@ -227,7 +246,14 @@ mod tests {
     }
 
     #[test]
-    fn fits_inside_single_quotes() {
-        assert!(!SCRIPT.contains('\''));
+    fn the_current_logins_agent_stays() {
+        let dir = proc_dir();
+        let mine = fake(dir.path(), "claude", &[MINE, "MAITERM_LOGIN=new"], TTY, false);
+        let older = fake(dir.path(), "claude", &[MINE, "MAITERM_LOGIN=old"], TTY, false);
+        let unmarked = fake(dir.path(), "claude", &[MINE], TTY, false);
+        assert_eq!(run_from(dir.path(), "new"), "ended");
+        assert!(alive(mine) && !alive(older) && !alive(unmarked));
+        assert_eq!(run_from(dir.path(), "new"), "none");
+        end(mine);
     }
 }

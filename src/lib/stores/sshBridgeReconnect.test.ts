@@ -92,3 +92,40 @@ it('releases inherited tabs with no shell and ignores a stale foreground result'
     vi.unstubAllGlobals();
   }
 });
+
+it('a tab let go while its tunnel waits is taken off it, and a reconnect meanwhile gets its own attempt', async () => {
+  vi.stubGlobal('$state', (value: unknown) => value);
+  try {
+    const bridge = await import('./sshMcpBridge.svelte');
+    const up: ((v: { remote_port: number }) => void)[] = [];
+    start.mockReset().mockImplementation(() => new Promise(r => up.push(r)));
+    const waiting = (n: number) => vi.waitFor(() => expect(up.length).toBe(n));
+    detach.mockReset();
+
+    // Closed for good: the late join is undone.
+    const closed = bridge.enableBridge('closed', 'user@fixture');
+    await waiting(1);
+    await bridge.disableBridge('closed');
+    expect(detach).toHaveBeenCalledTimes(1);
+    up[0]!({ remote_port: 28711 });
+    expect(await closed).toBe(false);
+    expect(detach).toHaveBeenCalledTimes(2);
+
+    // Dropped and reconnected: the old attempt neither answers for the new one nor detaches it.
+    detach.mockReset();
+    const old = bridge.enableBridge('back', 'user@fixture');
+    await waiting(2);
+    await bridge.disableBridge('back');
+    const fresh = bridge.enableBridge('back', 'user@fixture');
+    expect(fresh).not.toBe(old);
+    expect(bridge.enableBridge('back', 'user@fixture')).toBe(fresh);
+    await waiting(3);
+    up[1]!({ remote_port: 28711 });
+    expect(await old).toBe(false);
+    expect(detach).toHaveBeenCalledTimes(1);
+    expect(bridge.getBridgeStatus('back')).toBe('pending');
+  } finally {
+    vi.resetModules();
+    vi.unstubAllGlobals();
+  }
+});

@@ -682,7 +682,7 @@ fn announce_list_changed(id: &str) {
     }
     if let Some((app, state)) = APP.get() {
         for tab in streamless {
-            state.mod_inbox.request_relist(&tab, id);
+            state.mod_inbox.request_relist(&tab, &entries::entry_name(id));
         }
         let _ = app.emit("mcp-proxy-changed", json!({ "id": id }));
     }

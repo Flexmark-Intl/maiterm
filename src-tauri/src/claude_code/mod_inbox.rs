@@ -284,11 +284,10 @@ impl ModInbox {
     }
 
     /// Server `id`'s tools changed, and this tab's agent holds no stream that would tell it
-    /// (docs/mcp-proxy.md §4.4). Nothing without a mod listening: the agent then hears with its
-    /// next call to the server.
+    /// (docs/mcp-proxy.md §4.4). Kept for the next poll when the link is down just now. Nothing
+    /// for a tab no mod has polled: its agent hears with its next call to the server.
     pub fn request_relist(&self, tab_id: &str, id: &str) {
-        let now = self.now();
-        if let Some(inbox) = self.tabs.lock().get_mut(tab_id).filter(|i| i.is_live(now)) {
+        if let Some(inbox) = self.tabs.lock().get_mut(tab_id) {
             inbox.relist.insert(id.to_string());
             inbox.wake.notify_one();
         }
@@ -786,6 +785,8 @@ mod tests {
         for id in ["yesbox", "fal", "fal"] {
             inbox.request_relist("tab", id);
         }
+        // A drop meanwhile doesn't lose them.
+        inbox.advance_clock(STALE_AFTER * 2);
         assert_eq!(inbox.poll("tab", Duration::from_millis(1)).await, Polled::Relist(vec!["fal".into(), "yesbox".into()]));
         // Uses up the wake-up those left behind.
         assert_eq!(inbox.poll("tab", MAX_WAIT).await, Polled::Empty);

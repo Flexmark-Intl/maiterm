@@ -384,3 +384,27 @@ test('a server whose tools changed is reconnected by name, once, and nothing els
   await clock.advance(20_000)
   expect(s.ran).toEqual(['mcp reconnect linear'])
 })
+
+test('a changed server that could not be read again is, once the link is whole or a turn ends', async ($, on) => {
+  const { s, clock } = inMaitermTab(on)
+  await $.session.start(start)
+  await clock.advance(20)
+  s.refuse = true
+  s.relist = ['linear']
+  await clock.advance(20_000)
+  expect(s.ran).toEqual(['mcp reconnect linear'])
+  s.refuse = false
+  await $.classic.Stop(stop)
+  await clock.advance(1_000)
+  expect(s.ran.length).toBe(2)
+  // Told just as the link came back: nothing is missing, so the repair itself runs nothing.
+  await drop(s, clock, 6_000)
+  s.relist = ['linear']
+  await clock.advance(10_000)
+  expect(s.ran.length).toBe(2)
+  await clock.advance(40_000)
+  expect(s.ran.length).toBe(3)
+  await $.classic.Stop(stop)
+  await clock.advance(20_000)
+  expect(s.ran.length).toBe(3)
+})

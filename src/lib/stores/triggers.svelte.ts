@@ -3,7 +3,7 @@ import { terminalsStore } from '$lib/stores/terminals.svelte';
 import { workspacesStore } from '$lib/stores/workspaces.svelte';
 import { activityStore } from '$lib/stores/activity.svelte';
 import { writeTerminal, setTabTriggerVariables, getPtyInfo, getPtyForegroundJob, cleanSshCommand, buildSshCommand, getRemoteBridgeEnv, shellEscapePath, countSessionIdClaimants } from '$lib/tauri/commands';
-import { resumeOverSsh } from '$lib/utils/leftoverAgent';
+import { newLogin, resumeOverSsh } from '$lib/utils/leftoverAgent';
 import { remoteAccountExport, bindRemoteAccountWhenUp } from '$lib/utils/remoteAccountToken';
 import { stripAnsi } from '$lib/utils/ansi';
 import { pasteSettleMs } from '$lib/utils/agentPrompt';
@@ -513,6 +513,7 @@ export async function replayAutoResume(tabId: string) {
           tabId,
           await getRemoteBridgeEnv(sshCmd),
           await remoteAccountExport(tabId, sshCmd),
+          newLogin(tabId),
         );
         let payload = ssh + '\n';
         if (cmd) {

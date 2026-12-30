@@ -46,7 +46,7 @@
   import { openFileFromTerminal } from '$lib/utils/openFile';
   import { enableBridge, disableBridge, hasBridge, getBridgeInfo, getBridgeStatus, buildUserSetupScript, isInteractiveSshSession, isRemoteShellForeground, waitForCodexDefaults } from '$lib/stores/sshMcpBridge.svelte';
   import { claudeStateStore, resumeCommandFor } from '$lib/stores/agentState.svelte';
-  import { resumeOverSsh } from '$lib/utils/leftoverAgent';
+  import { newLogin, resumeOverSsh } from '$lib/utils/leftoverAgent';
   import { hiveLaunchLine } from '$lib/hive/launch';
   import { fitAndSyncAllowed, wheelScrollsSlot, HIVE_PTY_COLS, HIVE_PTY_ROWS } from '$lib/hive/fixedSize';
   import { sshDisconnectStore, dropInfo, parseSshHost, replaySsh } from '$lib/stores/sshDisconnect.svelte';
@@ -1059,7 +1059,7 @@
             const bridgeEnv = await getRemoteBridgeEnv(ctx.sshCommand!);
             bakedPort = bridgeEnv?.port;
             const accountExport = await remoteAccountExport(tabId, ctx.sshCommand!);
-            const cmd = buildSshCommand(ctx.sshCommand, ctx.remoteCwd, tabId, bridgeEnv, accountExport);
+            const cmd = buildSshCommand(ctx.sshCommand, ctx.remoteCwd, tabId, bridgeEnv, accountExport, newLogin(tabId));
             const bytes = Array.from(new TextEncoder().encode(cmd + '\n'));
             typedBakedSsh = true;
             await writeTerminal(ptyId, bytes);
@@ -1089,7 +1089,8 @@
             // The edge maiLink §14 binds on: the ssh this path typed is up. Always runs, so the
             // account a phone is shown never depends on whether a phone was watching.
             void bindRemoteAccount(tabId).catch(() => {});
-            await enableBridge(tabId, ctx.sshCommand!, ptyId, false, bakedPort).catch(() => {});
+            const connectedAt = Date.now();
+            const bridged = await enableBridge(tabId, ctx.sshCommand!, ptyId, false, bakedPort).catch(() => false);
             if (workspacesStore.getTabRuntime(tabId) === 'codex') await waitForCodexDefaults(tabId);
             typedBakedSsh = false;
             if (destroyed) return;
@@ -1098,7 +1099,7 @@
             } else if ((autoResumeEnabled ?? true) && autoResumeCommand) {
               const resume = autoResumeCommand;
               await resumeOverSsh({
-                tabId, ptyId, sshCommand: ctx.sshCommand!, onHost: true,
+                tabId, ptyId, sshCommand: ctx.sshCommand!, onHost: true, since: bridged ? connectedAt : undefined,
                 type: async () => {
                   if (destroyed) return;
                   try {

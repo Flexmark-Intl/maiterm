@@ -276,6 +276,11 @@ let ranByName = new Set<string>()
 let leftOver: string[] = []
 // Rounds that ran something in the last RECENT_MS.
 let recentRounds = 0
+// Servers whose changed tools the session hasn't read yet; whether a lost link or a repair is what
+// keeps it from doing so; and whether it is doing so now.
+const toRelist = new Set<string>()
+let relistHeld = false
+let relisting = false
 
 // This tab's own place in SPREAD_MS: fixed, so a tab's timing can be read off a log.
 function spreadOf(tab: string): number {
@@ -294,6 +299,7 @@ async function linkAnswered($: EngineInterface, to: Link): Promise<void> {
     const have = await serversWithTools($)
     leftOver = leftOver.filter(s => !have.includes(s))
     hadServers = [...new Set([...(repairing ? hadServers : leftOver), ...have])]
+    if (relistHeld && !repairing) void runRelist($).catch(() => {})
     return
   }
   linkLost = false
@@ -315,19 +321,32 @@ async function linkAnswered($: EngineInterface, to: Link): Promise<void> {
 // (each is a connection in the one ssh all the host's agents share), and says it here instead: a
 // reconnect by name reads the list again.
 function relistServers($: EngineInterface, to: Link, servers: unknown[]): void {
-  const names = servers.filter((s): s is string => typeof s === 'string' && /^[\w.-]+$/.test(s) && s !== 'all')
-  if (names.length === 0) return
-  $.clock.after(spreadOf(to.tab) + 1, () => {
-    void (async () => {
-      // A lost link brings every list back anew once it is repaired.
-      for (const name of names) if (!linkLost && !repairing) await runReconnect($, name)
-    })().catch(() => {})
-  })
+  for (const s of servers) if (typeof s === 'string' && /^[\w.-]+$/.test(s) && s !== 'all') toRelist.add(s)
+  if (toRelist.size > 0) $.clock.after(spreadOf(to.tab) + 1, () => void runRelist($).catch(() => {}))
+}
+
+// One that can't run now stays: a repair in progress brings back only servers that lost their
+// tools, so it doesn't stand in for this. Asked again once the link is whole, and as a turn ends.
+async function runRelist($: EngineInterface): Promise<void> {
+  if (relisting) return
+  relistHeld = linkLost || repairing
+  if (relistHeld) return
+  relisting = true
+  try {
+    for (const name of [...toRelist]) {
+      if (linkLost || !(await runReconnect($, name))) break
+      toRelist.delete(name)
+    }
+    relistHeld = linkLost
+  } finally {
+    relisting = false
+  }
 }
 
 // As a turn ends. Not from inside the hook: Claude refuses a command from a hook a turn waits on.
 function retryReconnect($: EngineInterface, to: Link): void {
   if (repairing && !settling) $.clock.after(1, () => void reconnectServers($, to).catch(() => {}))
+  else if (toRelist.size > 0) $.clock.after(1, () => void runRelist($).catch(() => {}))
 }
 
 const pause = ($: EngineInterface, ms: number) => new Promise<void>(done => $.clock.after(ms, () => done()))

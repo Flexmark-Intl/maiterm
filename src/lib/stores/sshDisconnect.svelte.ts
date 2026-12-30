@@ -25,7 +25,7 @@ import { enableBridge, isInteractiveSshSession, waitForCodexDefaults } from '$li
 import { interpolateShell } from '$lib/stores/triggers.svelte';
 import { interpolateShellWith } from '$lib/triggers/shellInterpolate';
 import { beginRemoteAccount, type RemoteAccountHandoff } from '$lib/utils/remoteAccountToken';
-import { resumeOverSsh } from '$lib/utils/leftoverAgent';
+import { newLogin, resumeOverSsh } from '$lib/utils/leftoverAgent';
 import { dispatch } from '$lib/stores/notificationDispatch';
 import { isStripHidden } from '$lib/workspace/hiddenTabs';
 
@@ -51,7 +51,8 @@ export interface DroppedSsh {
 }
 
 /**
- * Unattended reconnects in flight at once. An outage drops every ssh tab at the same moment —
+ * Unattended reconnects in flight at once, per host: one that is slow to answer must not keep the
+ * tabs of the others waiting. An outage drops every ssh tab at the same moment —
  * hundreds of them — and each reconnect is an interactive ssh plus a bridge setup ssh to the
  * same host. Four keeps sshd's MaxStartups and the tunnel's port allocation out of it; one
  * would take minutes.
@@ -193,7 +194,7 @@ async function replaySshOnce(tabId: string, o: Parameters<typeof replaySsh>[1]):
     // while this tab was down.
     handoff = beginRemoteAccount(tabId, sshCommand);
     const accountExport = await handoff.take();
-    const cmd = commands.buildSshCommand(sshCommand, remoteCwd, tabId, bridgeEnv, accountExport);
+    const cmd = commands.buildSshCommand(sshCommand, remoteCwd, tabId, bridgeEnv, accountExport, newLogin(tabId));
     const prefix = gone() ? null : o.gate ? await o.gate(true) : '';
     if (prefix === null || gone()) {
       // Built, not typed: the token file on the host would never be read, or removed.
@@ -227,6 +228,7 @@ async function replaySshOnce(tabId: string, o: Parameters<typeof replaySsh>[1]):
   }
   if (gone()) return true;
   void commands.bindRemoteAccount(tabId).catch(() => {}); // maiLink §14
+  const connectedAt = Date.now();
   const bridged = await enableBridge(tabId, sshCommand, ptyId, false, bakedPort).catch(() => false);
   if (bridged && o.resume && workspacesStore.getTabRuntime(tabId) === 'codex') await waitForCodexDefaults(tabId);
   if (gone()) return true;
@@ -237,7 +239,7 @@ async function replaySshOnce(tabId: string, o: Parameters<typeof replaySsh>[1]):
     return true;
   }
   await resumeOverSsh({
-    tabId, ptyId, sshCommand, onHost: true,
+    tabId, ptyId, sshCommand, onHost: true, since: bridged ? connectedAt : undefined,
     type: async () => {
       if (gone()) return;
       if (o.unattended && (await commands.getPtyForegroundJob(ptyId).catch(() => null))?.shell_at_prompt !== false) {
@@ -267,8 +269,7 @@ interface WaitingHost {
 
 function createSshDisconnectStore() {
   let disconnected = $state<Map<string, DisconnectInfo>>(new Map());
-  let running = 0;
-  const waiting: (() => void)[] = [];
+  const reconnecting = new Map<string, { running: number; waiting: (() => void)[] }>();
 
   /** Tabs waiting for their host to answer, keyed by the ssh arguments that reach it. */
   const hosts = new Map<string, WaitingHost>();
@@ -278,17 +279,20 @@ function createSshDisconnectStore() {
   const announcing = new Map<string, { tabIds: string[]; timer: ReturnType<typeof setTimeout> }>();
   let started = false;
 
-  async function throttle<T>(fn: () => Promise<T>): Promise<T> {
+  async function throttle<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    let slots = reconnecting.get(key);
+    if (!slots) reconnecting.set(key, slots = { running: 0, waiting: [] });
+    const { waiting } = slots;
     // A finishing reconnect hands its slot straight to the next in line, so a newcomer
     // cannot slip in between and make a fifth.
-    if (running >= MAX_CONCURRENT_RECONNECTS) await new Promise<void>(resolve => waiting.push(resolve));
-    else running++;
+    if (slots.running >= MAX_CONCURRENT_RECONNECTS) await new Promise<void>(resolve => waiting.push(resolve));
+    else slots.running++;
     try {
       return await fn();
     } finally {
       const next = waiting.shift();
       if (next) next();
-      else running--;
+      else if (--slots.running === 0) reconnecting.delete(key);
     }
   }
 
@@ -429,7 +433,7 @@ function createSshDisconnectStore() {
       const batch = [...host.tabs];
       logInfo(`SSH reconnect: ${key} answers — reconnecting ${batch.length} tab(s)`);
       const outcomes = await Promise.all(batch.map(tabId =>
-        throttle(() => reconnectOne(tabId).catch(() => 'held' as const)).then(outcome => ({ tabId, outcome })),
+        throttle(key, () => reconnectOne(tabId).catch(() => 'held' as const)).then(outcome => ({ tabId, outcome })),
       ));
       let done = 0;
       for (const { tabId, outcome } of outcomes) {

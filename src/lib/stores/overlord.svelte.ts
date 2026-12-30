@@ -35,6 +35,7 @@ import { restoreQueue } from '$lib/stores/restoreQueue.svelte';
 import { claudeStateStore, resumeCommandFor } from '$lib/stores/agentState.svelte';
 import { preferencesStore } from '$lib/stores/preferences.svelte';
 import { bracketedPasteSubmit, deliverPrompt } from '$lib/utils/agentPrompt';
+import { resumeOverSsh } from '$lib/utils/leftoverAgent';
 import { dispatch } from '$lib/stores/notificationDispatch';
 import { toastStore } from '$lib/stores/toasts.svelte';
 import { CHECKPOINT_DEFAULT_IDS, pruneHiddenDefaultOverlordRules, seedDefaultOverlordRules } from '$lib/overlord/defaults';
@@ -4352,7 +4353,12 @@ function createOverlordStore() {
         return { sent: false, kind, reason: 'output_in_flight' };
       }
       try {
-        await bracketedPasteSubmit(inst.ptyId, text);
+        const tab = findTab(tabId)?.tab;
+        const ssh = kind === 'unbound' ? tab?.auto_resume_ssh_command ?? tab?.restore_ssh_command : null;
+        const type = () => bracketedPasteSubmit(inst.ptyId, text);
+        // On an ssh host an earlier login's agent may still be running this conversation.
+        if (ssh) await resumeOverSsh({ tabId, ptyId: inst.ptyId, sshCommand: ssh, onHost: true, type });
+        else await type();
       } catch (e) {
         logError(`overlord: recover inject failed for ${tabId.slice(0, 8)}: ${e}`);
         ledger(tabId, null, 'human', 0, step, 'blocked_no_repl');

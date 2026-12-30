@@ -354,7 +354,7 @@ fn probe_argv(ssh_args: &str) -> Vec<String> {
 }
 
 /// One short ssh command on its own connection or over a socket, with its stdout.
-pub(crate) async fn ssh_capture(prefix: Vec<String>, ssh_args: &str, tail: &[&str], secs: u64) -> Option<(bool, String)> {
+async fn ssh_capture(prefix: Vec<String>, ssh_args: &str, tail: &[&str], secs: u64) -> Option<(bool, String)> {
     let args = ssh_argv(prefix, ssh_args, tail.iter().copied());
     let child = tokio::process::Command::new(crate::util::proc::program("ssh"))
         .args(&args)
@@ -366,6 +366,23 @@ pub(crate) async fn ssh_capture(prefix: Vec<String>, ssh_args: &str, tail: &[&st
         .ok()?;
     let output = crate::util::proc::wait_output_timeout(child, std::time::Duration::from_secs(secs)).await.ok()?;
     Some((output.status.success(), String::from_utf8_lossy(&output.stdout).into_owned()))
+}
+
+/// What a small script (it must fit a pipe's buffer) prints under POSIX `sh` on the host, whatever
+/// the login shell there. None when ssh couldn't run it in `secs`.
+pub(crate) async fn ssh_script(prefix: Vec<String>, ssh_args: &str, script: String, secs: u64) -> Option<String> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new(crate::util::proc::program("ssh"))
+        .args(ssh_argv(prefix, ssh_args, ["sh -s"]))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    child.stdin.take()?.write_all(script.as_bytes()).await.ok()?;
+    let output = crate::util::proc::wait_output_timeout(child, std::time::Duration::from_secs(secs)).await.ok()?;
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(test)]
