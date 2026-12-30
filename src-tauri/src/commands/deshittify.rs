@@ -762,6 +762,12 @@ fn memory_hook_path() -> Option<PathBuf> {
 /// ahead of permission rules and PreToolUse hooks (both tested; neither gets past
 /// it). A PermissionRequest hook does, because it answers the prompt itself.
 ///
+/// The path is judged as written and as resolved. As written, any root whose
+/// `projects` is the same folder as ours counts, not only this tab's own: after the
+/// human switches accounts, every resumed agent goes on naming its memory by the
+/// account its conversation started in. That adds spellings, never a writable file —
+/// the resolved path must still be in our own memory.
+///
 /// Pure sh so it runs on any bridged host. JSON is parsed with a real parser only —
 /// `content` is agent-written, and a regex over the raw input could be steered into
 /// reading a forged `file_path` out of it. No parser, no answer.
@@ -829,6 +835,21 @@ realroot() {{
 
 cfg=${{CLAUDE_CONFIG_DIR:-}}
 
+# shared_root PATH: the ROOT that PATH (ROOT/projects/<key>/memory/...) is written
+# through, when ROOT/projects is the very folder our own projects/ is. Every maiTerm
+# account links its projects/ to ~/.claude/projects, and an agent resumed under
+# another account keeps writing by the old account's path, which its conversation
+# remembers. Where the file really is gets checked separately, as for any path.
+shared_root() {{
+  a=${{1%/projects/*/memory/*}}
+  [ "$a" != "$1" ] || return 0
+  t=$(cd -P "$a/projects" 2>/dev/null && pwd -P) || return 0
+  for r in "$cfg" "$HOME/.claude"; do
+    [ -n "$r" ] || continue
+    [ "$t" = "$(cd -P "$r/projects" 2>/dev/null && pwd -P)" ] && printf '%s\n' "$a" && return 0
+  done
+}}
+
 # A Bash write into a memory directory (cat > memory/x.md) raises the same prompt.
 # A shell command can't be judged safe from its text, so it is never approved; it
 # is REFUSED at once, telling the agent to use Write or Edit, which are approved
@@ -877,11 +898,16 @@ if [ "$(field tool_name)" = Bash ]; then
   for r in "$cfg" "$HOME/.claude" "$(realroot "$cfg")" "$(realroot "$HOME/.claude")"; do
     names_dir "$r" '[^/[:space:]]+/memory' && refuse
   done
+  # Or through another maiTerm account's folder (see shared_root).
+  names_account_dir() {{
+    printf '%s\n' "$flat" | grep -Eq "/accounts/claude/[^/[:space:]]+/projects/$1([^[:alnum:]_.-]|\$)"
+  }}
+  names_account_dir '[^/[:space:]]+/memory' && refuse
   for i in 0 1 2 3; do
     for j in 0 1 2 3; do
       d=$(field "permission_suggestions.$i.directories.$j")
       [ -n "$d" ] || break
-      in_memory_dir "${{d%/}}/x.md" "$cfg" "$HOME/.claude" && refuse
+      in_memory_dir "${{d%/}}/x.md" "$cfg" "$HOME/.claude" "$(shared_root "${{d%/}}/x.md")" && refuse
     done
   done
   # Claude Code saves a long tool output under projects/<key>/<session>/tool-results/
@@ -891,9 +917,13 @@ if [ "$(field tool_name)" = Bash ]; then
   # Background agents waited two hours on it. Refused for the reasons above, and only
   # where sed is used: any other command that asks about these files asks its human.
   if printf '%s\n' "$flat" | grep -Eq '(^|[^[:alnum:]_.-])sed([[:space:]]|$)'; then
+    refuse_sed() {{
+      deny 'This command uses sed on a saved tool output, which Claude Code can take for an edit, and it would wait for a human. Read the file without sed: use the Read tool with offset and limit, or tail -n +N, head or grep. If you need sed to change the text, first copy the part you need to a scratch file in a separate command. Run any other part of this command separately.'
+    }}
     for r in "$cfg" "$HOME/.claude" "$(realroot "$cfg")" "$(realroot "$HOME/.claude")"; do
-      names_dir "$r" '[^/[:space:]]+/[^/[:space:]]+/tool-results' && deny 'This command uses sed on a saved tool output, which Claude Code can take for an edit, and it would wait for a human. Read the file without sed: use the Read tool with offset and limit, or tail -n +N, head or grep. If you need sed to change the text, first copy the part you need to a scratch file in a separate command. Run any other part of this command separately.'
+      names_dir "$r" '[^/[:space:]]+/[^/[:space:]]+/tool-results' && refuse_sed
     done
+    names_account_dir '[^/[:space:]]+/[^/[:space:]]+/tool-results' && refuse_sed
   fi
   exit 0
 fi
@@ -908,7 +938,8 @@ path=${{path%.}}
 path=${{path%"$nl"}}
 case "$path" in *"$nl"*) exit 0 ;; esac
 case "$path" in /*) ;; *) exit 0 ;; esac
-in_memory_dir "$path" "$cfg" "$HOME/.claude" || exit 0
+shared=$(shared_root "$path")
+in_memory_dir "$path" "$cfg" "$HOME/.claude" "$shared" || exit 0
 
 # Where it really leads. The deepest directory that exists is resolved; what is
 # below it does not exist yet, so it cannot be a link.
@@ -929,7 +960,7 @@ real=${{real%/}}${{dir#"$probe"}}/${{path##*/}}
 # wherever a repo's own committed .claude/memory link points — and nothing below
 # it is a link.
 linked_memory() {{
-  for r in "$cfg" "$HOME/.claude"; do
+  for r in "$cfg" "$HOME/.claude" "$shared"; do
     [ -n "$r" ] || continue
     rest=${{path#"${{r%/}}"/projects/}}
     [ "$rest" != "$path" ] || continue
@@ -3128,6 +3159,66 @@ mod tests {
         // A trailing newline is a different file from the one the checks would see.
         let newline = write_req(std::path::Path::new(&format!("{}\n", via_account.display())));
         assert!(!memory_hook_allows(&home, Some(&account), &newline), "approved a path ending in a newline");
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// An agent resumed under another account still names its memory by the account it
+    /// started in (maiStarter, 2026-12-29: every memory write waited for the human).
+    #[test]
+    fn memory_hook_knows_memory_by_another_accounts_path() {
+        let home = scratch("memhook-switched");
+        let projects = home.join(".claude/projects");
+        fs::create_dir_all(projects.join("-repo/memory")).unwrap();
+        let accounts = home.join("App Support/accounts/claude");
+        let (old, new) = (accounts.join("old"), accounts.join("new"));
+        for a in [&old, &new] {
+            fs::create_dir_all(a).unwrap();
+            std::os::unix::fs::symlink(&projects, a.join("projects")).unwrap();
+        }
+        let note = old.join("projects/-repo/memory/note.md");
+        assert!(memory_hook_allows(&home, Some(&new), &write_req(&note)));
+        assert!(memory_hook_allows(&home, None, &write_req(&note)), "back on the plain login");
+        assert!(memory_hook_allows(&home, Some(&new), &write_req(&old.join("projects/-new/memory/MEMORY.md"))));
+
+        // The memory folder itself linked into its repo.
+        let repo_memory = home.join("repo/.claude/memory");
+        fs::create_dir_all(&repo_memory).unwrap();
+        fs::create_dir_all(projects.join("-in-repo")).unwrap();
+        std::os::unix::fs::symlink(&repo_memory, projects.join("-in-repo/memory")).unwrap();
+        assert!(memory_hook_allows(&home, Some(&new), &write_req(&old.join("projects/-in-repo/memory/a.md"))));
+
+        // A folder of the same shape that isn't ours, and ways out of one that is.
+        let own = accounts.join("own");
+        fs::create_dir_all(own.join("projects/-repo/memory")).unwrap();
+        fs::create_dir_all(home.join("outside/memory")).unwrap();
+        std::os::unix::fs::symlink(home.join("outside"), projects.join("-linked")).unwrap();
+        fs::write(home.join(".zshrc"), "").unwrap();
+        std::os::unix::fs::symlink(home.join(".zshrc"), projects.join("-repo/memory/evil.md")).unwrap();
+        for p in [
+            own.join("projects/-repo/memory/note.md"),
+            accounts.join("gone/projects/-repo/memory/note.md"),
+            old.join("projects/-linked/memory/x.md"),
+            old.join("projects/-repo/memory/evil.md"),
+            old.join("projects/-repo/memory/note.txt"),
+            old.join("projects/-repo/CLAUDE.md"),
+            old.join("projects/-repo/memory/../../../settings.md"),
+        ] {
+            assert!(!memory_hook_allows(&home, Some(&new), &write_req(&p)), "approved {}", p.display());
+        }
+
+        // Bash there is refused, as through the agent's own account.
+        let bash = |command: String| {
+            let mut req = bash_req(&[]);
+            req["tool_input"]["command"] = command.into();
+            memory_hook_decision(&home, Some(&new), &req)
+        };
+        let o = old.to_string_lossy();
+        assert_eq!(bash(format!("M=\"{o}/projects/-repo/memory\"; echo hi >> \"$M/x.md\"")).as_deref(), Some("deny"));
+        assert_eq!(bash(format!("sed -n '40,$p' \"{o}/projects/-repo/s1/tool-results/a.txt\"")).as_deref(), Some("deny"));
+        assert_eq!(bash(format!("cat > \"{o}/projects/-repo/notes.md\"")), None);
+        let suggested = old.join("projects/-repo/memory");
+        assert_eq!(memory_hook_decision(&home, Some(&new), &bash_req(&[&suggested])).as_deref(), Some("deny"));
 
         let _ = fs::remove_dir_all(&home);
     }
