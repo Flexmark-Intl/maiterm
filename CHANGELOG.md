@@ -1,5 +1,25 @@
 # Changelog
 
+## v3.28.2
+
+Many agents on one server over SSH stay connected to maiTerm, and after a dropped connection maiTerm ends a tab's old agent on the server before it resumes the tab.
+
+### SSH
+
+- **No second agent after a dropped connection.** The old agent could keep running on the server for minutes while maiTerm resumed another beside it. maiTerm now looks for a tab's old agent and ends it before it resumes the tab, without asking you anything. This works on Linux servers that let maiTerm in without a password prompt. An agent in `tmux`, `screen` or `zellij` is left running.
+- **Many agents on one server keep their maiTerm tools.** Each remote Claude held a connection for every MCP server maiTerm shares with it. With enough agents on one server, macOS's ssh hit its limit and cut them all off from maiTerm, again and again. Each one now holds about two.
+- **A connection that keeps failing is given more time** between attempts, and Claude's MCP servers are reconnected at a calmer pace instead of flooding the session with reconnect commands.
+
+### Agent bridges
+
+- **A closed bridge stays closed.** A message already on its way to another window could still be delivered after the bridge closed, and bring the bridge back.
+- **A bridge no longer looks closed while one of its tabs is moving to another window.** In a mesh, a reply sent at that moment went to the mesh instead.
+- A card whose command is for an agent in another window now says why it has no **Run**, and shows that tab's name.
+
+### Fixes
+
+- After you switch Claude accounts, agents resumed under the new account can save to their memory again without waiting for your approval.
+
 ## v3.28.1
 
 Agent bridges now reach agents in your other windows, and on a Mac, terminals no longer lose access to your local network after maiTerm updates itself.
