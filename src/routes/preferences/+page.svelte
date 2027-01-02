@@ -201,6 +201,9 @@
   // ── Opened at a page or a setting from elsewhere in the app ─────────────────
   function openAt(target: unknown) {
     if (typeof target !== 'string') return;
+    // Another page would take an open dialog with it: a sign-in waiting on the browser would go on
+    // with no way to finish or cancel it. The window still comes forward, showing the dialog.
+    if (document.querySelector('[aria-modal="true"]')) return;
     const page = resolvePage(target, platform);
     if (page) open(page);
     else if (CATALOG.has(target)) void goTo(target);
@@ -210,18 +213,16 @@
     // A new window is told through its address. Reloading it keeps the page you were on.
     const nav = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
     const at = new URLSearchParams(location.search).get('at');
-    if (at && nav?.type !== 'reload') pending = at;
+    if (at && nav?.type !== 'reload') {
+      // Once the preferences are read: what is on a page, and what is hidden, depends on them.
+      // Unless the human has already gone somewhere themselves.
+      const before = jump;
+      void preferencesStore.ready.then(() => {
+        if (jump === before) openAt(at);
+      });
+    }
     const off = listen<string>('preferences-open-at', (e) => openAt(e.payload));
     return () => void off.then((f) => f());
-  });
-
-  /** Held until the preferences are read: which settings are hidden depends on them. */
-  let pending = $state<string | null>(null);
-  $effect(() => {
-    if (!pending || !preferencesStore.ready) return;
-    const at = pending;
-    pending = null;
-    untrack(() => openAt(at));
   });
 </script>
 

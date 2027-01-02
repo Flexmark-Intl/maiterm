@@ -22,7 +22,7 @@
   const MODE_HINTS: Record<string, string> = {
     in_app: 'Always a toast inside the window.',
     native: 'Always a system notification.',
-    disabled: 'No notifications at all.',
+    disabled: 'No notifications from agents, commands or triggers on this computer; a terminal’s own bell still sounds. A paired phone still gets its own.',
   };
 
   const mode = $derived(preferencesStore.notificationMode);

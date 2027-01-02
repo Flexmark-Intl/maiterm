@@ -98,7 +98,7 @@ export const DESHITTIFY_GROUPS: DeshittifyGroup[] = [
       {
         id: 'cc_commit_msg_hook',
         label: 'Strip agent credit at commit time',
-        summary: 'Deletes agent credit lines from your commit messages, as a backstop.',
+        summary: 'Deletes agent credit lines from your commit messages, through your global git hooks.',
         hint: 'Installs a commit-msg hook that deletes "Co-Authored-By: Claude" and "Generated with Claude Code" lines from your commit messages — the backstop for when the setting above stops being honoured. Points your global core.hooksPath at ~/.maiterm/githooks and chains each repo\'s own hooks through it, so they keep running. Does not reach repos that set their own core.hooksPath — husky, lefthook and simple-git-hooks all do.',
       },
     ],

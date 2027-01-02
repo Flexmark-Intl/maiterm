@@ -260,7 +260,7 @@ const PAGE_ENTRIES = {
   },
   'ft-exclude': {
     page: 'files', heading: 'What’s shown', label: 'Always hide',
-    hint: 'One gitignore pattern per line, for example `*.log` or `build/`. .git, .DS_Store and Thumbs.db are always hidden. Applies the next time a folder is opened.',
+    hint: 'One gitignore pattern per line, for example `*.log` or `build/`. .git, .DS_Store and Thumbs.db are always hidden.',
     keywords: 'exclude ignore pattern filter',
   },
   'ft-density': {
@@ -285,10 +285,12 @@ const PAGE_ENTRIES = {
   // ── Notes ──────────────────────────────────────────────────────────────────
   'notes-font-family': {
     page: 'notes', heading: 'Text', label: 'Font family',
+    hint: 'For reading a note. While you edit one, it uses the terminal’s font and size.',
     keywords: 'notes typeface',
   },
   'notes-font-size': {
     page: 'notes', heading: 'Text', label: 'Font size',
+    hint: 'For reading a note, too.',
     keywords: 'notes text bigger smaller',
   },
   'notes-word-wrap': {
@@ -297,7 +299,7 @@ const PAGE_ENTRIES = {
   },
   'migrate-tab-notes': {
     page: 'notes', heading: 'Closing a tab', label: 'Move its notes to the workspace',
-    hint: 'Closing a tab keeps its notes, as workspace notes.',
+    hint: 'Keeps a closed tab’s notes as workspace notes. Closing a whole pane doesn’t: its tabs’ notes go with it.',
     keywords: 'migrate tab notes keep delete lose',
   },
 
@@ -359,7 +361,7 @@ const PAGE_ENTRIES = {
   },
   'backup-trim': {
     page: 'backup', heading: 'Scheduled backups', label: 'Delete old backups',
-    hint: 'Deletes every maiTerm backup in that folder older than the age you pick, including ones you exported there yourself under the suggested name.',
+    hint: 'After each scheduled backup, deletes every maiTerm backup in that folder older than the age you pick, including ones you exported there yourself under the suggested name.',
     keywords: 'trim prune cleanup age retention',
   },
   'backup-exclude-scrollback': {
@@ -388,7 +390,7 @@ const PAGE_ENTRIES = {
   },
   'claude-code-ide-ssh': {
     page: 'claude_code', heading: 'Claude Code', label: 'Connect over SSH too',
-    hint: 'Opens a reverse tunnel inside your SSH connection, so Claude Code on the server reaches maiTerm’s tools here. Writes a discovery file (`~/.claude/ide/*.lock`, removed when the session ends) and an entry in `~/.claude.json` on the server; nothing is installed.',
+    hint: 'Opens a reverse tunnel inside your SSH connection, so Claude Code on the server reaches maiTerm’s tools here. On the server it adds maiTerm’s entries to `~/.claude.json` and `~/.claude/settings.json` (its hooks), its skills to `~/.claude/skills`, connection files to `~/.claude/ide` and `~/.aiterm`, and helper scripts to `~/.maiterm`.',
     keywords: 'remote bridge tunnel mcp ide integration server',
     behind: { id: 'claude-code-ide', shown: (p) => p.claudeCodeIde },
   },
@@ -417,7 +419,7 @@ const PAGE_ENTRIES = {
   },
   'codex-ide-ssh': {
     page: 'claude_code', heading: 'Codex', label: 'Connect over SSH too',
-    hint: 'Opens a reverse tunnel inside your SSH connection, so Codex on the server reaches maiTerm’s tools here. Adds an entry to `~/.codex/config.toml` on the server; nothing is installed.',
+    hint: 'Opens a reverse tunnel inside your SSH connection, so Codex on the server reaches maiTerm’s tools here. On the server it adds maiTerm’s entry to `~/.codex/config.toml`, its hooks, skill and prompt to the `~/.codex` folder, and helper scripts to `~/.maiterm`.',
     keywords: 'codex remote bridge tunnel mcp server',
     behind: { id: 'codex-ide', shown: (p) => p.codexIde },
   },
@@ -668,7 +670,7 @@ const PAGE_ENTRIES = {
   },
   'mailink-relay-url': {
     page: 'mailink', heading: 'Doorbell', label: 'Custom relay URL',
-    hint: 'When a chat needs you and no device is connected, maiTerm sends your devices a wake with only the tab’s name and the kind of request, never terminal content. Leave this empty to use the built-in relay. Only set it if you host your own; no secret is needed.',
+    hint: 'When a chat needs you or an agent finishes, and no device is connected, maiTerm sends your devices a wake through a relay: the workspace and tab names, what kind it is, and which computer it came from, never terminal content. Leave this empty to use the built-in relay. Only set it if you host your own; no secret is needed.',
     keywords: 'push notification server self-host advanced',
     behind: { id: 'mailink-enabled', shown: (p) => p.mailinkEnabled },
   },
