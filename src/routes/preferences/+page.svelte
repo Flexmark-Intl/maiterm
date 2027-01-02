@@ -221,7 +221,7 @@
         if (jump === before) openAt(at);
       });
     }
-    const off = listen<string>('preferences-open-at', (e) => openAt(e.payload));
+    const off = listen<string>('preferences-open-at', (e) => void preferencesStore.ready.then(() => openAt(e.payload)));
     return () => void off.then((f) => f());
   });
 </script>

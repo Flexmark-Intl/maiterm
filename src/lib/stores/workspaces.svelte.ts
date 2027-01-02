@@ -294,6 +294,8 @@ function createWorkspacesStore() {
     }
   }
 
+  const settledTabIds = new Set<string>();
+
   /** Everything a tab closed for good leaves behind, for `deleteTab` and `deletePane` alike.
    *
    *  PERMANENT REMOVAL ONLY: Cmd+W, the × button, a closed pane, or the shell itself exiting.
@@ -305,9 +307,16 @@ function createWorkspacesStore() {
    *    • reload / move  — go through commands.deleteTab / atomic move, not this path
    *    • archive        — the archived record keeps its notes, tasks and follow-ups
    *  A session ENDING (Claude exits to its shell) is not a tab delete either: that only
-   *  suspends delivery, and the bridge re-binds when the agent re-inits. */
-  function settleClosed(workspaceId: string, tab: Tab, how: string): Promise<void> {
-    return settleClosedTab(tab, {
+   *  suspends delivery, and the bridge re-binds when the agent re-inits.
+   *
+   *  Call it only AFTER Rust has closed the tab: Rust can refuse (a Hive queen's), and a tab
+   *  that stays must keep its tasks, its bridge and its notes. */
+  async function settleClosed(workspaceId: string, tab: Tab, how: string): Promise<void> {
+    // Once per tab: it stays in the mirror until its close finishes, so a double-clicked ×
+    // comes here twice and would keep its notes twice. Its id is never used again.
+    if (settledTabIds.has(tab.id)) return;
+    settledTabIds.add(tab.id);
+    await settleClosedTab(tab, {
       // Dynamic import avoids a static cycle (agentBridge imports this store).
       leaveAgents: (id) => {
         import('$lib/stores/agentBridge.svelte').then(m => m.agentBridgeStore.handleTabClosed(id)).catch(() => {});
@@ -1359,8 +1368,7 @@ function createWorkspacesStore() {
       // last tab of a split pane closed with Cmd+W (closeTabOrPane) or by its shell exiting.
       const doomed = workspaces.find(w => w.id === workspaceId)?.panes.find(p => p.id === paneId)?.tabs ?? [];
       await commands.deletePane(workspaceId, paneId);
-      // After Rust has closed it, since Rust can refuse (a Hive queen's pane); before the reload
-      // below, which brings the notes kept here back with the workspace.
+      // Before the reload below, which brings the notes kept here back with the workspace.
       for (const t of doomed) await settleClosed(workspaceId, t, 'closed with its pane');
       // Reload workspace to get updated split_root from backend
       const data = await commands.getWindowData();
@@ -1536,8 +1544,8 @@ function createWorkspacesStore() {
         return;
       }
       const closing = findTab(workspaceId, paneId, tabId).tab;
-      if (closing) await settleClosed(workspaceId, closing, 'closed');
       await commands.deleteTab(workspaceId, paneId, tabId);
+      if (closing) await settleClosed(workspaceId, closing, 'closed');
       const { navHistoryStore } = await import('$lib/stores/navHistory.svelte');
       terminalsStore.clearPreserveOrderOnWake(tabId);
       const wsForDelete = workspaces.find(w => w.id === workspaceId);

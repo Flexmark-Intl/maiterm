@@ -51,6 +51,9 @@ describe('settleClosedTab', () => {
       const from = src.indexOf(`    async ${name}(`);
       return src.slice(from, src.indexOf('\n    },\n', from));
     };
-    for (const name of ['deleteTab', 'deletePane']) expect(body(name), name).toContain('settleClosed(');
+    for (const name of ['deleteTab', 'deletePane']) {
+      // And only once Rust has agreed to close it.
+      expect(body(name), name).toMatch(/await commands\.delete(Tab|Pane)\([\s\S]*settleClosed\(/);
+    }
   });
 });
