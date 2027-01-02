@@ -299,7 +299,7 @@ const PAGE_ENTRIES = {
   },
   'migrate-tab-notes': {
     page: 'notes', heading: 'Closing a tab', label: 'Move its notes to the workspace',
-    hint: 'Keeps a closed tab’s notes as workspace notes. Closing a whole pane doesn’t: its tabs’ notes go with it.',
+    hint: 'Keeps a closed tab’s notes as workspace notes.',
     keywords: 'migrate tab notes keep delete lose',
   },
 

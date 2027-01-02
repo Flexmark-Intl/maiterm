@@ -20,6 +20,7 @@ import { CLAUDE_RESUME_COMMAND } from '$lib/triggers/defaults';
 import { disableBridge } from '$lib/stores/sshMcpBridge.svelte';
 import { isServiceTab, isStripHidden } from '$lib/workspace/hiddenTabs';
 import { pickNextActiveTab as pickNextActiveTabPure, pickNextActiveTabWithHistory } from '$lib/workspace/nextActiveTab';
+import { settleClosedTab } from '$lib/workspace/closedTab';
 import { tabInsertIndex } from '$lib/utils/tabInsertIndex';
 import { adoptInstalled, dispatchHiveOpenColumn, HIVE_NO_NEW_TABS, openTargetFor } from '$lib/hive/model';
 import { doneNotice } from '$lib/hive/finish';
@@ -291,6 +292,50 @@ function createWorkspacesStore() {
     } else {
       fn();
     }
+  }
+
+  /** Everything a tab closed for good leaves behind, for `deleteTab` and `deletePane` alike.
+   *
+   *  PERMANENT REMOVAL ONLY: Cmd+W, the × button, a closed pane, or the shell itself exiting.
+   *  A tab that merely goes inactive never comes here, so its bridge survives all of:
+   *    • suspend        — suspendTab keeps the tab; pty-close is gated by isTabSuspending
+   *    • app quit       — pty-close returns early on terminalsStore.shuttingDown
+   *    • restart/resume — tabs reload from persisted state; rehydrate() rebuilds the bridge,
+   *                       and a dormant partner just queues until it resumes
+   *    • reload / move  — go through commands.deleteTab / atomic move, not this path
+   *    • archive        — the archived record keeps its notes, tasks and follow-ups
+   *  A session ENDING (Claude exits to its shell) is not a tab delete either: that only
+   *  suspends delivery, and the bridge re-binds when the agent re-inits. */
+  function settleClosed(workspaceId: string, tab: Tab, how: string): Promise<void> {
+    return settleClosedTab(tab, {
+      // Dynamic import avoids a static cycle (agentBridge imports this store).
+      leaveAgents: (id) => {
+        import('$lib/stores/agentBridge.svelte').then(m => m.agentBridgeStore.handleTabClosed(id)).catch(() => {});
+        import('$lib/stores/agentMesh.svelte').then(m => m.agentMeshStore.handleTabClosed(id)).catch(() => {});
+      },
+      // Back to the project backlog (docs/tasks.md): a reload is duplicate-then-close, so the
+      // replacement tab has a NEW id and would otherwise fail to recognize its own list and
+      // create a second copy of every item. Unassigned rows are reclaimable by title, so the
+      // resumed agent picks its work back up.
+      releaseTasks: (id) => afterTabMovesSettled(() => tasksStore.releaseTab(id)),
+      // An agent that scheduled one and never heard back has to be distinguishable from one
+      // that never scheduled it (docs/follow-ups.md §3, §6.3). Logged HERE, not in Rust
+      // delete_tab, because reload removes its original through that command too and would log
+      // a false drop every time — and a reload has already moved them to the replacement.
+      logFollowUps: (t) => logDroppedFollowUps(t, how),
+      rejectDiff: (requestId) => {
+        commands.claudeCodeRespond(requestId, { result: 'DIFF_REJECTED' }).catch(() => {});
+      },
+      keepNotes: !preferencesStore.migrateTabNotes ? null : async (content, mode) => {
+        try {
+          const note = await commands.addWorkspaceNote(workspaceId, content, mode);
+          const ws = workspaces.find(w => w.id === workspaceId);
+          if (ws) ws.workspace_notes = [...ws.workspace_notes, note];
+        } catch (e) {
+          logError(`Failed to migrate tab notes: ${e}`);
+        }
+      },
+    });
   }
 
   /** Find a tab by workspace/pane/tab IDs (helper for direct mutations). */
@@ -1314,7 +1359,9 @@ function createWorkspacesStore() {
       // last tab of a split pane closed with Cmd+W (closeTabOrPane) or by its shell exiting.
       const doomed = workspaces.find(w => w.id === workspaceId)?.panes.find(p => p.id === paneId)?.tabs ?? [];
       await commands.deletePane(workspaceId, paneId);
-      for (const t of doomed) logDroppedFollowUps(t, 'closed with its pane');
+      // After Rust has closed it, since Rust can refuse (a Hive queen's pane); before the reload
+      // below, which brings the notes kept here back with the workspace.
+      for (const t of doomed) await settleClosed(workspaceId, t, 'closed with its pane');
       // Reload workspace to get updated split_root from backend
       const data = await commands.getWindowData();
       const freshWsPane = data.workspaces.find(w => w.id === workspaceId);
@@ -1488,66 +1535,8 @@ function createWorkspacesStore() {
         logWarn(`deleteTab: refused tab ${tabId} — the app is shutting down`);
         return;
       }
-      // Tear down any agent bridge on this tab BEFORE it's removed from state, so the
-      // surviving partner isn't left "bridged to a ghost" (a dangling bridge to a
-      // closed tab would hide the survivor from the Agent Bridge picker).
-      //
-      // PERMANENT-REMOVAL ONLY: deleteTab is the genuine-close path — Cmd+W, the ×
-      // button, or the shell itself exiting (pty-close → deleteTab). It is NOT reached
-      // when a tab merely goes inactive, so the bridge correctly survives all of:
-      //   • suspend        — suspendTab keeps the tab; pty-close is gated by isTabSuspending
-      //   • app quit       — pty-close returns early on terminalsStore.shuttingDown
-      //   • restart/resume — tabs reload from persisted state; rehydrate() rebuilds the
-      //                      bridge, and a dormant partner just queues until it resumes
-      //   • reload / move  — go through commands.deleteTab / atomic move, not this path
-      // A session ENDING (Claude exits to its shell) is not a tab delete either — that
-      // only suspends delivery; the bridge re-binds when the agent re-inits. We clear
-      // the durable pairing here precisely because the tab is gone for good.
-      //
-      // Dynamic import avoids a static cycle (agentBridge imports this store).
-      import('$lib/stores/agentBridge.svelte').then(m => m.agentBridgeStore.handleTabClosed(tabId)).catch(() => {});
-      import('$lib/stores/agentMesh.svelte').then(m => m.agentMeshStore.handleTabClosed(tabId)).catch(() => {});
-      // Release this tab's unfinished tasks back to the project backlog (docs/tasks.md).
-      // Same permanent-removal reasoning as the bridge teardown above: a reload is
-      // duplicate-then-close, so the replacement tab has a NEW id and would otherwise fail
-      // to recognize its own list and create a second copy of every item. Unassigned rows
-      // are reclaimable by title, so the resumed agent picks its work back up.
-      afterTabMovesSettled(() => tasksStore.releaseTab(tabId));
-      // Its follow-ups go with it — there is nothing left to deliver them to. Say so: an
-      // agent that scheduled one and never heard back has to be distinguishable from one that
-      // never scheduled it (docs/follow-ups.md §3, §6.3). Logged HERE, not in Rust delete_tab,
-      // because reload removes its original through that command too and would log a false
-      // drop every time — and a reload has already moved them to the replacement.
-      logDroppedFollowUps(
-        workspaces.find(w => w.id === workspaceId)?.panes.find(p => p.id === paneId)?.tabs.find(t => t.id === tabId),
-        'closed',
-      );
-
-      // If closing a diff tab with a pending Claude request, respond with rejection
-      // so Claude Code doesn't hang waiting for accept/reject.
-      const wsForDiff = workspaces.find(w => w.id === workspaceId);
-      const paneForDiff = wsForDiff?.panes.find(p => p.id === paneId);
-      const diffTab = paneForDiff?.tabs.find(t => t.id === tabId);
-      if (diffTab?.tab_type === 'diff' && diffTab.diff_context?.request_id) {
-        commands.claudeCodeRespond(diffTab.diff_context.request_id, { result: 'DIFF_REJECTED' }).catch(() => {});
-      }
-
-      // Migrate tab notes to workspace if enabled
-      if (preferencesStore.migrateTabNotes) {
-        const ws = workspaces.find(w => w.id === workspaceId);
-        const pane = ws?.panes.find(p => p.id === paneId);
-        const tab = pane?.tabs.find(t => t.id === tabId);
-        if (tab?.notes?.trim()) {
-          try {
-            const note = await commands.addWorkspaceNote(workspaceId, tab.notes, tab.notes_mode ?? null);
-            if (ws) {
-              ws.workspace_notes = [...ws.workspace_notes, note];
-            }
-          } catch (e) {
-            logError(`Failed to migrate tab notes: ${e}`);
-          }
-        }
-      }
+      const closing = findTab(workspaceId, paneId, tabId).tab;
+      if (closing) await settleClosed(workspaceId, closing, 'closed');
       await commands.deleteTab(workspaceId, paneId, tabId);
       const { navHistoryStore } = await import('$lib/stores/navHistory.svelte');
       terminalsStore.clearPreserveOrderOnWake(tabId);
