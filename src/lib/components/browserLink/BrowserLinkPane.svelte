@@ -7,6 +7,8 @@
    *  in the extension's popup — this pane shows them and can break them. Everything it draws is
    *  Rust-owned, redrawn on `browser-link-changed`. */
   import { onMount } from 'svelte';
+  import PrefSection from '$lib/components/preferences/PrefSection.svelte';
+  import PrefToggle from '$lib/components/preferences/PrefToggle.svelte';
   import { listen } from '@tauri-apps/api/event';
   import Button from '$lib/components/ui/Button.svelte';
   import StatusDot from '$lib/components/ui/StatusDot.svelte';
@@ -99,39 +101,27 @@
   }
 </script>
 
-<div class="pane">
-  <h3>Chrome extension</h3>
+<PrefSection heading="Browser link">
+  <PrefToggle id="browser-link-enabled" on={preferencesStore.browserLinkEnabled} onchange={toggle} disabled={busy} />
   <p class="hint">
-    Link a Chrome tab to one agent or share it with a maiTerm workspace or window.
-    Current and future agents in that workspace or window can diagnose it (console errors, network requests and their responses) and drive it (read the
-    page, click, type, navigate), signed in as you, even while you look at another tab. Only you link
-    a tab: from the extension’s icon in the browser, or by approving an agent’s request for tabs it
-    found among your open ones. An agent can use only the tabs linked to it. While a linked tab is in use, Chrome shows its “debugging this browser” bar in every
-    tab of every window: it is Chrome’s, browser-wide, and doesn’t mean the other tabs are linked.
-    Closing it pauses every linked tab until you press Resume in the extension; Disconnect all there
-    unlinks them all.
+    Link a Chrome tab to one agent, or share it with a workspace or window and every agent in it, now
+    or later. They can read its console and network, and read, click, type and navigate, signed in as
+    you, even while you look at another tab. You link a tab from the extension’s icon in the browser,
+    or by approving an agent’s request for tabs it found among your open ones.
   </p>
+  <p class="hint">
+    While a linked tab is in use, Chrome shows its “debugging this browser” bar in every tab of every
+    window; it doesn’t mean those tabs are linked. Closing the bar pauses every linked tab until you
+    press Resume in the extension. Disconnect all there unlinks them.
+  </p>
+  {#if feedback}
+    <p class="hint selectable" class:error={feedback.error} role="status">{feedback.text}</p>
+  {/if}
+</PrefSection>
 
-  <div class="row">
-    <div>
-      <div class="label">Let agents diagnose and drive linked browser tabs</div>
-      <p class="hint">Gives agents the browser tools and lets the extension find maiTerm.</p>
-    </div>
-    <button
-      class="toggle"
-      class:active={preferencesStore.browserLinkEnabled}
-      onclick={toggle}
-      disabled={busy}
-      aria-pressed={preferencesStore.browserLinkEnabled}
-      aria-label="Toggle the browser link"
-    >
-      <span class="toggle-knob"></span>
-    </button>
-  </div>
-
-  {#if preferencesStore.browserLinkEnabled && status}
-    <div class="card">
-      <div class="label">Install the extension</div>
+{#if preferencesStore.browserLinkEnabled && status}
+  <PrefSection heading="Install">
+    <div class="group" data-setting="browser-link-install">
       {#if !status.installed_in.length}
         <p class="hint">
           No Chromium browser found. Open Chrome once, then turn this off and on again.
@@ -212,8 +202,10 @@
         {/if}
       {/if}
     </div>
+  </PrefSection>
 
-    <div class="card">
+  <PrefSection heading="In use">
+    <div class="group" data-setting="browser-link-tabs">
       <div class="label">Connected browsers</div>
       {#if status.connections.length}
         {#each status.connections as c}
@@ -222,9 +214,6 @@
       {:else}
         <div class="line"><StatusDot color="dim" /> None. Once the extension is loaded it connects within 30 seconds.</div>
       {/if}
-    </div>
-
-    <div class="card">
       <div class="label">Linked tabs</div>
       {#if status.links.length}
         {#each status.links as l (`${l.target_id}/${l.handle}`)}
@@ -245,31 +234,22 @@
         </p>
       {/if}
     </div>
-  {/if}
-
-  {#if feedback}
-    <p class="hint" class:error={feedback.error}>{feedback.text}</p>
-  {/if}
-</div>
+  </PrefSection>
+{/if}
 
 <style>
-  .pane {
+  .group {
     display: flex;
     flex-direction: column;
-    gap: 12px;
-  }
-
-  h3 {
-    color: var(--fg);
-    font-size: 1rem;
-    margin: 0;
+    gap: 8px;
   }
 
   .hint {
     color: var(--fg-dim);
-    font-size: 0.8rem;
+    font-size: 0.923rem;
     line-height: 1.5;
     margin: 0;
+    max-width: 64ch;
     overflow-wrap: anywhere;
   }
 
@@ -277,33 +257,9 @@
     color: var(--red, #f7768e);
   }
 
-  .row {
-    align-items: flex-start;
-    display: flex;
-    gap: 16px;
-    justify-content: space-between;
-  }
-
   .label {
     color: var(--fg);
     font-weight: 600;
-  }
-
-  .card {
-    background: var(--bg-medium);
-    border: 1px solid var(--bg-light);
-    border-radius: 6px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 12px 14px;
-  }
-
-  .card .label {
-    color: var(--fg-dim);
-    font-size: 0.75rem;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
   }
 
   .path {
@@ -370,34 +326,4 @@
     overflow-wrap: anywhere;
   }
 
-  .toggle {
-    background: var(--bg-light);
-    border: none;
-    border-radius: 11px;
-    cursor: pointer;
-    flex: none;
-    height: 22px;
-    position: relative;
-    transition: background-color 0.2s;
-    width: 40px;
-  }
-
-  .toggle.active {
-    background: var(--accent);
-  }
-
-  .toggle-knob {
-    background: white;
-    border-radius: 50%;
-    height: 18px;
-    left: 2px;
-    position: absolute;
-    top: 2px;
-    transition: transform 0.2s;
-    width: 18px;
-  }
-
-  .toggle.active .toggle-knob {
-    transform: translateX(18px);
-  }
 </style>

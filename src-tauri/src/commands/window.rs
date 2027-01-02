@@ -1119,18 +1119,36 @@ fn parent_centered_geometry(
     geom.is_valid().then_some(geom)
 }
 
+/// A page or setting id as the Preferences window names them (`lib/preferences`). It goes into
+/// the new window's address, so nothing else may pass; which ids exist is the window's to say.
+fn is_preferences_target(at: &str) -> bool {
+    !at.is_empty()
+        && at.len() <= 64
+        && at.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Opens Preferences, at the page or setting `at` names if there is one.
 #[tauri::command]
-pub fn open_preferences_window(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result<(), String> {
+pub fn open_preferences_window(window: tauri::WebviewWindow, app: tauri::AppHandle, at: Option<String>) -> Result<(), String> {
+    if let Some(at) = at.as_deref() {
+        if !is_preferences_target(at) {
+            return Err(format!("not a Preferences page or setting: {at:?}"));
+        }
+    }
+
     // If already open, focus it
     if let Some(win) = app.get_webview_window("preferences") {
+        if let Some(at) = at {
+            let _ = app.emit_to("preferences", "preferences-open-at", at);
+        }
         let _ = win.set_focus();
         return Ok(());
     }
 
-    let pref_w: f64 = 900.0;
-    let pref_h: f64 = 650.0;
-    let pref_min_w: f64 = 500.0;
-    let pref_min_h: f64 = 400.0;
+    let pref_w: f64 = 980.0;
+    let pref_h: f64 = 720.0;
+    let pref_min_w: f64 = 620.0;
+    let pref_min_h: f64 = 420.0;
 
     // Compute centered geometry from the calling window before spawning (WebviewWindow is not Send)
     let centered = parent_centered_geometry(&window, pref_w, pref_h);
@@ -1139,10 +1157,14 @@ pub fn open_preferences_window(window: tauri::WebviewWindow, app: tauri::AppHand
     // deadlocks on Windows because WebView2 init dispatches to the main thread
     // while the main thread waits for the sync command to return.
     std::thread::spawn(move || {
+        let path = match at {
+            Some(at) => format!("preferences?at={at}"),
+            None => "preferences".to_string(),
+        };
         let url = if cfg!(debug_assertions) {
-            dev_url(&app, "preferences")
+            dev_url(&app, &path)
         } else {
-            tauri::WebviewUrl::App("preferences".into())
+            tauri::WebviewUrl::App(path.into())
         };
 
         let title = if cfg!(debug_assertions) { "Preferences (Dev)" } else { "Preferences" };
@@ -2040,5 +2062,20 @@ mod clone_ids_tests {
         assert!(!mac_pref.physical_position);
         assert_eq!(mac_pref.scale_factor, None);
         assert_eq!((mac_pref.x, mac_pref.y, mac_pref.width, mac_pref.height), (250.0, 175.0, 900.0, 650.0));
+    }
+}
+
+#[cfg(test)]
+mod preferences_target_tests {
+    use super::is_preferences_target;
+
+    #[test]
+    fn only_an_id_reaches_the_window_address() {
+        for id in ["files", "claude_code", "overlord-follow-ups", "ds-cc_disable_telemetry"] {
+            assert!(is_preferences_target(id), "{id}");
+        }
+        for bad in ["", "a b", "files&x=1", "../help", "a#b", "a%20b", "é", &"a".repeat(65)] {
+            assert!(!is_preferences_target(bad), "{bad}");
+        }
     }
 }

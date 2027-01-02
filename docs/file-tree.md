@@ -2271,7 +2271,7 @@ that began before maiTerm started shows "baseline unavailable (turn began before
 
 ## 16. Settings
 
-There is a new **Files** section in `routes/preferences/+page.svelte`. The fields live on
+Preferences has a **Files** page (`components/preferences/FilesPage.svelte`). The fields live on
 `Preferences`, with serde defaults. Every value is a bool, a number, or a String/Vec<String>; there
 are no enums. **None is in `preference_meta`.** These are the human's view settings, and agents get
 the purpose-built tools in §9.6 instead.

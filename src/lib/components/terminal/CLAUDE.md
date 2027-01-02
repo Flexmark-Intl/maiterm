@@ -242,7 +242,7 @@ Priority: OSC 7 (if not stale) → prompt pattern heuristic.
 
 **Stale OSC 7 detection**: Compare OSC 7 cwd with OS-reported local cwd. If equal, OSC 7 is stale.
 
-**Prompt patterns**: User-configurable in Preferences > Shell. See `src/lib/utils/promptPattern.ts`.
+**Prompt patterns**: User-configurable in Preferences → Terminal. See `src/lib/utils/promptPattern.ts`.
 
 ### Shell Escaping
 

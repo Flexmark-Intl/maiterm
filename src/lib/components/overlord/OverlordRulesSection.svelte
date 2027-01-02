@@ -6,6 +6,10 @@
   import * as commands from '$lib/tauri/commands';
   import Icon from '$lib/components/Icon.svelte';
   import Tooltip from '$lib/components/Tooltip.svelte';
+  import PrefRow from '$lib/components/preferences/PrefRow.svelte';
+  import PrefSection from '$lib/components/preferences/PrefSection.svelte';
+  import PrefToggle from '$lib/components/preferences/PrefToggle.svelte';
+  import { setting } from '$lib/preferences/catalog';
   import {
     conditionChip, conditionSource, describeCondition, describeGate, DEFAULT_AGENT_STATES,
     fmtSeconds, guardsForCondition, ruleWarnings, scopeLabel, sequenceSummary,
@@ -75,7 +79,7 @@
   }
   // Escape and Cmd+W close the Preferences window outright, and a closing webview need not
   // blur the field first — so an edit would die unsaved. Same last-ditch flush the comms
-  // fields use (routes/preferences/+page.svelte).
+  // fields use (preferences/IntegrationsPage.svelte).
   // The keys themselves are caught in the CAPTURE phase, which runs before the page's own
   // window keydown handler closes the window.
   $effect(() => {
@@ -322,262 +326,15 @@
 </script>
 
 <div class="ov-rules">
-  <!-- ══ Masthead ═══════════════════════════════════════════════════════════ -->
-  <div class="masthead">
-    <span class="masthead-mark">♔</span>
-    <div class="masthead-copy">
-      <p class="ov-label-lead">Overlord</p>
-      <p class="lede">
-        A per-window supervisor. It watches context pressure, commits, idleness and todo
-        hygiene across your agent tabs, and types directives into them <em>with your
-        authority</em> — the agent on the other end can't tell Overlord from you. Every
-        injection is recorded verbatim in the ledger on the Overlord board.
-      </p>
-    </div>
-  </div>
-
-  <div class="settings">
-    <div class="setting">
-      <div class="setting-copy">
-        <label for="overlord-enabled">Enable Overlord</label>
-        <p class="setting-hint">
-          Runs the supervisor in every window and adds the ♔ row to the sidebar. While this
-          is off nothing is watched and nothing is typed into any tab.
-        </p>
-      </div>
-      <button
-        id="overlord-enabled"
-        class="toggle"
-        class:active={preferencesStore.overlordEnabled}
-        onclick={() => preferencesStore.setOverlordEnabled(!preferencesStore.overlordEnabled)}
-        aria-pressed={preferencesStore.overlordEnabled}
-        aria-label="Toggle Overlord"
-      >
-        <span class="toggle-knob"></span>
-      </button>
-    </div>
-
-    <div class="setting">
-      <div class="setting-copy">
-        <label for="overlord-propose">Ask before every directive</label>
-        <p class="setting-hint">
-          Rules land on the Overlord board as proposals you click to send, instead of typing
-          into tabs on their own. Recommended until you trust the ruleset.
-        </p>
-      </div>
-      <button
-        id="overlord-propose"
-        class="toggle"
-        class:active={preferencesStore.overlordProposeMode}
-        onclick={() => preferencesStore.setOverlordProposeMode(!preferencesStore.overlordProposeMode)}
-        aria-pressed={preferencesStore.overlordProposeMode}
-        aria-label="Toggle propose mode"
-      >
-        <span class="toggle-knob"></span>
-      </button>
-    </div>
-
-    <!-- Who answers a tab's decision (docs/overlord.md §9.1.2). Off: the tab asks you and the
-         agent leaves it alone. On: the tab escalates and waits, and the agent answers. Either
-         way there is one asker per question. Inert while the Overlord is off, like follow-ups. -->
-    <div class="setting" class:inert={!preferencesStore.overlordEnabled}>
-      <div class="setting-copy">
-        <label for="overlord-answers">Overlord agent answers escalations</label>
-        <p class="setting-hint">
-          {#if preferencesStore.overlordEnabled}
-            Tabs bring their decisions to the Overlord agent instead of asking you, and it
-            answers them from the playbook below — asking you only when the playbook doesn't
-            cover a consequential call. While this is off, tabs ask you directly and the agent
-            never repeats their questions.
-          {:else}
-            Lets the Overlord agent answer tabs' decisions for you. Turn on the Overlord first.
-          {/if}
-        </p>
-      </div>
-      <button
-        id="overlord-answers"
-        class="toggle"
-        class:active={preferencesStore.escalationsToOverlord}
-        disabled={!preferencesStore.overlordEnabled}
-        onclick={() => {
-          // Same WebKit guard as follow-ups: a click on a disabled button still lands.
-          if (!preferencesStore.overlordEnabled) return;
-          preferencesStore.setOverlordAnswersEscalations(!preferencesStore.overlordAnswersEscalations);
-        }}
-        aria-pressed={preferencesStore.escalationsToOverlord}
-        aria-label="Toggle Overlord agent answering escalations"
-      >
-        <span class="toggle-knob"></span>
-      </button>
-    </div>
-
-    <!-- Shown whenever the Overlord is on: the agent follows it for routine prompts in both
-         modes, and an approved entry must be reviewable without switching answering on. -->
-    {#if preferencesStore.overlordEnabled}
-      <div class="setting playbook" transition:slide={{ duration: 160 }}>
-        <div class="setting-copy">
-          <label for="overlord-playbook">Overlord playbook</label>
-          <p class="setting-hint">
-            Your standing answers, one per line — what the agent may decide for you and how.
-            It follows them when it answers a prompt{#if preferencesStore.escalationsToOverlord}
-            or an escalation; when it has to ask you, it can propose adding your answer here{/if}.
-            Nothing is added without your approval.
-          </p>
-          <textarea
-            id="overlord-playbook"
-            class="ov-textarea playbook-text"
-            rows="5"
-            spellcheck="false"
-            placeholder={'Dependency installs and lockfile updates: approve.\nNever push to main without asking me.'}
-            value={playbookDraft}
-            onfocus={focusPlaybook}
-            oninput={(e) => (playbookDraft = e.currentTarget.value)}
-            onblur={savePlaybook}
-          ></textarea>
-        </div>
-      </div>
-    {/if}
-
-    <!-- A sub-feature of the Overlord (docs/follow-ups.md §4): shown always, so it can be
-         found, but inert until the Overlord is on — its own value is kept, not overwritten. -->
-    <div class="setting" class:inert={!preferencesStore.overlordEnabled}>
-      <div class="setting-copy">
-        <label for="overlord-follow-ups">Enable follow-ups</label>
-        <p class="setting-hint">
-          {#if preferencesStore.overlordEnabled}
-            Agents can schedule a prompt back to themselves — at a time, when a service
-            comes up or a task finishes, or when a check they wrote passes (it runs only once
-            you approve it) — so they pick work up later without you. While this is off,
-            agents aren't told the feature exists.
-          {:else}
-            Lets agents schedule a prompt back to themselves for later. Turn on the Overlord
-            first.
-          {/if}
-        </p>
-      </div>
-      <button
-        id="overlord-follow-ups"
-        class="toggle"
-        class:active={preferencesStore.followUpsLive}
-        disabled={!preferencesStore.overlordEnabled}
-        onclick={() => {
-          // `disabled` alone doesn't hold: WebKit still runs this for a click dispatched at a
-          // disabled button (seen in testing), which flipped the saved value while the switch
-          // showed off — the one thing an inert setting must not do.
-          if (!preferencesStore.overlordEnabled) return;
-          preferencesStore.setFollowUpsEnabled(!preferencesStore.followUpsEnabled);
-        }}
-        aria-pressed={preferencesStore.followUpsLive}
-        aria-label="Toggle follow-ups"
-      >
-        <span class="toggle-knob"></span>
-      </button>
-    </div>
-
-    <div class="setting" class:inert={!preferencesStore.followUpsLive}>
-      <div class="setting-copy">
-        <label for="overlord-follow-ups-resume">Restart the agent for a follow-up</label>
-        <p class="setting-hint">
-          When a follow-up comes due and its tab's agent has exited, type the agent's own resume
-          command at the shell prompt, then deliver. This starts a session, and uses your
-          plan, while you're away. Off: the follow-up waits until you start the agent.
-        </p>
-      </div>
-      <button
-        id="overlord-follow-ups-resume"
-        class="toggle"
-        class:active={preferencesStore.followUpsLive && preferencesStore.followUpsResumeAgent}
-        disabled={!preferencesStore.followUpsLive}
-        onclick={() => {
-          // Same as above: a click on a disabled button still lands in WebKit.
-          if (!preferencesStore.followUpsLive) return;
-          preferencesStore.setFollowUpsResumeAgent(!preferencesStore.followUpsResumeAgent);
-        }}
-        aria-pressed={preferencesStore.followUpsLive && preferencesStore.followUpsResumeAgent}
-        aria-label="Toggle restarting the agent for a follow-up"
-      >
-        <span class="toggle-knob"></span>
-      </button>
-    </div>
-
-    <div class="setting" class:inert={!preferencesStore.followUpsLive}>
-      <div class="setting-copy">
-        <label for="overlord-restart-resume">Resume working agents after a restart</label>
-        <p class="setting-hint">
-          When maiTerm quits, updates or is redeployed while agents are working, each one is
-          told to carry on once maiTerm is back, a few at a time. That includes an agent
-          whose turn was over but still had a subagent or a background command running.
-        </p>
-      </div>
-      <button
-        id="overlord-restart-resume"
-        class="toggle"
-        class:active={preferencesStore.restartResumeLive}
-        disabled={!preferencesStore.followUpsLive}
-        onclick={() => {
-          // Same as above: a click on a disabled button still lands in WebKit.
-          if (!preferencesStore.followUpsLive) return;
-          preferencesStore.setRestartResumeAgents(!preferencesStore.restartResumeAgents);
-        }}
-        aria-pressed={preferencesStore.restartResumeLive}
-        aria-label="Toggle resuming working agents after a restart"
-      >
-        <span class="toggle-knob"></span>
-      </button>
-    </div>
-
-    <div class="setting" class:inert={!preferencesStore.restartResumeLive}>
-      <div class="setting-copy">
-        <label for="overlord-restart-ask">Ask to resume agents on quit</label>
-        <p class="setting-hint">
-          Quitting from the menu or with the keyboard asks first, when an agent is working.
-          Quitting from the Dock, an update and a deploy never ask: they always resume.
-        </p>
-      </div>
-      <button
-        id="overlord-restart-ask"
-        class="toggle"
-        class:active={preferencesStore.restartResumeLive && preferencesStore.restartResumeAsk}
-        disabled={!preferencesStore.restartResumeLive}
-        onclick={() => {
-          // Same as above: a click on a disabled button still lands in WebKit.
-          if (!preferencesStore.restartResumeLive) return;
-          preferencesStore.setRestartResumeAsk(!preferencesStore.restartResumeAsk);
-        }}
-        aria-pressed={preferencesStore.restartResumeLive && preferencesStore.restartResumeAsk}
-        aria-label="Toggle asking to resume agents on quit"
-      >
-        <span class="toggle-knob"></span>
-      </button>
-    </div>
-
-    <div class="setting" class:inert={!preferencesStore.followUpsLive}>
-      <div class="setting-copy">
-        <label for="overlord-follow-ups-scripts">Run watch scripts without asking</label>
-        <p class="setting-hint">
-          An agent can wait on a condition by writing a script that maiTerm runs on a schedule.
-          It runs later, as you, outside the agent's own permission checks, so each new script
-          asks you first. On: they run without asking. Only for agents you already let run
-          commands unattended.
-        </p>
-      </div>
-      <button
-        id="overlord-follow-ups-scripts"
-        class="toggle"
-        class:active={preferencesStore.followUpsLive && preferencesStore.followUpsScriptsUnattended}
-        disabled={!preferencesStore.followUpsLive}
-        onclick={() => {
-          // Same as above: a click on a disabled button still lands in WebKit.
-          if (!preferencesStore.followUpsLive) return;
-          preferencesStore.setFollowUpsScriptsUnattended(!preferencesStore.followUpsScriptsUnattended);
-        }}
-        aria-pressed={preferencesStore.followUpsLive && preferencesStore.followUpsScriptsUnattended}
-        aria-label="Toggle running watch scripts without asking"
-      >
-        <span class="toggle-knob"></span>
-      </button>
-    </div>
-
+  <PrefSection heading="Supervisor">
+    <PrefToggle id="overlord-enabled" on={preferencesStore.overlordEnabled} onchange={(v) => preferencesStore.setOverlordEnabled(v)} />
+    <PrefToggle id="overlord-propose" on={preferencesStore.overlordProposeMode} onchange={(v) => preferencesStore.setOverlordProposeMode(v)} />
+    <p class="pref-note">
+      It watches context pressure, commits, idleness and todo hygiene across your agent tabs, and
+      types directives into them <strong>with your authority</strong>: the agent on the other end
+      can’t tell it from you. Everything it types is kept word for word in the ledger on the
+      Overlord board.
+    </p>
     <div class="status" class:live={preferencesStore.overlordEnabled}>
       <span class="status-led"></span>
       <span class="status-text">
@@ -591,18 +348,97 @@
         {/if}
       </span>
     </div>
-  </div>
+  </PrefSection>
 
-  <div class="ov-tickrule rules-rule"></div>
-
-  <div class="rules-bar">
-    <span class="ov-label">Ruleset</span>
-    <span class="rules-bar-line"></span>
-    <button class="ov-btn" onclick={addRule}>+ New rule</button>
-    {#if preferencesStore.hiddenDefaultOverlordRules.length > 0}
-      <button class="ov-btn" onclick={restoreAllDefaults}>Restore defaults</button>
+  <PrefSection heading="Answering for you">
+    <!-- Who answers a tab's decision (docs/overlord.md §9.1.2). Off: the tab asks you and the
+         agent leaves it alone. On: the tab escalates and waits, and the agent answers. Either
+         way there is one asker per question. Like follow-ups it is a part of the Overlord:
+         always shown, so it can be found, but inert until the Overlord is on, and its own value
+         is kept rather than overwritten. -->
+    <PrefToggle
+      id="overlord-answers"
+      on={preferencesStore.escalationsToOverlord}
+      inert={!preferencesStore.overlordEnabled}
+      hint={preferencesStore.overlordEnabled ? undefined : 'Lets the Overlord agent answer tabs’ decisions for you. Turn on the Overlord first.'}
+      onchange={(v) => preferencesStore.setOverlordAnswersEscalations(v)}
+    />
+    <!-- Shown whenever the Overlord is on: the agent follows it for routine prompts in both
+         modes, and an approved entry must be reviewable without switching answering on. -->
+    {#if preferencesStore.overlordEnabled}
+      <div transition:slide={{ duration: 160 }}>
+        <PrefRow
+          id="overlord-playbook"
+          stacked
+          hint={setting('overlord-playbook').hint +
+            (preferencesStore.escalationsToOverlord
+              ? ' It follows them when it answers a prompt or an escalation; when it has to ask you, it can propose adding your answer here.'
+              : ' It follows them when it answers a prompt.') +
+            ' Nothing is added without your approval.'}
+        >
+          <textarea
+            id="overlord-playbook"
+            class="pref-input"
+            rows="5"
+            spellcheck="false"
+            placeholder={'Dependency installs and lockfile updates: approve.\nNever push to main without asking me.'}
+            value={playbookDraft}
+            onfocus={focusPlaybook}
+            oninput={(e) => (playbookDraft = e.currentTarget.value)}
+            onblur={savePlaybook}
+          ></textarea>
+        </PrefRow>
+      </div>
     {/if}
-  </div>
+  </PrefSection>
+
+  <!-- docs/follow-ups.md §4. Each switch shows the effective state: off while it can't take effect. -->
+  <PrefSection heading="Follow-ups">
+    <PrefToggle
+      id="overlord-follow-ups"
+      on={preferencesStore.followUpsLive}
+      inert={!preferencesStore.overlordEnabled}
+      hint={preferencesStore.overlordEnabled ? undefined : 'Lets agents schedule a prompt back to themselves for later. Turn on the Overlord first.'}
+      onchange={(v) => preferencesStore.setFollowUpsEnabled(v)}
+    />
+    <PrefToggle
+      id="overlord-follow-ups-resume"
+      on={preferencesStore.followUpsLive && preferencesStore.followUpsResumeAgent}
+      inert={!preferencesStore.followUpsLive}
+      onchange={(v) => preferencesStore.setFollowUpsResumeAgent(v)}
+    />
+    <PrefToggle
+      id="overlord-follow-ups-scripts"
+      on={preferencesStore.followUpsLive && preferencesStore.followUpsScriptsUnattended}
+      inert={!preferencesStore.followUpsLive}
+      onchange={(v) => preferencesStore.setFollowUpsScriptsUnattended(v)}
+    />
+  </PrefSection>
+
+  <PrefSection heading="Quitting and updating">
+    <PrefToggle
+      id="overlord-restart-resume"
+      on={preferencesStore.restartResumeLive}
+      inert={!preferencesStore.followUpsLive}
+      hint={preferencesStore.followUpsLive ? undefined : `${setting('overlord-restart-resume').hint} Needs the Overlord and follow-ups on.`}
+      onchange={(v) => preferencesStore.setRestartResumeAgents(v)}
+    />
+    <PrefToggle
+      id="overlord-restart-ask"
+      on={preferencesStore.restartResumeLive && preferencesStore.restartResumeAsk}
+      inert={!preferencesStore.restartResumeLive}
+      onchange={(v) => preferencesStore.setRestartResumeAsk(v)}
+    />
+  </PrefSection>
+
+  <PrefSection heading="Rules">
+    <PrefRow id="overlord-rules" unlabelled>
+      {#if preferencesStore.hiddenDefaultOverlordRules.length > 0}
+        <button class="pref-button" onclick={restoreAllDefaults}>Restore defaults</button>
+      {/if}
+      <button class="pref-button" onclick={addRule}>New rule</button>
+    </PrefRow>
+  </PrefSection>
 
   <!-- ══ Rules ══════════════════════════════════════════════════════════════ -->
   {#each rules as rule, i (rule.id)}
@@ -866,85 +702,6 @@
 <style>
   .ov-rules { padding-bottom: 24px; }
 
-  /* ── Masthead ─────────────────────────────────────────────────────────── */
-  .masthead { display: flex; gap: 14px; align-items: flex-start; margin-bottom: 18px; }
-  .masthead-mark {
-    font-size: 1.6rem;
-    line-height: 1.1;
-    color: var(--ov-live);
-    text-shadow: 0 0 16px color-mix(in srgb, var(--ov-live) 45%, transparent);
-  }
-  .masthead-copy { flex: 1; }
-  .lede {
-    color: var(--ov-ink-dim);
-    font-size: 0.92rem;
-    line-height: 1.65;
-    max-width: 74ch;
-    margin-top: 7px;
-  }
-  .lede em { color: var(--ov-ink-mid); font-style: italic; }
-
-  /* ── Settings rows — deliberately the SAME shape as every other preference row
-     (label + hint on the left, 40x22 pill on the right). An earlier pass styled these
-     as instrument cards with an LED; they read as status readouts and the primary
-     on/off control went unnoticed. Affordance beats atmosphere for a switch. ── */
-  .settings { display: flex; flex-direction: column; gap: 16px; }
-
-  .setting {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 20px;
-  }
-
-  .setting-copy label {
-    font-size: 1rem;
-    color: var(--fg);
-    cursor: default;
-  }
-
-  .setting-hint {
-    font-size: 0.846rem;
-    color: var(--fg-dim);
-    line-height: 1.55;
-    max-width: 62ch;
-    margin: 3px 0 0;
-  }
-
-  .toggle {
-    position: relative;
-    width: 40px;
-    height: 22px;
-    background: var(--bg-light);
-    border-radius: 11px;
-    border: none;
-    cursor: pointer;
-    flex-shrink: 0;
-    margin-top: 1px;
-    transition: background-color 0.2s;
-  }
-  .toggle.active { background: var(--accent); }
-
-  .toggle-knob {
-    position: absolute;
-    top: 2px;
-    left: 2px;
-    width: 18px;
-    height: 18px;
-    background: white;
-    border-radius: 50%;
-    transition: transform 0.2s;
-  }
-  .toggle.active .toggle-knob { transform: translateX(18px); }
-  .toggle:disabled { cursor: not-allowed; }
-
-  /* A setting that depends on another one being on. Dimmed rather than hidden, so it can be
-     found; the switch shows the effective state (off) while it can't take effect. */
-  .setting.inert { opacity: 0.5; }
-
-  .setting.playbook .setting-copy { flex: 1; min-width: 0; }
-  .playbook-text { width: 100%; margin-top: 8px; box-sizing: border-box; resize: vertical; }
-
   /* Live status line — a readout, and clearly only a readout. */
   .status {
     display: flex;
@@ -968,10 +725,7 @@
   }
   .status-text { font-size: 0.846rem; color: var(--ov-ink-mid); }
 
-  .rules-rule { margin: 20px 0 14px; }
 
-  .rules-bar { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
-  .rules-bar-line { flex: 1; height: 1px; background: var(--ov-hair); }
 
   /* ── Rule card ────────────────────────────────────────────────────────── */
   .rule { margin-bottom: 8px; transition: border-color 0.16s ease, opacity 0.16s ease; }

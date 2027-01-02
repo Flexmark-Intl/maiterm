@@ -1349,7 +1349,7 @@
     </div>
     <span class="footer-spacer"></span>
     <div class="footer-side">
-      <IconButton tooltip="Preferences ({modSymbol},)" size={24} style="border-radius:4px" onclick={openPreferencesWindow}><Icon name="settings" size={14} /></IconButton>
+      <IconButton tooltip="Preferences ({modSymbol},)" size={24} style="border-radius:4px" onclick={() => void openPreferencesWindow()}><Icon name="settings" size={14} /></IconButton>
       <IconButton tooltip="Help ({modSymbol}/)" size={24} style="border-radius:4px" onclick={onhelp}><Icon name="help" size={14} /></IconButton>
     </div>
   </div>

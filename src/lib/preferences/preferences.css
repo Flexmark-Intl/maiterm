@@ -1,0 +1,97 @@
+/* The form controls every Preferences page shares (imported by the window's route). Svelte's
+   scoped styles don't reach from a page into another component or back, and the alternative was
+   the same select and button restated in each pane. Prefixed, so nothing else picks them up. */
+.pref-input {
+  background: var(--bg-dark);
+  border: 1px solid var(--bg-light);
+  border-radius: 4px;
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 1rem;
+  max-width: 100%;
+  padding: 6px 10px;
+}
+
+select.pref-input {
+  cursor: pointer;
+}
+
+textarea.pref-input {
+  line-height: 1.5;
+  resize: vertical;
+  width: 100%;
+}
+
+.pref-input:hover:not(:disabled),
+.pref-input:focus {
+  border-color: var(--accent);
+}
+
+.pref-input:focus {
+  box-shadow: none;
+  outline: none;
+}
+
+.pref-input:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.pref-mono {
+  font-family: 'Menlo', Monaco, monospace;
+}
+
+.pref-button {
+  background: var(--bg-dark);
+  border: 1px solid var(--bg-light);
+  border-radius: 4px;
+  color: var(--fg);
+  cursor: pointer;
+  font-size: 1rem;
+  padding: 6px 14px;
+}
+
+.pref-button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-dark));
+  border-color: var(--accent);
+}
+
+.pref-button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.pref-note {
+  color: var(--fg-dim);
+  font-size: 0.923rem;
+  line-height: 1.5;
+  margin: 2px 0 0;
+  max-width: 64ch;
+  overflow-wrap: anywhere;
+}
+
+.pref-note.bad {
+  color: var(--red, #f7768e);
+}
+
+.pref-note.warn {
+  color: var(--yellow, #e0af68);
+}
+
+/* Where search, or a link from elsewhere in the app, has taken you. */
+[data-setting].pref-found {
+  animation: pref-found 2.4s ease-out;
+  border-radius: 4px;
+}
+
+@keyframes pref-found {
+  0%,
+  45% {
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    box-shadow: 0 0 0 8px color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+  100% {
+    background: transparent;
+    box-shadow: 0 0 0 8px transparent;
+  }
+}

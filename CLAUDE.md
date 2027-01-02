@@ -41,6 +41,7 @@ src/                          # Frontend (Svelte/TypeScript)
 │   │   ├── notifications.svelte.ts  # Command completion notification logic
 │   │   ├── toasts.svelte.ts       # In-app toast notification store
 │   │   └── notificationDispatch.ts # Routes to toast or OS notification
+│   ├── preferences/          # Preferences: the pages (pages.ts), every setting (catalog.ts), search over them
 │   ├── triggers/             # Trigger definitions and parsing
 │   ├── themes/               # Theme system
 │   ├── utils/                # Pure utility modules
@@ -316,6 +317,12 @@ Defined in `+layout.svelte` handleKeydown. Cmd+F/K/S/D intercepted in capture ph
 5. [ ] Add TypeScript interface in `src/lib/tauri/types.ts`
 6. [ ] Add invoke wrapper in `src/lib/tauri/commands.ts`
 7. [ ] Run `cargo check` and `npm run check`
+
+### New Preference
+1. [ ] Field with a serde default in `state/workspace.rs`, in `tauri/types.ts`, and a getter + setter in `stores/preferences.svelte.ts`
+2. [ ] An entry in `src/lib/preferences/catalog.ts`: its label, hint and search words live there and nowhere else
+3. [ ] A row with that id on its page in `src/lib/components/preferences/` (`PrefToggle`, `PrefSelect`, `PrefNumber`, or `PrefRow` around anything else), inside a `PrefSection`. `catalog.test.ts` fails if the two disagree
+4. [ ] Link to it with `openPreferencesWindow('<page or setting id>')` rather than only naming where it is
 
 ### New Store
 1. [ ] Create `src/lib/stores/mystore.svelte.ts`

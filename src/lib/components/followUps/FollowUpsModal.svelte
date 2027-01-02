@@ -188,7 +188,7 @@
         <h2>Follow-ups{#if tab}<span class="tab-name">{tab.name}</span>{/if}</h2>
         <p>What this tab's agent will be sent later, between its turns.</p>
         {#if !live}
-          <p class="notice">Follow-ups are off, so nothing here is sent or checked. Turn them on in Preferences → Overlord.</p>
+          <p class="notice">Follow-ups are off, so nothing here is sent or checked. Turn them on in <button class="prefs-link" onclick={() => void commands.openPreferencesWindow('overlord-follow-ups')}>Preferences → Overlord</button>.</p>
         {/if}
         {#if found?.archived}
           <p class="notice">This tab is archived. Its follow-ups are kept and go once it's restored.</p>
@@ -442,4 +442,11 @@
   .btn:focus-visible, .link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .btn-primary { background: var(--accent); border-color: var(--accent); color: var(--bg-dark); }
   .btn-primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.1); }
+
+  .prefs-link {
+    color: var(--accent);
+    font: inherit;
+    padding: 0;
+    text-decoration: underline;
+  }
 </style>

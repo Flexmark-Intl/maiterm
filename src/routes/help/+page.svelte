@@ -294,7 +294,7 @@
         {#if openAccordions['c-ide']}
           <div class="accordion-body" transition:slide={{ duration: 150 }}>
             <p class="description">
-              maiTerm runs a built-in MCP server that Claude Code discovers automatically. This gives Claude 30+ tools for working with your editor, workspaces, notes, and more. Enable or disable in <strong>Preferences &rsaquo; Claude Code</strong>.
+              maiTerm runs a built-in MCP server that Claude Code discovers automatically. This gives Claude 30+ tools for working with your editor, workspaces, notes, and more. Enable or disable in <strong>Preferences &rsaquo; AI Agents</strong>.
             </p>
             <h4>Editor tools</h4>
             <div class="tool-list">
@@ -344,7 +344,7 @@
               <li>A bolt icon appears in the tab bar &mdash; green when connected, dim when disconnected.</li>
             </ol>
             <p class="description">
-              Enable or disable in <strong>Preferences &rsaquo; Claude Code &rsaquo; SSH MCP Bridge</strong>.
+              Enable or disable in <strong>Preferences &rsaquo; AI Agents</strong>, with each agent's <strong>Connect over SSH too</strong>.
             </p>
           </div>
         {/if}

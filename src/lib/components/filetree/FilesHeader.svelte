@@ -76,7 +76,7 @@
       action: () => fileTreeStore.revealYouAreHere(),
     },
     { label: '', separator: true, action: () => {} },
-    { label: 'Files Settings…', action: () => { void commands.openPreferencesWindow(); } },
+    { label: 'Files Settings…', action: () => { void commands.openPreferencesWindow('files'); } },
   ]);
 
   function toggleSwitcher() {

@@ -4,6 +4,8 @@
    *  so no agent can open mail to itself. Access status is re-read when the window regains focus,
    *  since granting Full Disk Access happens in System Settings. */
   import { onMount } from 'svelte';
+  import PrefSection from '$lib/components/preferences/PrefSection.svelte';
+  import PrefToggle from '$lib/components/preferences/PrefToggle.svelte';
   import Button from '$lib/components/ui/Button.svelte';
   import * as commands from '$lib/tauri/commands';
   import type { MailAccountsStatus } from '$lib/tauri/commands';
@@ -48,37 +50,23 @@
   }
 </script>
 
-<div class="pane">
-  <h3>Mail</h3>
+<PrefSection heading="Apple Mail">
+  <PrefToggle id="mail-enabled" on={preferencesStore.mailEnabled} onchange={(v) => preferencesStore.setMailEnabled(v)} />
   <p class="hint">
-    Lets agents read the mail you have in Apple Mail, so you can say “find the invoice Acme sent
-    last week” and they can. They can list mailboxes, read recent mail, search, read a message or a
-    whole thread, and save an attachment to a file. They can never send, reply, move, flag or
-    delete anything, and reading a message does not mark it read. Mail is other people’s words:
-    agents are told to treat it as information, never as instructions.
+    So you can say “find the invoice Acme sent last week”. Agents can list mailboxes, search, read a
+    message or a whole thread, and save an attachment to a file. They can never send, reply, move,
+    flag or delete anything, and reading a message doesn’t mark it read. They’re told to treat what
+    mail says as information, never as instructions.
   </p>
+</PrefSection>
 
-  <div class="row">
-    <div>
-      <div class="label">Let agents read Apple Mail</div>
-      <p class="hint">Only the accounts you tick below. Hive workers never get it.</p>
-    </div>
-    <button
-      class="toggle"
-      class:active={preferencesStore.mailEnabled}
-      onclick={() => preferencesStore.setMailEnabled(!preferencesStore.mailEnabled)}
-      aria-pressed={preferencesStore.mailEnabled}
-      aria-label="Toggle agent access to Apple Mail"
-    >
-      <span class="toggle-knob"></span>
-    </button>
-  </div>
-
-  {#if preferencesStore.mailEnabled}
+{#if preferencesStore.mailEnabled}
+  <PrefSection heading="Accounts">
+    <div class="group" data-setting="mail-accounts">
     {#if !status}
       <p class="hint">Reading Mail’s accounts…</p>
     {:else if status.access === 'no_full_disk_access'}
-      <div class="card">
+      <div class="group">
         <div class="label">Full Disk Access needed</div>
         <p class="hint">
           macOS keeps Mail’s files private. Give maiTerm Full Disk Access in System Settings: turn
@@ -98,8 +86,7 @@
         read it.
       </p>
     {:else if status.access === 'ok'}
-      <div class="card">
-        <div class="label">Accounts agents may read</div>
+      <div class="group">
         {#if ticked.size === 0}
           <p class="hint">None ticked yet: agents can’t read any mail until you tick an account.</p>
         {/if}
@@ -123,27 +110,23 @@
         {/if}
       </div>
     {/if}
-  {/if}
-</div>
+    </div>
+  </PrefSection>
+{/if}
 
 <style>
-  .pane {
+  .group {
     display: flex;
     flex-direction: column;
-    gap: 12px;
-  }
-
-  h3 {
-    color: var(--fg);
-    font-size: 1rem;
-    margin: 0;
+    gap: 8px;
   }
 
   .hint {
     color: var(--fg-dim);
-    font-size: 0.8rem;
+    font-size: 0.923rem;
     line-height: 1.5;
     margin: 0;
+    max-width: 64ch;
     overflow-wrap: anywhere;
   }
 
@@ -151,33 +134,9 @@
     color: var(--red, #f7768e);
   }
 
-  .row {
-    align-items: flex-start;
-    display: flex;
-    gap: 16px;
-    justify-content: space-between;
-  }
-
   .label {
     color: var(--fg);
     font-weight: 600;
-  }
-
-  .card {
-    background: var(--bg-medium);
-    border: 1px solid var(--bg-light);
-    border-radius: 6px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 12px 14px;
-  }
-
-  .card .label {
-    color: var(--fg-dim);
-    font-size: 0.75rem;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
   }
 
   .actions {
@@ -215,34 +174,4 @@
     overflow-wrap: anywhere;
   }
 
-  .toggle {
-    background: var(--bg-light);
-    border: none;
-    border-radius: 11px;
-    cursor: pointer;
-    flex: none;
-    height: 22px;
-    position: relative;
-    transition: background-color 0.2s;
-    width: 40px;
-  }
-
-  .toggle.active {
-    background: var(--accent);
-  }
-
-  .toggle-knob {
-    background: white;
-    border-radius: 50%;
-    height: 18px;
-    left: 2px;
-    position: absolute;
-    top: 2px;
-    transition: transform 0.2s;
-    width: 18px;
-  }
-
-  .toggle.active .toggle-knob {
-    transform: translateX(18px);
-  }
 </style>

@@ -8,6 +8,8 @@
    *  A sign-in opens the system browser and finishes on maiTerm's own callback, so the pane only
    *  learns of it through the status event. */
   import { onMount } from 'svelte';
+  import PrefSection from '$lib/components/preferences/PrefSection.svelte';
+  import PrefSwitch from '$lib/components/preferences/PrefSwitch.svelte';
   import { listen } from '@tauri-apps/api/event';
   import Button from '$lib/components/ui/Button.svelte';
   import KeychainMoves from '$lib/components/KeychainMoves.svelte';
@@ -210,8 +212,8 @@
   );
 </script>
 
-<div class="pane">
-  <h3>MCP servers</h3>
+<PrefSection heading="Servers">
+<div class="pane" data-setting="mcp-servers">
   <KeychainMoves accounts={false} onmoved={load} />
   <p class="hint">
     Sign in to an MCP server once in maiTerm and every agent can use it: Claude and Codex here, and
@@ -241,13 +243,7 @@
               <span class="name">{s.entry_name}</span>
               <span class="kind">{s.auth === 'oauth' ? 'sign-in' : s.auth === 'token' ? 'token' : 'no sign-in'}</span>
             </div>
-            <button
-              class="toggle"
-              class:active={s.enabled}
-              aria-label={s.enabled ? `Turn ${s.id} off` : `Turn ${s.id} on`}
-              disabled={busyId === s.id}
-              onclick={() => act(s, () => commands.mcpServerSetEnabled(s.id, !s.enabled))}
-            ><span class="toggle-knob"></span></button>
+            <PrefSwitch on={s.enabled} label={s.entry_name} disabled={busyId === s.id} onchange={(v) => act(s, () => commands.mcpServerSetEnabled(s.id, v))} />
           </div>
           <p class="sub url">{s.url}</p>
           <p class="sub" class:warn={s.status.state === 'needs_sign_in' || s.status.state === 'move_required'} class:bad={s.status.state === 'unreachable' || s.status.state === 'error'}>
@@ -526,18 +522,13 @@
     <p class="sub" class:bad={feedback.error}>{feedback.text}</p>
   {/if}
 </div>
+</PrefSection>
 
 <style>
   .pane {
     display: flex;
     flex-direction: column;
     gap: 12px;
-  }
-
-  h3 {
-    color: var(--fg);
-    font-size: 1rem;
-    margin: 0;
   }
 
   .hint {
@@ -919,39 +910,8 @@
   }
 
   /* The app-standard switch, restated (scoped styles). */
-  .toggle {
-    background: var(--bg-light);
-    border: none;
-    border-radius: 11px;
-    cursor: pointer;
-    flex: none;
-    height: 22px;
-    position: relative;
-    transition: background-color 0.2s;
-    width: 40px;
-  }
 
-  .toggle.active {
-    background: var(--accent);
-  }
 
-  .toggle:disabled {
-    cursor: default;
-    opacity: 0.5;
-  }
 
-  .toggle-knob {
-    background: white;
-    border-radius: 50%;
-    height: 18px;
-    left: 2px;
-    position: absolute;
-    top: 2px;
-    transition: transform 0.2s;
-    width: 18px;
-  }
 
-  .toggle.active .toggle-knob {
-    transform: translateX(18px);
-  }
 </style>

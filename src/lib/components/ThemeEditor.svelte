@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { prefsNav } from '$lib/preferences/nav.svelte';
   import type { Theme, UiColors, TerminalColors } from '$lib/themes';
   import { isBuiltinTheme } from '$lib/themes';
   import { preferencesStore } from '$lib/stores/preferences.svelte';
@@ -9,7 +10,11 @@
 
   let { theme }: Props = $props();
 
-  let expanded = $state(true);
+  // Folded until asked for: open, it is taller than everything else on its page.
+  let expanded = $state(false);
+  $effect(() => {
+    if (prefsNav.wanted === 'theme-colors') expanded = true;
+  });
 
   const isBuiltin = $derived(isBuiltinTheme(theme.id));
 
@@ -117,9 +122,9 @@
 </script>
 
 <div class="editor">
-  <button class="editor-toggle" onclick={() => expanded = !expanded}>
+  <button class="editor-toggle" aria-expanded={expanded} onclick={() => expanded = !expanded}>
     <span class="toggle-arrow" class:open={expanded}>&#9654;</span>
-    Edit Colors
+    Edit colors
   </button>
 
   {#if expanded}
@@ -286,7 +291,6 @@
 
 <style>
   .editor {
-    margin-top: 16px;
     border: 1px solid var(--bg-light);
     border-radius: 6px;
     overflow: hidden;
@@ -300,9 +304,7 @@
     padding: 8px 12px;
     font-size: 0.923rem;
     font-weight: 600;
-    color: var(--fg-dim);
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
+    color: var(--fg);
     background: var(--bg-dark);
     border: none;
     cursor: pointer;
@@ -310,7 +312,7 @@
   }
 
   .editor-toggle:hover {
-    color: var(--fg);
+    color: var(--accent);
   }
 
   .toggle-arrow {

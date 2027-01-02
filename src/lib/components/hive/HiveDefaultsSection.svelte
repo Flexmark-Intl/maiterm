@@ -12,6 +12,11 @@
   import { MAX_CAP } from '$lib/hive/change';
   import { isSetupOnly, pickerTools } from '$lib/hive/media';
   import { MAX_INSTRUCTIONS, charCount } from '$lib/hive/model';
+  import { setting } from '$lib/preferences/catalog';
+  import PrefRow from '$lib/components/preferences/PrefRow.svelte';
+  import PrefSection from '$lib/components/preferences/PrefSection.svelte';
+  import PrefSelect from '$lib/components/preferences/PrefSelect.svelte';
+  import PrefToggle from '$lib/components/preferences/PrefToggle.svelte';
   import HiveToolPicker from './HiveToolPicker.svelte';
   import HiveMediaPanel from './HiveMediaPanel.svelte';
 
@@ -81,134 +86,99 @@
   const rulesCount = $derived(charCount(rulesDraft));
 </script>
 
-<div class="hive-defaults">
-  <h3 class="heading">Defaults for new Hives</h3>
-  <p class="desc">The Make this a Hive wizard starts from these. Each Hive can still change them.</p>
-  {#if saveError}<p class="error" role="alert">{saveError}</p>{/if}
+<p class="pref-note lead">The Make this a Hive wizard starts from these. Each Hive can still change them.</p>
+{#if saveError}<p class="pref-note bad" role="alert">{saveError}</p>{/if}
 
+<PrefSection heading="Tools">
   <!-- Read-only (docs/hive-media.md §7). No workspace yet, so nothing is judged against one.
        Folded: open it is ~1300px tall and would push the defaults this page is for off the first
        screen; the one-line summary stays, and the human opens it. -->
-  <div class="block">
-    <p class="hint media-note">On this Mac, for any Hive</p>
+  <div data-setting="hive-def-media">
     <HiveMediaPanel workspaceId={null} startOpen={false} />
   </div>
-
-  <div class="block">
-    <div class="copy">
-      <span class="label">Tools</span>
-      <p class="hint">Ticked tools start ticked in the wizard. A tool this computer doesn't have is skipped there.</p>
-    </div>
+  <PrefRow id="hive-def-tools" unlabelled stacked>
     {#if tools === null}
-      <p class="hint">Looking for tools…</p>
+      <p class="pref-note">Looking for tools…</p>
     {:else if tools.length === 0}
-      <p class="hint">Nothing detected: no MCP servers, ffmpeg, ImageMagick, SoX, Blender, skills or ComfyUI.</p>
+      <p class="pref-note">Nothing detected: no MCP servers, ffmpeg, ImageMagick, SoX, Blender, skills or ComfyUI.</p>
     {:else}
       <!-- A pack picked whole is stored by name too, so a skill it adds later comes with it. -->
       <HiveToolPicker {tools} {picked} onchange={(next) => void save({ tools: [...next], packs: packsToStore(next, tools!, d.packs) })} />
     {/if}
     {#if missing.length}
-      <p class="hint">
+      <p class="pref-note">
         {missing.length} saved tool{missing.length === 1 ? " isn't" : "s aren't"} detected on this computer.
         <button type="button" class="link" onclick={() => void save({ tools: d.tools.filter((id) => !missing.includes(id)) })}>Remove {missing.length === 1 ? 'it' : 'them'}</button>
       </p>
     {/if}
-  </div>
+  </PrefRow>
+</PrefSection>
 
-  <div class="block">
-    <span class="label">Models</span>
+<PrefSection heading="Crew">
+  <PrefRow id="hive-def-models" unlabelled stacked>
     <div class="models">
       <span>Queen</span>
-      <select aria-label="Queen model" value={start.coordModel} onchange={(e) => void save({ coordinator_model: e.currentTarget.value })}>
+      <select class="pref-input" aria-label="Queen model" value={start.coordModel} onchange={(e) => void save({ coordinator_model: e.currentTarget.value })}>
         {#each HIVE_MODELS as m (m)}<option value={m}>Claude {m}</option>{/each}
       </select>
-      <select aria-label="Queen effort" value={start.coordEffort} onchange={(e) => void save({ coordinator_effort: e.currentTarget.value })}>
+      <select class="pref-input" aria-label="Queen effort" value={start.coordEffort} onchange={(e) => void save({ coordinator_effort: e.currentTarget.value })}>
         {#each HIVE_EFFORTS as x (x)}<option value={x}>{x} effort</option>{/each}
       </select>
       <span>Workers</span>
-      <select aria-label="Worker model" value={start.workerModel} onchange={(e) => void save({ worker_model: e.currentTarget.value })}>
+      <select class="pref-input" aria-label="Worker model" value={start.workerModel} onchange={(e) => void save({ worker_model: e.currentTarget.value })}>
         {#each HIVE_MODELS as m (m)}<option value={m}>Claude {m}</option>{/each}
       </select>
-      <select aria-label="Worker effort" value={start.workerEffort} onchange={(e) => void save({ worker_effort: e.currentTarget.value })}>
+      <select class="pref-input" aria-label="Worker effort" value={start.workerEffort} onchange={(e) => void save({ worker_effort: e.currentTarget.value })}>
         {#each HIVE_EFFORTS as x (x)}<option value={x}>{x} effort</option>{/each}
       </select>
     </div>
-  </div>
+  </PrefRow>
+  <PrefRow id="hive-def-cap">
+    <input id="hive-def-cap" class="pref-input num" type="number" min="1" max={MAX_CAP} placeholder="default" value={d.cap ?? ''} onchange={(e) => void setNumber(e.currentTarget, 'cap')} />
+  </PrefRow>
+  <PrefRow id="hive-def-budget" hint={`${setting('hive-def-budget').hint} Empty is $${BUILTIN.budgetDollars}.`}>
+    <span>$</span>
+    <input id="hive-def-budget" class="pref-input num" type="number" min="0" max={MAX_BUDGET} step="1" placeholder="10" value={d.budget_dollars ?? ''} onchange={(e) => void setNumber(e.currentTarget, 'budget_dollars')} />
+  </PrefRow>
+</PrefSection>
 
-  <div class="row">
-    <div class="copy">
-      <label for="hive-def-cap" class="label">Workers at once</label>
-      <p class="hint">At most this many workers run at a time. Leave it empty for maiTerm's own default.</p>
-    </div>
-    <input id="hive-def-cap" class="num" type="number" min="1" max={MAX_CAP} placeholder="default" value={d.cap ?? ''} onchange={(e) => void setNumber(e.currentTarget,'cap')} />
-  </div>
+<PrefSection heading="Who approves">
+  <PrefSelect
+    id="hive-def-access"
+    value={d.access_approval || 'coordinator'}
+    options={[
+      { value: 'coordinator', label: 'Queen' },
+      { value: 'ask', label: 'Ask me' },
+    ]}
+    onchange={(v) => save({ access_approval: v })}
+  />
+  <PrefSelect
+    id="hive-def-settings"
+    value={d.settings_approval || 'ask'}
+    options={[
+      { value: 'ask', label: 'Ask me' },
+      { value: 'coordinator', label: 'Queen' },
+    ]}
+    onchange={(v) => save({ settings_approval: v })}
+  />
+</PrefSection>
 
-  <div class="row">
-    <div class="copy">
-      <label for="hive-def-budget" class="label">Budget for paid generation</label>
-      <p class="hint">Dollars a Hive may spend on paid generation. Empty is ${BUILTIN.budgetDollars}.</p>
-    </div>
-    <div class="inline"><span>$</span><input id="hive-def-budget" class="num" type="number" min="0" max={MAX_BUDGET} step="1" placeholder="10" value={d.budget_dollars ?? ''} onchange={(e) => void setNumber(e.currentTarget,'budget_dollars')} /></div>
-  </div>
-
-  <div class="row">
-    <div class="copy">
-      <label for="hive-def-phone" class="label">Chats in maiLink</label>
-      <p class="hint">Which of a Hive's agents are chats in maiLink.</p>
-    </div>
-    <select id="hive-def-phone" value={start.phone} onchange={(e) => void save({ phone: e.currentTarget.value })}>
-      <option value="coordinator">The queen only</option>
-      <option value="all">The queen and its workers</option>
-      <option value="none">Nobody</option>
-    </select>
-  </div>
-
-  <div class="row">
-    <div class="copy">
-      <label for="hive-def-push" class="label">Push after each land</label>
-      <p class="hint">Each land to Base also pushes that repo's Base. Only for Hives that land straight into Base.</p>
-    </div>
-    <button
-      id="hive-def-push"
-      class="toggle"
-      class:active={d.push_after_land}
-      onclick={() => void save({ push_after_land: !d.push_after_land })}
-      aria-pressed={d.push_after_land}
-      aria-label="Toggle push after each land"
-    >
-      <span class="toggle-knob"></span>
-    </button>
-  </div>
-
-  <div class="row">
-    <div class="copy">
-      <label for="hive-def-access" class="label">Workers' access</label>
-      <p class="hint">Who approves the queen giving workers a website, a local database or a tool. Queen means she grants it the moment a worker needs it, so a Hive doesn't stall waiting for you; you're told each time.</p>
-    </div>
-    <select id="hive-def-access" value={(d.access_approval || 'coordinator')} onchange={(e) => void save({ access_approval: e.currentTarget.value })}>
-      <option value="coordinator">Queen</option>
-      <option value="ask">Ask me</option>
-    </select>
-  </div>
-
-  <div class="row">
-    <div class="copy">
-      <label for="hive-def-settings" class="label">Other settings changes</label>
-      <p class="hint">Who approves the queen changing anything else: workers at once, models, setup, push after land and the rest. Raising the budget, switching push after land on and changing these two always come to you.</p>
-    </div>
-    <select id="hive-def-settings" value={(d.settings_approval || 'ask')} onchange={(e) => void save({ settings_approval: e.currentTarget.value })}>
-      <option value="ask">Ask me</option>
-      <option value="coordinator">Queen</option>
-    </select>
-  </div>
-
-  <div class="block">
-    <div class="copy">
-      <label for="hive-def-rules" class="label">Rules for every agent</label>
-      <p class="hint">Prefilled in the wizard. Every worker gets these too, so keep them short.</p>
-    </div>
+<PrefSection heading="Work">
+  <PrefToggle id="hive-def-push" on={d.push_after_land} onchange={(v) => save({ push_after_land: v })} />
+  <PrefSelect
+    id="hive-def-phone"
+    value={start.phone}
+    options={[
+      { value: 'coordinator', label: 'The queen only' },
+      { value: 'all', label: 'The queen and its workers' },
+      { value: 'none', label: 'Nobody' },
+    ]}
+    onchange={(v) => save({ phone: v })}
+  />
+  <PrefRow id="hive-def-rules" stacked>
     <textarea
       id="hive-def-rules"
+      class="pref-input"
       rows="4"
       placeholder="Rules for all work, whatever the task: “use pnpm”, “don't touch legacy/”, “British English”"
       bind:value={rulesDraft}
@@ -216,76 +186,16 @@
       onfocus={() => (rulesFocused = true)}
       onblur={() => { rulesFocused = false; flushRules(); }}
     ></textarea>
-    <span class="hint count" class:over={rulesCount > MAX_INSTRUCTIONS}>{rulesCount.toLocaleString()} / 16,000 characters</span>
-  </div>
-</div>
+    <span class="count" class:over={rulesCount > MAX_INSTRUCTIONS}>{rulesCount.toLocaleString()} / 16,000 characters</span>
+  </PrefRow>
+</PrefSection>
 
 <style>
-  .hive-defaults { display: flex; flex-direction: column; gap: 18px; max-width: 720px; }
-  .heading {
-    font-size: 0.846rem;
-    font-weight: 600;
-    color: var(--fg-dim);
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    margin: 0;
-    padding: 6px 0 6px 10px;
-    border-left: 2px solid var(--accent);
-  }
-  .desc { font-size: 0.923rem; color: var(--fg-dim); margin: -8px 0 0; line-height: 1.5; }
-  .block { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-  .row { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
-  .copy { min-width: 0; flex: 1; }
-  .label { font-size: 1rem; color: var(--fg); }
-  .media-note { margin: 0; }
-  .hint { font-size: 0.846rem; color: var(--fg-dim); line-height: 1.5; margin: 3px 0 0; overflow-wrap: anywhere; max-width: 62ch; }
-  .error { margin: 0; font-size: 0.923rem; color: var(--red, #f7768e); overflow-wrap: anywhere; }
-  .count { align-self: flex-end; font-variant-numeric: tabular-nums; margin: 0; }
+  .lead { margin: 0 0 16px; }
+  .count { align-self: flex-end; color: var(--fg-dim); font-size: 0.923rem; font-variant-numeric: tabular-nums; }
   .count.over { color: var(--red, #f7768e); }
-  .models { display: grid; grid-template-columns: auto 1fr 1fr; gap: 6px 8px; align-items: center; font-size: 0.923rem; color: var(--fg); max-width: 480px; }
-  .inline { display: flex; align-items: center; gap: 6px; color: var(--fg); }
-  select, .num, textarea {
-    background: var(--bg-dark);
-    border: 1px solid var(--bg-light);
-    border-radius: 4px;
-    color: var(--fg);
-    font: inherit;
-    font-size: 0.923rem;
-    padding: 6px 8px;
-    min-width: 0;
-  }
-  select { cursor: pointer; }
-  select:hover { border-color: var(--accent); }
-  select:focus, .num:focus, textarea:focus { outline: none; border-color: var(--accent); }
-  .num { width: 80px; }
-  textarea { width: 100%; box-sizing: border-box; resize: vertical; line-height: 1.45; }
-  .link { background: none; border: none; padding: 0; color: var(--accent); cursor: pointer; font: inherit; font-size: inherit; }
+  .models { display: grid; grid-template-columns: auto 1fr 1fr; gap: 6px 8px; align-items: center; max-width: 480px; }
+  .num { width: 84px; }
+  .link { color: var(--accent); cursor: pointer; font: inherit; padding: 0; }
   .link:hover { text-decoration: underline; }
-  .toggle {
-    position: relative;
-    width: 40px;
-    height: 22px;
-    background: var(--bg-light);
-    border-radius: 11px;
-    border: none;
-    cursor: pointer;
-    flex-shrink: 0;
-    margin-top: 1px;
-    transition: background-color 0.2s;
-  }
-  .toggle.active { background: var(--accent); }
-  .toggle-knob {
-    position: absolute;
-    top: 2px;
-    left: 2px;
-    width: 18px;
-    height: 18px;
-    background: white;
-    border-radius: 50%;
-    transition: transform 0.2s;
-  }
-  .toggle.active .toggle-knob { transform: translateX(18px); }
-  @media (prefers-reduced-motion: reduce) {
-    .toggle, .toggle-knob { transition: none; }
-  }
 </style>

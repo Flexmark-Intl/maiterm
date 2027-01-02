@@ -1,4 +1,6 @@
 <script lang="ts">
+  import PrefSection from '$lib/components/preferences/PrefSection.svelte';
+  import PrefSwitch from '$lib/components/preferences/PrefSwitch.svelte';
   import { secondsRemaining, tokenState, type TokenPresence } from './tokenState';
   import { switchPreflight, LOGIN_AGE_WARN_DAYS } from './switchPreflight';
   import KeychainMoves from '$lib/components/KeychainMoves.svelte';
@@ -964,8 +966,8 @@
   }
 </script>
 
-<div class="pane">
-  <h3>Accounts</h3>
+<PrefSection heading="Logins">
+<div class="pane" data-setting="accounts-enabled">
   <KeychainMoves accounts onready={() => { movesReady = true; }} onmoved={checkPresence} />
   <p class="hint">
     Hold more than one agent login and choose which one new tabs start under. Off by default — maiTerm
@@ -1006,16 +1008,7 @@
           {/if}
         </span>
       </div>
-      <button
-        class="toggle"
-        class:active={enabled}
-        disabled={busy}
-        onclick={() => setEnabled(!enabled)}
-        aria-pressed={enabled}
-        aria-labelledby="accounts-enabled-label"
-      >
-        <span class="toggle-knob"></span>
-      </button>
+      <PrefSwitch on={enabled} disabled={busy} labelledby="accounts-enabled-label" onchange={(v) => setEnabled(v)} />
     </div>
 
     {#each grouped as group (group.slug)}
@@ -1192,16 +1185,12 @@
                     <span class="switch-label" id={`local-token-${account.id}`}>
                       Use for local tabs
                     </span>
-                    <button
-                      class="toggle small"
-                      class:active={account.use_token_locally}
+                    <PrefSwitch
+                      on={!!account.use_token_locally}
                       disabled={busy || (!account.use_token_locally && !validToken)}
-                      aria-pressed={!!account.use_token_locally}
-                      aria-labelledby={`local-token-${account.id}`}
-                      onclick={() => setUseTokenLocally(account, !account.use_token_locally)}
-                    >
-                      <span class="toggle-knob"></span>
-                    </button>
+                      labelledby={`local-token-${account.id}`}
+                      onchange={(v) => setUseTokenLocally(account, v)}
+                    />
                   </div>
                   <p class="remote-hint">
                     {#if account.use_token_locally && !validToken}
@@ -1219,16 +1208,12 @@
                     <span class="switch-label" id={`all-hosts-${account.id}`}>
                       Use on every SSH host
                     </span>
-                    <button
-                      class="toggle small"
-                      class:active={account.remote_all_hosts}
+                    <PrefSwitch
+                      on={!!account.remote_all_hosts}
                       disabled={busy || (!account.remote_all_hosts && !validToken)}
-                      aria-pressed={!!account.remote_all_hosts}
-                      aria-labelledby={`all-hosts-${account.id}`}
-                      onclick={() => setAllHosts(account, !account.remote_all_hosts)}
-                    >
-                      <span class="toggle-knob"></span>
-                    </button>
+                      labelledby={`all-hosts-${account.id}`}
+                      onchange={(v) => setAllHosts(account, v)}
+                    />
                   </div>
 
                   {#if (account.remote_hosts ?? []).length}
@@ -1380,6 +1365,7 @@
     </p>
   </details>
 </div>
+</PrefSection>
 
 {#if announce}
   {@const announceAccount = announce.accountId
@@ -1491,12 +1477,6 @@
     gap: 12px;
   }
 
-  h3 {
-    color: var(--fg);
-    font-size: 1rem;
-    margin: 0;
-  }
-
   .hint {
     color: var(--fg-dim);
     font-size: 0.8rem;
@@ -1542,43 +1522,10 @@
     font-size: 0.85rem;
   }
 
-  /* The app-standard switch — same geometry as every other toggle in Preferences. Scoped
-     styles mean it has to be restated here rather than inherited from the page. */
-  .toggle {
-    background: var(--bg-light);
-    border: none;
-    border-radius: 11px;
-    cursor: pointer;
-    flex: none;
-    height: 22px;
-    position: relative;
-    transition: background-color 0.2s;
-    width: 40px;
-  }
 
-  .toggle.active {
-    background: var(--accent);
-  }
 
-  .toggle:disabled {
-    cursor: default;
-    opacity: 0.5;
-  }
 
-  .toggle-knob {
-    background: white;
-    border-radius: 50%;
-    height: 18px;
-    left: 2px;
-    position: absolute;
-    top: 2px;
-    transition: transform 0.2s;
-    width: 18px;
-  }
 
-  .toggle.active .toggle-knob {
-    transform: translateX(18px);
-  }
 
   .sub {
     color: var(--fg-dim);
@@ -1815,20 +1762,8 @@
     font-size: 0.8rem;
   }
 
-  /* Same switch as the pane's main toggle, scaled for a nested row. */
-  .toggle.small {
-    height: 18px;
-    width: 32px;
-  }
 
-  .toggle.small .toggle-knob {
-    height: 14px;
-    width: 14px;
-  }
 
-  .toggle.small.active .toggle-knob {
-    transform: translateX(14px);
-  }
 
   .hosts {
     display: flex;

@@ -14,6 +14,12 @@
    *  keystroke: typing "500" must not save "5" on the way, and a 5-day retention sweeps the
    *  transcripts on the next Claude start. */
   import { onMount } from 'svelte';
+  import PrefRow from '$lib/components/preferences/PrefRow.svelte';
+  import PrefSection from '$lib/components/preferences/PrefSection.svelte';
+  import PrefSwitch from '$lib/components/preferences/PrefSwitch.svelte';
+  import RichText from '$lib/components/preferences/RichText.svelte';
+  import { setting } from '$lib/preferences/catalog';
+  import { prefsNav } from '$lib/preferences/nav.svelte';
   import * as commands from '$lib/tauri/commands';
   import type { AgentDefaultsRuntime, AgentDefaultsStatus } from '$lib/tauri/commands';
 
@@ -71,8 +77,14 @@
   let busy = $state<string | null>(null);
   /** One message at a time, on the part it is about. */
   let feedback = $state<{ runtime: AgentDefaultsRuntime | null; text: string } | null>(null);
-  /** Parts the human opened; a part whose agent is installed starts open. */
+  /** Parts the human opened or closed; one whose agent isn't installed starts closed. */
   let opened = $state<Record<AgentDefaultsRuntime, boolean | null>>({ claude: null, codex: null, agy: null });
+
+  // Search can lead to a setting of an agent that isn't installed here, whose part is closed.
+  $effect(() => {
+    const part = prefsNav.wanted?.match(/^ad-(claude|codex|agy)-/)?.[1];
+    if (part) opened[part as AgentDefaultsRuntime] = true;
+  });
 
   async function load() {
     try {
@@ -170,17 +182,13 @@
     }
   }
 
-  async function enable(on: boolean, el: HTMLInputElement) {
-    if (busy) {
-      el.checked = !on;
-      return;
-    }
+  async function enable(on: boolean) {
+    if (busy) return;
     busy = 'enable';
     feedback = null;
     try {
       status = await commands.agentDefaultsEnable(on);
     } catch (e) {
-      el.checked = !on;
       feedback = { runtime: null, text: String(e) };
     } finally {
       busy = null;
@@ -271,17 +279,18 @@
   {/if}
 {/snippet}
 
-{#snippet header(runtime: AgentDefaultsRuntime, name: string, file: string, installed: boolean)}
-  <button
-    class="part-head"
-    onclick={() => (opened[runtime] = !isOpen(runtime, installed))}
-    aria-expanded={isOpen(runtime, installed)}
-  >
-    <svg class="chevron" class:open={isOpen(runtime, installed)} width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M6 3l5 5-5 5z" /></svg>
-    <span class="part-name">{name}</span>
-    <code class="part-file">{file}</code>
-    {#if !installed}<span class="part-note">not installed</span>{/if}
-  </button>
+{#snippet header(runtime: AgentDefaultsRuntime, file: string, installed: boolean)}
+  <div class="file">
+    <code class="selectable">{file}</code>
+    {#if !installed}
+      <span>Not installed here.</span>
+      <button
+        class="link"
+        onclick={() => (opened[runtime] = !isOpen(runtime, installed))}
+        aria-expanded={isOpen(runtime, installed)}
+      >{isOpen(runtime, installed) ? 'Hide its settings' : 'Show its settings'}</button>
+    {/if}
+  </div>
 {/snippet}
 
 {#snippet message(runtime: AgentDefaultsRuntime, error: string | null)}
@@ -293,65 +302,51 @@
   {/if}
 {/snippet}
 
-<div class="pane">
-  <h3>Agent Defaults</h3>
-  <p class="hint">
-    The model, effort and other values each agent's new sessions start with, written into that
-    agent's own settings file, so they hold in every terminal, not just maiTerm's. Each value is
-    read from the file: change one with the agent's own <code>/config</code> and it shows here.
-    "Agent's default" leaves the setting out, so the agent's own default applies. A session's own
-    <code>/model</code>, <code>/effort</code> or launch flag still wins for that session. Changes
-    apply to new sessions.
-  </p>
-  <p class="hint">
-    Tick the settings maiTerm should set. A ticked setting is set here and on every SSH host a
-    tab bridges to, straight away and again each time one connects, so every machine follows the
-    same value; "Agent's default" removes it everywhere. maiTerm never changes an unticked
-    setting, here or on a host. An agent already running picks a change up when it restarts.
-  </p>
+<PrefSection heading="How it works">
   {#if status}
-    <label class="switch">
-      <input
-        type="checkbox"
-        checked={status.enabled}
+    <PrefRow id="ad-enabled" hint={status.enabled ? undefined : 'Off: maiTerm sets none of them, here or on a host. Your ticks are kept.'}>
+      <PrefSwitch
+        id="ad-enabled"
+        on={status.enabled}
         disabled={busy !== null || !!status.managed_error}
-        onchange={(e) => enable(e.currentTarget.checked, e.currentTarget)}
+        label="maiTerm sets the ticked settings"
+        onchange={(v) => enable(v)}
       />
-      <span>maiTerm sets the ticked settings</span>
-    </label>
-    {#if !status.enabled}
-      <p class="hint">Off: maiTerm sets none of the ticked settings, here or on a host. Your ticks are kept.</p>
-    {/if}
+    </PrefRow>
     {#if status.managed_error}
       <p class="error">{status.managed_error}. maiTerm changes nothing until it reads.</p>
     {/if}
   {/if}
-
+  <p class="hint">
+    The values each agent's new sessions start with, written into that agent's own settings file, so
+    they hold in every terminal. <strong>Tick</strong> the ones maiTerm should set: it sets them here
+    and on every SSH host a tab bridges to, straight away and each time one connects. It never
+    changes an unticked one.
+  </p>
+  <p class="hint">
+    "Agent's default" leaves a setting out, everywhere if it's ticked. Changes apply to new sessions,
+    and a session's own <code>/model</code>, <code>/effort</code> or launch flag still wins there.
+    What you change with the agent's own <code>/config</code> shows here.
+  </p>
   {#if feedback && feedback.runtime === null}
     <p class="error">{feedback.text}</p>
   {/if}
+  {#if !status}<p class="hint">Reading…</p>{/if}
+</PrefSection>
 
-  {#if !status}
-    <p class="hint">Reading…</p>
-  {:else}
+{#if status}
     {@const c = status.claude}
-    <section class="part">
-      {@render header('claude', 'Claude Code', '~/.claude/settings.json', c.installed)}
+    <PrefSection heading="Claude Code">
+      {@render header('claude', '~/.claude/settings.json', c.installed)}
       {#if isOpen('claude', c.installed)}
         <div class="rows">
           {@render message('claude', c.error)}
 
-          <div class="row">
+          <div class="row" data-setting="ad-claude-advisor">
             {@render tick('claude', 'advisor', 'the Claude advisor', c.error)}
             <div class="text">
-              <span class="label">Advisor</span>
-              <p class="hint">
-                A stronger model Claude consults before and after substantial work. It must be at
-                least as capable as the model it advises, or Claude skips it. Hive workers consult
-                it too while a Hive's Workers' advisor is "As in my Claude settings", so its cost
-                and time are multiplied by the number of workers. Some advisor models bill to
-                usage credits. An agent already running picks it up when it restarts.
-              </p>
+              <span class="label">{setting('ad-claude-advisor').label}</span>
+              <p class="hint"><RichText text={setting('ad-claude-advisor').hint ?? ''} /></p>
               {#if advisorStuck}
                 <p class="warn">
                   Not running: telemetry is off in Claude's settings, and the advisor then needs
@@ -370,19 +365,19 @@
             {@render choice('claude', 'advisor', c.advisor, CLAUDE_ADVISORS, locked('claude', 'advisor', c.error), 'Claude advisor')}
           </div>
 
-          <div class="row">
+          <div class="row" data-setting="ad-claude-model">
             {@render tick('claude', 'model', "Claude's default model", c.error)}
             <div class="text">
-              <span class="label">Default model</span>
+              <span class="label">{setting('ad-claude-model').label}</span>
               {@render drifted('claude', 'model', c.model, c.error)}
             </div>
             {@render choice('claude', 'model', c.model, CLAUDE_MODELS, locked('claude', 'model', c.error), 'Claude default model')}
           </div>
 
-          <div class="row column">
+          <div class="row column" data-setting="ad-claude-effort">
             <div class="text">
-              <span class="label">Effort</span>
-              <p class="hint">Claude keeps effort per model, so each model has its own.</p>
+              <span class="label">{setting('ad-claude-effort').label}</span>
+              <p class="hint"><RichText text={setting('ad-claude-effort').hint ?? ''} /></p>
             </div>
             <div class="effort">
               {#each effortRows(c.effort) as row (row.model_id)}
@@ -407,16 +402,11 @@
             </div>
           </div>
 
-          <div class="row">
+          <div class="row" data-setting="ad-claude-compact">
             {@render tick('claude', 'compact_window', 'when Claude compacts on its own', c.error)}
             <div class="text">
-              <span class="label">Compaction window</span>
-              <p class="hint">
-                How big a chat may grow before Claude compacts it itself. Unset, Claude compacts a
-                1M-context model near 400k. maiTerm sets the whole window once on this machine
-                where nothing is set, so the Overlord's checkpoints decide when to compact. With a
-                smaller window the Overlord checkpoints earlier to match.
-              </p>
+              <span class="label">{setting('ad-claude-compact').label}</span>
+              <p class="hint"><RichText text={setting('ad-claude-compact').hint ?? ''} /></p>
               {#if c.compact_overrides.length > 0}
                 <p class="hint">
                   Set per model with <code>/autocompact</code>, which wins for that model:
@@ -428,16 +418,11 @@
             {@render choice('claude', 'compact_window', c.compact_window, CLAUDE_COMPACT_WINDOWS, locked('claude', 'compact_window', c.error), 'Claude compaction window')}
           </div>
 
-          <div class="row">
+          <div class="row" data-setting="ad-claude-retention">
             {@render tick('claude', 'retention', 'how long Claude keeps transcripts', c.error)}
             <div class="text">
-              <span class="label">Keep transcripts (days)</span>
-              <p class="hint">
-                Claude deletes chats older than this when a session starts: 30 days unless set.
-                Resume, maiLink and the Loom read them. maiTerm sets 500 once on this machine
-                where nothing is set. Empty for Claude's default. Ticked and empty, every host
-                falls back to 30 days and deletes its older chats.
-              </p>
+              <span class="label">{setting('ad-claude-retention').label}</span>
+              <p class="hint"><RichText text={setting('ad-claude-retention').hint ?? ''} /></p>
               {@render drifted('claude', 'retention', c.retention_days, c.error)}
             </div>
             <input
@@ -454,19 +439,19 @@
           </div>
         </div>
       {/if}
-    </section>
+    </PrefSection>
 
     {@const x = status.codex}
-    <section class="part">
-      {@render header('codex', 'Codex', '${CODEX_HOME:-~/.codex}/config.toml', x.installed)}
+    <PrefSection heading="Codex">
+      {@render header('codex', '${CODEX_HOME:-~/.codex}/config.toml', x.installed)}
       {#if isOpen('codex', x.installed)}
         <div class="rows">
           {@render message('codex', x.error)}
-          <div class="row">
+          <div class="row" data-setting="ad-codex-model">
             {@render tick('codex', 'model', "Codex's default model", x.error)}
             <div class="text">
-              <span class="label">Default model</span>
-              <p class="hint">A Codex model name, as <code>codex --model</code> takes it. Empty for Codex's default.</p>
+              <span class="label">{setting('ad-codex-model').label}</span>
+              <p class="hint"><RichText text={setting('ad-codex-model').hint ?? ''} /></p>
               {@render drifted('codex', 'model', x.model, x.error)}
             </div>
             <input
@@ -481,66 +466,63 @@
               onblur={(e) => commitText('codex', 'model', x.model, e.currentTarget)}
             />
           </div>
-          <div class="row">
+          <div class="row" data-setting="ad-codex-effort">
             {@render tick('codex', 'effort', "Codex's reasoning effort", x.error)}
             <div class="text">
-              <span class="label">Reasoning effort</span>
+              <span class="label">{setting('ad-codex-effort').label}</span>
               {@render drifted('codex', 'effort', x.effort, x.error)}
             </div>
             {@render choice('codex', 'effort', x.effort, CODEX_EFFORTS, locked('codex', 'effort', x.error), 'Codex reasoning effort')}
           </div>
-          <div class="row">
+          <div class="row" data-setting="ad-codex-reviewer">
             {@render tick('codex', 'reviewer', "Codex's approvals reviewer", x.error)}
             <div class="text">
-              <span class="label">Approvals reviewer</span>
-              <p class="hint">Who answers Codex's approval requests.</p>
+              <span class="label">{setting('ad-codex-reviewer').label}</span>
+              <p class="hint"><RichText text={setting('ad-codex-reviewer').hint ?? ''} /></p>
               {@render drifted('codex', 'reviewer', x.reviewer, x.error)}
             </div>
             {@render choice('codex', 'reviewer', x.reviewer, CODEX_REVIEWERS, locked('codex', 'reviewer', x.error), 'Codex approvals reviewer')}
           </div>
-          <div class="row">
+          <div class="row" data-setting="ad-codex-screen">
             {@render tick('codex', 'fullscreen', "Codex's screen", x.error)}
             <div class="text">
-              <span class="label">Screen</span>
-              <p class="hint">
-                Scrollback runs Codex inline, so its conversation stays in the terminal's own
-                history; Fullscreen (Codex's default) takes over the whole screen.
-              </p>
+              <span class="label">{setting('ad-codex-screen').label}</span>
+              <p class="hint"><RichText text={setting('ad-codex-screen').hint ?? ''} /></p>
               {@render drifted('codex', 'fullscreen', x.fullscreen, x.error)}
             </div>
             {@render choice('codex', 'fullscreen', x.fullscreen, CODEX_SCREENS, locked('codex', 'fullscreen', x.error), 'Codex screen')}
           </div>
         </div>
       {/if}
-    </section>
+    </PrefSection>
 
     {@const g = status.agy}
-    <section class="part">
-      {@render header('agy', 'Antigravity', '~/.gemini/antigravity-cli/settings.json', g.installed)}
+    <PrefSection heading="Antigravity">
+      {@render header('agy', '~/.gemini/antigravity-cli/settings.json', g.installed)}
       {#if isOpen('agy', g.installed)}
         <div class="rows">
           {@render message('agy', g.error)}
-          <div class="row">
+          <div class="row" data-setting="ad-agy-mode">
             {@render tick('agy', 'agent_mode', "Antigravity's agent mode", g.error)}
             <div class="text">
-              <span class="label">Agent mode</span>
-              <p class="hint">"Default" is Antigravity's own Default mode, saved as a choice.</p>
+              <span class="label">{setting('ad-agy-mode').label}</span>
+              <p class="hint"><RichText text={setting('ad-agy-mode').hint ?? ''} /></p>
               {@render drifted('agy', 'agent_mode', g.agent_mode, g.error)}
             </div>
             {@render choice('agy', 'agent_mode', g.agent_mode, AGY_MODES, locked('agy', 'agent_mode', g.error), 'Antigravity agent mode')}
           </div>
-          <div class="row">
+          <div class="row" data-setting="ad-agy-thinking">
             {@render tick('agy', 'show_thinking', "Antigravity's thinking display", g.error)}
             <div class="text">
-              <span class="label">Thinking</span>
+              <span class="label">{setting('ad-agy-thinking').label}</span>
               {@render drifted('agy', 'show_thinking', g.show_thinking, g.error)}
             </div>
             {@render choice('agy', 'show_thinking', g.show_thinking, AGY_THINKING, locked('agy', 'show_thinking', g.error), 'Antigravity thinking display')}
           </div>
-          <div class="row">
+          <div class="row" data-setting="ad-agy-queued">
             {@render tick('agy', 'queued_messages', "Antigravity's queued messages", g.error)}
             <div class="text">
-              <span class="label">Messages sent while it works</span>
+              <span class="label">{setting('ad-agy-queued').label}</span>
               {@render drifted('agy', 'queued_messages', g.queued_messages, g.error)}
             </div>
             {@render choice('agy', 'queued_messages', g.queued_messages, AGY_QUEUED, locked('agy', 'queued_messages', g.error), 'Antigravity queued messages')}
@@ -548,26 +530,15 @@
           <p class="hint">Antigravity's model and effort aren't kept in its settings file, so they aren't offered here.</p>
         </div>
       {/if}
-    </section>
-  {/if}
-</div>
+    </PrefSection>
+{/if}
 
 <style>
-  .pane {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
 
-  h3 {
-    color: var(--fg);
-    font-size: 1rem;
-    margin: 0;
-  }
 
   .hint {
     color: var(--fg-dim);
-    font-size: 0.8rem;
+    font-size: 0.923rem;
     line-height: 1.5;
     margin: 0;
     overflow-wrap: anywhere;
@@ -575,7 +546,7 @@
 
   .error,
   .warn {
-    font-size: 0.8rem;
+    font-size: 0.923rem;
     line-height: 1.5;
     margin: 0;
     overflow-wrap: anywhere;
@@ -589,58 +560,25 @@
     color: var(--yellow, #e0af68);
   }
 
-  .part {
-    background: var(--bg-medium);
-    border: 1px solid var(--bg-light);
-    border-radius: 6px;
-  }
 
-  .part-head {
-    align-items: center;
-    background: none;
-    border: none;
-    color: var(--fg);
-    cursor: pointer;
+
+
+
+
+
+
+  .file {
+    color: var(--fg-dim);
     display: flex;
     flex-wrap: wrap;
-    gap: 8px;
-    padding: 10px 14px;
-    text-align: left;
-    width: 100%;
-  }
-
-  .chevron {
-    color: var(--fg-dim);
-    flex: none;
-    transition: transform 0.15s;
-  }
-
-  .chevron.open {
-    transform: rotate(90deg);
-  }
-
-  .part-name {
-    font-weight: 600;
-  }
-
-  .part-file {
-    color: var(--fg-dim);
-    font-size: 0.75rem;
-    overflow-wrap: anywhere;
-  }
-
-  .part-note {
-    color: var(--fg-dim);
-    font-size: 0.75rem;
-    font-style: italic;
+    font-size: 0.923rem;
+    gap: 2px 10px;
   }
 
   .rows {
-    border-top: 1px solid var(--bg-light);
     display: flex;
     flex-direction: column;
-    gap: 14px;
-    padding: 12px 14px 14px;
+    gap: 16px;
   }
 
   .row {
@@ -665,7 +603,7 @@
 
   .label {
     color: var(--fg);
-    font-size: 0.9rem;
+    font-size: 1rem;
   }
 
   select,
@@ -675,7 +613,7 @@
     border-radius: 4px;
     color: var(--fg);
     flex: none;
-    font-size: 0.9rem;
+    font-size: 1rem;
     padding: 5px 8px;
   }
 
@@ -722,7 +660,7 @@
 
   .effort-model {
     color: var(--fg);
-    font-size: 0.85rem;
+    font-size: 0.923rem;
     overflow-wrap: anywhere;
   }
 
@@ -742,18 +680,7 @@
     width: 13px;
   }
 
-  .switch {
-    align-items: center;
-    color: var(--fg);
-    cursor: pointer;
-    display: flex;
-    font-size: 0.9rem;
-    gap: 8px;
-  }
 
-  .switch input {
-    accent-color: var(--accent);
-  }
 
   .link {
     background: none;
@@ -772,10 +699,11 @@
 
   .readonly {
     color: var(--fg-dim);
-    font-size: 0.85rem;
+    font-size: 0.923rem;
   }
 
   code {
-    font-size: 0.75rem;
+    font-size: 0.92em;
+    overflow-wrap: anywhere;
   }
 </style>

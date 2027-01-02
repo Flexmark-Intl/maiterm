@@ -109,7 +109,10 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') onclose();
+    if (e.key !== 'Escape') return;
+    // The dialog is gone before the event reaches the window, which would take it as its own.
+    e.stopPropagation();
+    onclose();
   }
 
   function handleBackdropClick(e: MouseEvent) {

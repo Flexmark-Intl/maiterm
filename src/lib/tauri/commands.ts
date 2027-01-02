@@ -26,6 +26,8 @@ import type {
 // A tab that opened in home because its folder was missing saves the folder it WANTED, through
 // every command below that saves a tab's cwd (docs/relocate.md §4).
 import { savedCwd } from '$lib/stores/relocateFallback';
+import type { SettingId } from '$lib/preferences/catalog';
+import type { PageId } from '$lib/preferences/pages';
 import { parseWordSpans, quoteWord, splitWords, type WordSpan } from '$lib/utils/shellWords';
 import type { AgentBridge, AgentRequest, AppData, BotChannel, BridgeCandidate, BridgeChange, BridgeConnectRequest, BridgeMail, BridgePartner, OverlordLedgerEntry, CommsMonitorChannel, DiffContext, DuplicateWorkspaceResult, EditorFileInfo, FollowUp, ClaudeSetupReport, MailinkDevice, MailinkPairingPayload, MeshTopic, MoveTargetWindow, Pane, Preferences, ScrollInfo, SearchResult, Service, ShellInfo, SplitDirection, Tab, Task, Workstream, FrameMeta, WatchStatus, WindowData, Workspace, WorkspaceNote } from './types';
 
@@ -2155,8 +2157,9 @@ export async function reloadWindow(label: string): Promise<void> {
   return invoke('reload_window', { label });
 }
 
-export async function openPreferencesWindow(): Promise<void> {
-  return invoke('open_preferences_window');
+/** Opens Preferences, at a page or a setting when one is named. */
+export async function openPreferencesWindow(at?: PageId | SettingId): Promise<void> {
+  return invoke('open_preferences_window', { at });
 }
 
 export async function openHelpWindow(section?: string): Promise<void> {

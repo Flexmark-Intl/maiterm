@@ -807,7 +807,7 @@ function createClaudeCodeStore() {
       return { success: false, error: 'showDiff with @turn/@session needs to know which tab is yours: run /maiterm init, then call it again without a tabId.' };
     }
     if (!preferencesStore.fileTreeTurnBaselines) {
-      return { success: false, error: 'Turn baselines are turned off in this maiTerm (Preferences → Files → Turn Baselines).' };
+      return { success: false, error: 'Turn baselines are turned off in this maiTerm (Preferences → Files → Turn baselines).' };
     }
     const target = resolvePane(caller);
     if (!target) return { success: false, error: 'No active pane' };

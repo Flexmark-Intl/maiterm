@@ -896,7 +896,7 @@ pub fn run() {
                     }
                     "preferences" => {
                         if let Some(win) = app_handle.get_webview_window("main") {
-                            let _ = commands::window::open_preferences_window(win, app_handle.clone());
+                            let _ = commands::window::open_preferences_window(win, app_handle.clone(), None);
                         }
                     }
                     "reload_tab" => {

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { openPreferencesWindow } from '$lib/tauri/commands';
   import { onMount, onDestroy } from 'svelte';
   import { workspacesStore, navigateToTab, tabDisplayName } from '$lib/stores/workspaces.svelte';
   import { claudeStateStore } from '$lib/stores/agentState.svelte';
@@ -492,7 +493,7 @@
         <p class="ov-label-lead">Overlord is on standby</p>
         <p class="standby-copy">
           The engine is switched off, so nothing is watched and nothing is typed.
-          Turn it on in <strong>Preferences → Overlord</strong>; it starts in propose mode,
+          Turn it on in <button class="prefs-link" onclick={() => void openPreferencesWindow('overlord-enabled')}>Preferences → Overlord</button>; it starts in propose mode,
           where every directive waits for your click.
         </p>
       </div>
@@ -752,7 +753,7 @@
               {#if cp.kind !== 'running' && cp.kind !== 'proposed'}
                 <div class="signal-actions">
                   {#if cp.kind === 'no_rule'}
-                    <span class="signal-note">Enable one in Preferences → Overlord.</span>
+                    <span class="signal-note">Enable one in <button class="prefs-link" onclick={() => void openPreferencesWindow('overlord-rules')}>Preferences → Overlord</button>.</span>
                   {:else}
                     <Tooltip text="Run the checkpoint now, ignoring the rule's cooldown. If the agent is mid-turn it waits for the turn to end rather than typing over it.">
                       <button class="ov-btn ov-btn-primary" disabled={checkpointing === s.u.tab.id}
@@ -1118,7 +1119,6 @@
     max-width: 46ch;
     margin: 8px auto 0;
   }
-  .standby-copy strong { color: var(--ov-ink-mid); font-weight: 600; }
 
   .allclear {
     display: flex;
@@ -1270,5 +1270,12 @@
     white-space: nowrap;
     flex: 1;
     min-width: 0;
+  }
+
+  .prefs-link {
+    color: var(--accent);
+    font: inherit;
+    padding: 0;
+    text-decoration: underline;
   }
 </style>
